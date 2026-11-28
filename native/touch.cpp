@@ -701,7 +701,7 @@ struct Place {
 };
 using Layout = std::array<Place, kButtonCount>;
 
-constexpr float kDefaultOpacity = 0.52f;
+constexpr float kDefaultOpacity = 0.47f;
 
 // Exact NFSU2 RacingControlsView virtual-dp scale (~820..880dp wide x ~375..460dp tall on mobile landscape)
 float UiScale(float screen_w, float screen_h) {
@@ -711,23 +711,23 @@ float UiScale(float screen_w, float screen_h) {
 // Default touch layout baked directly from tuned adjustable.cfg + new Save Delete & City Map arrows
 Layout ComputeDefaultLayout(float, float) {
     Layout L{};
-    L[kIdxSteerLeft]      = {0.1250f, 0.6750f, 0.1355f, false};
-    L[kIdxSteerRight]     = {0.2500f, 0.6750f, 0.1355f, false};
+    L[kIdxSteerLeft]      = {0.1250f, 0.6750f, 0.1120f, false};
+    L[kIdxSteerRight]     = {0.2611f, 0.6750f, 0.1120f, false};
     L[kIdxSteerStick]     = {0.1500f, 0.7000f, 0.1402f, false};
-    L[kIdxGas]            = {0.9250f, 0.7250f, 0.2288f, false};
+    L[kIdxGas]            = {0.9250f, 0.7000f, 0.2288f, false};
     L[kIdxBrake]          = {0.8250f, 0.8000f, 0.1309f, false};
     L[kIdxHandbrake]      = {0.8250f, 0.5500f, 0.0936f, false};
-    L[kIdxWeightTransfer] = {0.2500f, 0.2500f, 0.0851f, false};
-    L[kIdxBurnout]        = {0.9250f, 0.3500f, 0.0994f, false};
+    L[kIdxWeightTransfer] = {0.2611f, 0.3000f, 0.0936f, false};
+    L[kIdxBurnout]        = {0.9250f, 0.3250f, 0.0994f, false};
     L[kIdxNitro]          = {0.7389f, 0.8500f, 0.0938f, false};
     L[kIdxSpecial]        = {0.7389f, 0.5750f, 0.0850f, false};
-    L[kIdxPause]          = {0.0445f, 0.1013f, 0.0645f, false};
-    L[kIdxCamera]         = {0.5250f, 0.1013f, 0.0646f, false};
-    L[kIdxMap]            = {0.4750f, 0.1013f, 0.0645f, false};
+    L[kIdxPause]          = {0.0500f, 0.0750f, 0.0645f, false};
+    L[kIdxCamera]         = {0.1250f, 0.0750f, 0.0646f, false};
+    L[kIdxMap]            = {0.2000f, 0.0750f, 0.0645f, false};
     L[kIdxFlash]          = {0.3750f, 0.8250f, 0.0587f, false};
     L[kIdxLookBack]       = {0.6250f, 0.8250f, 0.0587f, false};
-    L[kIdxModeSwap]       = {0.8946f, 0.1013f, 0.0587f, false};
-    L[kIdxEditBtn]        = {0.9602f, 0.1013f, 0.0710f, false};
+    L[kIdxModeSwap]       = {0.8750f, 0.0750f, 0.0587f, false};
+    L[kIdxEditBtn]        = {0.9500f, 0.0750f, 0.0710f, false};
     L[kIdxDpadUp]         = {0.1750f, 0.5750f, 0.1015f, false};
     L[kIdxDpadDown]       = {0.1750f, 0.8827f, 0.1015f, false};
     L[kIdxDpadLeft]       = {0.1030f, 0.7227f, 0.1015f, false};
@@ -850,7 +850,7 @@ constexpr uint64_t kAutoGasBrakeCancelMs = 1000u;
 bool g_auto_gas_editing_drag = false;
 constexpr float kMinAutoGasDist = 0.06f;
 constexpr float kMaxAutoGasDist = 0.45f;
-constexpr float kDefaultAutoGasDist = 0.13f;
+constexpr float kDefaultAutoGasDist = 0.147f;
 float g_auto_gas_dist = kDefaultAutoGasDist;
 float g_before_auto_gas_dist = kDefaultAutoGasDist;
 
@@ -1238,17 +1238,18 @@ size_t HitButton(float x, float y) {
 }
 
 // ============================================================================
-// Floating Draggable Layout Editor Card
-// (462x96dp card, 44x80dp bordered hamburger drag handle, 5 Row-1 + 2 Row-2)
+// Floating Draggable Layout Editor Card (Option A layout)
+// (462x136dp card, 44x120dp bordered hamburger drag handle, Row 1 + Slider + Row 3 actions)
 // ============================================================================
 enum EditorBtn : int {
-    kEdReset = 0,
-    kEdMinus,
+    kEdMinus = 0,
     kEdPlus,
-    kEdSave,
     kEdTab,
     kEdHide,
     kEdSnap,
+    kEdReset,
+    kEdCancel,
+    kEdSave,
     kEdCount,
 };
 constexpr float kMinRadius = 0.032f, kMaxRadius = 0.28f;
@@ -1296,18 +1297,19 @@ EditorCard ComputeEditorCard() {
     // Symmetric 462x136dp floating card with 44x120dp hamburger drag handle on the left
     set_dp(c.card,           cx - 231.0f, ty,         cx + 231.0f, ty + 136.0f);
     set_dp(c.grip,           cx - 223.0f, ty + 8.0f,  cx - 179.0f, ty + 128.0f);
-    // Row 1 (height 38dp): RESET | - | + | SAVE | IN GAME / MENU
-    set_dp(c.btns[kEdReset], cx - 171.0f, ty + 8.0f,  cx - 89.0f,  ty + 46.0f);
-    set_dp(c.btns[kEdMinus], cx - 81.0f,  ty + 8.0f,  cx - 39.0f,  ty + 46.0f);
-    set_dp(c.btns[kEdPlus],  cx - 31.0f,  ty + 8.0f,  cx + 11.0f,  ty + 46.0f);
-    set_dp(c.btns[kEdSave],  cx + 19.0f,  ty + 8.0f,  cx + 109.0f, ty + 46.0f);
-    set_dp(c.btns[kEdTab],   cx + 117.0f, ty + 8.0f,  cx + 223.0f, ty + 46.0f);
-    // Row 2 (height 38dp): HIDE/SHOW BUTTON | SNAP ON/OFF
-    set_dp(c.btns[kEdHide],  cx - 171.0f, ty + 50.0f, cx + 21.0f,  ty + 88.0f);
-    set_dp(c.btns[kEdSnap],  cx + 31.0f,  ty + 50.0f, cx + 223.0f, ty + 88.0f);
-    // Row 3 (height 36dp): NFSU2-style interactive Opacity Slider (10% - 100%)
-    set_dp(c.opacity_bar,    cx - 171.0f, ty + 92.0f, cx + 223.0f, ty + 128.0f);
-    set_dp(c.slider_track,   cx - 84.0f,  ty + 107.0f, cx + 164.0f, ty + 113.0f);
+    // Row 1 (height 38dp, 394dp span): - | + | IN GAME / MENU | HIDE/SHOW | SNAP ON/OFF
+    set_dp(c.btns[kEdMinus], cx - 171.0f, ty + 8.0f,  cx - 135.0f, ty + 46.0f);
+    set_dp(c.btns[kEdPlus],  cx - 129.0f, ty + 8.0f,  cx - 93.0f,  ty + 46.0f);
+    set_dp(c.btns[kEdTab],   cx - 87.0f,  ty + 8.0f,  cx + 9.0f,   ty + 46.0f);
+    set_dp(c.btns[kEdHide],  cx + 15.0f,  ty + 8.0f,  cx + 125.0f, ty + 46.0f);
+    set_dp(c.btns[kEdSnap],  cx + 131.0f, ty + 8.0f,  cx + 223.0f, ty + 46.0f);
+    // Row 2 (height 36dp): NFSU2-style interactive Opacity Slider (10% - 100%)
+    set_dp(c.opacity_bar,    cx - 171.0f, ty + 50.0f, cx + 223.0f, ty + 86.0f);
+    set_dp(c.slider_track,   cx - 84.0f,  ty + 65.0f, cx + 164.0f, ty + 71.0f);
+    // Row 3 (height 38dp, 394dp span): RESET | CANCEL | SAVE
+    set_dp(c.btns[kEdReset],  cx - 171.0f, ty + 90.0f, cx - 45.0f,  ty + 128.0f);
+    set_dp(c.btns[kEdCancel], cx - 37.0f,  ty + 90.0f, cx + 89.0f,  ty + 128.0f);
+    set_dp(c.btns[kEdSave],   cx + 97.0f,  ty + 90.0f, cx + 223.0f, ty + 128.0f);
 
     return c;
 }
@@ -1437,6 +1439,9 @@ void EditDown(Finger& f, float x, float y) {
                         Resize(size_t(g_selected), g_layout[size_t(g_selected)].r * kSizeStep);
                         g_edit_moved = true;
                     }
+                    return;
+                case kEdCancel:
+                    CloseEditor(false);
                     return;
                 case kEdSave:
                     CloseEditor(true);
@@ -3508,9 +3513,8 @@ void BuildOverlay(std::vector<Quad>& out) {
         const float lbl_h = 13.5f * s;
         const float sym_h = 22.0f * s;
 
-        // Row 1 (5 buttons): RESET | - | + | SAVE | IN GAME / MENU
-        draw_nfsu2_btn(kEdReset, "RESET", lbl_h,
-                       0.094f, 0.125f, 0.157f, 0.88f,  1.0f, 1.0f, 1.0f, 0.27f,  1.0f, 1.0f, 1.0f, 0.72f);
+        // Row 1 (5 controls): - | + | IN GAME / MENU | HIDE/SHOW | SNAP ON/OFF
+        const float row1_lbl_h = 12.2f * s;
         draw_nfsu2_btn(kEdMinus, "-", sym_h,
                        0.118f, 0.157f, 0.212f, has_sel ? 0.88f : 0.56f,
                        1.0f, 1.0f, 1.0f, has_sel ? 0.40f : 0.20f,
@@ -3519,26 +3523,23 @@ void BuildOverlay(std::vector<Quad>& out) {
                        0.118f, 0.157f, 0.212f, has_sel ? 0.88f : 0.56f,
                        1.0f, 1.0f, 1.0f, has_sel ? 0.40f : 0.20f,
                        1.0f, 1.0f, 1.0f, has_sel ? 1.00f : 0.42f);
-        draw_nfsu2_btn(kEdSave, "SAVE", lbl_h,
-                       0.094f, 0.188f, 0.110f, 0.88f,  0.533f, 0.878f, 0.376f, 0.67f,  0.784f, 0.941f, 0.533f, 1.00f);
-        draw_nfsu2_btn(kEdTab, g_edit_menu_tab ? "MENU" : "IN GAME", lbl_h,
+        draw_nfsu2_btn(kEdTab, g_edit_menu_tab ? "MENU" : "IN GAME", row1_lbl_h,
                        0.086f, 0.145f, 0.204f, 0.88f,  0.353f, 0.784f, 0.980f, 0.67f,  0.353f, 0.784f, 0.980f, 1.00f);
 
-        // Row 2 (2 balanced buttons): HIDE/SHOW BUTTON | SNAP ON/OFF
         const bool show_green = can_hide ? sel_hidden : g_controls_hidden;
         const char* hide_lbl = can_hide ? (sel_hidden ? "SHOW CTRL" : "HIDE CTRL")
                                         : (g_controls_hidden ? "SHOW BUTTON" : "HIDE BUTTON");
         if (show_green) {
-            draw_nfsu2_btn(kEdHide, hide_lbl, lbl_h,
+            draw_nfsu2_btn(kEdHide, hide_lbl, row1_lbl_h,
                            0.094f, 0.188f, 0.110f, 0.88f,  0.533f, 0.878f, 0.376f, 0.67f,  0.784f, 0.941f, 0.533f, 1.00f);
         } else {
-            draw_nfsu2_btn(kEdHide, hide_lbl, lbl_h,
+            draw_nfsu2_btn(kEdHide, hide_lbl, row1_lbl_h,
                            0.157f, 0.125f, 0.094f, 0.88f,  1.000f, 0.718f, 0.302f, 0.67f,  1.000f, 0.718f, 0.302f, 1.00f);
         }
-        draw_nfsu2_btn(kEdSnap, g_snap_grid ? "SNAP ON" : "SNAP OFF", lbl_h,
+        draw_nfsu2_btn(kEdSnap, g_snap_grid ? "SNAP ON" : "SNAP OFF", row1_lbl_h,
                        0.086f, 0.145f, 0.204f, 0.88f,  0.353f, 0.784f, 0.980f, 0.67f,  0.353f, 0.784f, 0.980f, 1.00f);
 
-        // Row 3: Interactive NFSU2-style Opacity Slider (10% - 100%, live button transparency preview)
+        // Row 2: Interactive NFSU2-style Opacity Slider (10% - 100%, live button transparency preview)
         {
             const float* ob = c.opacity_bar;
             const float* trk = c.slider_track;
@@ -3575,6 +3576,14 @@ void BuildOverlay(std::vector<Quad>& out) {
             const float pct_cx = 0.5f * (trk[2] + ob[2]) + 2.0f * s;
             EmitTextCentered(out, pct_cx, ocy, 12.5f * s, 1.0f, 1.0f, 1.0f, 0.96f, pct_buf);
         }
+
+        // Row 3 (3 action buttons): RESET | CANCEL | SAVE
+        draw_nfsu2_btn(kEdReset, "RESET", lbl_h,
+                       0.094f, 0.125f, 0.157f, 0.88f,  1.0f, 1.0f, 1.0f, 0.27f,  1.0f, 1.0f, 1.0f, 0.78f);
+        draw_nfsu2_btn(kEdCancel, "CANCEL", lbl_h,
+                       0.196f, 0.094f, 0.106f, 0.88f,  0.941f, 0.376f, 0.420f, 0.67f,  0.980f, 0.560f, 0.580f, 1.00f);
+        draw_nfsu2_btn(kEdSave, "SAVE", lbl_h,
+                       0.094f, 0.188f, 0.110f, 0.88f,  0.533f, 0.878f, 0.376f, 0.67f,  0.784f, 0.941f, 0.533f, 1.00f);
     }
 }
 
