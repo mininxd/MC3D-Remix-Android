@@ -853,6 +853,9 @@ constexpr float kMaxAutoGasDist = 0.45f;
 constexpr float kDefaultAutoGasDist = 0.147f;
 float g_auto_gas_dist = kDefaultAutoGasDist;
 float g_before_auto_gas_dist = kDefaultAutoGasDist;
+bool g_burnout_fast_hidden = false;
+constexpr float kBurnoutHideSpeedKmh = 25.0f;
+constexpr float kBurnoutShowSpeedKmh = 15.0f;
 
 void ClearAutoGasLocked() {
     g_auto_gas = false;
@@ -1111,9 +1114,18 @@ bool EffectiveAnalogMode() {
     return g_analog_stick;
 }
 
+bool BurnoutAutoHiddenLocked() {
+    if (g_auto_gas) return true;
+    const float speed_kmh = game::Telemetry().speed_kmh.load(std::memory_order_relaxed);
+    if (speed_kmh >= kBurnoutHideSpeedKmh) g_burnout_fast_hidden = true;
+    else if (speed_kmh < kBurnoutShowSpeedKmh) g_burnout_fast_hidden = false;
+    return g_burnout_fast_hidden;
+}
+
 bool ButtonShown(size_t i) {
     const Button& b = kButtons[i];
     if (g_editing) {
+        g_burnout_fast_hidden = false;
         if (b.when == When::AlwaysActive) return true;
         if (g_edit_menu_tab) return !IsGameplayButton(b.when);
         if (b.when == When::PlaySteerBtn) return !g_analog_stick;
@@ -1123,6 +1135,9 @@ bool ButtonShown(size_t i) {
     if (g_layout[i].hidden) return false;
 
     const auto ctx = CurrentUiContext();
+    if (ctx != game::UiContext::Gameplay) {
+        g_burnout_fast_hidden = false;
+    }
     if (ctx == game::UiContext::Loading || ctx == game::UiContext::FmvUnskippable ||
         ctx == game::UiContext::FmvSkippable) {
         return false;
@@ -1147,7 +1162,9 @@ bool ButtonShown(size_t i) {
             return ctx == game::UiContext::MainMenu &&
                    game::Telemetry().in_city_map.load(std::memory_order_relaxed);
         case When::Play:
-            return ctx == game::UiContext::Gameplay;
+            if (ctx != game::UiContext::Gameplay) return false;
+            if (i == kIdxBurnout && BurnoutAutoHiddenLocked()) return false;
+            return true;
         case When::PlayCar:
             return ctx == game::UiContext::Gameplay &&
                    !game::Telemetry().is_bike.load(std::memory_order_relaxed);
@@ -1389,6 +1406,7 @@ void Recount() {
     const uint64_t now = NowMs();
     for (const Finger& f : g_fingers) {
         if (f.role == Role::Button && f.button < kButtonCount) {
+            if (f.button == kIdxBurnout && !g_editing && BurnoutAutoHiddenLocked()) continue;
             g_pressed[f.button] = !IsMenuDpad(f.button) || DpadStep(now - f.down_ms);
         }
     }
