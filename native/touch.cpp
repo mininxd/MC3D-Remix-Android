@@ -1259,9 +1259,9 @@ size_t HitButton(float x, float y) {
 enum EditorBtn : int {
     kEdMinus = 0,
     kEdPlus,
-    kEdTab,
-    kEdHide,
     kEdSnap,
+    kEdHide,
+    kEdTab,
     kEdReset,
     kEdCancel,
     kEdSave,
@@ -1312,12 +1312,12 @@ EditorCard ComputeEditorCard() {
     // Symmetric 462x136dp floating card with 44x120dp hamburger drag handle on the left
     set_dp(c.card,           cx - 231.0f, ty,         cx + 231.0f, ty + 136.0f);
     set_dp(c.grip,           cx - 223.0f, ty + 8.0f,  cx - 179.0f, ty + 128.0f);
-    // Row 1 (height 38dp, 394dp span): - | + | IN GAME / MENU | HIDE/SHOW | SNAP ON/OFF
+    // Row 1 (height 38dp, 394dp span): - | + | SNAP ON/OFF | HIDE/SHOW | IN GAME / MENU
     set_dp(c.btns[kEdMinus], cx - 171.0f, ty + 8.0f,  cx - 135.0f, ty + 46.0f);
     set_dp(c.btns[kEdPlus],  cx - 129.0f, ty + 8.0f,  cx - 93.0f,  ty + 46.0f);
-    set_dp(c.btns[kEdTab],   cx - 87.0f,  ty + 8.0f,  cx + 9.0f,   ty + 46.0f);
-    set_dp(c.btns[kEdHide],  cx + 15.0f,  ty + 8.0f,  cx + 125.0f, ty + 46.0f);
-    set_dp(c.btns[kEdSnap],  cx + 131.0f, ty + 8.0f,  cx + 223.0f, ty + 46.0f);
+    set_dp(c.btns[kEdSnap],  cx - 87.0f,  ty + 8.0f,  cx + 5.0f,   ty + 46.0f);
+    set_dp(c.btns[kEdHide],  cx + 11.0f,  ty + 8.0f,  cx + 121.0f, ty + 46.0f);
+    set_dp(c.btns[kEdTab],   cx + 127.0f, ty + 8.0f,  cx + 223.0f, ty + 46.0f);
     // Row 2 (height 36dp): NFSU2-style interactive Opacity Slider (10% - 100%)
     set_dp(c.opacity_bar,    cx - 171.0f, ty + 50.0f, cx + 223.0f, ty + 86.0f);
     set_dp(c.slider_track,   cx - 84.0f,  ty + 65.0f, cx + 164.0f, ty + 71.0f);
@@ -3524,7 +3524,7 @@ void BuildOverlay(std::vector<Quad>& out) {
         const float lbl_h = 13.5f * s;
         const float sym_h = 22.0f * s;
 
-        // Row 1 (5 controls): - | + | IN GAME / MENU | HIDE/SHOW | SNAP ON/OFF
+        // Row 1 (5 controls): - | + | SNAP ON/OFF | HIDE/SHOW | IN GAME / MENU
         const float row1_lbl_h = 12.2f * s;
         draw_nfsu2_btn(kEdMinus, "-", sym_h,
                        0.118f, 0.157f, 0.212f, has_sel ? 0.88f : 0.56f,
@@ -3534,7 +3534,7 @@ void BuildOverlay(std::vector<Quad>& out) {
                        0.118f, 0.157f, 0.212f, has_sel ? 0.88f : 0.56f,
                        1.0f, 1.0f, 1.0f, has_sel ? 0.40f : 0.20f,
                        1.0f, 1.0f, 1.0f, has_sel ? 1.00f : 0.42f);
-        draw_nfsu2_btn(kEdTab, g_edit_menu_tab ? "MENU" : "IN GAME", row1_lbl_h,
+        draw_nfsu2_btn(kEdSnap, g_snap_grid ? "SNAP ON" : "SNAP OFF", row1_lbl_h,
                        0.086f, 0.145f, 0.204f, 0.88f,  0.353f, 0.784f, 0.980f, 0.67f,  0.353f, 0.784f, 0.980f, 1.00f);
 
         const bool show_green = can_hide ? sel_hidden : g_controls_hidden;
@@ -3547,7 +3547,7 @@ void BuildOverlay(std::vector<Quad>& out) {
             draw_nfsu2_btn(kEdHide, hide_lbl, row1_lbl_h,
                            0.157f, 0.125f, 0.094f, 0.88f,  1.000f, 0.718f, 0.302f, 0.67f,  1.000f, 0.718f, 0.302f, 1.00f);
         }
-        draw_nfsu2_btn(kEdSnap, g_snap_grid ? "SNAP ON" : "SNAP OFF", row1_lbl_h,
+        draw_nfsu2_btn(kEdTab, g_edit_menu_tab ? "MENU" : "IN GAME", row1_lbl_h,
                        0.086f, 0.145f, 0.204f, 0.88f,  0.353f, 0.784f, 0.980f, 0.67f,  0.353f, 0.784f, 0.980f, 1.00f);
 
         // Row 2: Interactive NFSU2-style Opacity Slider (10% - 100%, live button transparency preview)
