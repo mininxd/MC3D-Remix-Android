@@ -1204,7 +1204,7 @@ AutoGasTarget ComputeAutoGasTarget() {
     ButtonRect(kIdxGas, t.gx0, t.gy0, t.gx1, t.gy1);
     const float h = Height();
     const float s = UiScale(Width(), h);
-    t.r = std::clamp(0.042f * g_scale * h, 18.0f * s, 56.0f * s);
+    t.r = std::clamp(0.0525f * g_scale * h, 22.5f * s, 70.0f * s);
     t.cx = (t.gx0 + t.gx1) * 0.5f;
     const float min_cy = t.r + 8.0f * s;
     const float max_cy = std::max(min_cy, t.gy0 - t.r * 1.15f);
