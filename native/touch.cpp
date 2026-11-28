@@ -1162,9 +1162,7 @@ bool ButtonShown(size_t i) {
             return ctx == game::UiContext::MainMenu &&
                    game::Telemetry().in_city_map.load(std::memory_order_relaxed);
         case When::Play:
-            if (ctx != game::UiContext::Gameplay) return false;
-            if (i == kIdxBurnout && BurnoutAutoHiddenLocked()) return false;
-            return true;
+            return ctx == game::UiContext::Gameplay;
         case When::PlayCar:
             return ctx == game::UiContext::Gameplay &&
                    !game::Telemetry().is_bike.load(std::memory_order_relaxed);
@@ -1406,7 +1404,6 @@ void Recount() {
     const uint64_t now = NowMs();
     for (const Finger& f : g_fingers) {
         if (f.role == Role::Button && f.button < kButtonCount) {
-            if (f.button == kIdxBurnout && !g_editing && BurnoutAutoHiddenLocked()) continue;
             g_pressed[f.button] = !IsMenuDpad(f.button) || DpadStep(now - f.down_ms);
         }
     }
@@ -1639,6 +1636,20 @@ void FingerDown(SDL_FingerID id, float x, float y) {
         }
     }
 
+    if (ctx == game::UiContext::Gameplay && g_auto_gas && ButtonShown(kIdxGas)) {
+        const AutoGasTarget ag = ComputeAutoGasTarget();
+        const float dx = x - ag.cx;
+        const float dy = y - ag.cy;
+        const float hit_r = ag.r * 1.45f;
+        if (dx * dx + dy * dy <= hit_r * hit_r) {
+            ClearAutoGasLocked();
+            f.role = Role::None;
+            g_fingers.push_back(f);
+            Recount();
+            return;
+        }
+    }
+
     const size_t b = HitButton(x, y);
     if (b == kIdxSteerStick && EffectiveAnalogMode() && ctx == game::UiContext::Gameplay) {
         f.role = Role::AnalogStick;
@@ -1654,26 +1665,6 @@ void FingerDown(SDL_FingerID id, float x, float y) {
         if ((b == kIdxCityLeft || b == kIdxCityRight) && !(game::Opt().tutorial_seen & kTutBitCityMap)) {
             game::Opt().tutorial_seen |= kTutBitCityMap;
             g_tut_save_pending.store(true, std::memory_order_relaxed);
-        }
-    } else if (ctx == game::UiContext::Gameplay && g_auto_gas && ButtonShown(kIdxGas)) {
-        const AutoGasTarget ag = ComputeAutoGasTarget();
-        const float dx = x - ag.cx;
-        const float dy = y - ag.cy;
-        const float hit_r = ag.r * 1.45f;
-        if (dx * dx + dy * dy <= hit_r * hit_r) {
-            ClearAutoGasLocked();
-            f.role = Role::None;
-            g_fingers.push_back(f);
-            Recount();
-            return;
-        }
-        const float w = Width();
-        const float h = Height();
-        if (x >= w * 0.30f && x <= w * 0.70f && y >= h * 0.80f) {
-            f.role = Role::RadioSwipe;
-        } else {
-            f.role = Role::Button;
-            f.button = kButtonCount;
         }
     } else {
         const float w = Width();
@@ -2988,6 +2979,8 @@ void BuildOverlay(std::vector<Quad>& out) {
     // 3. Draw active touch buttons (Gameplay, Main Menu, Garage, or Editor)
     for (size_t i = 0; i < kButtonCount; i++) {
         if (!ButtonShown(i)) continue;
+        // Hide Burnout visually (opacity 0) when moving fast or using Auto-Gas while keeping hitbox instant
+        if (!editing && i == kIdxBurnout && BurnoutAutoHiddenLocked()) continue;
         float x0, y0, x1, y1;
         ButtonRect(i, x0, y0, x1, y1);
         const float cx = (x0 + x1) * 0.5f;
