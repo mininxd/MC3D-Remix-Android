@@ -5227,7 +5227,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         }
         if (a.pretransformed && !s.rs[kRsVertexBlend] && a.topology != Topology::Points &&
             HasValidPosStream(a) && a.vertex_count <= 256u && sc > 0.0f) {
-            const DXGI_FORMAT fmt = a.elements[0].format;
+            const uint8_t fmt = a.elements[0].format;
             if (fmt == DXGI_FORMAT_R32G32B32_FLOAT || fmt == DXGI_FORMAT_R32G32B32A32_FLOAT) {
                 float mn_x = 1e30f, mx_x = -1e30f, mn_y = 1e30f, mx_y = -1e30f;
                 for (uint32_t v = 0; v < a.vertex_count; ++v) {
