@@ -1707,8 +1707,31 @@ X86_FUNC(sub_00012150) {
 // sub_0020B6F0: AGE datTimeManager::Update frame clock & delta time.
 // Gameplay forces fixed-timestep mode ([0x00534770] = 1, 1/30s) and the step
 // quantizer ([0x00534776] = 1), which makes 60 FPS run at 2x speed. Clearing
-// both (outside replay playback) and keeping MIN_DT <= 0.001s keeps physics
-// and camera timers locked to 1.0x real time at 30/60/90/120/144 FPS.
+// both (outside replay playback), keeping MIN_DT <= 0.001s, and raising MAX_DT
+// ([0x004B2D5C], stock 0.10s / 10 FPS) to >= 0.25s (4 FPS floor) keeps game
+// speed locked to 1.0x real time on low-FPS frames instead of going slow-mo.
+namespace {
+
+bool ReadGuestFloat(uint32_t addr, float& out) {
+    if (!game::safe_mem::CanAccess(addr, 4u)) {
+        return false;
+    }
+    const uint32_t raw = X86_MEM32(addr);
+    std::memcpy(&out, &raw, sizeof(out));
+    return true;
+}
+
+void WriteGuestFloat(uint32_t addr, float value) {
+    if (!game::safe_mem::CanAccess(addr, 4u)) {
+        return;
+    }
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &value, sizeof(bits));
+    X86_MEM32(addr) = bits;
+}
+
+}  // namespace
+
 X86_EXTERN_FUNC(__imp__sub_0020B6F0);
 X86_FUNC(sub_0020B6F0) {
     const bool replaying =
@@ -1717,16 +1740,13 @@ X86_FUNC(sub_0020B6F0) {
     if (!replaying) {
         X86_MEM32(0x00534770u) = 0u;
         X86_MEM8(0x00534776u) = 0u;
-        if (game::safe_mem::CanAccess(0x004B2D60u, 4u)) {
-            float min_dt = 0.0f;
-            const uint32_t raw = X86_MEM32(0x004B2D60u);
-            std::memcpy(&min_dt, &raw, sizeof(min_dt));
-            if (min_dt > 0.001f) {
-                const float clamped = 0.0001f;
-                uint32_t bits = 0u;
-                std::memcpy(&bits, &clamped, sizeof(bits));
-                X86_MEM32(0x004B2D60u) = bits;
-            }
+        float min_dt = 0.0f;
+        if (ReadGuestFloat(0x004B2D60u, min_dt) && (!std::isfinite(min_dt) || min_dt > 0.001f)) {
+            WriteGuestFloat(0x004B2D60u, 0.0001f);
+        }
+        float max_dt = 0.0f;
+        if (ReadGuestFloat(0x004B2D5Cu, max_dt) && (!std::isfinite(max_dt) || max_dt < 0.25f)) {
+            WriteGuestFloat(0x004B2D5Cu, 0.25f);
         }
     }
     uint32_t saved_ts_bits = 0u;
@@ -1739,10 +1759,7 @@ X86_FUNC(sub_0020B6F0) {
             float orig_ts = 1.0f;
             std::memcpy(&orig_ts, &saved_ts_bits, sizeof(orig_ts));
             if (std::isfinite(orig_ts) && orig_ts > 0.0f) {
-                const float slowed = orig_ts * tut_scale;
-                uint32_t bits = 0u;
-                std::memcpy(&bits, &slowed, sizeof(bits));
-                X86_MEM32(0x004B2D6Cu) = bits;
+                WriteGuestFloat(0x004B2D6Cu, orig_ts * tut_scale);
                 scaled_ts = true;
             }
         }
