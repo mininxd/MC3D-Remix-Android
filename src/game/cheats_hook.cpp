@@ -40,6 +40,7 @@ X86_EXTERN_FUNC(__imp__sub_0010B320);
 X86_EXTERN_FUNC(__imp__sub_0010B370);
 X86_EXTERN_FUNC(__imp__sub_001422D0);
 X86_EXTERN_FUNC(__imp__sub_001442A0);
+X86_EXTERN_FUNC(__imp__sub_002C5C80);
 X86_EXTERN_FUNC(__imp__sub_00144C90);
 X86_EXTERN_FUNC(__imp__sub_001474A0);
 X86_EXTERN_FUNC(__imp__sub_0014E300);
@@ -1099,12 +1100,19 @@ void UpdateTouchTelemetry() {
 
     // Load/Save Profile screen detection (bg_savegame.swf: flash_bg_id == 4 or screen_id 0x28 / 0x29)
     const uint32_t screen_id = menu_owner ? safe_mem::Read32(menu_owner + 0xD8u, 0u) : 0u;
+    const uint32_t parent_screen = menu_owner ? safe_mem::Read32(menu_owner + 0xE0u, 0u) : 0u;
     const uint32_t flash_root = safe_mem::Read32(0x0050F15Cu, 0u);
     const uint32_t flash_bg_id = flash_root ? safe_mem::Read32(flash_root + 0xFA8u, 0u) : 0u;
     const bool in_save_screen = (ctx == UiContext::MainMenu) && !in_city_map &&
                                 (screen_id == 0x28u || screen_id == 0x29u || flash_bg_id == 4u);
+    const bool pause_cam_allowed =
+        (app_state == 0x02u || app_state == 0x03u) && is_paused && !in_city_map && !in_save_screen &&
+        player_car != 0u && menu_owner != 0u &&
+        (menu_mgr == 0u || safe_mem::Read8(menu_mgr + 0x04u, 0u) == 0u) &&
+        ((parent_screen == 1u && screen_id != 0x0Cu) || screen_id == 0x25u || parent_screen == 0x25u);
     tel.in_save_screen.store(in_save_screen, std::memory_order_relaxed);
     tel.in_city_map.store(in_city_map, std::memory_order_relaxed);
+    tel.in_game_pause.store(pause_cam_allowed, std::memory_order_relaxed);
 
     bool has_nos = false;
     bool turbo_ready = false;
@@ -1664,6 +1672,132 @@ X86_FUNC(sub_001442A0) {
             const float base_fov = read_f32(garage + 0x924u, next_fov);
             const float blend = read_f32(0x0044AAECu, 0.0f);
             write_f32(cam + 0x84u, next_fov + (base_fov - next_fov) * blend);
+        }
+    }
+}
+
+// Native direct-touch Pause Polar Camera orbit & pinch-zoom hook on mcCamMgr::UpdatePauseCamera()
+// (__thiscall void sub_002C5C80() [ret]). Reuses the same 1-finger orbit / 2-finger pinch / fling-inertia
+// pipeline as Garage (sub_001442A0): wakes MC3D's native Pause Camera ([cam_mgr + 0x64], screen 0x25) on
+// touch drag/pinch and directly drives yaw ([polar + 0x08]), pitch ([polar + 0x0C]), and FOV zoom
+// ([polar + 0x10] / [pause_cam + 0x144]) while honoring MC3D's own wall/ground collision mask.
+X86_FUNC(sub_002C5C80) {
+    const uint32_t cam_mgr = ctx.ecx;
+    float dyaw = 0.0f, dpitch = 0.0f, dzoom = 0.0f;
+    const bool has_delta = game::ConsumeGarageTouchOrbit(dyaw, dpitch, dzoom);
+    const bool touching = game::Telemetry().garage_orbit_touching.load(std::memory_order_relaxed);
+
+    const uint32_t menu_mgr = game::safe_mem::Read32(0x0050F148u, 0u);
+    const uint32_t menu_obj = menu_mgr ? game::safe_mem::Read32(menu_mgr + 0x0Cu, 0u) : 0u;
+    const uint32_t menu_owner = menu_obj ? game::safe_mem::Read32(menu_obj + 0x0Cu, 0u) : 0u;
+    const uint32_t screen_id = menu_owner ? game::safe_mem::Read32(menu_owner + 0xD8u, 0u) : 0u;
+    const uint32_t parent_id = menu_owner ? game::safe_mem::Read32(menu_owner + 0xE0u, 0u) : 0u;
+    const bool in_pause_cam_screen = (screen_id == 0x25u || parent_id == 0x25u);
+    const bool cam_active = cam_mgr != 0u && game::safe_mem::Read8(cam_mgr + 0x68u, 0u) != 0u;
+
+    auto read_f32 = [](uint32_t va, float def) -> float {
+        if (!game::safe_mem::CanAccess(va, 4u)) return def;
+        const uint32_t bits = kernel::R32(va);
+        float v = def;
+        std::memcpy(&v, &bits, sizeof(v));
+        return std::isfinite(v) ? v : def;
+    };
+    auto write_f32 = [](uint32_t va, float v) {
+        if (!std::isfinite(v) || !game::safe_mem::CanAccess(va, 4u)) return;
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &v, sizeof(bits));
+        kernel::W32(va, bits);
+    };
+
+    // Temporarily nudge Right-Stick X past MC3D's 0.25 deadzone on the wake frame so MC3D executes its
+    // own pause-camera activation, bumper-cam body visibility restore, camera blend, and UI hide (0x25).
+    uint32_t nudged_rx_va = 0u;
+    uint8_t saved_rx = 0x80u;
+    uint32_t saved_yaw_va = 0u;
+    float saved_yaw = 0.0f;
+
+    if (cam_mgr && has_delta && (!cam_active || !in_pause_cam_screen) && menu_owner) {
+        const int32_t slot = static_cast<int8_t>(game::safe_mem::Read8(menu_owner + 0x224u, 0u));
+        const uint32_t net_mgr = game::safe_mem::Read32(0x0053F2E0u, 0u);
+        if (slot >= 0 && slot < 8 && net_mgr != 0u) {
+            const int32_t pad_idx = static_cast<int32_t>(
+                game::safe_mem::Read32(net_mgr + static_cast<uint32_t>(slot) * 0x2Cu + 0x124u, 0xFFFFFFFFu));
+            if (pad_idx >= 0 && pad_idx < 4) {
+                const uint32_t rx_va = 0x004AFD90u + static_cast<uint32_t>(pad_idx) * 0x38u + 0x2Au;
+                if (game::safe_mem::CanAccess(rx_va, 1u)) {
+                    saved_rx = *static_cast<uint8_t*>(kernel::HostPtr(rx_va));
+                    const int rx_delta = static_cast<int>(saved_rx) - 128;
+                    if (rx_delta > -40 && rx_delta < 40) {
+                        *static_cast<uint8_t*>(kernel::HostPtr(rx_va)) = 0xC0u;
+                        nudged_rx_va = rx_va;
+                        const uint32_t pcam = game::safe_mem::Read32(cam_mgr + 0x64u, 0u);
+                        const uint32_t polar = pcam ? game::safe_mem::Read32(pcam + 0x1C8u, 0u) : 0u;
+                        if (cam_active && polar && game::safe_mem::CanAccess(polar + 0x08u, 4u)) {
+                            saved_yaw_va = polar + 0x08u;
+                            saved_yaw = read_f32(saved_yaw_va, 0.0f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    __imp__sub_002C5C80(ctx, base);
+
+    if (nudged_rx_va != 0u) {
+        *static_cast<uint8_t*>(kernel::HostPtr(nudged_rx_va)) = saved_rx;
+        if (saved_yaw_va != 0u) {
+            write_f32(saved_yaw_va, saved_yaw);
+        }
+    }
+
+    if (!cam_mgr || game::safe_mem::Read8(cam_mgr + 0x68u, 0u) == 0u) return;
+    if (touching || has_delta) {
+        write_f32(0x004B4D50u, 1.0f);
+    }
+    if (!has_delta) return;
+
+    const uint32_t cur_screen = menu_owner ? game::safe_mem::Read32(menu_owner + 0xD8u, 0u) : 0u;
+    const uint32_t cur_parent = menu_owner ? game::safe_mem::Read32(menu_owner + 0xE0u, 0u) : 0u;
+    if (cur_screen != 0x25u && cur_parent != 0x25u) return;
+
+    const uint32_t pause_cam = game::safe_mem::Read32(cam_mgr + 0x64u, 0u);
+    if (!pause_cam || !game::safe_mem::CanAccess(pause_cam + 0x144u, 0x118u)) return;
+    const uint32_t polar = game::safe_mem::Read32(pause_cam + 0x1C8u, 0u);
+    if (!polar || !game::safe_mem::CanAccess(polar + 0x08u, 0x0Cu)) return;
+
+    const uint32_t col = game::safe_mem::Read32(pause_cam + 0x218u, 0u);
+
+    // 1. Direct 1:1 Yaw ([polar + 0x08]) respecting MC3D's collision mask (0x20 + 0x10/0x08)
+    if (std::fabs(dyaw) > 1e-6f) {
+        const bool blocked = ((col & 0x20u) != 0u) &&
+                             (((col & 0x10u) != 0u && dyaw > 0.0f) ||
+                              ((col & 0x08u) != 0u && dyaw < 0.0f));
+        if (!blocked) {
+            write_f32(polar + 0x08u, read_f32(polar + 0x08u, 0.0f) + dyaw);
+        }
+    }
+
+    // 2. Direct 1:1 Pitch ([polar + 0x0C]) with MC3D's exact bounds & collision mask (0x20 + 0x04/0x02)
+    if (std::fabs(dpitch) > 1e-6f) {
+        const bool blocked = ((col & 0x20u) != 0u) &&
+                             (((col & 0x04u) != 0u && dpitch < 0.0f) ||
+                              ((col & 0x02u) != 0u && dpitch > 0.0f));
+        if (!blocked) {
+            const float min_pitch = read_f32(0x0044D084u, -0.7853982f);
+            const float max_pitch = read_f32(0x004766C8u, 1.2566371f);
+            const float pitch = std::clamp(read_f32(polar + 0x0Cu, 0.25f) + dpitch, min_pitch, max_pitch);
+            write_f32(polar + 0x0Cu, pitch);
+        }
+    }
+
+    // 3. Direct 2-finger pinch-to-zoom ([polar + 0x10] & [pause_cam + 0x144] FOV offset)
+    if (std::fabs(dzoom) > 1e-6f && col == 0u) {
+        const float span = std::fabs(read_f32(pause_cam + 0x258u, 65.0f) - read_f32(pause_cam + 0x254u, 45.0f));
+        if (span > 0.5f) {
+            const float next_fov_off = std::clamp(read_f32(polar + 0x10u, 0.0f) - dzoom, -span, span);
+            write_f32(polar + 0x10u, next_fov_off);
+            write_f32(pause_cam + 0x144u, next_fov_off);
         }
     }
 }

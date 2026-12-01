@@ -6,9 +6,11 @@ import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.util.Log;
 import android.view.WindowManager;
@@ -16,6 +18,8 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 
+import java.io.Closeable;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -29,9 +33,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.function.Consumer;
 
-// Extracts Xbox disc images (.iso) directly into the game folder (/storage/emulated/0/mc3dr).
+// Extracts Xbox disc images (.iso / .xiso) directly into the game folder (/storage/emulated/0/mc3dr).
 // Xbox DVD file system (XISO) is parsed recursively, and all assets and default.xbe are unpacked.
 // default.xbe is written last as default.xbe.tmp and renamed once complete to ensure the engine only boots full assets.
 final class GameImporter {
@@ -48,6 +53,12 @@ final class GameImporter {
 
     GameImporter(Activity activity) {
         this.activity = activity;
+    }
+
+    static boolean isDiscImageName(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(Locale.US);
+        return lower.endsWith(".iso") || lower.endsWith(".xiso");
     }
 
     boolean pick() {
@@ -77,30 +88,146 @@ final class GameImporter {
         }
     }
 
+    // Holds both ParcelFileDescriptor and FileInputStream strongly referenced for the entire extraction.
+    // Without retaining pfd, ART GC finalizes ParcelFileDescriptor mid-copy and closes the fd (EBADF).
+    private static final class IsoSource implements Closeable {
+        private final ParcelFileDescriptor pfd;
+        private final FileInputStream fis;
+        final FileChannel channel;
+
+        IsoSource(ParcelFileDescriptor pfd, FileInputStream fis) {
+            this.pfd = pfd;
+            this.fis = fis;
+            this.channel = fis.getChannel();
+        }
+
+        @Override
+        public void close() throws IOException {
+            IOException err = null;
+            try {
+                channel.close();
+            } catch (IOException e) {
+                err = e;
+            }
+            try {
+                fis.close();
+            } catch (IOException e) {
+                if (err == null) err = e;
+            }
+            if (pfd != null) {
+                try {
+                    pfd.close();
+                } catch (IOException e) {
+                    if (err == null) err = e;
+                }
+            }
+            if (err != null) throw err;
+        }
+    }
+
     @FunctionalInterface
-    private interface ChannelOpener {
-        FileChannel open() throws Exception;
+    private interface SourceOpener {
+        IsoSource open() throws Exception;
     }
 
     void extract(File isoFile, File targetDir, Consumer<Boolean> done) {
-        extractInternal(() -> new FileInputStream(isoFile).getChannel(), isoFile.getName(), isoFile.length(), targetDir, done);
+        extractInternal(() -> new IsoSource(null, new FileInputStream(isoFile)),
+                isoFile.getName(), isoFile.length(), targetDir, done);
     }
 
     void extract(Uri uri, File targetDir, Consumer<Boolean> done) {
         String name = displayName(uri);
         long size = size(uri);
-        if (name == null || !name.toLowerCase().endsWith(".iso")) {
-            message("Select Game ISO", "Please choose a Midnight Club 3 disc image (.iso).", () -> done.accept(false));
+        if (name != null && name.contains(".") && !isDiscImageName(name)) {
+            message("Select Game ISO", "Please choose a Midnight Club 3 disc image (.iso / .xiso).", () -> done.accept(false));
+            return;
+        }
+        // Prefer direct File access when storage permission lets us resolve the SAF document path,
+        // avoiding SAF/FUSE proxy limits on 4.5+ GB images; fall back to a retained ParcelFileDescriptor.
+        File direct = resolveDirectFile(uri);
+        if (direct != null) {
+            Log.i(TAG, "Resolved SAF URI directly to " + direct.getAbsolutePath());
+            extractInternal(() -> new IsoSource(null, new FileInputStream(direct)),
+                    name != null ? name : direct.getName(), direct.length(), targetDir, done);
             return;
         }
         extractInternal(() -> {
             ParcelFileDescriptor pfd = activity.getContentResolver().openFileDescriptor(uri, "r");
             if (pfd == null) throw new IOException("Cannot open Uri: " + uri);
-            return new FileInputStream(pfd.getFileDescriptor()).getChannel();
+            try {
+                return new IsoSource(pfd, new FileInputStream(pfd.getFileDescriptor()));
+            } catch (Exception e) {
+                try {
+                    pfd.close();
+                } catch (IOException ignored) {
+                }
+                throw e;
+            }
         }, name, size, targetDir, done);
     }
 
-    private void extractInternal(ChannelOpener opener, String displayName, long approxSize, File targetDir, Consumer<Boolean> done) {
+    private static File resolveDirectFile(Uri uri) {
+        if (uri == null) return null;
+        if ("file".equalsIgnoreCase(uri.getScheme())) {
+            String p = uri.getPath();
+            if (p != null) {
+                File f = new File(p);
+                if (f.isFile() && f.canRead()) return f;
+            }
+            return null;
+        }
+        if ("com.android.externalstorage.documents".equals(uri.getAuthority())) {
+            try {
+                String docId = DocumentsContract.getDocumentId(uri);
+                if (docId != null) {
+                    int colon = docId.indexOf(':');
+                    if (colon > 0) {
+                        String vol = docId.substring(0, colon);
+                        String rel = docId.substring(colon + 1);
+                        File root = "primary".equalsIgnoreCase(vol)
+                                ? Environment.getExternalStorageDirectory()
+                                : new File("/storage/" + vol);
+                        File f = new File(root, rel);
+                        if (f.isFile() && f.canRead()) return f;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static int readFully(FileChannel src, ByteBuffer dst, long pos) throws IOException {
+        int total = 0;
+        while (dst.hasRemaining()) {
+            int n = src.read(dst, pos + total);
+            if (n < 0) break;
+            if (n == 0) continue;
+            total += n;
+        }
+        return total;
+    }
+
+    private static void writeFully(FileChannel dst, ByteBuffer src) throws IOException {
+        while (src.hasRemaining()) {
+            int n = dst.write(src);
+            if (n < 0) throw new IOException("Write failed");
+        }
+    }
+
+    private static void copyFile(File srcFile, File dstFile) throws IOException {
+        byte[] buf = new byte[256 * 1024];
+        try (FileInputStream in = new FileInputStream(srcFile);
+             FileOutputStream out = new FileOutputStream(dstFile)) {
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            out.getFD().sync();
+        }
+    }
+
+    private void extractInternal(SourceOpener opener, String displayName, long approxSize, File targetDir, Consumer<Boolean> done) {
         targetDir.mkdirs();
 
         ProgressBar bar = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
@@ -131,7 +258,15 @@ final class GameImporter {
             File tmpXbe = new File(targetDir, "default.xbe.tmp");
             File finalXbe = new File(targetDir, "default.xbe");
 
-            try (FileChannel src = opener.open()) {
+            try (IsoSource source = opener.open()) {
+                FileChannel src = source.channel;
+                long isoSize = approxSize;
+                try {
+                    long chSize = src.size();
+                    if (chSize > 0) isoSize = chSize;
+                } catch (IOException ignored) {
+                }
+
                 // 1. Locate Xbox volume descriptor (sector 32 of partition)
                 long partitionBase = -1;
                 long rootSector = 0;
@@ -140,8 +275,10 @@ final class GameImporter {
                 secBuf.order(ByteOrder.LITTLE_ENDIAN);
 
                 for (long part : PARTITIONS) {
+                    long descOffset = part + 32L * 2048L;
+                    if (isoSize > 0 && descOffset + 2048L > isoSize) continue;
                     secBuf.clear();
-                    int read = src.read(secBuf, part + 32L * 2048L);
+                    int read = readFully(src, secBuf, descOffset);
                     if (read == 2048) {
                         secBuf.flip();
                         byte[] magic = new byte[MAGIC.length];
@@ -158,28 +295,41 @@ final class GameImporter {
                 if (partitionBase == -1) {
                     error = (displayName != null ? displayName : "Selected file") + " is not a valid Xbox disc image.";
                 } else {
+                    Log.i(TAG, String.format(Locale.US,
+                            "Found XISO partition at 0x%X (rootSector=%d, rootSize=%d, isoSize=%d)",
+                            partitionBase, rootSector, rootSize, isoSize));
+
                     // 2. Parse directory tree
                     List<IsoEntry> entries = new ArrayList<>();
                     parseDir(src, partitionBase, rootSector, rootSize, "", entries);
 
                     List<IsoEntry> files = new ArrayList<>();
                     long totalBytes = 0;
+                    long netAdditionalBytes = 0;
                     boolean hasXbe = false;
                     for (IsoEntry e : entries) {
                         if (!e.isDir) {
                             files.add(e);
                             totalBytes += e.size;
+                            File existing = new File(targetDir, e.relativePath);
+                            long existingLen = existing.isFile() ? existing.length() : 0L;
+                            if (e.size > existingLen) netAdditionalBytes += (e.size - existingLen);
                             if (e.relativePath.equalsIgnoreCase("default.xbe")) {
                                 hasXbe = true;
                             }
                         }
                     }
 
+                    Log.i(TAG, String.format(Locale.US,
+                            "Scanned %d files (%.2f GB total, %.2f GB additional)",
+                            files.size(), totalBytes / 1e9, netAdditionalBytes / 1e9));
+
                     if (!hasXbe) {
                         error = "The disc image contains no default.xbe.";
-                    } else if (totalBytes > 0 && targetDir.getUsableSpace() < totalBytes + (64L << 20)) {
-                        error = String.format("Not enough storage space. The game needs %.2f GB free, but only %.2f GB are available.",
-                                totalBytes / 1e9, targetDir.getUsableSpace() / 1e9);
+                    } else if (netAdditionalBytes > 0 && targetDir.getUsableSpace() < netAdditionalBytes + (64L << 20)) {
+                        error = String.format(Locale.US,
+                                "Not enough storage space. Extraction needs %.2f GB more free space, but only %.2f GB are available.",
+                                netAdditionalBytes / 1e9, targetDir.getUsableSpace() / 1e9);
                     } else {
                         main.post(() -> bar.setIndeterminate(false));
 
@@ -205,7 +355,12 @@ final class GameImporter {
                             boolean isXbe = fe.relativePath.equalsIgnoreCase("default.xbe");
                             File dst = isXbe ? tmpXbe : new File(targetDir, fe.relativePath);
                             File parent = dst.getParentFile();
-                            if (parent != null && !parent.exists()) parent.mkdirs();
+                            if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory()) {
+                                throw new IOException("Cannot create folder: " + parent.getAbsolutePath());
+                            }
+                            if (dst.exists() && dst.isFile() && !dst.canWrite()) {
+                                dst.delete();
+                            }
 
                             try (FileOutputStream fos = new FileOutputStream(dst);
                                  FileChannel dstChan = fos.getChannel()) {
@@ -216,11 +371,14 @@ final class GameImporter {
                                     int chunk = (int) Math.min(remaining, BUFFER);
                                     directBuf.clear();
                                     directBuf.limit(chunk);
-                                    src.position(pos);
-                                    int got = src.read(directBuf);
-                                    if (got <= 0) break;
+                                    int got = src.read(directBuf, pos);
+                                    if (got < 0) {
+                                        throw new EOFException("Unexpected end of ISO while extracting "
+                                                + fe.relativePath + " at offset 0x" + Long.toHexString(pos));
+                                    }
+                                    if (got == 0) continue;
                                     directBuf.flip();
-                                    dstChan.write(directBuf);
+                                    writeFully(dstChan, directBuf);
 
                                     pos += got;
                                     remaining -= got;
@@ -234,23 +392,30 @@ final class GameImporter {
                                         main.post(() -> showProgress(bar, text, fname, c, tot));
                                     }
                                 }
-                                fos.getFD().sync();
+                                if (isXbe && !cancelled) {
+                                    fos.getFD().sync();
+                                }
                             }
                         }
 
                         if (!cancelled) {
                             if (tmpXbe.exists()) {
-                                if (finalXbe.exists()) finalXbe.delete();
+                                if (finalXbe.exists() && !finalXbe.delete()) {
+                                    Log.w(TAG, "Could not delete previous default.xbe before rename");
+                                }
                                 if (!tmpXbe.renameTo(finalXbe)) {
-                                    error = "Failed to finalize default.xbe.";
+                                    copyFile(tmpXbe, finalXbe);
+                                    tmpXbe.delete();
                                 }
                             }
                         }
                     }
                 }
             } catch (Exception e) {
-                Log.w(TAG, "Extraction failed", e);
-                error = "Extraction failed: " + e.getMessage();
+                Log.e(TAG, "Extraction failed", e);
+                String detail = e.getMessage();
+                if (detail == null || detail.isEmpty()) detail = e.getClass().getSimpleName();
+                error = "Extraction failed: " + detail;
             }
 
             if (cancelled || error != null) {
@@ -281,8 +446,15 @@ final class GameImporter {
         if (size <= 0 || size > 16 * 1024 * 1024) return;
         ByteBuffer table = ByteBuffer.allocate((int) size);
         table.order(ByteOrder.LITTLE_ENDIAN);
-        src.read(table, partitionBase + sector * 2048L);
+        long dirOffset = partitionBase + sector * 2048L;
+        int got = readFully(src, table, dirOffset);
+        if (got < size) {
+            throw new EOFException("Truncated XISO directory table for "
+                    + (parentPath.isEmpty() ? "<root>" : parentPath)
+                    + " (got " + got + " of " + size + " bytes at 0x" + Long.toHexString(dirOffset) + ")");
+        }
         table.flip();
+        int tableLimit = table.limit();
 
         ArrayDeque<Integer> todo = new ArrayDeque<>();
         BitSet seen = new BitSet((int) (size / 4 + 1));
@@ -290,7 +462,7 @@ final class GameImporter {
 
         while (!todo.isEmpty()) {
             int at = todo.pop();
-            if (at + 14 > size || seen.get(at / 4)) continue;
+            if (at < 0 || at + 14 > tableLimit || seen.get(at / 4)) continue;
             seen.set(at / 4);
 
             int left = table.getShort(at) & 0xFFFF;
@@ -302,15 +474,17 @@ final class GameImporter {
             int attr = table.get(at + 12) & 0xFF;
             int nameLen = table.get(at + 13) & 0xFF;
 
-            if (at + 14 + nameLen > size) continue;
+            if (nameLen == 0 || at + 14 + nameLen > tableLimit) continue;
             byte[] nameBytes = new byte[nameLen];
             for (int i = 0; i < nameLen; i++) {
                 nameBytes[i] = table.get(at + 14 + i);
             }
             String name = new String(nameBytes, StandardCharsets.US_ASCII);
 
-            if (left != 0) todo.push(left * 4);
-            if (right != 0) todo.push(right * 4);
+            if (left != 0 && left != 0xFFFF) todo.push(left * 4);
+            if (right != 0 && right != 0xFFFF) todo.push(right * 4);
+
+            if (name.equals(".") || name.equals("..") || name.contains("/") || name.contains("\\")) continue;
 
             boolean isDir = (attr & 0x10) != 0;
             String relPath = parentPath.isEmpty() ? name : (parentPath + File.separator + name);
@@ -326,10 +500,10 @@ final class GameImporter {
     private static void showProgress(ProgressBar bar, TextView text, String fileName, long extracted, long total) {
         if (total > 0) {
             bar.setProgress((int) (extracted * 1000 / total));
-            text.setText(String.format("Extracting %s\n%.2f of %.2f GB (%d%%)",
+            text.setText(String.format(Locale.US, "Extracting %s\n%.2f of %.2f GB (%d%%)",
                     fileName, extracted / 1e9, total / 1e9, (int) (extracted * 100 / total)));
         } else {
-            text.setText(String.format("Extracting %s\n%.2f GB", fileName, extracted / 1e9));
+            text.setText(String.format(Locale.US, "Extracting %s\n%.2f GB", fileName, extracted / 1e9));
         }
     }
 

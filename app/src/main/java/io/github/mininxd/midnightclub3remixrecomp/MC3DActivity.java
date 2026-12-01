@@ -322,8 +322,8 @@ public class MC3DActivity extends SDLActivity {
         File own = getExternalFilesDir(null);
         if (own != null && isGameExtracted(new File(own, "assets"))) return;
 
-        // 3. Game is not extracted: check if an .iso exists in mc3dr
-        File[] isos = shared.listFiles((d, name) -> name.toLowerCase().endsWith(".iso"));
+        // 3. Game is not extracted: check if an .iso / .xiso exists in mc3dr
+        File[] isos = shared.listFiles((d, name) -> GameImporter.isDiscImageName(name));
         if (isos != null && isos.length > 0) {
             File isoToExtract = isos[0];
             for (File f : isos) {

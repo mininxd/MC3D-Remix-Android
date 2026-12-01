@@ -1104,6 +1104,13 @@ bool IsMenuLike(game::UiContext ctx) {
     return ctx == game::UiContext::MainMenu || ctx == game::UiContext::Garage;
 }
 
+// The in-game pause menu reuses the Garage 1-finger orbit / 2-finger pinch pipeline; the deltas are
+// consumed by mcCamMgr::UpdatePauseCamera (sub_002C5C80) instead of mcGarage::UpdateCameraOrbit.
+bool IsOrbitContext(game::UiContext ctx) {
+    return ctx == game::UiContext::Garage ||
+           (ctx == game::UiContext::MainMenu && game::Telemetry().in_game_pause.load(std::memory_order_relaxed));
+}
+
 bool IsGameplayButton(When w) {
     return w == When::Play || w == When::PlayCar || w == When::PlaySteerBtn || w == When::PlayStick ||
            w == When::PlayNos || w == When::PlaySpecial ||
@@ -1669,8 +1676,8 @@ void FingerDown(SDL_FingerID id, float x, float y) {
     } else {
         const float w = Width();
         const float h = Height();
-        if (ctx == game::UiContext::Garage) {
-            if (!(game::Opt().tutorial_seen & kTutBitGarage)) {
+        if (IsOrbitContext(ctx)) {
+            if (ctx == game::UiContext::Garage && !(game::Opt().tutorial_seen & kTutBitGarage)) {
                 game::Opt().tutorial_seen |= kTutBitGarage;
                 g_tut_save_pending.store(true, std::memory_order_relaxed);
             }
@@ -2375,7 +2382,7 @@ SvgIcon ActiveIconForButton(size_t i) {
 }
 
 void StepGarageOrbitInertiaLocked(uint64_t now) {
-    if (g_editing || CurrentUiContext() != game::UiContext::Garage) {
+    if (g_editing || !IsOrbitContext(CurrentUiContext())) {
         if (g_orbit_vel_yaw != 0.0f || g_orbit_vel_pitch != 0.0f) {
             g_orbit_vel_yaw = g_orbit_vel_pitch = 0.0f;
             game::ClearGarageTouchOrbit();

@@ -345,7 +345,7 @@ int Search(GameFiles& game) {
         for (auto& e : fs::directory_iterator(assets, ec)) {
             std::string ext = e.path().extension().string();
             std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-            if (ext == ".iso" && e.is_regular_file(ec)) isos.push_back(e.path());
+            if ((ext == ".iso" || ext == ".xiso") && e.is_regular_file(ec)) isos.push_back(e.path());
         }
         std::sort(isos.begin(), isos.end());
         for (const fs::path& iso : isos) {
