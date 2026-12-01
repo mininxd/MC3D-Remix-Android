@@ -437,7 +437,10 @@ public class MC3DActivity extends SDLActivity {
                 .setMessage("Please select your Midnight Club 3: DUB Edition Remix (.iso) disc image to extract and install the game.")
                 .setCancelable(false)
                 .setPositiveButton("Select ISO", (d, w) -> startImport())
-                .setNegativeButton("Later", null)
+                .setNegativeButton("Exit", (d, w) -> {
+                    finishAffinity();
+                    System.exit(0);
+                })
                 .setOnDismissListener(d -> tellOfUpdate())
                 .show();
     }
@@ -481,6 +484,7 @@ public class MC3DActivity extends SDLActivity {
         Uri uri = resultCode == RESULT_OK && data != null ? data.getData() : null;
         if (uri == null) {
             importing = false;
+            askForGame();
             return;
         }
         File target = hasStorageAccess()

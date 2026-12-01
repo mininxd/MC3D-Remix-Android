@@ -21,6 +21,7 @@ uint32_t SurfaceEpoch();
 void WaitForeground();
 // the window's size in pixels
 void WindowPixels(int& w, int& h);
+void SetWindowPixels(int w, int h);
 
 // Live telemetry snapshot for Display Logs overlay (Off / Minimal / Full / Debug)
 struct DisplayLogsFrame {
@@ -95,7 +96,7 @@ bool OnEvent(const SDL_Event& e);
 // the touch controls' buttons and stick onto port 0's pad, before the game reads it
 void Apply(int port, input::Pad& pad);
 // render thread: emit all visible touch controls / custom editor quads (zero ImGui)
-void BuildOverlay(std::vector<Quad>& out);
+void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h);
 // any touch on the screen active / fading in
 bool Shown();
 // main thread, each turn of the event loop: what the input asks of the window (the on-screen keyboard)

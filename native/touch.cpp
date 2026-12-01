@@ -2895,7 +2895,10 @@ bool Shown() {
     return CurrentFadeAlphaLocked(NowMs()) > 0.005f;
 }
 
-void BuildOverlay(std::vector<Quad>& out) {
+void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
+    if (screen_w > 1.0f && screen_h > 1.0f) {
+        host::SetWindowPixels(int(std::lround(screen_w)), int(std::lround(screen_h)));
+    }
     std::lock_guard lock(g_lock);
     EnsureLayout();
     const uint64_t now = NowMs();
@@ -2906,8 +2909,8 @@ void BuildOverlay(std::vector<Quad>& out) {
 
     const bool editing = g_editing;
     const float fade_alpha = CurrentFadeAlphaLocked(now);
-    const float w = Width();
-    const float h = Height();
+    const float w = (screen_w > 1.0f) ? screen_w : Width();
+    const float h = (screen_h > 1.0f) ? screen_h : Height();
 
     // Always render Display Logs (Off / Minimal / Full) even when touch controls are faded out (controller active)
     if (!editing) {
@@ -3089,10 +3092,10 @@ void BuildOverlay(std::vector<Quad>& out) {
                                          game::Telemetry().turbo_ready.load(std::memory_order_relaxed);
                 float tr = 1.0f, tg = 1.0f, tb = 1.0f, ta = std::min(1.0f, eff_vis);
                 if (turbo_morph) {
-                    tr = on ? 1.0f : 0.48f;
-                    tg = on ? 0.94f : 0.92f;
-                    tb = on ? 0.72f : 1.0f;
-                    ta = std::min(1.0f, eff_vis + 0.12f);
+                    tr = 1.0f;
+                    tg = 1.0f;
+                    tb = 1.0f;
+                    ta = std::min(1.0f, eff_vis + 0.30f);
                 } else if (race_about_to_start) {
                     tr = on ? 0.55f : 0.42f;
                     tg = 1.00f;

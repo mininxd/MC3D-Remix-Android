@@ -1190,6 +1190,22 @@ void UpdateTouchTelemetry() {
                 special_full = (sstate != 3) && std::isfinite(sfill) && (sfill >= 0.99f);
             }
         }
+
+        // Arcade / Multiplayer Powerup (Pulse, Disruptor, Shield, Freeze, etc.):
+        // Exact MC3D HasPowerupReady() check (sub_00100F30 on [veh_p14 + 0x44]):
+        //   [powerup + 0x3C] < 0x10 (0x10 = none), [powerup + 0x78] == 0, [powerup + 0x80] == 0.
+        // Uses the same MC3D IN_ZONE (0x23) action as the Special button (sub_002C8DC0).
+        const uint32_t powerup = veh_p14 ? safe_mem::Read32(veh_p14 + 0x44u, 0u) : 0u;
+        if (powerup != 0u && safe_mem::CanAccess(powerup + 0x3Cu, 0x48u)) {
+            const uint32_t held_id = safe_mem::Read32(powerup + 0x3Cu, 0x10u);
+            const uint32_t active1 = safe_mem::Read32(powerup + 0x78u, 0u);
+            const uint32_t active2 = safe_mem::Read32(powerup + 0x80u, 0u);
+            if (held_id < 0x10u && active1 == 0u && active2 == 0u) {
+                special_ready = true;
+                special_full = true;
+                special_type = -1;  // Show generic Special icon while a pickup powerup is armed
+            }
+        }
     }
 
     tel.has_nos.store(has_nos, std::memory_order_relaxed);

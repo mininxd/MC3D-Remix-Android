@@ -1036,7 +1036,65 @@ struct Tex {
     uint64_t frame = 0;
     uint64_t palette = 0;
     uint32_t stable_frames = 0;
+    int8_t xbox_btn = -1;
 };
+
+enum XboxBtnId : int8_t {
+    kXbBtnA = 0,
+    kXbBtnB,
+    kXbBtnX,
+    kXbBtnY,
+    kXbBtnLB,
+    kXbBtnRB,
+    kXbBtnLT,
+    kXbBtnRT,
+    kXbBtnLS,
+    kXbBtnRS,
+    kXbBtnBack,
+    kXbBtnMenu,
+    kXbBtnCount
+};
+
+constexpr const char* kXboxBtnFiles[kXbBtnCount] = {
+    "A", "B", "X", "Y", "LB", "RB", "LT", "RT", "LS", "RS", "Back", "Menu"
+};
+
+int8_t MatchNativeXboxButton(const TextureDesc& d, const FormatInfo& fi, const uint8_t* p) {
+    if (!p || d.width != 32u || d.height != 32u || d.cube || d.depth != 1u || d.linear || !fi.compressed) {
+        return -1;
+    }
+    const uint32_t bytes = (fi.host == Host::BC1) ? 512u : 1024u;
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (uint32_t i = 0; i < bytes; ++i) {
+        h ^= p[i];
+        h *= 0x100000001B3ull;
+    }
+    switch (h) {
+        case 0x1DD0E98BBA3C4734ull:  // bg_main/career/arcade/options/savegame/network A
+        case 0x1ED1B38A3D02B131ull:  // garage A
+        case 0x3C6575BC5BE467FBull:  // dlres.xpr A
+            return kXbBtnA;
+        case 0x79B8B118FC3EB8BEull:  // bg_main/career/arcade/options/savegame/network B
+        case 0x123758910B270312ull:  // garage B
+        case 0xDBB29DCEB911C824ull:  // dlres.xpr B
+            return kXbBtnB;
+        case 0xA9859379F06D3FC6ull:  // bg_options/network X
+        case 0xF768BCD0D5B08F40ull:  // dlres.xpr X
+            return kXbBtnX;
+        case 0x5F557F6159E7BF1Full:  // bg_arcade/savegame Y
+            return kXbBtnY;
+        case 0x5A44409BE31259E8ull:  // toplevel_x White -> LB
+            return kXbBtnLB;
+        case 0x75C5668FE4845D4Bull:  // toplevel_x Black -> RB
+            return kXbBtnRB;
+        case 0x8661D44114345A97ull:  // bg_network L -> LT
+            return kXbBtnLT;
+        case 0x32ED6AF4F14D40B8ull:  // bg_options R -> RT
+            return kXbBtnRT;
+        default:
+            return -1;
+    }
+}
 
 struct PsoKey {
     uint64_t vs;
@@ -2018,6 +2076,7 @@ private:
     void RenderUi();
     void UploadGammaRamp();
     void UploadSkin();
+    void UploadXboxButtons();
     void ReleaseOldTextures();
     void ApplySettings();
     void SavePipelineCache();
@@ -2161,6 +2220,7 @@ private:
     bool ramp_dirty_ = false;
     Image skin_;  // the touch controls' button skins (touch.cpp), made once
     bool skin_tried_ = false;
+    Image xbox_btns_[kXbBtnCount];  // 64x64 HD replacement icons for MC3D's native Xbox prompt textures
     bool gamma_ = false;
     uint64_t present_pipe_key_ = 0;
     VkPipeline present_pipe_ = VK_NULL_HANDLE;
@@ -2444,12 +2504,23 @@ bool VulkanBackend::CreateSwapchain() {
             chosen = f;
             break;
         }
-    // the window's own size, landscape; Android's compositor turns the picture with the screen
-    int w, h;
-    host::WindowPixels(w, h);
-    if (w <= 0 || h <= 0) {
+    // Prefer the real native surface extent (normalized to landscape when IDENTITY preTransform is used)
+    // so Android SurfaceFlinger never stretches a stale pre-immersive window size into ovals.
+    const VkSurfaceTransformFlagBitsKHR pre_transform =
+        (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+            ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+            : caps.currentTransform;
+    int w = 0, h = 0;
+    if (caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width > 0 && caps.currentExtent.height > 0) {
         w = int(caps.currentExtent.width);
         h = int(caps.currentExtent.height);
+        const bool rotated = (caps.currentTransform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |
+                                                       VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)) != 0;
+        if (pre_transform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR && rotated && w < h) {
+            std::swap(w, h);
+        }
+    } else {
+        host::WindowPixels(w, h);
     }
     if (w <= 0 || h <= 0) return false;
     vsync_ = app::Get().vsync;
@@ -2475,9 +2546,7 @@ bool VulkanBackend::CreateSwapchain() {
     ci.imageArrayLayers = 1;
     ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
-                          ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
-                          : caps.currentTransform;
+    ci.preTransform = pre_transform;
     ci.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
                             ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
                             : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
@@ -2497,6 +2566,7 @@ bool VulkanBackend::CreateSwapchain() {
     swap_ = fresh;
     swap_fmt_ = chosen.format;
     swap_extent_ = ci.imageExtent;
+    host::SetWindowPixels(int(swap_extent_.width), int(swap_extent_.height));
     uint32_t count = 0;
     vkGetSwapchainImagesKHR(dev_, swap_, &count, nullptr);
     swap_images_.resize(count);
@@ -2621,6 +2691,7 @@ bool VulkanBackend::CreateFixedImages() {
     }
     for (int i = 0; i < 768; i++) ramp_[i] = uint8_t(i & 255);
     UploadGammaRamp();
+    UploadXboxButtons();
     Submit(true, false);
     // Submit(true) began the next recording; Init begins once more
     vkEndCommandBuffer(Cb());
@@ -3491,7 +3562,7 @@ VkPipeline VulkanBackend::FullScreenPipeline(const char* hlsl, const char* ps_en
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = samples;
         VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-        ds.depthTestEnable = ds.depthWriteEnable = depth != VK_FORMAT_UNDEFINED;
+        ds.depthTestEnable = ds.depthWriteEnable = (color == VK_FORMAT_UNDEFINED) && (depth != VK_FORMAT_UNDEFINED);
         ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
         VkPipelineColorBlendAttachmentState ba{};
         ba.colorWriteMask = wmask & 0xF;
@@ -4337,12 +4408,20 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
             if (sig != t.sig || !same) {
                 t.sig = sig;
                 t.stable_frames = 0;
-                UploadTexture(t, d, fi, static_cast<const uint8_t*>(kernel::HostPtr(d.data)),
-                              palette.va ? palette.colours : nullptr);
+                const auto* raw_ptr = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
+                t.xbox_btn = MatchNativeXboxButton(d, fi, raw_ptr);
+                if (t.xbox_btn < 0 || !xbox_btns_[t.xbox_btn].view) {
+                    UploadTexture(t, d, fi, raw_ptr, palette.va ? palette.colours : nullptr);
+                }
             } else {
                 ++t.stable_frames;
             }
         }
+    }
+    if (t.xbox_btn >= 0 && t.xbox_btn < kXbBtnCount && xbox_btns_[t.xbox_btn].view) {
+        stages.fmt[stage] = VK_FORMAT_R8G8B8A8_UNORM;
+        stages.levels[stage] = 1;
+        return xbox_btns_[t.xbox_btn].view;
     }
     Transition(t.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
@@ -4465,6 +4544,29 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // the targets, CPU writes to them first
     Target* rt = EnsureTarget(s.rt, false);
     Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true) : nullptr;
+    if (!ds && rt && rendering_ && rend_depth_ && s.zs.header) {
+        const bool use_msaa_cur = (msaa_samples_ > VK_SAMPLE_COUNT_1_BIT) && bool(rt->msaa);
+        Image* rt_att_cur = use_msaa_cur ? &rt->msaa : &rt->img;
+        if (rt_att_cur == rend_color_) {
+            Target* cur_ds = FindTarget(s.zs, true);
+            if (cur_ds && cur_ds->w == rt->w && cur_ds->h == rt->h) {
+                Image* ds_att_cur = (use_msaa_cur && cur_ds->msaa) ? &cur_ds->msaa : &cur_ds->img;
+                if (ds_att_cur == rend_depth_) {
+                    bool ds_sampled = false;
+                    for (int ti = 0; ti < 4; ++ti) {
+                        if (s.textures[size_t(ti)]) {
+                            TextureDesc td;
+                            if (Describe(s.textures[size_t(ti)], td) && td.data == cur_ds->data) {
+                                ds_sampled = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!ds_sampled) ds = cur_ds;
+                }
+            }
+        }
+    }
     if (rt && ds && (rt->w != ds->w || rt->h != ds->h)) ds = nullptr;
     if (!rt && !ds) return;
     if (rt && LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
@@ -4729,22 +4831,34 @@ void VulkanBackend::ClearTarget(Target& t, const State& s, uint32_t count, const
         // Xbox D3DCLEAR_TARGET_* bits (0x10=R, 0x20=G, 0x40=B, 0x80=A) map 1:1 to Vulkan RGBA write mask bits.
         uint8_t wmask = uint8_t((flags >> 4) & 0xF);
         if (!wmask) return;
+        const bool use_msaa = bool(t.msaa);
+        Image* rt_att = use_msaa ? &t.msaa : &t.img;
+        Image* ds_att = (rendering_ && rend_color_ == rt_att && rend_depth_ &&
+                         rend_depth_->w == rt_att->w && rend_depth_->h == rt_att->h &&
+                         rend_depth_->samples == rt_att->samples)
+                            ? rend_depth_
+                            : nullptr;
         if (wmask != 0xF) {
             if (&t == scene_rt_ && !scene_postfx_done_ && scene_3d_draws_ >= 8u &&
                 game::Opt().volumetric > 0u) {
                 ApplyScenePostFx();
+                ds_att = (rendering_ && rend_color_ == rt_att && rend_depth_ &&
+                          rend_depth_->w == rt_att->w && rend_depth_->h == rt_att->h &&
+                          rend_depth_->samples == rt_att->samples)
+                             ? rend_depth_
+                             : nullptr;
             }
             float c[4];
             Color(color, c);
             Alloc cb = Constants(c, sizeof(c));
-            const bool use_msaa = bool(t.msaa);
-            VkPipeline pipe = FullScreenPipeline(kClearHlsl, "psmain", t.img.fmt, VK_FORMAT_UNDEFINED, 0u, wmask,
+            VkPipeline pipe = FullScreenPipeline(kClearHlsl, "psmain", t.img.fmt,
+                                                 ds_att ? ds_att->fmt : VK_FORMAT_UNDEFINED, 0u, wmask,
                                                  use_msaa ? t.msaa.samples : VK_SAMPLE_COUNT_1_BIT, use_msaa);
             if (!pipe) return;
             const VkImageView views[4] = {};
             const VkSampler samplers[4] = {};
             VkDescriptorSet set = Set(views, samplers);
-            BeginRender(use_msaa ? &t.msaa : &t.img, nullptr, use_msaa ? &t.img : nullptr);
+            BeginRender(rt_att, ds_att, use_msaa ? &t.img : nullptr);
             BindPipeline(pipe);
             BindSet(set, cb.off, cb.off);
             SetViewport(0, 0, float(t.w), float(t.h));
@@ -4763,7 +4877,7 @@ void VulkanBackend::ClearTarget(Target& t, const State& s, uint32_t count, const
         }
         ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         Color(color, ca.clearValue.color.float32);
-        BeginRender(t.msaa ? &t.msaa : &t.img, nullptr, t.msaa ? &t.img : nullptr);
+        BeginRender(rt_att, ds_att, use_msaa ? &t.img : nullptr);
     }
     vkCmdClearAttachments(Cb(), 1, &ca, uint32_t(rs.size()), rs.data());
 }
@@ -4994,6 +5108,23 @@ bool VulkanBackend::AcquireImage(uint32_t& index) {
     }
     int w, h;
     host::WindowPixels(w, h);
+    if (swap_ && !swap_stale_ && (presents_ % 15u) == 0u) {
+        VkSurfaceCapabilitiesKHR caps{};
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd_, surface_, &caps) == VK_SUCCESS &&
+            caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width > 0 && caps.currentExtent.height > 0) {
+            int sw = int(caps.currentExtent.width);
+            int sh = int(caps.currentExtent.height);
+            const bool rotated = (caps.currentTransform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |
+                                                           VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)) != 0;
+            const bool want_id = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0;
+            if (want_id && rotated && sw < sh) std::swap(sw, sh);
+            if (uint32_t(sw) != swap_extent_.width || uint32_t(sh) != swap_extent_.height) {
+                w = sw;
+                h = sh;
+                swap_stale_ = true;
+            }
+        }
+    }
     if (!swap_ || swap_stale_ || uint32_t(w) != swap_extent_.width || uint32_t(h) != swap_extent_.height ||
         app::Get().vsync != vsync_) {
         if (!CreateSwapchain()) return false;
@@ -5038,7 +5169,8 @@ void VulkanBackend::ApplyScenePostFx() {
 
     const auto ctx = static_cast<game::UiContext>(game::Telemetry().ui_context.load(std::memory_order_relaxed));
     if (ctx == game::UiContext::Loading || ctx == game::UiContext::FmvUnskippable ||
-        ctx == game::UiContext::FmvSkippable) {
+        ctx == game::UiContext::FmvSkippable ||
+        game::Telemetry().in_city_map.load(std::memory_order_relaxed)) {
         return;
     }
 
@@ -5254,7 +5386,7 @@ void VulkanBackend::PrepareUi(float w, float h) {
     ui_tex_alloc_ = {};
     ui_sdf_alloc_ = {};
 
-    touch::BuildOverlay(ui_quads_);
+    touch::BuildOverlay(ui_quads_, w, h);
     if (ui_quads_.empty() || w <= 1.0f || h <= 1.0f) return;
 
     const float inv_w = 2.0f / w;
@@ -5387,6 +5519,42 @@ void VulkanBackend::UploadSkin() {
     touch::SetSkinReady(true);
 }
 
+void VulkanBackend::UploadXboxButtons() {
+    constexpr uint32_t kBtnDim = 64u;
+    constexpr size_t kBtnBytes = size_t(kBtnDim) * kBtnDim * 4u;
+    constexpr VkImageUsageFlags kSampled = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    int loaded = 0;
+    for (int i = 0; i < kXbBtnCount; ++i) {
+        const std::string asset = std::string("xbox_button/") + kXboxBtnFiles[i] + ".rgba";
+        size_t sz = 0;
+        void* data = SDL_LoadFile(asset.c_str(), &sz);
+        if (!data || sz != kBtnBytes) {
+            if (data) SDL_free(data);
+            LOGW("vulkan: missing or invalid %s (%zu bytes)", asset.c_str(), sz);
+            continue;
+        }
+        if (!CreateImage(xbox_btns_[i], VK_FORMAT_R8G8B8A8_UNORM, kBtnDim, kBtnDim, 1, 1, 1, kSampled,
+                         VK_IMAGE_VIEW_TYPE_2D)) {
+            SDL_free(data);
+            continue;
+        }
+        Alloc a = Upload(kBtnBytes, 16);
+        if (!a.cpu) {
+            Destroy(xbox_btns_[i]);
+            SDL_free(data);
+            continue;
+        }
+        std::memcpy(a.cpu, data, kBtnBytes);
+        SDL_free(data);
+        Transition(xbox_btns_[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy c{a.off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {kBtnDim, kBtnDim, 1}};
+        vkCmdCopyBufferToImage(Cb(), a.buf, xbox_btns_[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        Transition(xbox_btns_[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        ++loaded;
+    }
+    LOGI("[OK] vulkan: loaded %d/%d native Xbox button prompt icons", loaded, int(kXbBtnCount));
+}
+
 void VulkanBackend::ReleaseOldTextures() {
     constexpr uint64_t kSweepEvery = 60;
     constexpr size_t kTexturesKept = 2048;  // keep active open-world city textures warm to avoid re-decoding stalls
@@ -5498,6 +5666,15 @@ void VulkanBackend::Present(const Surface& front) {
     vkResetCommandPool(dev_, next.pool, 0);
     Begin();
     ReleaseOldTextures();
+    if ((presents_ % 180u) == 0u && static_bufs_.size() > 8192u) {
+        for (auto it = static_bufs_.begin(); it != static_bufs_.end();) {
+            if (!it->second.promoted && presents_ > it->second.last_frame + 180u) {
+                it = static_bufs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     fps_n_++;
     auto now = std::chrono::steady_clock::now();
     const float raw_frame_ms = std::chrono::duration<float, std::milli>(now - last_present_t_).count();

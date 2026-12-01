@@ -637,6 +637,178 @@ X86_FUNC(sub_00415440) {
     __imp__sub_00415440(ctx, base);
 }
 
+// XACT multi-core synchronization & CPriorityQueue safety guards.
+// On single-core Xbox, XACT protects its event priority queue and voice lists by raising IRQL to
+// DISPATCH_LEVEL (CIrql::Raise sub_00405A9E / CIrql::Lower sub_00405AC0). On multi-core Android,
+// KfRaiseIrql is thread-local, letting the game thread and XACT audio/DPC thread mutate the same
+// heap concurrently (causing SIGSEGV in CPriorityQueue::Swap sub_0040854B during Pulse/heavy SFX).
+namespace {
+std::recursive_mutex g_xact_irql_mutex;
+thread_local int g_xact_irql_depth = 0;
+
+bool XactValidPtr(uint32_t va, uint32_t bytes) {
+    return va >= 0x10000u && game::safe_mem::CanAccess(va, bytes);
+}
+}  // namespace
+
+X86_EXTERN_FUNC(__imp__sub_00405A9E);
+X86_FUNC(sub_00405A9E) {
+    const uint32_t obj = ctx.ecx;
+    g_xact_irql_mutex.lock();
+    ++g_xact_irql_depth;
+    __imp__sub_00405A9E(ctx, base);
+    const bool raised = XactValidPtr(obj, 8u) && (X86_MEM32(obj + 4u) != 0u);
+    if (!raised) {
+        --g_xact_irql_depth;
+        g_xact_irql_mutex.unlock();
+    }
+}
+
+X86_EXTERN_FUNC(__imp__sub_00405AC0);
+X86_FUNC(sub_00405AC0) {
+    const uint32_t obj = ctx.ecx;
+    const bool was_raised = XactValidPtr(obj, 8u) && (X86_MEM32(obj + 4u) != 0u);
+    __imp__sub_00405AC0(ctx, base);
+    if (was_raised && g_xact_irql_depth > 0) {
+        --g_xact_irql_depth;
+        g_xact_irql_mutex.unlock();
+    }
+}
+
+// CPriorityQueue::Move(dstIdx, srcIdx) [__thiscall ret 0x08]
+X86_EXTERN_FUNC(__imp__sub_0040851A);
+X86_FUNC(sub_0040851A) {
+    std::lock_guard<std::recursive_mutex> lk(g_xact_irql_mutex);
+    const uint32_t q = ctx.ecx;
+    const uint32_t dst_idx = XactValidPtr(ctx.esp + 4u, 4u) ? X86_MEM32(ctx.esp + 4u) : 0u;
+    const uint32_t src_idx = XactValidPtr(ctx.esp + 8u, 4u) ? X86_MEM32(ctx.esp + 8u) : 0u;
+    if (!XactValidPtr(q, 12u)) { ctx.esp += 12u; return; }
+    const uint32_t arr = X86_MEM32(q);
+    const uint32_t cap = X86_MEM32(q + 4u);
+    const uint32_t cnt = X86_MEM32(q + 8u);
+    if (!XactValidPtr(arr, 4u) || cnt == 0u || cnt > cap ||
+        dst_idx == 0u || dst_idx > cnt || src_idx == 0u || src_idx > cnt) {
+        ctx.esp += 12u;
+        return;
+    }
+    if (dst_idx != src_idx) {
+        const uint32_t src_slot = arr + (src_idx - 1u) * 4u;
+        const uint32_t dst_slot = arr + (dst_idx - 1u) * 4u;
+        if (!XactValidPtr(src_slot, 4u) || !XactValidPtr(dst_slot, 4u)) {
+            ctx.esp += 12u;
+            return;
+        }
+        const uint32_t node = X86_MEM32(src_slot);
+        if (!XactValidPtr(node, 10u)) {
+            X86_MEM32(src_slot) = 0u;
+            ctx.esp += 12u;
+            return;
+        }
+    }
+    __imp__sub_0040851A(ctx, base);
+}
+
+// CPriorityQueue::Swap(idx1, idx2) [__thiscall ret 0x08]
+X86_EXTERN_FUNC(__imp__sub_0040854B);
+X86_FUNC(sub_0040854B) {
+    std::lock_guard<std::recursive_mutex> lk(g_xact_irql_mutex);
+    const uint32_t q = ctx.ecx;
+    const uint32_t idx1 = XactValidPtr(ctx.esp + 4u, 4u) ? X86_MEM32(ctx.esp + 4u) : 0u;
+    const uint32_t idx2 = XactValidPtr(ctx.esp + 8u, 4u) ? X86_MEM32(ctx.esp + 8u) : 0u;
+    if (!XactValidPtr(q, 12u)) { ctx.esp += 12u; return; }
+    const uint32_t arr = X86_MEM32(q);
+    const uint32_t cap = X86_MEM32(q + 4u);
+    const uint32_t cnt = X86_MEM32(q + 8u);
+    if (!XactValidPtr(arr, 4u) || cnt == 0u || cnt > cap ||
+        idx1 == 0u || idx1 > cnt || idx2 == 0u || idx2 > cnt) {
+        ctx.esp += 12u;
+        return;
+    }
+    const uint32_t s1 = arr + (idx1 - 1u) * 4u;
+    const uint32_t s2 = arr + (idx2 - 1u) * 4u;
+    if (!XactValidPtr(s1, 4u) || !XactValidPtr(s2, 4u) ||
+        !XactValidPtr(X86_MEM32(s1), 10u) || !XactValidPtr(X86_MEM32(s2), 10u)) {
+        ctx.esp += 12u;
+        return;
+    }
+    __imp__sub_0040854B(ctx, base);
+}
+
+// CPriorityQueue::Pop() [__thiscall ret]
+X86_EXTERN_FUNC(__imp__sub_00408B9A);
+X86_FUNC(sub_00408B9A) {
+    std::lock_guard<std::recursive_mutex> lk(g_xact_irql_mutex);
+    const uint32_t q = ctx.ecx;
+    if (!XactValidPtr(q, 12u)) { ctx.eax = 0u; ctx.esp += 4u; return; }
+    const uint32_t arr = X86_MEM32(q);
+    const uint32_t cap = X86_MEM32(q + 4u);
+    const uint32_t cnt = X86_MEM32(q + 8u);
+    if (cnt == 0u || cnt > cap || !XactValidPtr(arr, 4u) || !XactValidPtr(X86_MEM32(arr), 10u)) {
+        if (cnt > cap) X86_MEM32(q + 8u) = 0u;
+        ctx.eax = 0u;
+        ctx.esp += 4u;
+        return;
+    }
+    __imp__sub_00408B9A(ctx, base);
+}
+
+// CPriorityQueue::Push(node) [__thiscall ret 0x04]
+X86_EXTERN_FUNC(__imp__sub_00408C22);
+X86_FUNC(sub_00408C22) {
+    std::lock_guard<std::recursive_mutex> lk(g_xact_irql_mutex);
+    const uint32_t q = ctx.ecx;
+    const uint32_t node = XactValidPtr(ctx.esp + 4u, 4u) ? X86_MEM32(ctx.esp + 4u) : 0u;
+    if (!XactValidPtr(q, 12u) || !XactValidPtr(node, 10u) || !XactValidPtr(X86_MEM32(q), 4u)) {
+        ctx.eax = 0x80070057u;
+        ctx.esp += 8u;
+        return;
+    }
+    __imp__sub_00408C22(ctx, base);
+}
+
+// CPriorityQueue::Remove(node) [__thiscall ret 0x04]
+X86_EXTERN_FUNC(__imp__sub_00408F83);
+X86_FUNC(sub_00408F83) {
+    std::lock_guard<std::recursive_mutex> lk(g_xact_irql_mutex);
+    const uint32_t q = ctx.ecx;
+    const uint32_t node = XactValidPtr(ctx.esp + 4u, 4u) ? X86_MEM32(ctx.esp + 4u) : 0u;
+    if (!XactValidPtr(q, 12u) || !XactValidPtr(node, 10u)) {
+        ctx.esp += 8u;
+        return;
+    }
+    const uint32_t arr = X86_MEM32(q);
+    const uint32_t cap = X86_MEM32(q + 4u);
+    const uint32_t cnt = X86_MEM32(q + 8u);
+    if (!XactValidPtr(arr, 4u) || cnt == 0u || cnt > cap) {
+        X86_MEM16(node + 8u) = 0u;
+        ctx.esp += 8u;
+        return;
+    }
+    uint16_t idx = X86_MEM16(node + 8u);
+    const bool match = (idx >= 1u && idx <= cnt &&
+                        XactValidPtr(arr + uint32_t(idx - 1u) * 4u, 4u) &&
+                        X86_MEM32(arr + uint32_t(idx - 1u) * 4u) == node);
+    if (!match) {
+        uint16_t found = 0u;
+        const uint32_t scan_n = std::min<uint32_t>(cnt, 4096u);
+        for (uint32_t i = 0; i < scan_n; ++i) {
+            const uint32_t slot = arr + i * 4u;
+            if (!XactValidPtr(slot, 4u)) break;
+            if (X86_MEM32(slot) == node) {
+                found = static_cast<uint16_t>(i + 1u);
+                break;
+            }
+        }
+        if (found == 0u) {
+            X86_MEM16(node + 8u) = 0u;
+            ctx.esp += 8u;
+            return;
+        }
+        X86_MEM16(node + 8u) = found;
+    }
+    __imp__sub_00408F83(ctx, base);
+}
+
 // Sound engine voice & stream unallocated channel safety guards
 X86_EXTERN_FUNC(__imp__sub_0040F198);
 X86_FUNC(sub_0040F198) {

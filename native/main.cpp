@@ -113,6 +113,13 @@ void RefreshWindowPixels() {
     }
 }
 
+void SetWindowPixels(int w, int h) {
+    if (w > 0 && h > 0) {
+        g_win_w.store(w, std::memory_order_relaxed);
+        g_win_h.store(h, std::memory_order_relaxed);
+    }
+}
+
 void WindowPixels(int& w, int& h) {
     w = g_win_w.load(std::memory_order_relaxed);
     h = g_win_h.load(std::memory_order_relaxed);
@@ -529,8 +536,8 @@ namespace app {
 namespace {
 
 const char* kModes[] = {"fullscreen", "borderless", "windowed"};
-// the defaults a settings file was written under: 3 enables dynamic resolution and sets 70% render scale once.
-constexpr int kDefaults = 3;
+// the defaults a settings file was written under: 4 sets 50% render scale and disables dynamic resolution once.
+constexpr int kDefaults = 4;
 
 std::filesystem::path File() { return ExeDir() / kGame.settings; }
 
@@ -553,15 +560,15 @@ toml::table Table() {
     return t;
 }
 
-// a phone renders at 75% default render scale unless settings or dynamic resolution override it
-constexpr uint32_t kFirstRunRenderPercent = 75;
+// a phone renders at 50% default render scale unless settings override it
+constexpr uint32_t kFirstRunRenderPercent = 50;
 
 void PhoneFrameDefaults(Settings& s) {
     s.render_percent = kFirstRunRenderPercent;
     s.fps_cap = 60;
     s.vsync = false;
     game::Options& o = game::Opt();
-    o.dynamic_resolution = true;
+    o.dynamic_resolution = false;
     o.dynamic_min_percent = 30;
     o.dynamic_max_percent = 90;
     o.dynamic_target_fps = s.fps_cap;
