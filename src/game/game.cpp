@@ -1712,7 +1712,7 @@ X86_FUNC(sub_00012150) {
 // speed locked to 1.0x real time on low-FPS frames instead of going slow-mo.
 namespace {
 
-bool ReadGuestFloat(uint32_t addr, float& out) {
+bool ReadGuestFloat(uint8_t* base, uint32_t addr, float& out) {
     if (!game::safe_mem::CanAccess(addr, 4u)) {
         return false;
     }
@@ -1721,7 +1721,7 @@ bool ReadGuestFloat(uint32_t addr, float& out) {
     return true;
 }
 
-void WriteGuestFloat(uint32_t addr, float value) {
+void WriteGuestFloat(uint8_t* base, uint32_t addr, float value) {
     if (!game::safe_mem::CanAccess(addr, 4u)) {
         return;
     }
@@ -1741,12 +1741,12 @@ X86_FUNC(sub_0020B6F0) {
         X86_MEM32(0x00534770u) = 0u;
         X86_MEM8(0x00534776u) = 0u;
         float min_dt = 0.0f;
-        if (ReadGuestFloat(0x004B2D60u, min_dt) && (!std::isfinite(min_dt) || min_dt > 0.001f)) {
-            WriteGuestFloat(0x004B2D60u, 0.0001f);
+        if (ReadGuestFloat(base, 0x004B2D60u, min_dt) && (!std::isfinite(min_dt) || min_dt > 0.001f)) {
+            WriteGuestFloat(base, 0x004B2D60u, 0.0001f);
         }
         float max_dt = 0.0f;
-        if (ReadGuestFloat(0x004B2D5Cu, max_dt) && (!std::isfinite(max_dt) || max_dt < 0.25f)) {
-            WriteGuestFloat(0x004B2D5Cu, 0.25f);
+        if (ReadGuestFloat(base, 0x004B2D5Cu, max_dt) && (!std::isfinite(max_dt) || max_dt < 0.25f)) {
+            WriteGuestFloat(base, 0x004B2D5Cu, 0.25f);
         }
     }
     uint32_t saved_ts_bits = 0u;
@@ -1759,7 +1759,7 @@ X86_FUNC(sub_0020B6F0) {
             float orig_ts = 1.0f;
             std::memcpy(&orig_ts, &saved_ts_bits, sizeof(orig_ts));
             if (std::isfinite(orig_ts) && orig_ts > 0.0f) {
-                WriteGuestFloat(0x004B2D6Cu, orig_ts * tut_scale);
+                WriteGuestFloat(base, 0x004B2D6Cu, orig_ts * tut_scale);
                 scaled_ts = true;
             }
         }
