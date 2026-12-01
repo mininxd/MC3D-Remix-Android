@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include "common/options.h"
 #include "cpu/x86_context.h"
 
 // Effect emitter scopes and immediate/particle draw wrappers moved from render_draw_hooks.cpp
@@ -29,8 +30,9 @@ WRAP_EFFECT_SCOPE(sub_00095F00, "PARTICLE_BILLBOARD")
 extern "C" void __imp__sub_002D5E40(X86Context& ctx, uint8_t* base);
 extern "C" void sub_002D5E40(X86Context& ctx, uint8_t* base) {
     game::render_accuracy::ScopedGuestTssGuard tss_guard;
+    const bool dbg = game::Opt().debug_logging;
     game::objlog::ScopedVertexProbe vprobe;
-    game::objlog::ProbeImmediatePushColors();
+    if (dbg) game::objlog::ProbeImmediatePushColors();
     game::objlog::SetDrawHint("sub_002D5E40", 0u);
     game::render_accuracy::ApplyRenderAccuracy();
     __imp__sub_002D5E40(ctx, base);
@@ -41,10 +43,13 @@ extern "C" void sub_002D5E40(X86Context& ctx, uint8_t* base) {
 extern "C" void __imp__sub_002D6830(X86Context& ctx, uint8_t* base);
 extern "C" void sub_002D6830(X86Context& ctx, uint8_t* base) {
     game::render_accuracy::ScopedGuestTssGuard tss_guard;
+    const bool dbg = game::Opt().debug_logging;
     game::objlog::ScopedVertexProbe vprobe;
-    const uint32_t color_arr_va = game::safe_mem::Read32(ctx.esp + 0x10u, 0u);
-    const int32_t count = static_cast<int32_t>(game::safe_mem::Read32(ctx.esp + 0x14u, 0u));
-    game::objlog::ProbeParticleColorArray(color_arr_va, count);
+    if (dbg) {
+        const uint32_t color_arr_va = game::safe_mem::Read32(ctx.esp + 0x10u, 0u);
+        const int32_t count = static_cast<int32_t>(game::safe_mem::Read32(ctx.esp + 0x14u, 0u));
+        game::objlog::ProbeParticleColorArray(color_arr_va, count);
+    }
     game::objlog::SetDrawHint("sub_002D6830", 0u);
     game::render_accuracy::ApplyRenderAccuracy();
     __imp__sub_002D6830(ctx, base);

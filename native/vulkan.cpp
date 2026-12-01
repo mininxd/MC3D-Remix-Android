@@ -1848,7 +1848,7 @@ bool EvaluateDrawBoundsAndFrustumCull(const Assembled& a, const ProjScreen& proj
                                       std::unordered_map<uint64_t, StaticBuf>& static_bufs,
                                       DrawScreenBounds& out_bounds) {
     out_bounds = {};
-    if (!HasValidPosStream(a) || a.vertex_count > 16384u) return false;
+    if (!HasValidPosStream(a) || a.vertex_count > 65536u) return false;
 
     const VertexElement& e = a.elements[0];
     const VertexBuffer& vb = a.buffers[e.buffer];
@@ -1940,7 +1940,7 @@ bool EvaluateDrawBoundsAndFrustumCull(const Assembled& a, const ProjScreen& proj
         }
     }
 
-    if (a.vertex_count <= 256u) {
+    if (a.vertex_count <= 1024u) {
         begin_bounds();
         uint32_t all_out = 0x3Fu;
         for (uint32_t v = 0; v < a.vertex_count; ++v) {
@@ -1953,17 +1953,17 @@ bool EvaluateDrawBoundsAndFrustumCull(const Assembled& a, const ProjScreen& proj
     return false;
 }
 
-// Conservative draw-level CPU backface & degenerate culling for small opaque/transparent 3D draws.
+// Conservative draw-level CPU backface & degenerate culling for small/medium 3D draws.
 bool AreAllTrianglesBackfacing(const Assembled& a, const ProjScreen& proj, uint32_t cull_mode) {
     constexpr uint32_t kCullCw = 0x900;
     constexpr uint32_t kCullCcw = 0x901;
     if (cull_mode != kCullCw && cull_mode != kCullCcw) return false;
-    if (!HasValidPosStream(a) || a.vertex_count > 96u) return false;
+    if (!HasValidPosStream(a) || a.vertex_count > 192u) return false;
     if (a.index_count && !a.index_src) return false;
     const uint32_t tri_count = DrawTriCount(a);
-    if (tri_count == 0u || tri_count > 48u) return false;
+    if (tri_count == 0u || tri_count > 96u) return false;
 
-    float sx[96], sy[96];
+    float sx[192], sy[192];
     for (uint32_t v = 0; v < a.vertex_count; ++v) {
         float p[3];
         ReadDrawPos(a, v, p);
@@ -1998,15 +1998,19 @@ bool AreAllTrianglesBackfacing(const Assembled& a, const ProjScreen& proj, uint3
 }
 
 // Conservative software hierarchical depth buffer (96x54 + 24x14 4x4 max pyramid) for early occlusion culling.
+// Conservative software hierarchical depth buffer (128x72 + 32x18 4x4 max pyramid) with per-draw
+// 4-corner coverage union so shared interior triangle-strip edges stitch without diagonal gaps.
 struct CoarseHiZ {
-    static constexpr int kW = 96;
-    static constexpr int kH = 54;
-    static constexpr int kTW = (kW + 3) / 4;  // 24
-    static constexpr int kTH = (kH + 3) / 4;  // 14
+    static constexpr int kW = 128;
+    static constexpr int kH = 72;
+    static constexpr int kTW = (kW + 3) / 4;  // 32
+    static constexpr int kTH = (kH + 3) / 4;  // 18
 
     bool valid = false;
     float l0[kW * kH] = {};
     float l1[kTW * kTH] = {};
+    uint8_t occ_mask_[kW * kH] = {};
+    float occ_z_[kW * kH] = {};
 
     void Invalidate() { valid = false; }
 
@@ -2050,7 +2054,7 @@ struct CoarseHiZ {
         if (l1_clear) return true;
 
         const int area = (x1 - x0 + 1) * (y1 - y0 + 1);
-        if (area > 256) return false;
+        if (area > 512) return false;
         for (int y = y0; y <= y1; ++y) {
             const int row = y * kW;
             for (int x = x0; x <= x1; ++x) {
@@ -2060,14 +2064,15 @@ struct CoarseHiZ {
         return true;
     }
 
-    void RasterizeOccluderDraw(const Assembled& a, const ProjScreen& proj, uint32_t cull_mode) {
-        if (!valid || !HasValidPosStream(a) || a.vertex_count > 2048u) return;
-        if (a.index_count && !a.index_src) return;
+    uint32_t RasterizeOccluderDraw(const Assembled& a, const ProjScreen& proj, uint32_t cull_mode) {
+        if (!valid || !HasValidPosStream(a) || a.vertex_count > 4096u) return 0u;
+        if (a.index_count && !a.index_src) return 0u;
         const uint32_t tri_count = DrawTriCount(a);
-        if (tri_count == 0u || tri_count > 512u) return;
+        if (tri_count == 0u || tri_count > 1536u) return 0u;
 
         const bool cull_cw = (cull_mode == 0x900u);
-        float gx[2048], gy[2048], gz[2048], gw[2048];
+        float gx[4096], gy[4096], gz[4096], gw[4096];
+        float f_minx = float(kW), f_maxx = -1.0f, f_miny = float(kH), f_maxy = -1.0f;
         for (uint32_t v = 0; v < a.vertex_count; ++v) {
             float p[3];
             ReadDrawPos(a, v, p);
@@ -2075,13 +2080,30 @@ struct CoarseHiZ {
             gw[v] = w;
             if (w > 1e-4f) {
                 const float inv_w = 1.0f / w;
-                gx[v] = (p[0] * proj.x[0] + p[1] * proj.x[1] + p[2] * proj.x[2] + proj.x[3]) * inv_w * float(kW);
-                gy[v] = (p[0] * proj.y[0] + p[1] * proj.y[1] + p[2] * proj.y[2] + proj.y[3]) * inv_w * float(kH);
+                const float vx = (p[0] * proj.x[0] + p[1] * proj.x[1] + p[2] * proj.x[2] + proj.x[3]) * inv_w * float(kW);
+                const float vy = (p[0] * proj.y[0] + p[1] * proj.y[1] + p[2] * proj.y[2] + proj.y[3]) * inv_w * float(kH);
+                gx[v] = vx;
+                gy[v] = vy;
                 gz[v] = (p[0] * proj.z[0] + p[1] * proj.z[1] + p[2] * proj.z[2] + proj.z[3]) * inv_w;
+                if (vx < f_minx) f_minx = vx;
+                if (vx > f_maxx) f_maxx = vx;
+                if (vy < f_miny) f_miny = vy;
+                if (vy > f_maxy) f_maxy = vy;
             }
         }
 
-        int d_x0 = kW, d_x1 = -1, d_y0 = kH, d_y1 = -1;
+        const int draw_x0 = std::max(0, int(std::floor(f_minx)));
+        const int draw_x1 = std::min(kW - 1, int(std::floor(f_maxx)));
+        const int draw_y0 = std::max(0, int(std::floor(f_miny)));
+        const int draw_y1 = std::min(kH - 1, int(std::floor(f_maxy)));
+        if (draw_x1 < draw_x0 || draw_y1 < draw_y0) return 0u;
+
+        for (int cy = draw_y0; cy <= draw_y1; ++cy) {
+            const int row = cy * kW;
+            std::memset(&occ_mask_[row + draw_x0], 0, size_t(draw_x1 - draw_x0 + 1));
+            std::memset(&occ_z_[row + draw_x0], 0, size_t(draw_x1 - draw_x0 + 1) * sizeof(float));
+        }
+
         for (uint32_t t = 0; t < tri_count; ++t) {
             uint32_t idx[3];
             if (!ReadDrawTriIndices(a, t, idx)) continue;
@@ -2102,14 +2124,14 @@ struct CoarseHiZ {
             } else {
                 if (area2 <= 0.0f) continue;
             }
-            if (area2 < 2.0f) continue;
+            if (area2 < 0.25f) continue;
 
             const float min_x = std::min({x0, x1, x2}), max_x = std::max({x0, x1, x2});
             const float min_y = std::min({y0, y1, y2}), max_y = std::max({y0, y1, y2});
-            const int cx0 = std::max(0, int(std::ceil(min_x)));
-            const int cx1 = std::min(kW - 1, int(std::floor(max_x)) - 1);
-            const int cy0 = std::max(0, int(std::ceil(min_y)));
-            const int cy1 = std::min(kH - 1, int(std::floor(max_y)) - 1);
+            const int cx0 = std::max(draw_x0, int(std::floor(min_x)));
+            const int cx1 = std::min(draw_x1, int(std::floor(max_x)));
+            const int cy0 = std::max(draw_y0, int(std::floor(min_y)));
+            const int cy1 = std::min(draw_y1, int(std::floor(max_y)));
             if (cx1 < cx0 || cy1 < cy0) continue;
 
             const float inv_area = 1.0f / area2;
@@ -2117,30 +2139,39 @@ struct CoarseHiZ {
             const float dzdy = ((x1 - x0) * (z2 - z0) - (x2 - x0) * (z1 - z0)) * inv_area;
             const float cell_z_span = std::max(0.0f, dzdx) + std::max(0.0f, dzdy) + 1.5e-4f;
 
-            // Edge equations: e(px, py) = (bx - ax) * (py - ay) - (by - ay) * (px - ax).
-            // All 4 cell corners [cx, cx+1] x [cy, cy+1] satisfy e >= 0 iff e(cx, cy) + min(0, dx) + min(0, dy) >= 0.
+            // Edge equations at 4 corners of [cx, cx+1] x [cy, cy+1]; scale-invariant epsilon stitches shared diagonals.
+            const float eps = -1.5e-4f * area2;
             const float e0_dx = -(y1 - y0), e0_dy = (x1 - x0);
             const float e1_dx = -(y2 - y1), e1_dy = (x2 - x1);
             const float e2_dx = -(y0 - y2), e2_dy = (x0 - x2);
+            const float e0_min = std::min(0.0f, e0_dx) + std::min(0.0f, e0_dy);
+            const float e1_min = std::min(0.0f, e1_dx) + std::min(0.0f, e1_dy);
+            const float e2_min = std::min(0.0f, e2_dx) + std::min(0.0f, e2_dy);
             const float fx0 = float(cx0), fy0 = float(cy0);
-            float e0_row = (x1 - x0) * (fy0 - y0) - (y1 - y0) * (fx0 - x0) + std::min(0.0f, e0_dx) + std::min(0.0f, e0_dy);
-            float e1_row = (x2 - x1) * (fy0 - y1) - (y2 - y1) * (fx0 - x1) + std::min(0.0f, e1_dx) + std::min(0.0f, e1_dy);
-            float e2_row = (x0 - x2) * (fy0 - y2) - (y0 - y2) * (fx0 - x2) + std::min(0.0f, e2_dx) + std::min(0.0f, e2_dy);
+            float e0_row = (x1 - x0) * (fy0 - y0) - (y1 - y0) * (fx0 - x0);
+            float e1_row = (x2 - x1) * (fy0 - y1) - (y2 - y1) * (fx0 - x1);
+            float e2_row = (x0 - x2) * (fy0 - y2) - (y0 - y2) * (fx0 - x2);
             float z_row = z0 + dzdx * (fx0 - x0) + dzdy * (fy0 - y0) + cell_z_span;
 
             for (int cy = cy0; cy <= cy1; ++cy) {
                 float e0 = e0_row, e1 = e1_row, e2 = e2_row, cz = z_row;
-                float* row_ptr = &l0[cy * kW];
+                const int row = cy * kW;
                 for (int cx = cx0; cx <= cx1; ++cx) {
-                    if (e0 >= 0.0f && e1 >= 0.0f && e2 >= 0.0f) {
+                    uint8_t bits = 0u;
+                    if (e0 + e0_min >= eps && e1 + e1_min >= eps && e2 + e2_min >= eps) {
+                        bits = 0xFu;
+                    } else {
+                        if (e0 >= eps && e1 >= eps && e2 >= eps) bits |= 1u;
+                        if (e0 + e0_dx >= eps && e1 + e1_dx >= eps && e2 + e2_dx >= eps) bits |= 2u;
+                        if (e0 + e0_dy >= eps && e1 + e1_dy >= eps && e2 + e2_dy >= eps) bits |= 4u;
+                        if (e0 + e0_dx + e0_dy >= eps && e1 + e1_dx + e1_dy >= eps && e2 + e2_dx + e2_dy >= eps)
+                            bits |= 8u;
+                    }
+                    if (bits) {
+                        const int idx_cell = row + cx;
+                        occ_mask_[idx_cell] |= bits;
                         const float write_z = std::clamp(cz, 0.0f, 1.0f);
-                        if (write_z < row_ptr[cx]) {
-                            row_ptr[cx] = write_z;
-                            if (cx < d_x0) d_x0 = cx;
-                            if (cx > d_x1) d_x1 = cx;
-                            if (cy < d_y0) d_y0 = cy;
-                            if (cy > d_y1) d_y1 = cy;
-                        }
+                        if (write_z > occ_z_[idx_cell]) occ_z_[idx_cell] = write_z;
                     }
                     e0 += e0_dx;
                     e1 += e1_dx;
@@ -2151,6 +2182,23 @@ struct CoarseHiZ {
                 e1_row += e1_dy;
                 e2_row += e2_dy;
                 z_row += dzdy;
+            }
+        }
+
+        int d_x0 = kW, d_x1 = -1, d_y0 = kH, d_y1 = -1;
+        uint32_t cells_written = 0u;
+        for (int cy = draw_y0; cy <= draw_y1; ++cy) {
+            const int row = cy * kW;
+            for (int cx = draw_x0; cx <= draw_x1; ++cx) {
+                const int i = row + cx;
+                if (occ_mask_[i] == 0xFu && occ_z_[i] < l0[i]) {
+                    l0[i] = occ_z_[i];
+                    ++cells_written;
+                    if (cx < d_x0) d_x0 = cx;
+                    if (cx > d_x1) d_x1 = cx;
+                    if (cy < d_y0) d_y0 = cy;
+                    if (cy > d_y1) d_y1 = cy;
+                }
             }
         }
 
@@ -2174,6 +2222,7 @@ struct CoarseHiZ {
                 }
             }
         }
+        return cells_written;
     }
 };
 
@@ -2359,6 +2408,7 @@ private:
     void Destroy(Image& im);
     void Destroy(Buffer& b);
     void Retire(Image& im) {
+        if (batch_active_ && (batch_rt_att_ == &im || batch_ds_att_ == &im || batch_rt_res_ == &im)) FlushBatch();
         if (rend_color_ == &im || rend_depth_ == &im || rend_resolve_ == &im) EndRender();
         if (im) CurrentFrame().images.push_back(im);
         im = {};
@@ -2385,6 +2435,7 @@ private:
     void BeginRenderClear(Image* color, Image* depth, bool clear_c, const float cc[4], bool clear_z, float z,
                           bool clear_s, uint32_t stencil, Image* resolve = nullptr);
     void EndRender();
+    void FlushBatch();
     // without dynamic rendering: render passes that only load and store, and framebuffers per pair of views
     VkRenderPass Pass(VkFormat color, VkFormat depth, bool clear_c = false, bool clear_ds = false,
                       VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool has_resolve = false,
@@ -2564,8 +2615,33 @@ private:
     uint64_t perf_backface_culled_ = 0;
     uint64_t perf_scissor_culled_ = 0;
     uint64_t perf_dxt_parallel_ = 0;
+    uint64_t perf_hiz_resets_ = 0;
+    uint64_t perf_hiz_occ_draws_ = 0;
+    uint64_t perf_hiz_tested_ = 0;
+    uint64_t perf_hiz_fail_ds_ = 0;
+    uint64_t perf_hiz_fail_vp_ = 0;
+    uint64_t perf_hiz_fail_st_ = 0;
+    uint64_t perf_batch_merged_ = 0;
     CoarseHiZ hiz_;
     uint32_t hiz_ds_data_ = 0;
+
+    // Micro-quad batching state (coalesces consecutive compatible map/light/particle quads)
+    bool batch_active_ = false;
+    VkPipeline batch_pipe_ = VK_NULL_HANDLE;
+    VkDescriptorSet batch_set_ = VK_NULL_HANDLE;
+    VkDeviceSize batch_vc_ = 0, batch_dc_ = 0;
+    Image* batch_rt_att_ = nullptr;
+    Image* batch_ds_att_ = nullptr;
+    Image* batch_rt_res_ = nullptr;
+    Target* batch_draw_rt_ = nullptr;
+    Target* batch_draw_ds_ = nullptr;
+    float batch_vp_w_ = 0.0f, batch_vp_h_ = 0.0f;
+    int32_t batch_sc_x0_ = 0, batch_sc_y0_ = 0, batch_sc_x1_ = 0, batch_sc_y1_ = 0;
+    float batch_bf_[4] = {};
+    uint32_t batch_stencil_ = 0;
+    uint32_t batch_stride_ = 0;
+    uint32_t batch_verts_ = 0;
+    std::vector<uint8_t> batch_buf_;
 
     // Cached batched 2D touch overlay pipelines & pre-pass vertex buffers
     VkPipeline overlay_tex_pipe_ = VK_NULL_HANDLE;
@@ -3336,6 +3412,8 @@ void VulkanBackend::Begin() {
     cmd_ib_ = VK_NULL_HANDLE;
     last_set_ = VK_NULL_HANDLE;
     has_vp_ = has_sc_ = has_blend_ = has_stencil_ = false;
+    batch_active_ = false;
+    batch_verts_ = 0;
 }
 
 uint64_t VulkanBackend::Completed() {
@@ -3485,6 +3563,7 @@ void VulkanBackend::Transition(Image& im, VkImageLayout to) {
 // a rendering over the whole of the attachments, which keep what they hold; the one under way carries on when it
 // has the same ones
 void VulkanBackend::BeginRender(Image* color, Image* depth, Image* resolve) {
+    if (batch_active_) FlushBatch();
     if (rendering_ && color == rend_color_ && depth == rend_depth_ && resolve == rend_resolve_) return;
     EndRender();
     if (color) Transition(*color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -3651,7 +3730,50 @@ void VulkanBackend::BeginRenderClear(Image* color, Image* depth, bool clear_c, c
     begin_rendering_(Cb(), &ri);
 }
 
+void VulkanBackend::FlushBatch() {
+    if (!batch_active_ || !batch_verts_ || !batch_stride_) {
+        batch_active_ = false;
+        batch_verts_ = 0;
+        return;
+    }
+    const VkPipeline pipe = batch_pipe_;
+    const VkDescriptorSet set = batch_set_;
+    const VkDeviceSize vc = batch_vc_, dc = batch_dc_;
+    Image* rt_att = batch_rt_att_;
+    Image* ds_att = batch_ds_att_;
+    Image* rt_res = batch_rt_res_;
+    const float vp_w = batch_vp_w_, vp_h = batch_vp_h_;
+    const int32_t sc_x0 = batch_sc_x0_, sc_y0 = batch_sc_y0_, sc_x1 = batch_sc_x1_, sc_y1 = batch_sc_y1_;
+    float bf[4];
+    std::memcpy(bf, batch_bf_, sizeof(bf));
+    const uint32_t stencil = batch_stencil_;
+    const uint32_t stride = batch_stride_;
+    const uint32_t verts = batch_verts_;
+    batch_active_ = false;
+    batch_verts_ = 0;
+
+    Alloc vb = Upload(VkDeviceSize(verts) * stride, 16);
+    if (!vb.cpu) return;
+    std::memcpy(vb.cpu, batch_buf_.data(), size_t(verts) * stride);
+
+    BeginRender(rt_att, ds_att, rt_res);
+    BindPipeline(pipe);
+    BindSet(set, vc, dc);
+    SetViewport(0, 0, vp_w, vp_h);
+    SetScissor(sc_x0, sc_y0, sc_x1, sc_y1);
+    SetBlend(bf);
+    SetStencil(stencil);
+    cmd_vb_count_ = 1;
+    cmd_vbufs_[0] = vb.buf;
+    cmd_voffs_[0] = vb.off;
+    vkCmdBindVertexBuffers(Cb(), 0, 1, &vb.buf, &vb.off);
+    vkCmdDraw(Cb(), verts, 1, 0, 0);
+    ++frame_draws_;
+    frame_verts_ += verts;
+}
+
 void VulkanBackend::EndRender() {
+    if (batch_active_) FlushBatch();
     if (!rendering_) return;
     if (dynamic_)
         end_rendering_(Cb());
@@ -5103,6 +5225,29 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             ++frame_culled_;
             return;
         }
+        if (a.pretransformed && !s.rs[kRsVertexBlend] && a.topology != Topology::Points &&
+            HasValidPosStream(a) && a.vertex_count <= 256u && sc > 0.0f) {
+            const DXGI_FORMAT fmt = a.elements[0].format;
+            if (fmt == DXGI_FORMAT_R32G32B32_FLOAT || fmt == DXGI_FORMAT_R32G32B32A32_FLOAT) {
+                float mn_x = 1e30f, mx_x = -1e30f, mn_y = 1e30f, mx_y = -1e30f;
+                for (uint32_t v = 0; v < a.vertex_count; ++v) {
+                    float p[3];
+                    ReadDrawPos(a, v, p);
+                    if (p[0] < mn_x) mn_x = p[0];
+                    if (p[0] > mx_x) mx_x = p[0];
+                    if (p[1] < mn_y) mn_y = p[1];
+                    if (p[1] > mx_y) mx_y = p[1];
+                }
+                const float gx0 = float(x0) / sc, gx1 = float(x1) / sc;
+                const float gy0 = float(y0) / sc, gy1 = float(y1) / sc;
+                if (std::isfinite(mn_x) && std::isfinite(mn_y) &&
+                    (mx_x <= gx0 || mn_x >= gx1 || mx_y <= gy0 || mn_y >= gy1 || mx_x <= mn_x || mx_y <= mn_y)) {
+                    ++perf_scissor_culled_;
+                    ++frame_culled_;
+                    return;
+                }
+            }
+        }
     }
 
     DrawShaders sh = ClassifyShaders(s, a);
@@ -5133,17 +5278,42 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 
     DrawScreenBounds bounds{};
     const bool main_scene_3d = has_proj && IsMainScene3dPass(s, a, size);
+    if (has_proj && !main_scene_3d && s.rs[kRsZEnable] && !a.pretransformed &&
+        s.rs[kRsVertexBlend] == 0u && a.topology == Topology::Triangles) {
+        if (!hiz_.valid || !draw_rt_ || !draw_ds_ || draw_ds_->data != hiz_ds_data_ ||
+            draw_rt_->gw < guest_w_ || draw_rt_->gh < guest_h_ ||
+            draw_rt_->w != draw_ds_->w || draw_rt_->h != draw_ds_->h) {
+            ++perf_hiz_fail_ds_;
+        } else if (s.viewport.x != 0u || s.viewport.y != 0u || s.viewport.w < size.w || s.viewport.h < size.h ||
+                   s.scissor_count) {
+            ++perf_hiz_fail_vp_;
+        } else {
+            ++perf_hiz_fail_st_;
+        }
+    }
     if (has_proj) {
         if (EvaluateDrawBoundsAndFrustumCull(a, proj, presents_ + 1, static_bufs_, bounds)) {
             ++perf_frustum_culled_;
             ++frame_culled_;
             return;
         }
-        if (main_scene_3d && bounds.valid && bounds.all_front_w &&
-            hiz_.IsOccluded(bounds.min_nx, bounds.max_nx, bounds.min_ny, bounds.max_ny, bounds.min_nz)) {
-            ++perf_occlusion_culled_;
+        if (bounds.valid && bounds.all_front_w &&
+            (bounds.max_nx - bounds.min_nx) * float(size.w) < 0.25f &&
+            (bounds.max_ny - bounds.min_ny) * float(size.h) < 0.25f) {
+            ++perf_scissor_culled_;
             ++frame_culled_;
             return;
+        }
+        if (main_scene_3d && bounds.valid && bounds.all_front_w) {
+            ++perf_hiz_tested_;
+            const float occ_z = SimpleState(s, kMSolidOffsetEnable)
+                                    ? std::max(0.0f, bounds.min_nz - 2.5e-4f)
+                                    : bounds.min_nz;
+            if (hiz_.IsOccluded(bounds.min_nx, bounds.max_nx, bounds.min_ny, bounds.max_ny, occ_z)) {
+                ++perf_occlusion_culled_;
+                ++frame_culled_;
+                return;
+            }
         }
         if (a.topology == Topology::Triangles && s.rs[kRsCullMode] != 0u &&
             AreAllTrianglesBackfacing(a, proj, s.rs[kRsCullMode])) {
@@ -5170,12 +5340,24 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     EnsurePixelShader(pk, sh, signed_src);
     if (!sh.vs || !sh.ps) return;
 
+    const bool batch_fill_ok = (s.rs[kRsFillMode] == 0u || s.rs[kRsFillMode] == 0x1B02u);
+    const bool batch_4strip = (a.topology == Topology::Triangles) && !a.index_count && (a.buffer_count == 1u) &&
+                              a.strip && (a.draw_count == 4u) && batch_fill_ok &&
+                              (a.buffers[0].src != nullptr) && (a.buffers[0].stride > 0u && a.buffers[0].stride <= 64u);
+    const bool batch_trilist = (a.topology == Topology::Triangles) && !a.index_count && (a.buffer_count == 1u) &&
+                               !a.strip && (a.draw_count == 3u || a.draw_count == 6u || a.draw_count == 12u) &&
+                               (a.buffers[0].src != nullptr) && (a.buffers[0].stride > 0u && a.buffers[0].stride <= 64u);
+    const bool can_batch = batch_4strip || batch_trilist;
+
     PsoKey k;
     BuildPipelineKey(s, a, sh, k);
+    if (batch_4strip) k.topo = uint32_t(Topology::Triangles);
     VkPipeline pipe = EnsurePipeline(k, sh.vs, sh.ps);
     if (!pipe) return;
     if (main_scene_3d && IsHiZOccluderDraw(s, a, bounds)) {
-        hiz_.RasterizeOccluderDraw(a, proj, s.rs[kRsCullMode]);
+        if (hiz_.RasterizeOccluderDraw(a, proj, s.rs[kRsCullMode]) > 0u) {
+            ++perf_hiz_occ_draws_;
+        }
     }
 
     // everything uploaded before the rendering: a full ring flushes
@@ -5230,6 +5412,99 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             after.has_last_dc = true;
         }
     }
+    bool clamp = AnyStageWraps(s) && UnitTexcoords(a);
+    VkSampler samplers[4];
+    for (int i = 0; i < 4; i++) samplers[i] = s.textures[size_t(i)] ? StageSampler(s, i, stages, clamp) : point_;
+    VkDescriptorSet set = Set(stages.view, samplers);
+
+    const bool use_msaa = (msaa_samples_ > VK_SAMPLE_COUNT_1_BIT) && (draw_rt_ || draw_ds_) &&
+                          (!draw_rt_ || bool(draw_rt_->msaa)) && (!draw_ds_ || bool(draw_ds_->msaa));
+    Image* rt_att = draw_rt_ ? (use_msaa ? &draw_rt_->msaa : &draw_rt_->img) : nullptr;
+    Image* ds_att = draw_ds_ ? (use_msaa ? &draw_ds_->msaa : &draw_ds_->img) : nullptr;
+    Image* rt_res = (use_msaa && draw_rt_) ? &draw_rt_->img : nullptr;
+
+    Target& bt = draw_rt_ ? *draw_rt_ : *draw_ds_;
+    float W = float(bt.w), H = float(bt.h);
+    float sc = W / size.w;
+    int32_t x0 = int32_t(s.viewport.x * sc), y0 = int32_t(s.viewport.y * sc);
+    int32_t x1 = int32_t((s.viewport.x + s.viewport.w) * sc), y1 = int32_t((s.viewport.y + s.viewport.h) * sc);
+    if (s.scissor_count) {
+        x0 = std::max(x0, int32_t(s.scissors[0] * sc));
+        y0 = std::max(y0, int32_t(s.scissors[1] * sc));
+        x1 = std::min(x1, int32_t(s.scissors[2] * sc));
+        y1 = std::min(y1, int32_t(s.scissors[3] * sc));
+    }
+    const int32_t sc_x0 = std::clamp(x0, 0, int32_t(W)), sc_y0 = std::clamp(y0, 0, int32_t(H));
+    const int32_t sc_x1 = std::clamp(x1, 0, int32_t(W)), sc_y1 = std::clamp(y1, 0, int32_t(H));
+    float bf[4];
+    Color(SimpleState(s, kMBlendColor), bf);
+    const uint32_t sref = SimpleState(s, kMStencilRef) & 0xFF;
+
+    if (can_batch) {
+        const uint32_t stride = a.buffers[0].stride;
+        const uint32_t emit_verts = batch_4strip ? 6u : a.draw_count;
+        const bool match = batch_active_ && batch_pipe_ == pipe && batch_set_ == set &&
+                           batch_vc_ == vc.off && batch_dc_ == dc.off &&
+                           batch_rt_att_ == rt_att && batch_ds_att_ == ds_att && batch_rt_res_ == rt_res &&
+                           batch_vp_w_ == W && batch_vp_h_ == H &&
+                           batch_sc_x0_ == sc_x0 && batch_sc_y0_ == sc_y0 &&
+                           batch_sc_x1_ == sc_x1 && batch_sc_y1_ == sc_y1 &&
+                           std::memcmp(batch_bf_, bf, sizeof(bf)) == 0 &&
+                           batch_stencil_ == sref && batch_stride_ == stride &&
+                           (batch_verts_ + emit_verts) <= 6144u;
+        if (!match) {
+            if (batch_active_) FlushBatch();
+            batch_active_ = true;
+            batch_pipe_ = pipe;
+            batch_set_ = set;
+            batch_vc_ = vc.off;
+            batch_dc_ = dc.off;
+            batch_rt_att_ = rt_att;
+            batch_ds_att_ = ds_att;
+            batch_rt_res_ = rt_res;
+            batch_vp_w_ = W;
+            batch_vp_h_ = H;
+            batch_sc_x0_ = sc_x0;
+            batch_sc_y0_ = sc_y0;
+            batch_sc_x1_ = sc_x1;
+            batch_sc_y1_ = sc_y1;
+            std::memcpy(batch_bf_, bf, sizeof(bf));
+            batch_stencil_ = sref;
+            batch_stride_ = stride;
+            batch_verts_ = 0;
+        } else {
+            ++perf_batch_merged_;
+        }
+        if (draw_rt_) draw_rt_->drawn = true;
+        if (draw_ds_) draw_ds_->drawn = true;
+        if (!scene_postfx_done_ && !a.pretransformed && draw_rt_ && draw_ds_ &&
+            draw_rt_->gw >= guest_w_ && draw_rt_->gh >= guest_h_ &&
+            draw_rt_->w == draw_ds_->w && draw_rt_->h == draw_ds_->h && s.rs[kRsZEnable] != 0) {
+            scene_rt_ = draw_rt_;
+            scene_ds_ = draw_ds_;
+            ++scene_3d_draws_;
+        }
+        const size_t old_bytes = size_t(batch_verts_) * stride;
+        const size_t add_bytes = size_t(emit_verts) * stride;
+        if (batch_buf_.size() < old_bytes + add_bytes) batch_buf_.resize(std::max<size_t>(old_bytes + add_bytes, 65536u));
+        const uint8_t* src_v = a.buffers[0].src;
+        uint8_t* dst_v = batch_buf_.data() + old_bytes;
+        if (batch_4strip) {
+            std::memcpy(dst_v + 0u * stride, src_v + 0u * stride, stride);
+            std::memcpy(dst_v + 1u * stride, src_v + 1u * stride, stride);
+            std::memcpy(dst_v + 2u * stride, src_v + 2u * stride, stride);
+            std::memcpy(dst_v + 3u * stride, src_v + 2u * stride, stride);
+            std::memcpy(dst_v + 4u * stride, src_v + 1u * stride, stride);
+            std::memcpy(dst_v + 5u * stride, src_v + 3u * stride, stride);
+        } else {
+            std::memcpy(dst_v, src_v, add_bytes);
+        }
+        batch_verts_ += emit_verts;
+        return;
+    }
+
+    if (batch_active_) FlushBatch();
+
     VkBuffer vbufs[16];
     VkDeviceSize voffs[16];
     const bool raw_guest_verts = a.vertices.empty();
@@ -5246,17 +5521,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         const bool can_cache_ib = a.index16 && a.indices.empty();
         ib = UploadCached(static_cast<const uint8_t*>(a.index_src), ibytes, 4, can_cache_ib);
     }
-    bool clamp = AnyStageWraps(s) && UnitTexcoords(a);
-    VkSampler samplers[4];
-    for (int i = 0; i < 4; i++) samplers[i] = s.textures[size_t(i)] ? StageSampler(s, i, stages, clamp) : point_;
-    VkDescriptorSet set = Set(stages.view, samplers);
 
     // the rendering (bind companion MSAA 2x/4x attachments + automatic hardware resolve when active)
-    const bool use_msaa = (msaa_samples_ > VK_SAMPLE_COUNT_1_BIT) && (draw_rt_ || draw_ds_) &&
-                          (!draw_rt_ || bool(draw_rt_->msaa)) && (!draw_ds_ || bool(draw_ds_->msaa));
-    Image* rt_att = draw_rt_ ? (use_msaa ? &draw_rt_->msaa : &draw_rt_->img) : nullptr;
-    Image* ds_att = draw_ds_ ? (use_msaa ? &draw_ds_->msaa : &draw_ds_->img) : nullptr;
-    Image* rt_res = (use_msaa && draw_rt_) ? &draw_rt_->img : nullptr;
     BeginRender(rt_att, ds_att, rt_res);
     if (draw_rt_) draw_rt_->drawn = true;
     if (draw_ds_) draw_ds_->drawn = true;
@@ -5269,24 +5535,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
     BindPipeline(pipe);
     BindSet(set, vc.off, dc.off);
-    Target& bt = draw_rt_ ? *draw_rt_ : *draw_ds_;
-    float W = float(bt.w), H = float(bt.h);
     SetViewport(0, 0, W, H);
-    float sc = W / size.w;
-    int32_t x0 = int32_t(s.viewport.x * sc), y0 = int32_t(s.viewport.y * sc);
-    int32_t x1 = int32_t((s.viewport.x + s.viewport.w) * sc), y1 = int32_t((s.viewport.y + s.viewport.h) * sc);
-    if (s.scissor_count) {
-        x0 = std::max(x0, int32_t(s.scissors[0] * sc));
-        y0 = std::max(y0, int32_t(s.scissors[1] * sc));
-        x1 = std::min(x1, int32_t(s.scissors[2] * sc));
-        y1 = std::min(y1, int32_t(s.scissors[3] * sc));
-    }
-    SetScissor(std::clamp(x0, 0, int32_t(W)), std::clamp(y0, 0, int32_t(H)), std::clamp(x1, 0, int32_t(W)),
-               std::clamp(y1, 0, int32_t(H)));
-    float bf[4];
-    Color(SimpleState(s, kMBlendColor), bf);
+    SetScissor(sc_x0, sc_y0, sc_x1, sc_y1);
     SetBlend(bf);
-    SetStencil(SimpleState(s, kMStencilRef) & 0xFF);
+    SetStencil(sref);
     if (a.buffer_count) {
         bool same_vb = (cmd_vb_count_ == a.buffer_count) &&
                        std::memcmp(cmd_vbufs_, vbufs, sizeof(VkBuffer) * a.buffer_count) == 0 &&
@@ -5328,6 +5580,7 @@ void VulkanBackend::OnDepthCleared(const Target* ds, uint32_t count, const uint8
     if ((!count || !rects) && vp.x == 0u && vp.y == 0u && vp.w >= ds->gw && vp.h >= ds->gh) {
         hiz_.Reset(z);
         hiz_ds_data_ = hiz_.valid ? ds->data : 0u;
+        if (hiz_.valid) ++perf_hiz_resets_;
     } else if (ds->data == hiz_ds_data_) {
         hiz_.Invalidate();
         hiz_ds_data_ = 0u;
@@ -5341,13 +5594,14 @@ bool VulkanBackend::IsMainScene3dPass(const State& s, const Assembled& a, GuestE
     if (s.viewport.x != 0u || s.viewport.y != 0u || s.viewport.w < size.w || s.viewport.h < size.h) return false;
     if (a.pretransformed || s.rs[kRsVertexBlend] != 0u || s.scissor_count || a.topology != Topology::Triangles)
         return false;
-    if (!s.rs[kRsZEnable] || s.rs[kRsStencilEnable] || SimpleState(s, kMSolidOffsetEnable)) return false;
+    if (!s.rs[kRsZEnable]) return false;
     const uint32_t zfunc = SimpleState(s, kMZFunc);
     return zfunc == 0x201u || zfunc == 0x203u;  // D3DCMP_LESS or D3DCMP_LESSEQUAL
 }
 
 bool VulkanBackend::IsHiZOccluderDraw(const State& s, const Assembled& a, const DrawScreenBounds& b) const {
     if (!b.valid || !SimpleState(s, kMZWriteEnable)) return false;
+    if (s.rs[kRsStencilEnable] || SimpleState(s, kMSolidOffsetEnable)) return false;
     const uint32_t cull = s.rs[kRsCullMode];
     if (cull != 0x900u && cull != 0x901u) return false;
     if ((SimpleState(s, kMColorWriteEnable) & 0x00FFFFFFu) == 0u) return false;
@@ -5365,14 +5619,14 @@ bool VulkanBackend::IsHiZOccluderDraw(const State& s, const Assembled& a, const 
         if (s.tss[size_t(st)][kTssAlphaKill] == 4u) return false;
     }
     const uint32_t tri_count = DrawTriCount(a);
-    if (tri_count == 0u || tri_count > 512u || a.vertex_count > 2048u) return false;
+    if (tri_count == 0u || tri_count > 1536u || a.vertex_count > 4096u) return false;
     if (!b.all_front_w) return tri_count >= 4u;
 
     const int x0 = std::clamp(int(std::floor(b.min_nx * float(CoarseHiZ::kW))), 0, CoarseHiZ::kW - 1);
     const int x1 = std::clamp(int(std::floor(b.max_nx * float(CoarseHiZ::kW))), 0, CoarseHiZ::kW - 1);
     const int y0 = std::clamp(int(std::floor(b.min_ny * float(CoarseHiZ::kH))), 0, CoarseHiZ::kH - 1);
     const int y1 = std::clamp(int(std::floor(b.max_ny * float(CoarseHiZ::kH))), 0, CoarseHiZ::kH - 1);
-    return (x1 - x0 + 1) * (y1 - y0 + 1) >= 24;
+    return (x1 - x0 + 1) * (y1 - y0 + 1) >= 6;
 }
 
 void VulkanBackend::ClearTarget(Target& t, const State& s, uint32_t count, const uint8_t* rects, uint32_t flags,
@@ -6341,7 +6595,7 @@ void VulkanBackend::Present(const Surface& front) {
     frame_buf_hits_ = 0;
     if (presents_ == 180 || presents_ % 600 == 0) {
         SavePipelineCache();
-        LOGR("[INFO] vkPerf: frame=%llu fps=%.1f msaa=%ux tex=%zu objBufs=%zu objHits=%llu vbHits=%llu vscHits=%llu dcHits=%llu psoHits=%llu fastTex=%llu clearCoalesce=%llu frustumCull=%llu occCull=%llu bfCull=%llu scissorCull=%llu dxtPar=%llu",
+        LOGR("[INFO] vkPerf: frame=%llu fps=%.1f msaa=%ux tex=%zu objBufs=%zu objHits=%llu vbHits=%llu vscHits=%llu dcHits=%llu psoHits=%llu fastTex=%llu clearCoalesce=%llu frustumCull=%llu occCull=%llu bfCull=%llu scissorCull=%llu dxtPar=%llu batchMerged=%llu hiz=(rst:%llu,occ:%llu,tst:%llu,ds:%llu,vp:%llu,st:%llu)",
              (unsigned long long)presents_, fps_, uint32_t(msaa_samples_),
              textures_.size(), static_bufs_.size(), (unsigned long long)perf_static_buf_hits_,
              (unsigned long long)perf_vb_hits_, (unsigned long long)perf_vsc_hits_,
@@ -6349,7 +6603,10 @@ void VulkanBackend::Present(const Surface& front) {
              (unsigned long long)perf_fast_tex_hits_, (unsigned long long)perf_clear_coalesced_,
              (unsigned long long)perf_frustum_culled_, (unsigned long long)perf_occlusion_culled_,
              (unsigned long long)perf_backface_culled_, (unsigned long long)perf_scissor_culled_,
-             (unsigned long long)perf_dxt_parallel_);
+             (unsigned long long)perf_dxt_parallel_, (unsigned long long)perf_batch_merged_,
+             (unsigned long long)perf_hiz_resets_, (unsigned long long)perf_hiz_occ_draws_,
+             (unsigned long long)perf_hiz_tested_, (unsigned long long)perf_hiz_fail_ds_,
+             (unsigned long long)perf_hiz_fail_vp_, (unsigned long long)perf_hiz_fail_st_);
     }
     dynres::Frame();
     ApplySettings();

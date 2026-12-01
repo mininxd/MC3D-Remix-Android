@@ -622,19 +622,17 @@ void SpawnRandomArcadePowerupsForRaceMgr(X86Context& ctx, uint8_t* base, uint32_
     if (num_checkpoints <= 0 || num_checkpoints > 128 || !checkpoints_ptr) return;
     if (!safe_mem::CanAccess(checkpoints_ptr, static_cast<uint32_t>(num_checkpoints) * 0x120u)) return;
 
-    // Select 1 checkpoint every 4-5 checkpoints (up to 16 selected checkpoints) and clamp width
+    // Select 1 checkpoint every 3 checkpoints (up to 32 selected checkpoints) and clamp width
     // to 15.0f so sub_00329850 spawns 3 pickups per selected checkpoint: ((15 - 3 - 3) / 3 = 3).
-    int32_t selected[16];
+    int32_t selected[32];
     int32_t sel_count = 0;
     if (num_checkpoints <= 3) {
         selected[sel_count++] = num_checkpoints / 2;
     } else {
         int32_t idx = 2;
-        bool step_five = false;
-        while (idx < num_checkpoints && sel_count < 16) {
+        while (idx < num_checkpoints && sel_count < 32) {
             selected[sel_count++] = idx;
-            idx += step_five ? 5 : 4;
-            step_five = !step_five;
+            idx += 3;
         }
     }
     if (sel_count <= 0) return;
@@ -683,7 +681,7 @@ void SpawnRandomArcadePowerupsForRaceMgr(X86Context& ctx, uint8_t* base, uint32_
             }
         }
     }
-    LOGI("[OK] cheats: ARCADE spawned %u randomized powerups across %d/%d checkpoints (~3 per 4-5 cp)",
+    LOGI("[OK] cheats: ARCADE spawned %u randomized powerups across %d/%d checkpoints (~3 per 3 cp)",
          unsigned(spawned), sel_count, num_checkpoints);
 }
 

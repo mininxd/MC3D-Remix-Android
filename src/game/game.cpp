@@ -1796,7 +1796,8 @@ X86_FUNC(sub_00332EF0) {
         g_envmap_frame = 0u;
     }
     const uint32_t frame = g_envmap_frame++;
-    g_envmap_run_pass = enabled || (frame < 2u);
+    const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
+    g_envmap_run_pass = !in_city_map && (enabled || (frame < 2u));
     if (!g_envmap_run_pass) {
         ctx.esp += 4u;  // __thiscall ret 0
         return;
