@@ -240,7 +240,9 @@ AnomalyReport AnalyzeDrawAnomalies(const gpu::State& s, const std::array<StageTe
         }
     }
 
-    if (eff_name != nullptr && vp.has_vcol && vp.all_white_rgb) {
+    // White vertex RGB with fade alpha (e.g. 0x5AFFFFFF / 0xE6FFFFFF) is normal on colored VARIED
+    // headlight/smoke textures; only warn when the texture itself is a white alpha mask relying on vcol for tint.
+    if (eff_name != nullptr && st0_white_mask && vp.has_vcol && vp.all_white_rgb) {
         rep.flags |= kAnomEffectAllWhiteVcol;
         AppendTag(rep.summary, "EFF_ALL_WHITE_VCOL");
     }

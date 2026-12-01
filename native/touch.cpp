@@ -3803,11 +3803,12 @@ void Pump() {
     SDL_Window* window = host::Window();
     bool capture = input::g_keyboard && !input::g_touch && LookActive();
     if (window && capture != SDL_GetWindowRelativeMouseMode(window)) SDL_SetWindowRelativeMouseMode(window, capture);
-    bool want = input::g_text && input::Active();
-    if (want == input::g_text_shown) return;
-    input::g_text_shown = want;
-    if (want) SDL_StartTextInput(host::Window());
-    else SDL_StopTextInput(host::Window());
+    // MC3D uses its own built-in Flash keyboard; never pop the Android soft keyboard,
+    // which steals window focus and breaks external gamepad input.
+    if (window && SDL_TextInputActive(window)) {
+        SDL_StopTextInput(window);
+    }
+    input::g_text_shown = false;
 }
 
 }  // namespace touch

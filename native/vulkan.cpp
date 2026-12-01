@@ -1003,12 +1003,21 @@ struct StaticBuf {
     uint64_t last_frame = 0;
     uint32_t stable_frames = 0;
     bool promoted = false;
+    bool queued = false;
     bool has_aabb = false;
     uint32_t aabb_stride = 0;
     uint32_t aabb_offset = 0;
     uint32_t aabb_vcount = 0;
     float min_p[3] = {};
     float max_p[3] = {};
+};
+
+struct PendingStaticPromote {
+    uint64_t key = 0;
+    uint32_t guest_va = 0;
+    uint32_t bytes = 0;
+    uint64_t epoch = 0;
+    uint64_t fast_sig = 0;
 };
 
 // a console surface the renderer draws into
@@ -1060,39 +1069,114 @@ constexpr const char* kXboxBtnFiles[kXbBtnCount] = {
 };
 
 int8_t MatchNativeXboxButton(const TextureDesc& d, const FormatInfo& fi, const uint8_t* p) {
-    if (!p || d.width != 32u || d.height != 32u || d.cube || d.depth != 1u || d.linear || !fi.compressed) {
+    if (!p || d.cube || d.depth != 1u || d.linear || !fi.compressed) {
         return -1;
     }
-    const uint32_t bytes = (fi.host == Host::BC1) ? 512u : 1024u;
+    uint32_t bytes = 0;
+    if (d.width == 32u && d.height == 32u) {
+        bytes = (fi.host == Host::BC1) ? 512u : 1024u;
+    } else if (d.width == 16u && d.height == 16u && fi.host != Host::BC1) {
+        bytes = 256u;
+    } else {
+        return -1;
+    }
     uint64_t h = 0xCBF29CE484222325ull;
     for (uint32_t i = 0; i < bytes; ++i) {
         h ^= p[i];
         h *= 0x100000001B3ull;
     }
     switch (h) {
-        case 0x1DD0E98BBA3C4734ull:  // bg_main/career/arcade/options/savegame/network A
-        case 0x1ED1B38A3D02B131ull:  // garage A
-        case 0x3C6575BC5BE467FBull:  // dlres.xpr A
+        case 0x1DD0E98BBA3C4734ull:  // bg_main/career/arcade/options/savegame/network A (32x32)
+        case 0x1ED1B38A3D02B131ull:  // garage A (32x32)
+        case 0x3C6575BC5BE467FBull:  // dlres.xpr A (32x32)
+        case 0xE5AEDF4EBE0269CDull:  // texture_x/prompt_a.tex (16x16)
             return kXbBtnA;
-        case 0x79B8B118FC3EB8BEull:  // bg_main/career/arcade/options/savegame/network B
-        case 0x123758910B270312ull:  // garage B
-        case 0xDBB29DCEB911C824ull:  // dlres.xpr B
+        case 0x79B8B118FC3EB8BEull:  // bg_main/career/arcade/options/savegame/network B (32x32)
+        case 0x123758910B270312ull:  // garage B (32x32)
+        case 0xDBB29DCEB911C824ull:  // dlres.xpr B (32x32)
+        case 0x4D41A681C7989624ull:  // texture_x/prompt_b.tex (16x16)
             return kXbBtnB;
-        case 0xA9859379F06D3FC6ull:  // bg_options/network X
-        case 0xF768BCD0D5B08F40ull:  // dlres.xpr X
+        case 0xA9859379F06D3FC6ull:  // bg_options/network X (32x32)
+        case 0xF768BCD0D5B08F40ull:  // dlres.xpr X (32x32)
             return kXbBtnX;
-        case 0x5F557F6159E7BF1Full:  // bg_arcade/savegame Y
+        case 0x5F557F6159E7BF1Full:  // bg_arcade/savegame Y (32x32)
+        case 0xC319C319AC2F52B6ull:  // texture_x/prompt_y.tex (16x16)
             return kXbBtnY;
-        case 0x5A44409BE31259E8ull:  // toplevel_x White -> LB
+        case 0x5A44409BE31259E8ull:  // toplevel_x White -> LB (32x32)
             return kXbBtnLB;
-        case 0x75C5668FE4845D4Bull:  // toplevel_x Black -> RB
+        case 0x75C5668FE4845D4Bull:  // toplevel_x Black -> RB (32x32)
             return kXbBtnRB;
-        case 0x8661D44114345A97ull:  // bg_network L -> LT
+        case 0x8661D44114345A97ull:  // bg_network L -> LT (32x32)
             return kXbBtnLT;
-        case 0x32ED6AF4F14D40B8ull:  // bg_options R -> RT
+        case 0x32ED6AF4F14D40B8ull:  // bg_options R -> RT (32x32)
             return kXbBtnRT;
         default:
             return -1;
+    }
+}
+
+struct XboxFontGlyphSlot {
+    uint8_t x, y, w, h;
+    XboxBtnId btn;
+};
+
+struct XboxFontPagePatch {
+    const char* name;
+    const XboxFontGlyphSlot* slots;
+    uint32_t count;
+};
+
+constexpr XboxFontGlyphSlot kSmallspace06Slots[] = {
+    {0, 28, 30, 31, kXbBtnX},    // U+20DE (Square -> Xbox X)
+    {56, 28, 30, 31, kXbBtnB},   // U+2206 (Circle -> Xbox B)
+    {86, 28, 31, 31, kXbBtnA},   // U+2297 (XButton -> Xbox A)
+    {0, 59, 37, 35, kXbBtnLT},   // U+2514 (L1 -> Xbox L Trigger)
+    {37, 59, 37, 36, kXbBtnRT},  // U+2518 (R1 -> Xbox R Trigger)
+    {74, 59, 37, 32, kXbBtnLB},  // U+255A (L2 -> Xbox White / LB)
+    {0, 95, 39, 32, kXbBtnRB},   // U+255D (R2 -> Xbox Black / RB)
+};
+
+constexpr XboxFontGlyphSlot kSmallspace07Slots[] = {
+    {0, 35, 30, 31, kXbBtnY},    // U+3007 (Triangle -> Xbox Y)
+};
+
+constexpr XboxFontGlyphSlot kSmallspaceNoOutline03Slots[] = {
+    {18, 78, 26, 27, kXbBtnX},   // U+20DE
+    {44, 78, 26, 27, kXbBtnB},   // U+2206
+    {87, 78, 27, 27, kXbBtnA},   // U+2297
+};
+
+constexpr XboxFontGlyphSlot kSmallspaceNoOutline04Slots[] = {
+    {0, 0, 33, 31, kXbBtnLT},    // U+2514
+    {33, 0, 33, 32, kXbBtnRT},   // U+2518
+    {66, 0, 33, 28, kXbBtnLB},   // U+255A
+    {0, 32, 35, 28, kXbBtnRB},   // U+255D
+    {0, 63, 26, 27, kXbBtnY},    // U+3007
+};
+
+const XboxFontPagePatch* MatchXboxFontPage(const TextureDesc& d, const uint8_t* p) {
+    if (!p || d.format != 0x0Bu || d.width != 128u || d.height != 128u || d.cube || d.depth != 1u || d.linear) {
+        return nullptr;
+    }
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (uint32_t i = 0; i < 16384u; ++i) {
+        h ^= p[i];
+        h *= 0x100000001B3ull;
+    }
+    static constexpr XboxFontPagePatch kPatchSmallspace06 = {
+        "smallspace_06", kSmallspace06Slots, uint32_t(std::size(kSmallspace06Slots))};
+    static constexpr XboxFontPagePatch kPatchSmallspace07 = {
+        "smallspace_07", kSmallspace07Slots, uint32_t(std::size(kSmallspace07Slots))};
+    static constexpr XboxFontPagePatch kPatchNoOutline03 = {
+        "smallspacenooutline_03", kSmallspaceNoOutline03Slots, uint32_t(std::size(kSmallspaceNoOutline03Slots))};
+    static constexpr XboxFontPagePatch kPatchNoOutline04 = {
+        "smallspacenooutline_04", kSmallspaceNoOutline04Slots, uint32_t(std::size(kSmallspaceNoOutline04Slots))};
+    switch (h) {
+        case 0x094C65808A421901ull: return &kPatchSmallspace06;
+        case 0xA9229AF8BC41A37Dull: return &kPatchSmallspace07;
+        case 0xD510A402AE7201D1ull: return &kPatchNoOutline03;
+        case 0x593EBB6DCF84F61Bull: return &kPatchNoOutline04;
+        default: return nullptr;
     }
 }
 
@@ -2064,6 +2148,9 @@ private:
                                  DrawTextures& stages);
     bool CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key);
     void UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p, const uint32_t* colours);
+    bool UploadXboxFontPage(Tex& tx, const TextureDesc& d, const uint8_t* p, const uint32_t* colours,
+                            const XboxFontPagePatch& patch);
+    void FlushPendingPromotes();
     void BuildPipelineKey(const State& s, const Assembled& a, const DrawShaders& sh, PsoKey& k);
     void KeyDepthStencil(const State& s, const Assembled& a, PsoKey& k);
     void ClearTarget(Target& t, const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color,
@@ -2212,6 +2299,7 @@ private:
     std::unordered_map<uint64_t, Target> targets_;
     std::unordered_map<uint64_t, Tex> textures_;
     std::unordered_map<uint64_t, StaticBuf> static_bufs_;
+    std::vector<PendingStaticPromote> pending_promotes_;
     VkDeviceSize static_buf_bytes_ = 0;
     Image lut_;
     Image dummy_[3];  // 2D, 3D, cube
@@ -2221,6 +2309,7 @@ private:
     Image skin_;  // the touch controls' button skins (touch.cpp), made once
     bool skin_tried_ = false;
     Image xbox_btns_[kXbBtnCount];  // 64x64 HD replacement icons for MC3D's native Xbox prompt textures
+    std::vector<uint8_t> xbox_btn_rgba_[kXbBtnCount];  // 64x64 CPU RGBA copies for HD font atlas compositing
     bool gamma_ = false;
     uint64_t present_pipe_key_ = 0;
     VkPipeline present_pipe_ = VK_NULL_HANDLE;
@@ -2838,64 +2927,49 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
             const uint64_t sig = FastBufSig(src, bytes);
 
             // 1. Persistent DEVICE_LOCAL Static Object / Geometry Cache (zero per-frame memcpy, fast VRAM reads!)
+            // Cap total tracked keys so transient dynamic buffers never bloat static_bufs_, and NEVER split
+            // an active render pass on mobile TBDR GPUs: promotions are batched outside render passes in FlushPendingPromotes().
             ++frame_buf_lookups_;
             constexpr VkDeviceSize kStaticBufBudget = 64ull << 20;
-            StaticBuf& sb = static_bufs_[key];
-            if (sb.promoted && sb.gpu.buf && sb.bytes == bytes && sb.epoch == ep &&
-                (sb.last_frame == presents_ + 1 || sb.fast_sig == sig)) {
-                sb.last_frame = presents_ + 1;
-                ++perf_static_buf_hits_;
-                ++frame_buf_hits_;
-                return {sb.gpu.buf, 0, nullptr};
-            }
-            if (sb.promoted && (sb.bytes != bytes || sb.epoch != ep || sb.fast_sig != sig)) {
-                if (sb.gpu.buf) {
-                    static_buf_bytes_ -= std::min<VkDeviceSize>(static_buf_bytes_, sb.bytes);
-                    Retire(sb.gpu);
+            constexpr size_t kMaxStaticBufEntries = 6144u;
+            constexpr size_t kMaxPromotesPerFrame = 32u;
+            auto sit = static_bufs_.find(key);
+            if (sit != static_bufs_.end() || static_bufs_.size() < kMaxStaticBufEntries) {
+                StaticBuf& sb = (sit != static_bufs_.end()) ? sit->second : static_bufs_[key];
+                if (sb.promoted && sb.gpu.buf && sb.bytes == bytes && sb.epoch == ep &&
+                    (sb.last_frame == presents_ + 1 || sb.fast_sig == sig)) {
+                    sb.last_frame = presents_ + 1;
+                    ++perf_static_buf_hits_;
+                    ++frame_buf_hits_;
+                    return {sb.gpu.buf, 0, nullptr};
                 }
-                sb.promoted = false;
-                sb.stable_frames = 0;
-                sb.has_aabb = false;
-            }
-            if (!sb.promoted) {
-                if (sb.bytes == bytes && sb.epoch == ep && sb.fast_sig == sig) {
-                    if (sb.last_frame != presents_ + 1) ++sb.stable_frames;
-                } else {
-                    sb.bytes = bytes;
-                    sb.epoch = ep;
-                    sb.fast_sig = sig;
+                if (sb.promoted && (sb.bytes != bytes || sb.epoch != ep || sb.fast_sig != sig)) {
+                    if (sb.gpu.buf) {
+                        static_buf_bytes_ -= std::min<VkDeviceSize>(static_buf_bytes_, sb.bytes);
+                        Retire(sb.gpu);
+                    }
+                    sb.promoted = false;
+                    sb.queued = false;
                     sb.stable_frames = 0;
                     sb.has_aabb = false;
                 }
-                sb.last_frame = presents_ + 1;
-                if (sb.stable_frames >= 2u && bytes <= (4u << 20) && static_buf_bytes_ + bytes <= kStaticBufBudget) {
-                    Buffer dev_buf;
-                    if (CreateBuffer(dev_buf, alloc_bytes,
-                                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                                         VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                     false)) {
-                        Alloc stg = Upload(alloc_bytes, align);
-                        if (stg.cpu) {
-                            std::memcpy(stg.cpu, src, bytes);
-                            EndRender();
-                            VkBufferCopy cp{stg.off, 0, alloc_bytes};
-                            vkCmdCopyBuffer(Cb(), stg.buf, dev_buf.buf, 1, &cp);
-                            VkBufferMemoryBarrier bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-                            bb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                            bb.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
-                            bb.srcQueueFamilyIndex = bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                            bb.buffer = dev_buf.buf;
-                            bb.offset = 0;
-                            bb.size = alloc_bytes;
-                            vkCmdPipelineBarrier(Cb(), VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                                 VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, nullptr, 1, &bb, 0, nullptr);
-                            sb.gpu = dev_buf;
-                            sb.promoted = true;
-                            static_buf_bytes_ += bytes;
-                            ++perf_static_buf_hits_;
-                            return {sb.gpu.buf, 0, nullptr};
-                        }
-                        Destroy(dev_buf);
+                if (!sb.promoted) {
+                    if (sb.bytes == bytes && sb.epoch == ep && sb.fast_sig == sig) {
+                        if (sb.last_frame != presents_ + 1) ++sb.stable_frames;
+                    } else {
+                        sb.bytes = bytes;
+                        sb.epoch = ep;
+                        sb.fast_sig = sig;
+                        sb.stable_frames = 0;
+                        sb.queued = false;
+                        sb.has_aabb = false;
+                    }
+                    sb.last_frame = presents_ + 1;
+                    if (sb.stable_frames >= 2u && !sb.queued && bytes <= (4u << 20) &&
+                        static_buf_bytes_ + bytes <= kStaticBufBudget &&
+                        pending_promotes_.size() < kMaxPromotesPerFrame) {
+                        sb.queued = true;
+                        pending_promotes_.push_back({key, guest_va, bytes, ep, sig});
                     }
                 }
             }
@@ -4373,6 +4447,130 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
     Transition(tx.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
+bool VulkanBackend::UploadXboxFontPage(Tex& tx, const TextureDesc& d, const uint8_t* p, const uint32_t* colours,
+                                       const XboxFontPagePatch& patch) {
+    if (!p || !colours) return false;
+    uint32_t pitch = 0;
+    std::vector<uint8_t>& px = upload_px_;
+    DecodeLevel(d, 0, 0, p, colours, px, pitch);
+    if (px.size() < 128u * 128u * 4u) return false;
+
+    constexpr uint32_t kSrcDim = 128u;
+    constexpr uint32_t kScale = 4u;
+    constexpr uint32_t kDstDim = kSrcDim * kScale;  // 512x512 HD font atlas
+    constexpr size_t kDstBytes = size_t(kDstDim) * kDstDim * 4u;
+
+    if (tx.img.w != kDstDim || tx.img.h != kDstDim || tx.img.fmt != kBgra || tx.levels != 1u) {
+        Retire(tx.img);
+        if (!CreateImage(tx.img, kBgra, kDstDim, kDstDim, 1, 1, 1,
+                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_VIEW_TYPE_2D)) {
+            return false;
+        }
+        tx.fmt = kBgra;
+        tx.levels = 1u;
+    }
+
+    std::vector<uint8_t> hd(kDstBytes, 0u);
+    auto sample_src = [&](float sx, float sy, uint8_t out_bgra[4]) {
+        sx = std::clamp(sx, 0.0f, float(kSrcDim - 1u));
+        sy = std::clamp(sy, 0.0f, float(kSrcDim - 1u));
+        const uint32_t x0 = uint32_t(sx), y0 = uint32_t(sy);
+        const uint32_t x1 = std::min(x0 + 1u, kSrcDim - 1u);
+        const uint32_t y1 = std::min(y0 + 1u, kSrcDim - 1u);
+        const float fx = sx - float(x0), fy = sy - float(y0);
+        const uint8_t* p00 = &px[(y0 * kSrcDim + x0) * 4u];
+        const uint8_t* p10 = &px[(y0 * kSrcDim + x1) * 4u];
+        const uint8_t* p01 = &px[(y1 * kSrcDim + x0) * 4u];
+        const uint8_t* p11 = &px[(y1 * kSrcDim + x1) * 4u];
+        for (int c = 0; c < 4; ++c) {
+            const float top = p00[c] * (1.0f - fx) + p10[c] * fx;
+            const float bot = p01[c] * (1.0f - fx) + p11[c] * fx;
+            out_bgra[c] = uint8_t(std::clamp(std::lround(top * (1.0f - fy) + bot * fy), 0l, 255l));
+        }
+    };
+
+    for (uint32_t y = 0; y < kDstDim; ++y) {
+        const float sy = (float(y) + 0.5f) / float(kScale) - 0.5f;
+        for (uint32_t x = 0; x < kDstDim; ++x) {
+            const float sx = (float(x) + 0.5f) / float(kScale) - 0.5f;
+            sample_src(sx, sy, &hd[(y * kDstDim + x) * 4u]);
+        }
+    }
+
+    int patched = 0;
+    constexpr uint32_t kIconDim = 64u;
+    for (uint32_t si = 0; si < patch.count; ++si) {
+        const XboxFontGlyphSlot& sl = patch.slots[si];
+        if (sl.btn < 0 || sl.btn >= kXbBtnCount) continue;
+        const auto& icon = xbox_btn_rgba_[sl.btn];
+        if (icon.size() != size_t(kIconDim) * kIconDim * 4u) continue;
+
+        const uint32_t rx0 = uint32_t(sl.x) * kScale;
+        const uint32_t ry0 = uint32_t(sl.y) * kScale;
+        const uint32_t rw = uint32_t(sl.w) * kScale;
+        const uint32_t rh = uint32_t(sl.h) * kScale;
+        const uint32_t rx1 = std::min(kDstDim, rx0 + rw);
+        const uint32_t ry1 = std::min(kDstDim, ry0 + rh);
+        for (uint32_t y = ry0; y < ry1; ++y) {
+            std::memset(&hd[(y * kDstDim + rx0) * 4u], 0, size_t(rx1 - rx0) * 4u);
+        }
+
+        // Aspect-preserving fit centered inside the glyph cell with a 2px safety inset against neighbor bleed.
+        const uint32_t pad = 2u;
+        const uint32_t avail_w = (rw > pad * 2u) ? (rw - pad * 2u) : rw;
+        const uint32_t avail_h = (rh > pad * 2u) ? (rh - pad * 2u) : rh;
+        const uint32_t draw_dim = std::min(avail_w, avail_h);
+        if (draw_dim == 0u) continue;
+        const uint32_t dx0 = rx0 + (rw - draw_dim) / 2u;
+        const uint32_t dy0 = ry0 + (rh - draw_dim) / 2u;
+
+        for (uint32_t py = 0; py < draw_dim; ++py) {
+            const uint32_t dst_y = dy0 + py;
+            if (dst_y >= kDstDim) continue;
+            const float v = (float(py) + 0.5f) * float(kIconDim) / float(draw_dim) - 0.5f;
+            const float vc = std::clamp(v, 0.0f, float(kIconDim - 1u));
+            const uint32_t iy0 = uint32_t(vc);
+            const uint32_t iy1 = std::min(iy0 + 1u, kIconDim - 1u);
+            const float fy = vc - float(iy0);
+            for (uint32_t px_i = 0; px_i < draw_dim; ++px_i) {
+                const uint32_t dst_x = dx0 + px_i;
+                if (dst_x >= kDstDim) continue;
+                const float u = (float(px_i) + 0.5f) * float(kIconDim) / float(draw_dim) - 0.5f;
+                const float uc = std::clamp(u, 0.0f, float(kIconDim - 1u));
+                const uint32_t ix0 = uint32_t(uc);
+                const uint32_t ix1 = std::min(ix0 + 1u, kIconDim - 1u);
+                const float fx = uc - float(ix0);
+                const uint8_t* i00 = &icon[(iy0 * kIconDim + ix0) * 4u];
+                const uint8_t* i10 = &icon[(iy0 * kIconDim + ix1) * 4u];
+                const uint8_t* i01 = &icon[(iy1 * kIconDim + ix0) * 4u];
+                const uint8_t* i11 = &icon[(iy1 * kIconDim + ix1) * 4u];
+                uint8_t rgba[4];
+                for (int c = 0; c < 4; ++c) {
+                    const float top = i00[c] * (1.0f - fx) + i10[c] * fx;
+                    const float bot = i01[c] * (1.0f - fx) + i11[c] * fx;
+                    rgba[c] = uint8_t(std::clamp(std::lround(top * (1.0f - fy) + bot * fy), 0l, 255l));
+                }
+                uint8_t* out = &hd[(dst_y * kDstDim + dst_x) * 4u];
+                out[0] = rgba[2];  // B
+                out[1] = rgba[1];  // G
+                out[2] = rgba[0];  // R
+                out[3] = rgba[3];  // A
+            }
+        }
+        ++patched;
+    }
+
+    Alloc a = Upload(kDstBytes, 16);
+    if (!a.cpu) return false;
+    std::memcpy(a.cpu, hd.data(), kDstBytes);
+    Transition(tx.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkBufferImageCopy c{a.off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {kDstDim, kDstDim, 1}};
+    vkCmdCopyBufferToImage(Cb(), a.buf, tx.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    Transition(tx.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    LOGI("[OK] vulkan: upgraded Xbox button font atlas %s -> %ux%u HD (%d icons)", patch.name, kDstDim, kDstDim, patched);
+    return true;
+}
+
 VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
                                             DrawTextures& stages) {
     TexInfo& info = stages.info[stage];
@@ -4411,7 +4609,11 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
                 const auto* raw_ptr = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
                 t.xbox_btn = MatchNativeXboxButton(d, fi, raw_ptr);
                 if (t.xbox_btn < 0 || !xbox_btns_[t.xbox_btn].view) {
-                    UploadTexture(t, d, fi, raw_ptr, palette.va ? palette.colours : nullptr);
+                    const XboxFontPagePatch* font_patch =
+                        palette.va ? MatchXboxFontPage(d, raw_ptr) : nullptr;
+                    if (!font_patch || !UploadXboxFontPage(t, d, raw_ptr, palette.colours, *font_patch)) {
+                        UploadTexture(t, d, fi, raw_ptr, palette.va ? palette.colours : nullptr);
+                    }
                 }
             } else {
                 ++t.stable_frames;
@@ -5545,6 +5747,8 @@ void VulkanBackend::UploadXboxButtons() {
             continue;
         }
         std::memcpy(a.cpu, data, kBtnBytes);
+        xbox_btn_rgba_[i].assign(static_cast<const uint8_t*>(data),
+                                 static_cast<const uint8_t*>(data) + kBtnBytes);
         SDL_free(data);
         Transition(xbox_btns_[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkBufferImageCopy c{a.off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {kBtnDim, kBtnDim, 1}};
@@ -5555,10 +5759,65 @@ void VulkanBackend::UploadXboxButtons() {
     LOGI("[OK] vulkan: loaded %d/%d native Xbox button prompt icons", loaded, int(kXbBtnCount));
 }
 
+void VulkanBackend::FlushPendingPromotes() {
+    if (pending_promotes_.empty() || !kernel::g_base) {
+        pending_promotes_.clear();
+        return;
+    }
+    // Always runs outside any render pass (right after Begin() in Present()) so mobile TBDR GPUs
+    // never suffer mid-frame render-pass splits when city/map geometry streams in.
+    constexpr VkDeviceSize kStaticBufBudget = 64ull << 20;
+    std::vector<VkBufferMemoryBarrier> barriers;
+    barriers.reserve(pending_promotes_.size());
+    for (const PendingStaticPromote& req : pending_promotes_) {
+        auto it = static_bufs_.find(req.key);
+        if (it == static_bufs_.end()) continue;
+        StaticBuf& sb = it->second;
+        sb.queued = false;
+        if (sb.promoted || sb.bytes != req.bytes || sb.epoch != req.epoch || sb.fast_sig != req.fast_sig) continue;
+        if (static_buf_bytes_ + req.bytes > kStaticBufBudget) continue;
+        const uint8_t* src = static_cast<const uint8_t*>(kernel::HostPtr(req.guest_va));
+        if (!src || DirtyEpoch(req.guest_va) != req.epoch || FastBufSig(src, req.bytes) != req.fast_sig) continue;
+        const uint32_t alloc_bytes = std::max<uint32_t>(req.bytes, 4u);
+        Buffer dev_buf;
+        if (!CreateBuffer(dev_buf, alloc_bytes,
+                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          false)) {
+            continue;
+        }
+        Alloc stg = Upload(alloc_bytes, 16);
+        if (!stg.cpu) {
+            Destroy(dev_buf);
+            continue;
+        }
+        std::memcpy(stg.cpu, src, req.bytes);
+        VkBufferCopy cp{stg.off, 0, alloc_bytes};
+        vkCmdCopyBuffer(Cb(), stg.buf, dev_buf.buf, 1, &cp);
+        VkBufferMemoryBarrier bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        bb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bb.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
+        bb.srcQueueFamilyIndex = bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bb.buffer = dev_buf.buf;
+        bb.offset = 0;
+        bb.size = alloc_bytes;
+        barriers.push_back(bb);
+        sb.gpu = dev_buf;
+        sb.promoted = true;
+        static_buf_bytes_ += req.bytes;
+    }
+    if (!barriers.empty()) {
+        vkCmdPipelineBarrier(Cb(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, nullptr,
+                             uint32_t(barriers.size()), barriers.data(), 0, nullptr);
+    }
+    pending_promotes_.clear();
+}
+
 void VulkanBackend::ReleaseOldTextures() {
     constexpr uint64_t kSweepEvery = 60;
     constexpr size_t kTexturesKept = 2048;  // keep active open-world city textures warm to avoid re-decoding stalls
     constexpr uint64_t kIdleFrames = 1800;
+    constexpr uint64_t kUnpromotedIdleFrames = 120;
     if (presents_ % kSweepEvery != 0) return;
     if (textures_.size() > kTexturesKept) {
         for (auto it = textures_.begin(); it != textures_.end();) {
@@ -5572,7 +5831,10 @@ void VulkanBackend::ReleaseOldTextures() {
     }
     if (static_bufs_.size() > 512) {
         for (auto it = static_bufs_.begin(); it != static_bufs_.end();) {
-            if (it->second.last_frame + kIdleFrames < presents_) {
+            const bool stale_unpromoted = !it->second.promoted && !it->second.queued &&
+                                          it->second.last_frame + kUnpromotedIdleFrames < presents_;
+            const bool stale_promoted = it->second.promoted && it->second.last_frame + kIdleFrames < presents_;
+            if (stale_unpromoted || stale_promoted) {
                 if (it->second.gpu.buf) {
                     static_buf_bytes_ -= std::min<VkDeviceSize>(static_buf_bytes_, it->second.bytes);
                     Retire(it->second.gpu);
@@ -5665,16 +5927,8 @@ void VulkanBackend::Present(const Surface& front) {
     const float gpu_wait_ms = std::chrono::duration<float, std::milli>(wait_t1 - wait_t0).count();
     vkResetCommandPool(dev_, next.pool, 0);
     Begin();
+    FlushPendingPromotes();
     ReleaseOldTextures();
-    if ((presents_ % 180u) == 0u && static_bufs_.size() > 8192u) {
-        for (auto it = static_bufs_.begin(); it != static_bufs_.end();) {
-            if (!it->second.promoted && presents_ > it->second.last_frame + 180u) {
-                it = static_bufs_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
     fps_n_++;
     auto now = std::chrono::steady_clock::now();
     const float raw_frame_ms = std::chrono::duration<float, std::milli>(now - last_present_t_).count();

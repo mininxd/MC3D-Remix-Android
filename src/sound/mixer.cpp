@@ -502,7 +502,7 @@ void Start() {
     // gameplay frames (16-33ms) never race guest XACT/radio callbacks while loading-screen stalls
     // recover quickly without stream underruns.
     StartHostThread("dsound", [](X86Context& ctx) {
-        constexpr int64_t kStalePumpMs = 90;
+        constexpr int64_t kStalePumpMs = 36;
         for (;;) {
             std::vector<Done> done;
             {

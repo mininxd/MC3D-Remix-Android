@@ -772,6 +772,7 @@ int main(int, char**) {
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+    SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) {
         char err[512];
         std::snprintf(err, sizeof(err), "SDL_Init failed: %s", SDL_GetError());
@@ -793,6 +794,7 @@ int main(int, char**) {
         logx::SaveCrashReport("Fatal Startup Error", err);
         return 1;
     }
+    SDL_StopTextInput(g_window);
 
     host::RefreshWindowPixels();
 

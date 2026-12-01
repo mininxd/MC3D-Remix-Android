@@ -32,11 +32,11 @@ constexpr size_t kMaxLoggedDraws = 1536;
 constexpr size_t kMaxLoggedEffects = 384;
 constexpr size_t kMaxLoggedAnomalies = 512;
 constexpr size_t kMaxLoggedAudio = 384;
-constexpr size_t kMaxTlFastSeen = 2048;
+constexpr size_t kTlFastCacheSize = 16384;  // power of two: O(1) direct-mapped ring cache, never permanently freezes
 
 thread_local const char* tl_draw_tag = nullptr;
 thread_local uint32_t tl_draw_obj_va = 0;
-thread_local std::unordered_set<uint64_t> tl_fast_seen;
+thread_local std::array<uint64_t, kTlFastCacheSize> tl_fast_cache{};
 
 std::once_flag g_init_once;
 std::unordered_set<uint64_t> g_logged_loads;
@@ -307,15 +307,17 @@ void LogDrawState(const gpu::State& s) {
     }
 
     const uint64_t fast_sig = BuildFastDrawSignature(s, tag, eff_name);
+    const uint64_t cache_key = fast_sig ? fast_sig : 1ull;
+    const size_t cache_slot = static_cast<size_t>((cache_key ^ (cache_key >> 14)) & (kTlFastCacheSize - 1u));
 
-    // Lock-free fast path: skip vertex-buffer probing and IoMutex on already-logged draw states.
-    if (tl_fast_seen.find(fast_sig) != tl_fast_seen.end()) return;
+    // Lock-free O(1) fast path: skip vertex-buffer probing, texture sampling, and IoMutex on seen draws.
+    if (tl_fast_cache[cache_slot] == cache_key) return;
 
     const VertexProbeInfo vp = ResolveVertexProbe(s);
     const uint64_t sig = FinalizeDrawSignature(fast_sig, s, vp);
 
     std::lock_guard<std::mutex> lk(detail::IoMutex());
-    if (tl_fast_seen.size() < kMaxTlFastSeen) tl_fast_seen.insert(fast_sig);
+    tl_fast_cache[cache_slot] = cache_key;
 
     const bool under_cap = !s_normal_budget_full.load(std::memory_order_relaxed) &&
                            (g_logged_draws.size() < kMaxLoggedDraws);

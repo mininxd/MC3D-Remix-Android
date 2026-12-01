@@ -3,6 +3,7 @@ package io.github.mininxd.midnightclub3remixrecomp;
 import android.Manifest;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
@@ -20,6 +21,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Toast;
 
 import java.io.File;
@@ -126,6 +128,7 @@ public class MC3DActivity extends SDLActivity {
                 if (v != null) v.setOnCapturedPointerListener(MC3DActivity::onCapturedPointer);
         } catch (Throwable ignored) {
         }
+        hideSoftKeyboard();
         File own = getExternalFilesDir(null);
         if (own != null) new File(own, "assets").mkdirs();
         // every launch unless turned off: a newer release is shown once nothing else is asked
@@ -242,6 +245,7 @@ public class MC3DActivity extends SDLActivity {
         super.onResume();
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         resumed = true;
+        hideSoftKeyboard();
         askForGame();
         tellOfUpdate();
     }
@@ -257,8 +261,35 @@ public class MC3DActivity extends SDLActivity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus) hideSystemBars();
-        else if (!mBrokenLibraries) nativeLooseRelease();  // its ups go elsewhere while the game is not in front
+        if (hasFocus) {
+            hideSystemBars();
+            hideSoftKeyboard();
+        } else if (!mBrokenLibraries) {
+            nativeLooseRelease();  // its ups go elsewhere while the game is not in front
+        }
+    }
+
+    private void hideSoftKeyboard() {
+        try {
+            if (mTextEdit != null) {
+                mTextEdit.setVisibility(View.GONE);
+                mTextEdit.setFocusable(false);
+                mTextEdit.setFocusableInTouchMode(false);
+                mTextEdit.clearFocus();
+            }
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            View focusView = getCurrentFocus();
+            if (focusView == null) focusView = mSurface != null ? mSurface : getWindow().getDecorView();
+            if (imm != null && focusView != null && focusView.getWindowToken() != null) {
+                imm.hideSoftInputFromWindow(focusView.getWindowToken(), 0);
+            }
+            if (mSurface != null) {
+                mSurface.setFocusable(true);
+                mSurface.setFocusableInTouchMode(true);
+                mSurface.requestFocus();
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     @SuppressWarnings("deprecation")
