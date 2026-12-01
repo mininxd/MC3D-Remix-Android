@@ -19,12 +19,14 @@ namespace {
 
 using clock = std::chrono::steady_clock;
 
-constexpr auto kWindow = std::chrono::seconds(1);            // one measure
+constexpr auto kWindow = std::chrono::seconds(2);            // sustained window to damp 1s corner jitter
 constexpr auto kHitch = std::chrono::milliseconds(250);      // a frame this long is a load or a pause: no measure
-constexpr auto kSettle = std::chrono::milliseconds(500);     // after a change, its own hitch is not measured
-constexpr auto kCeilingFor = std::chrono::seconds(30);       // a failed step up is not tried again this long
+constexpr auto kSettle = std::chrono::milliseconds(800);     // after a change, let pipeline & queues settle
+constexpr auto kCeilingFor = std::chrono::seconds(60);       // a failed step up is locked out longer to prevent ping-pong
+constexpr auto kRaiseFailWindow = std::chrono::seconds(12);  // drop within 12s after step-up marks that tier too heavy
 constexpr uint32_t kStep = 5;                                // percent, as the RENDER RESOLUTION row steps
-constexpr float kLow = 0.92f;   // of the target: under this the resolution goes down
+constexpr float kLow = 0.87f;   // of the target: under this (twice, or severely) the resolution steps down
+constexpr float kSevereLow = 0.78f;  // immediate drop threshold for heavy bottleneck
 constexpr float kHeld = 0.98f;  // and at this the target is held
 
 std::atomic<uint32_t> g_percent{0};  // 0 until play starts it, then the resolution in use
@@ -32,6 +34,7 @@ std::atomic<uint32_t> g_percent{0};  // 0 until play starts it, then the resolut
 // the vulkan thread's own
 clock::time_point g_start, g_last, g_changed, g_ceiling_until;
 uint32_t g_frames = 0;
+uint32_t g_low_streak = 0;
 uint32_t g_ceiling = 0;  // a step up to this or past it brought the drop back
 uint32_t g_last_target_fps = 0;
 bool g_raised = false;   // the last change was up
@@ -47,6 +50,7 @@ void Change(uint32_t to, bool up, clock::time_point now) {
     g_percent = to;
     g_raised = up;
     g_changed = now;
+    g_low_streak = 0;
     Restart(now + kSettle);
 }
 
@@ -107,20 +111,30 @@ void Frame() {
     float target = float(TargetFps());
     uint32_t lo = kDynamicMinPercent, hi = kDynamicMaxPercent;
     if (fps < target * kLow) {
-        if (p <= lo) return;
+        if (p <= lo) {
+            g_low_streak = 0;
+            return;
+        }
+        const bool just_raised_drop = g_raised && (now - g_changed < kRaiseFailWindow);
+        const bool severe_drop = fps < target * kSevereLow;
+        ++g_low_streak;
+        if (!just_raised_drop && !severe_drop && g_low_streak < 2u) {
+            return;
+        }
         // the cost goes with the pixels, the square of the percent
         uint32_t to = Floor(uint32_t(float(p) * std::sqrt(fps / target)));
         to = std::clamp(std::min(to, p - kStep), lo, hi);
-        // a step up that the drop followed straight away: that resolution is too much for now
-        if (g_raised && now - g_changed < kWindow * 3) {
+        // a step up that the drop followed within kRaiseFailWindow: lock out that tier
+        if (just_raised_drop) {
             g_ceiling = p;
             g_ceiling_until = now + kCeilingFor;
         }
         Change(to, false, now);
         return;
     }
+    g_low_streak = 0;
     if (fps < target * kHeld || p >= hi) return;
-    if (now - g_changed < std::chrono::seconds(std::max(o.dynamic_hold, 1u))) return;
+    if (now - g_changed < std::chrono::seconds(std::max(o.dynamic_hold, 8u))) return;
     uint32_t to = std::min(p + kStep, hi);
     if (now < g_ceiling_until && to >= g_ceiling) return;
     Change(to, true, now);

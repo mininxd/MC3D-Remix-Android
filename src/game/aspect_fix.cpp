@@ -14,6 +14,7 @@
 #include "cpu/x86_ops.h"
 #include "game/guest_mem_safe.h"
 #include "game/render_accuracy_internal.h"
+#include "game/touch_context.h"
 #include "game/ui_aspect_rules.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
@@ -31,6 +32,7 @@ thread_local int tl_fs_bypass_depth  = 0;
 thread_local int tl_ui_ortho_depth   = 0;
 thread_local int tl_minimap_vp_depth = 0;
 thread_local int tl_minimap_clear_depth = 0;
+thread_local int tl_city_map_draw_depth = 0;
 thread_local int tl_ref_par_depth    = 0;
 
 std::atomic<float> g_last_logged_aspect{0.0f};
@@ -342,6 +344,13 @@ ScopedMinimapSubViewport::~ScopedMinimapSubViewport() { --tl_minimap_vp_depth; }
 
 ScopedMinimapClear::ScopedMinimapClear() { ++tl_minimap_clear_depth; }
 ScopedMinimapClear::~ScopedMinimapClear() { --tl_minimap_clear_depth; }
+
+ScopedCityMapDraw::ScopedCityMapDraw() { ++tl_city_map_draw_depth; }
+ScopedCityMapDraw::~ScopedCityMapDraw() { --tl_city_map_draw_depth; }
+
+bool ShouldSkipWorldForCityMap() {
+    return game::Telemetry().in_city_map.load(std::memory_order_relaxed) && tl_city_map_draw_depth <= 0;
+}
 
 ScopedRefPixelAspect::ScopedRefPixelAspect() {
     ++tl_ref_par_depth;

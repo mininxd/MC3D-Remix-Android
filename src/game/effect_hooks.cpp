@@ -1,3 +1,4 @@
+#include "game/aspect_fix.h"
 #include "game/deferred_tss_guard.h"
 #include "game/effect_probe.h"
 #include "game/guest_mem_safe.h"
@@ -12,19 +13,23 @@
 // Effect emitter scopes and immediate/particle draw wrappers moved from render_draw_hooks.cpp
 // so neon underglow, car lights, and particle batches report CPU vertex diffuse & caller context.
 
-#define WRAP_EFFECT_SCOPE(name, eff_label)                                    \
+#define WRAP_EFFECT_SCOPE(name, eff_label, esp_pop)                           \
     extern "C" void __imp__##name(X86Context& ctx, uint8_t* base);            \
     extern "C" void name(X86Context& ctx, uint8_t* base) {                    \
+        if (game::aspect_fix::ShouldSkipWorldForCityMap()) {                  \
+            ctx.esp += (esp_pop);                                             \
+            return;                                                           \
+        }                                                                     \
         game::objlog::ScopedEffectContext eff_guard(eff_label);               \
         __imp__##name(ctx, base);                                             \
     }
 
 // High-level MC3D effect emitters (all X86_WEAK_FUNC in generated/game):
-WRAP_EFFECT_SCOPE(sub_000FA5A0, "NEON_GLOW")
-WRAP_EFFECT_SCOPE(sub_00099BB0, "CAR_LIGHT_FX")
-WRAP_EFFECT_SCOPE(sub_000992C0, "LIGHT_QUAD_FX")
-WRAP_EFFECT_SCOPE(sub_00039500, "PARTICLE_FX")
-WRAP_EFFECT_SCOPE(sub_00095F00, "PARTICLE_BILLBOARD")
+WRAP_EFFECT_SCOPE(sub_000FA5A0, "NEON_GLOW", 16u)
+WRAP_EFFECT_SCOPE(sub_00099BB0, "CAR_LIGHT_FX", 4u)
+WRAP_EFFECT_SCOPE(sub_000992C0, "LIGHT_QUAD_FX", 28u)
+WRAP_EFFECT_SCOPE(sub_00039500, "PARTICLE_FX", 4u)
+WRAP_EFFECT_SCOPE(sub_00095F00, "PARTICLE_BILLBOARD", 4u)
 
 // Immediate-mode pushbuffer draw end: inspect vertex diffuse values before Walk/End executes.
 extern "C" void __imp__sub_002D5E40(X86Context& ctx, uint8_t* base);

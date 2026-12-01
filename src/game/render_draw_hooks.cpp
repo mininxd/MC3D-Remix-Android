@@ -76,9 +76,13 @@ extern "C" void sub_002D2990(X86Context& ctx, uint8_t* base) {
 // 3. All MC3D Indexed & User-Pointer Draw Dispatchers
 // ============================================================================
 
-#define WRAP_DRAW_OBJ(name)                                                   \
+#define WRAP_DRAW_OBJ(name, esp_pop)                                          \
     extern "C" void __imp__##name(X86Context& ctx, uint8_t* base);            \
     extern "C" void name(X86Context& ctx, uint8_t* base) {                    \
+        if (game::aspect_fix::ShouldSkipWorldForCityMap()) {                  \
+            ctx.esp += (esp_pop);                                             \
+            return;                                                           \
+        }                                                                     \
         game::render_accuracy::ScopedGuestTssGuard tss_guard;                 \
         game::objlog::SetDrawHint(#name, ctx.ecx);                            \
         game::render_accuracy::ApplyRenderAccuracy();                         \
@@ -86,12 +90,43 @@ extern "C" void sub_002D2990(X86Context& ctx, uint8_t* base) {
         game::objlog::ClearDrawHint();                                        \
     }
 
-WRAP_DRAW_OBJ(sub_000E74A0)
-WRAP_DRAW_OBJ(sub_000E74E0)
+#define SKIP_WORLD_WHEN_MAP(name, esp_pop)                                    \
+    extern "C" void __imp__##name(X86Context& ctx, uint8_t* base);            \
+    extern "C" void name(X86Context& ctx, uint8_t* base) {                    \
+        if (game::aspect_fix::ShouldSkipWorldForCityMap()) {                  \
+            ctx.esp += (esp_pop);                                             \
+            return;                                                           \
+        }                                                                     \
+        __imp__##name(ctx, base);                                             \
+    }
+
+WRAP_DRAW_OBJ(sub_000E74A0, 8u)
+WRAP_DRAW_OBJ(sub_000E74E0, 16u)
 WRAP_POST(sub_000E3650)
-WRAP_DRAW_OBJ(sub_00051410)
-WRAP_DRAW_OBJ(sub_000988A0)
-WRAP_DRAW_OBJ(sub_002D6A18)  // sub_002D6830 & sub_002D5E40 live in effect_hooks.cpp.
+WRAP_DRAW_OBJ(sub_00051410, 4u)
+WRAP_DRAW_OBJ(sub_000988A0, 28u)
+
+// Direct DrawIndexedPrimitiveUP/DrawPrimitiveUP wrapper (preserve UI quads).
+extern "C" void __imp__sub_002D6A18(X86Context& ctx, uint8_t* base);
+extern "C" void sub_002D6A18(X86Context& ctx, uint8_t* base) {
+    game::render_accuracy::ScopedGuestTssGuard tss_guard;
+    game::objlog::SetDrawHint("sub_002D6A18", ctx.ecx);
+    game::render_accuracy::ApplyRenderAccuracy();
+    __imp__sub_002D6A18(ctx, base);
+    game::objlog::ClearDrawHint();
+}
+
+// Heavy 3D world-only emitters called in sub_002BEA35 before Fullscreen City Map opens.
+SKIP_WORLD_WHEN_MAP(sub_00040CB0, 4u)
+SKIP_WORLD_WHEN_MAP(sub_00034A40, 4u)
+SKIP_WORLD_WHEN_MAP(sub_00032A40, 4u)
+SKIP_WORLD_WHEN_MAP(sub_0003A550, 4u)
+SKIP_WORLD_WHEN_MAP(sub_000382A0, 4u)
+SKIP_WORLD_WHEN_MAP(sub_00032220, 4u)
+SKIP_WORLD_WHEN_MAP(sub_001011D0, 4u)
+SKIP_WORLD_WHEN_MAP(sub_00335430, 4u)
+SKIP_WORLD_WHEN_MAP(sub_00337820, 4u)
+SKIP_WORLD_WHEN_MAP(sub_00336320, 4u)
 
 // ============================================================================
 // 4. MC3D Pushbuffer EndPush Callers + RenderTarget Wrappers

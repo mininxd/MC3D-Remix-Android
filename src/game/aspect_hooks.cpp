@@ -79,7 +79,21 @@ extern "C" void sub_000C3660(X86Context& ctx, uint8_t* base) {
 extern "C" void __imp__sub_000C3E70(X86Context& ctx, uint8_t* base);
 extern "C" void sub_000C3E70(X86Context& ctx, uint8_t* base) {
     game::aspect_fix::ScopedMinimapClear guard;
+    game::aspect_fix::ScopedCityMapDraw map_guard;
     __imp__sub_000C3E70(ctx, base);
+}
+
+// 6c. NavSys & Full City Map outer renderers -> exempt map tiles/markers from 3D world skip.
+extern "C" void __imp__sub_000B6D00(X86Context& ctx, uint8_t* base);
+extern "C" void sub_000B6D00(X86Context& ctx, uint8_t* base) {
+    game::aspect_fix::ScopedCityMapDraw map_guard;
+    __imp__sub_000B6D00(ctx, base);
+}
+
+extern "C" void __imp__sub_000C4530(X86Context& ctx, uint8_t* base);
+extern "C" void sub_000C4530(X86Context& ctx, uint8_t* base) {
+    game::aspect_fix::ScopedCityMapDraw map_guard;
+    __imp__sub_000C4530(ctx, base);
 }
 
 // 7. HUD sprite helpers that divide width by [0x004B4E88] -> prevent double horizontal squish.

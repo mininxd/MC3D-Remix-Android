@@ -68,6 +68,17 @@ public:
     ScopedMinimapClear& operator=(const ScopedMinimapClear&) = delete;
 };
 
+class ScopedCityMapDraw {
+public:
+    ScopedCityMapDraw();
+    ~ScopedCityMapDraw();
+    ScopedCityMapDraw(const ScopedCityMapDraw&) = delete;
+    ScopedCityMapDraw& operator=(const ScopedCityMapDraw&) = delete;
+};
+
+// True when Fullscreen City Map is active and current call is NOT inside map/minimap drawing.
+bool ShouldSkipWorldForCityMap();
+
 class ScopedRefPixelAspect {
 public:
     ScopedRefPixelAspect();
