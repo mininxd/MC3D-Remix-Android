@@ -352,6 +352,10 @@ bool ShouldSkipWorldForCityMap() {
     return game::Telemetry().in_city_map.load(std::memory_order_relaxed) && tl_city_map_draw_depth <= 0;
 }
 
+bool IsUiOrtho() {
+    return tl_ui_ortho_depth > 0;
+}
+
 ScopedRefPixelAspect::ScopedRefPixelAspect() {
     ++tl_ref_par_depth;
     const AspectMetrics m = ComputeMetrics();

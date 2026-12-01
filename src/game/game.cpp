@@ -1761,7 +1761,7 @@ X86_FUNC(sub_0020B6F0) {
 X86_EXTERN_FUNC(__imp__sub_00044230);
 X86_FUNC(sub_00044230) {
     const uint32_t mode = game::Opt().motion_blur;
-    if (mode == 0u) {
+    if (mode == 0u || game::Telemetry().in_city_map.load(std::memory_order_relaxed)) {
         ctx.esp += 16u;  // __thiscall ret 0x0C
         return;
     }
@@ -1807,7 +1807,8 @@ X86_FUNC(sub_00332EF0) {
 
 X86_EXTERN_FUNC(__imp__sub_00332460);
 X86_FUNC(sub_00332460) {
-    if (game::Opt().reflections == 0u && ctx.ecx == g_envmap_last_mgr && !g_envmap_run_pass) {
+    if (game::Telemetry().in_city_map.load(std::memory_order_relaxed) ||
+        (game::Opt().reflections == 0u && ctx.ecx == g_envmap_last_mgr && !g_envmap_run_pass)) {
         ctx.esp += 4u;  // __thiscall ret 0
         return;
     }

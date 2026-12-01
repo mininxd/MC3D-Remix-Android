@@ -760,6 +760,8 @@ struct Finger {
     bool from_gas = false;
     bool gas_drag_up = false;
     bool gas_armed = false;
+    uint64_t gas_arm_ms = 0;
+    bool started_loading = false;
     float notch_x = 0;
     float notch_y = 0;
 };
@@ -1572,6 +1574,28 @@ bool IsNoSlideButton(size_t b) {
     return b == kIdxPause || b == kIdxModeSwap || b == kIdxEditBtn || b == kIdxDeleteSave;
 }
 
+bool TryPromoteLoadingFingerLocked(Finger& f, uint64_t now) {
+    if (f.role != Role::None || !f.started_loading || g_editing || g_controls_hidden ||
+        CurrentUiContext() != game::UiContext::Gameplay) {
+        return false;
+    }
+    const size_t hit = HitButton(f.x, f.y);
+    if (hit >= kButtonCount || IsNoSlideButton(hit)) {
+        return false;
+    }
+    f.started_loading = false;
+    if (hit == kIdxSteerStick && EffectiveAnalogMode()) {
+        f.role = Role::AnalogStick;
+        f.button = kIdxSteerStick;
+    } else {
+        f.role = Role::Button;
+        f.button = hit;
+        f.from_gas = (hit == kIdxGas);
+        f.down_ms = now;
+    }
+    return true;
+}
+
 void FingerDown(SDL_FingerID id, float x, float y) {
     const uint64_t now = NowMs();
     StartFadeLocked(1.0f, now);  // Smooth 200ms fade-in whenever screen is touched!
@@ -1597,6 +1621,7 @@ void FingerDown(SDL_FingerID id, float x, float y) {
         return;
     }
     if (ctx == game::UiContext::FmvUnskippable || ctx == game::UiContext::Loading) {
+        f.started_loading = (ctx == game::UiContext::Loading);
         g_fingers.push_back(f);
         return;
     }
@@ -1624,6 +1649,7 @@ void FingerDown(SDL_FingerID id, float x, float y) {
                 g_tut_cooldown_until = now + 2000u;
                 f.role = Role::Button;
                 f.button = target_idx;
+                f.from_gas = (target_idx == kIdxGas);
                 g_fingers.push_back(f);
                 Recount();
                 LOGI("[OK] touch: first-time spotlight hint (bit 0x%X) tapped", bit);
@@ -1668,7 +1694,7 @@ void FingerDown(SDL_FingerID id, float x, float y) {
         }
         f.role = Role::Button;
         f.button = b;
-        f.from_gas = (ctx == game::UiContext::Gameplay && b == kIdxGas);
+        f.from_gas = (b == kIdxGas);
         if ((b == kIdxCityLeft || b == kIdxCityRight) && !(game::Opt().tutorial_seen & kTutBitCityMap)) {
             game::Opt().tutorial_seen |= kTutBitCityMap;
             g_tut_save_pending.store(true, std::memory_order_relaxed);
@@ -1721,6 +1747,10 @@ void FingerMove(SDL_FingerID id, float x, float y) {
         if (f.id != id) continue;
         f.x = x;
         f.y = y;
+        if (TryPromoteLoadingFingerLocked(f, now) && f.role == Role::AnalogStick) {
+            UpdateAnalogStickLocked(x, y);
+            continue;
+        }
         if (f.role == Role::ToolbarDrag) {
             g_bar_cx = (x - f.x0) / w;
             g_bar_top = (y - f.y0) / h;
@@ -1817,19 +1847,32 @@ void FingerMove(SDL_FingerID id, float x, float y) {
             f.last_x = x;
             f.last_y = y;
 
+            if (!f.from_gas && f.button == kIdxGas) {
+                f.from_gas = true;
+            }
             if (f.from_gas && !g_editing && CurrentUiContext() == game::UiContext::Gameplay && ButtonShown(kIdxGas)) {
                 const AutoGasTarget ag = ComputeAutoGasTarget();
-                const float margin_x = std::max(ag.r * 1.6f, (ag.gx1 - ag.gx0) * 0.35f);
+                const float margin_x = std::max(ag.r * 2.4f, (ag.gx1 - ag.gx0) * 0.65f);
                 const bool in_corridor = (x >= ag.gx0 - margin_x) && (x <= ag.gx1 + margin_x);
-                const bool above_gas = in_corridor && (y < ag.gy0 + (ag.gy1 - ag.gy0) * 0.12f);
+                const bool above_gas = in_corridor && (y < ag.gy0 + (ag.gy1 - ag.gy0) * 0.20f);
                 if (above_gas) {
                     f.button = kIdxGas;
                     f.gas_drag_up = true;
-                    f.gas_armed = (y <= ag.cy + ag.r * 1.15f);
+                    const bool armed = (y <= ag.cy + ag.r * 1.35f);
+                    if (armed && !f.gas_armed) {
+                        f.gas_arm_ms = now;
+                    } else if (!armed) {
+                        f.gas_arm_ms = 0;
+                    }
+                    f.gas_armed = armed;
+                    if (armed && game::Telemetry().race_countdown.load(std::memory_order_relaxed)) {
+                        g_auto_gas = true;  // Immediate lock during Auto Burnout countdown
+                    }
                     continue;
                 }
                 f.gas_drag_up = false;
                 f.gas_armed = false;
+                f.gas_arm_ms = 0;
             }
             // NFSU2-style free slide-across touching: glide seamlessly into or between any buttons!
             const size_t hit = HitButton(x, y);
@@ -1845,8 +1888,10 @@ void FingerMove(SDL_FingerID id, float x, float y) {
                     UpdateAnalogStickLocked(x, y);
                 }
             } else if (hit != f.button) {
+                const bool keep_from_gas = f.from_gas && hit == kButtonCount &&
+                                         ButtonShown(kIdxGas);
                 f.button = hit;
-                f.from_gas = (hit == kIdxGas);
+                f.from_gas = (hit == kIdxGas) || keep_from_gas;
                 f.down_ms = now;
             }
         }
@@ -1856,6 +1901,7 @@ void FingerMove(SDL_FingerID id, float x, float y) {
                 // Finger glided into a driving button before triggering swipe -> seamlessly engage it!
                 f.role = Role::Button;
                 f.button = hit;
+                f.from_gas = (hit == kIdxGas);
                 f.down_ms = now;
                 continue;
             }
@@ -2472,8 +2518,31 @@ void UpdateMapHoldLocked(uint64_t now) {
 }
 
 void UpdateAutoGasBrakeCancelLocked(uint64_t now) {
+    bool promoted = false;
+    bool stick_promoted = false;
+    float sx = 0.0f, sy = 0.0f;
+    const auto ctx = CurrentUiContext();
+    if (!g_editing && !g_controls_hidden && ctx == game::UiContext::Gameplay) {
+        const bool countdown = game::Telemetry().race_countdown.load(std::memory_order_relaxed);
+        for (Finger& f : g_fingers) {
+            if (TryPromoteLoadingFingerLocked(f, now)) {
+                promoted = true;
+                if (f.role == Role::AnalogStick) {
+                    stick_promoted = true;
+                    sx = f.x;
+                    sy = f.y;
+                }
+            }
+            if (f.role == Role::Button && f.from_gas && f.gas_armed && !g_auto_gas &&
+                (countdown || (f.gas_arm_ms != 0 && now >= f.gas_arm_ms + 140u))) {
+                g_auto_gas = true;
+            }
+        }
+        if (stick_promoted) UpdateAnalogStickLocked(sx, sy);
+        if (promoted) Recount();
+    }
     if (!g_auto_gas || g_editing || g_controls_hidden ||
-        CurrentUiContext() != game::UiContext::Gameplay) {
+        ctx != game::UiContext::Gameplay) {
         g_auto_gas_brake_start_ms = 0;
         return;
     }

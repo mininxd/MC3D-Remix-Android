@@ -1170,9 +1170,16 @@ HLE_STDCALL(D3DDevice_SetPixelShaderConstant, 3) {
 
 // drawing
 
+static inline bool ShouldSkipDrawForCityMap() {
+    if (!game::aspect_fix::ShouldSkipWorldForCityMap()) return false;
+    const bool is_2d_xyzrhw = !(g_state.vs_handle & 1u) && (g_state.vs_handle & 0xEu) == 4u;
+    return !is_2d_xyzrhw && !game::aspect_fix::IsUiOrtho();
+}
+
 HLE_STDCALL(D3DDevice_DrawVertices, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     SyncDeferred();
+    if (ShouldSkipDrawForCityMap()) return 0;
     if (g_backend) g_backend->Draw(g_state, a[0], a[1], a[2], nullptr);
     return 0;
 }
@@ -1181,6 +1188,7 @@ HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));
     SyncDeferred();
+    if (ShouldSkipDrawForCityMap()) return 0;
     const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
     if (g_backend) g_backend->Draw(g_state, a[0], 0, a[1], indices);
     return 0;
@@ -1223,6 +1231,7 @@ uint32_t UpVertices(const void* src, uint32_t bytes) {
 void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride) {
     if (!g_backend || !count || !stride) return;
     SyncDeferred();
+    if (ShouldSkipDrawForCityMap()) return;
     auto stream = g_state.streams[0];
     g_state.streams[0] = {UpVertices(vertices, count * stride), stride};
     g_backend->Draw(g_state, prim, 0, count, nullptr);
@@ -1243,6 +1252,7 @@ void DrawIndexedUp(uint32_t prim, uint32_t count, const void* indices, const voi
     if (!stride) stride = VertexBytes();
     if (!stride) return;
     SyncDeferred();
+    if (ShouldSkipDrawForCityMap()) return;
 
     const uint16_t* idx16 = static_cast<const uint16_t*>(indices);
     uint32_t max_idx = 0;

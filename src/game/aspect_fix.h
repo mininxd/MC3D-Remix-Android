@@ -76,8 +76,10 @@ public:
     ScopedCityMapDraw& operator=(const ScopedCityMapDraw&) = delete;
 };
 
-// True when Fullscreen City Map is active and current call is NOT inside map/minimap drawing.
+// True when Fullscreen City Map is active and current call is NOT inside map drawing.
 bool ShouldSkipWorldForCityMap();
+// True when executing inside ScopedUiOrtho (2D/ortho Flash & HUD transforms).
+bool IsUiOrtho();
 
 class ScopedRefPixelAspect {
 public:

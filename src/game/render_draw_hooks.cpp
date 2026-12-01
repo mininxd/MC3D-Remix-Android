@@ -127,6 +127,12 @@ SKIP_WORLD_WHEN_MAP(sub_001011D0, 4u)
 SKIP_WORLD_WHEN_MAP(sub_00335430, 4u)
 SKIP_WORLD_WHEN_MAP(sub_00337820, 4u)
 SKIP_WORLD_WHEN_MAP(sub_00336320, 4u)
+SKIP_WORLD_WHEN_MAP(sub_00043520, 4u)
+SKIP_WORLD_WHEN_MAP(sub_00033140, 4u)
+SKIP_WORLD_WHEN_MAP(sub_000337D0, 4u)
+SKIP_WORLD_WHEN_MAP(sub_0003AEB0, 4u)
+SKIP_WORLD_WHEN_MAP(sub_00134350, 4u)
+SKIP_WORLD_WHEN_MAP(sub_00135B90, 4u)
 
 // ============================================================================
 // 4. MC3D Pushbuffer EndPush Callers + RenderTarget Wrappers

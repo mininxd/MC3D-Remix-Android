@@ -2707,6 +2707,10 @@ private:
     uint32_t frame_culled_ = 0;
     uint32_t frame_buf_lookups_ = 0;
     uint32_t frame_buf_hits_ = 0;
+    uint64_t map_3d_verts_ = 0;
+    uint64_t map_2d_verts_ = 0;
+    uint32_t map_draws_ = 0;
+    uint32_t map_frame_streak_ = 0;
     double fps_ = 0;
     float ema_frame_ms_ = 16.67f;
     std::chrono::steady_clock::time_point last_present_t_ = std::chrono::steady_clock::now();
@@ -5291,15 +5295,17 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             ++perf_hiz_fail_st_;
         }
     }
+    const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
     if (has_proj) {
         if (EvaluateDrawBoundsAndFrustumCull(a, proj, presents_ + 1, static_bufs_, bounds)) {
             ++perf_frustum_culled_;
             ++frame_culled_;
             return;
         }
+        const float min_px = in_city_map ? 4.0f : 0.25f;
         if (bounds.valid && bounds.all_front_w &&
-            (bounds.max_nx - bounds.min_nx) * float(size.w) < 0.25f &&
-            (bounds.max_ny - bounds.min_ny) * float(size.h) < 0.25f) {
+            (bounds.max_nx - bounds.min_nx) * float(size.w) < min_px &&
+            (bounds.max_ny - bounds.min_ny) * float(size.h) < min_px) {
             ++perf_scissor_culled_;
             ++frame_culled_;
             return;
@@ -5354,6 +5360,15 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (batch_4strip) k.topo = uint32_t(Topology::Triangles);
     VkPipeline pipe = EnsurePipeline(k, sh.vs, sh.ps);
     if (!pipe) return;
+    if (in_city_map) {
+        const uint32_t emit = batch_4strip ? 6u : (a.index_count ? a.index_count : a.draw_count);
+        if (a.pretransformed) {
+            map_2d_verts_ += emit;
+        } else {
+            map_3d_verts_ += emit;
+        }
+        ++map_draws_;
+    }
     if (main_scene_3d && IsHiZOccluderDraw(s, a, bounds)) {
         if (hiz_.RasterizeOccluderDraw(a, proj, s.rs[kRsCullMode]) > 0u) {
             ++perf_hiz_occ_draws_;
@@ -6588,6 +6603,18 @@ void VulkanBackend::Present(const Surface& front) {
     dlf.render_w = t ? t->w : uint32_t(std::lround(float(guest_w_) * scale_));
     dlf.render_h = t ? t->h : uint32_t(std::lround(float(guest_h_) * scale_));
     host::UpdateDisplayLogs(dlf);
+    if (game::Telemetry().in_city_map.load(std::memory_order_relaxed)) {
+        if (++map_frame_streak_ == 3u) {
+            LOGI("[INFO] CityMap frame breakdown: total=%llu 3d=%llu 2d=%llu draws=%u culled=%u",
+                 (unsigned long long)frame_verts_, (unsigned long long)map_3d_verts_,
+                 (unsigned long long)map_2d_verts_, map_draws_, frame_culled_);
+        }
+    } else {
+        map_frame_streak_ = 0;
+    }
+    map_3d_verts_ = 0;
+    map_2d_verts_ = 0;
+    map_draws_ = 0;
     frame_draws_ = 0;
     frame_verts_ = 0;
     frame_culled_ = 0;
