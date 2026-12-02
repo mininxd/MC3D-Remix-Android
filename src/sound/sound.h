@@ -75,6 +75,7 @@ struct Voice {
     // stream: took a packet since it went quiet, quiet again once they run out
     bool active = false;
     bool ending = false;
+    bool stopping = false;  // FlushEx(DSFLUSHEX_ENVELOPE/ENVELOPE2) issued; ignore late packets until Pause(0)/SetFormat
     bool sync = false;  // held until IDirectSound_SynchPlayback
     double pos = 0;  // frames
     uint32_t freq = 0;

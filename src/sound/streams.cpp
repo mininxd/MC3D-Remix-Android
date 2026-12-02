@@ -114,6 +114,7 @@ STREAM(SetFormat, 2) {
     v.freq = 0;  // the XDK sets the pitch back to the new format's own rate
     v.block = -1;
     v.spare_block = -1;
+    v.stopping = false;
     v.pkts_since_reset = 0u;
     v.last_logged_status = 0xFFFFFFFFu;
     LOGR("[RADIO_STREAM] ev=FORMAT obj=0x%08X fmt=0x%X ch=%u rate=%u bits=%u activeStr=%u",
@@ -177,6 +178,14 @@ STREAM(Process, 3) {
         return 0;
     }
 
+    // Stream was stopped via FlushEx(DSFLUSHEX_ENVELOPE/ENVELOPE2): reject/abort late feeder packets
+    // so the dying stream stays inactive (DSSTREAMSTATUS_PLAYING=0) and XACT cleanly releases it.
+    if (v.stopping) {
+        game::objlog::RecordAudioPacketEvent(2);
+        Complete(v, pk, kFlushed);
+        return 0;
+    }
+
     // Snapshot packet audio bytes immediately so guest XACT/radio ring-buffer reuse or disk-IO
     // threads cannot overwrite sample data while the AAudio mixer thread is decoding it.
     constexpr uint32_t kMaxSnapshotBytes = 2u * 1024u * 1024u;
@@ -234,6 +243,9 @@ STREAM(FlushEx, 4) {
     LOGR("[RADIO_STREAM] ev=FLUSHEX obj=0x%08X ch=%u rate=%u rt=%llu flags=0x%X pkts=%zu active=%d",
          v.obj, v.channels, v.rate, static_cast<unsigned long long>(rt), a[3],
          v.packets.size(), v.active ? 1 : 0);
+    if (a[3] & 0x6u) {  // DSFLUSHEX_ENVELOPE (0x2) | DSFLUSHEX_ENVELOPE2 (0x4)
+        v.stopping = true;
+    }
     if (a[3] && !v.active) return 0;
     FlushStream(v);
     return 0;
@@ -244,6 +256,7 @@ STREAM(Pause, 2) {
     // DSSTREAMPAUSE_RESUME=0, DSSTREAMPAUSE_PAUSE=1, DSSTREAMPAUSE_PAUSEEX=2 (bitmask, e.g. 3 = both)
     v.paused = (a[1] & 1u) != 0u;
     v.sync = (a[1] & 2u) != 0u;
+    if (a[1] == 0u) v.stopping = false;
     return 0;
 }
 STREAM(SetVolume, 2) {
