@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "common/options.h"
 #include "core/log.h"
 #include "cpu/x86_ops.h"
 #include "gpu/shaders.h"
@@ -64,6 +65,16 @@ uint32_t g_last_dev_tex[4] = {};
 uint32_t g_last_dev_pal[4] = {};
 std::unordered_map<uint32_t, uint32_t> g_ps_orig_def54;
 
+struct PsMetaEntry {
+    const void* ps_ptr = nullptr;
+    uint32_t handle = 0u;
+    uint32_t orig_def54 = 0u;
+    uint32_t read_mask = 0u;
+    bool valid = false;
+};
+constexpr uint32_t kPsMetaSlots = 256u;
+std::array<PsMetaEntry, kPsMetaSlots> g_ps_meta_cache{};
+
 // Thread-safe clone cache keyed by (original_ps_handle, resolved_tex_modes),
 // avoiding in-place mutation of PixelShader objects in flight on render_thread.
 struct PsCloneKey {
@@ -94,16 +105,24 @@ inline uint32_t ReplaceTextureArg(uint32_t arg, uint32_t replacement) {
 }
 
 void WriteTss(gpu::State& s, uint32_t st, uint32_t slot, uint32_t val) {
-    s.tss[st][slot] = val;
+    if (s.tss[st][slot] != val) {
+        s.tss[st][slot] = val;
+        gpu::MarkStateDirty(gpu::kDirtyRsTss);
+    }
     if (slot < 32) {
-        SafeW32(addr::kD3dDeferredTss + st * 0x80u + slot * 4u, val);
+        const uint32_t ea = addr::kD3dDeferredTss + st * 0x80u + slot * 4u;
+        if (CanAccessGuest(ea, 4u) && kernel::R32(ea) != val) kernel::W32(ea, val);
     }
 }
 
 void WriteRs(gpu::State& s, uint32_t rs, uint32_t val) {
     if (rs < gpu::kRsMax) {
-        s.rs[rs] = val;
-        SafeW32(addr::kD3dRenderState + rs * 4u, val);
+        if (s.rs[rs] != val) {
+            s.rs[rs] = val;
+            gpu::MarkStateDirty(gpu::kDirtyRsTss);
+        }
+        const uint32_t ea = addr::kD3dRenderState + rs * 4u;
+        if (CanAccessGuest(ea, 4u) && kernel::R32(ea) != val) kernel::W32(ea, val);
     }
 }
 
@@ -119,22 +138,33 @@ bool IsP8Format(const gpu::TextureDesc& d) {
 }
 
 // Pulls latest deferred RS/TSS from guest RAM so fixes operate on post-game state.
-// Uses one contiguous page-commitment check per block instead of 136 per-dword checks.
+// Uses one contiguous page-commitment check per block and marks dirty only on real changes.
 void PullDeferredFromGuest(gpu::State& s) {
+    bool changed = false;
     if (CanAccessGuest(addr::kD3dDeferredTss, 4u * 0x80u)) {
         const uint32_t* tss_base = static_cast<const uint32_t*>(kernel::HostPtr(addr::kD3dDeferredTss));
         for (uint32_t st = 0; st < 4u; ++st) {
             const uint32_t* row = tss_base + st * 32u;
-            std::memcpy(s.tss[st].data(), row, kDeferredTssSlots * sizeof(uint32_t));
-            s.tss[st][gpu::kTssTexCoordIndex] = row[gpu::kTssTexCoordIndex];
+            if (std::memcmp(s.tss[st].data(), row, kDeferredTssSlots * sizeof(uint32_t)) != 0) {
+                std::memcpy(s.tss[st].data(), row, kDeferredTssSlots * sizeof(uint32_t));
+                changed = true;
+            }
+            if (s.tss[st][gpu::kTssTexCoordIndex] != row[gpu::kTssTexCoordIndex]) {
+                s.tss[st][gpu::kTssTexCoordIndex] = row[gpu::kTssTexCoordIndex];
+                changed = true;
+            }
         }
     }
     constexpr uint32_t kRsCount = 136u - gpu::kRsDeferredFirst;
     const uint32_t rs_va = addr::kD3dRenderState + gpu::kRsDeferredFirst * 4u;
     if (CanAccessGuest(rs_va, kRsCount * 4u)) {
         const uint32_t* rs_base = static_cast<const uint32_t*>(kernel::HostPtr(rs_va));
-        std::memcpy(&s.rs[gpu::kRsDeferredFirst], rs_base, kRsCount * sizeof(uint32_t));
+        if (std::memcmp(&s.rs[gpu::kRsDeferredFirst], rs_base, kRsCount * sizeof(uint32_t)) != 0) {
+            std::memcpy(&s.rs[gpu::kRsDeferredFirst], rs_base, kRsCount * sizeof(uint32_t));
+            changed = true;
+        }
     }
+    if (changed) gpu::MarkStateDirty(gpu::kDirtyRsTss);
 }
 
 void SyncStageTexturesAndPalettes(gpu::State& s, std::array<gpu::TextureDesc, 4>& tex_descs,
@@ -229,11 +259,22 @@ void SyncProgrammablePixelShader(gpu::State& s, const std::array<gpu::TextureDes
     const uint32_t dev_modes = pDev ? SafeR32(pDev + addr::kDevPsTexModes) : 0;
     const uint32_t rs_state = s.rs[gpu::kRsPsTextureModes];
 
+    const uint32_t ps_handle = s.ps->handle;
+    const void* ps_ptr = s.ps.get();
+    PsMetaEntry& slot = g_ps_meta_cache[(ps_handle ^ (ps_handle >> 8)) & (kPsMetaSlots - 1u)];
     uint32_t orig_def54 = s.ps->def[54];
-    {
-        std::lock_guard<std::mutex> lk(g_cache_mu);
-        auto [it, inserted] = g_ps_orig_def54.emplace(s.ps->handle, s.ps->def[54]);
-        orig_def54 = it->second;
+    uint32_t read_mask = 0u;
+    if (slot.valid && slot.ps_ptr == ps_ptr && slot.handle == ps_handle) {
+        orig_def54 = slot.orig_def54;
+        read_mask = slot.read_mask;
+    } else {
+        {
+            std::lock_guard<std::mutex> lk(g_cache_mu);
+            auto [it, inserted] = g_ps_orig_def54.emplace(ps_handle, s.ps->def[54]);
+            orig_def54 = it->second;
+        }
+        read_mask = ScanCombinerTexRegisterMask(s.ps->def);
+        slot = {ps_ptr, ps_handle, orig_def54, read_mask, true};
     }
 
     uint32_t eff_modes = orig_def54;
@@ -248,7 +289,6 @@ void SyncProgrammablePixelShader(gpu::State& s, const std::array<gpu::TextureDes
         else if (dev_modes != 0) eff_modes = dev_modes;
     }
 
-    const uint32_t read_mask = ScanCombinerTexRegisterMask(s.ps->def);
     for (uint32_t st = 0; st < 4; ++st) {
         uint32_t m = (eff_modes >> (st * 5)) & 0x1Fu;
         if (m == 0) {
@@ -410,7 +450,7 @@ void SyncFixedFunctionStages(gpu::State& s, const std::array<bool, 4>& tex_ok) {
 
 void LogUniqueDrawState(const gpu::State& s, const std::array<gpu::TextureDesc, 4>& tex_descs,
                         const std::array<bool, 4>& tex_ok) {
-    if (g_swap_count.load(std::memory_order_relaxed) < 5) return;
+    if (!game::Opt().debug_logging || g_swap_count.load(std::memory_order_relaxed) < 5) return;
 
     if (s.ps) {
         if (g_logged_prog_full.load(std::memory_order_relaxed)) return;
@@ -525,7 +565,6 @@ void ApplyRenderAccuracy() {
     } else {
         SyncFixedFunctionStages(s, tex_ok);
     }
-    gpu::MarkStateDirty(gpu::kDirtySimple | gpu::kDirtyRsTss);
 
     game::car_lights_fix::Apply(s);
 
