@@ -1178,7 +1178,8 @@ void UpdateTouchTelemetry() {
             turbo_ready = (avail != 0u) && (firing == 0u) && std::isfinite(fill) && (fill >= 0.99f) && (speed_kmh >= 10.0f);
         }
 
-        // Special Ability (0 = Zone, 1 = Agro, 2 = Roar): show when available and charged/active.
+        // Special Ability (0 = Zone, 1 = Agro, 2 = Roar): always show whenever the car has an
+        // ability unlocked/equipped (just like NOS with max_nos > 0); keep special_full for full-charge highlight.
         if (safe_mem::CanAccess(player_car + 0xD4u, 0x28u)) {
             const int32_t stype = static_cast<int32_t>(kernel::R32(player_car + 0xF8u));
             const int32_t sstate = static_cast<int32_t>(kernel::R32(player_car + 0xF4u));
@@ -1187,7 +1188,7 @@ void UpdateTouchTelemetry() {
             std::memcpy(&sfill, &sfill_bits, sizeof(sfill));
             if (stype >= 0 && stype <= 2) {
                 special_type = static_cast<int8_t>(stype);
-                special_ready = (sstate == 3) || (std::isfinite(sfill) && sfill >= 0.25f);
+                special_ready = true;
                 special_full = (sstate != 3) && std::isfinite(sfill) && (sfill >= 0.99f);
             }
         }
