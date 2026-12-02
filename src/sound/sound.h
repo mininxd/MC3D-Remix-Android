@@ -105,6 +105,9 @@ struct Voice {
     float ear[kEarLength] = {};
     uint32_t ear_pos = 0;
     // ADPCM block cache: the block read last, and the block read before it when this mix block decoded that one
+    int32_t direct_mb = 0;
+    int32_t room_mb = 0;
+    float room_rolloff = 0.0f;
     int64_t block = -1;
     int64_t spare_block = -1;
     bool block_decoded_now = false;  // this mix block decoded block
@@ -116,6 +119,7 @@ struct Voice {
 struct Place {
     bool on = false;
     float att = 1;
+    float room = 1;   // I3DL2 reverb send level
     float azimuth = 0;
     float front = 1;  // crosstalk front pair
     float back = 0;   // crosstalk back pair, silent on a stereo console

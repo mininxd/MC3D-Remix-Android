@@ -167,7 +167,10 @@ Place Locate(const Voice& v) {
     float d[3] = {v.p[0], v.p[1], v.p[2]};
     for (int i = 0; i < 3 && !rel; i++) d[i] -= g_listener[i];
     float dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-    at.att = Attenuation(v, dist);
+    const float distance = Attenuation(v, dist);
+    at.att = distance * Db(v.direct_mb);
+    // I3DL2 room level falls with distance only by its own rolloff factor (XboxXBERecomp 361a1da).
+    at.room = Db(v.room_mb + int32_t(v.room_rolloff * 2000.0f * std::log10(std::max(distance, 1e-6f))));
     static const float kHeadFront[3] = {0, 0, 1};
     static const float kHeadRight[3] = {1, 0, 0};
     float right[3] = {g_top[1] * g_front[2] - g_top[2] * g_front[1], g_top[2] * g_front[0] - g_top[0] * g_front[2],
@@ -190,11 +193,13 @@ constexpr uint32_t kCrosstalkFrontLeft = 6;
 constexpr uint32_t kCrosstalkFrontRight = 7;
 constexpr uint32_t kCrosstalkBackLeft = 8;
 constexpr uint32_t kCrosstalkBackRight = 9;
+constexpr uint32_t kI3dl2Send = 10;
 
 // The library's level of a 3D voice in a bin (0x21E94D): the crosstalk pairs take their shares, every bin takes the
 // distance attenuation. Left and right come from the HRTF.
 float BinScale(const Place& at, uint32_t bin) {
     if (!at.on) return 1.0f;
+    if (bin == kI3dl2Send) return at.room;
     if (bin == kCrosstalkFrontLeft || bin == kCrosstalkFrontRight) return at.att * at.front;
     if (bin == kCrosstalkBackLeft || bin == kCrosstalkBackRight) return at.att * at.back;
     return at.att;

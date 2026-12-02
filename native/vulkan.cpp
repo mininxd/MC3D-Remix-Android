@@ -1281,10 +1281,11 @@ std::string PointsHlsl(const std::string& src) {
 
 bool UnitTexcoords(const Assembled& a) {
     constexpr float kLo = -1e-4f, kHi = 1.0001f;
-    constexpr uint32_t kSmallDrawVertices = 64;
+    constexpr uint32_t kSmallDrawVertices = 4096;
     if (!a.vertices.empty() || !a.vertex_count || a.vertex_count > kSmallDrawVertices) return false;
     bool any = false;
-    for (int r = 0; r < 16; r++) {
+    constexpr int kPositionRegister = 0;  // D3DVSDE_POSITION; 2D sprites send x, y in pixels as FLOAT2
+    for (int r = kPositionRegister + 1; r < 16; r++) {
         const VertexElement& e = a.elements[size_t(r)];
         if (!(a.regs >> r & 1) || e.format != DXGI_FORMAT_R32G32_FLOAT) continue;
         const VertexBuffer& vb = a.buffers[e.buffer];
@@ -2478,7 +2479,7 @@ private:
     VkPipeline OverlayPipeline(bool sdf, VkFormat color);
     VkPipeline EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps);
     VkSampler Sampler(const VkSamplerCreateInfo& ci);
-    VkSampler StageSampler(const State& s, int i, const DrawTextures& stages, bool clamp);
+    VkSampler StageSampler(const State& s, int i, const DrawTextures& stages, bool clamp, bool fixed);
     VkSampleCountFlagBits DesiredMsaaSamples() const;
 
     // targets
@@ -2497,7 +2498,7 @@ private:
 
     // draws
     void EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh);
-    void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool signed_src);
+    void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool signed_src, bool alphatest);
     bool BindStageTextures(const State& s, DrawTextures& stages);
     VkImageView BindTexture(const State& s, int stage, DrawTextures& stages);
     bool GlowComposite(const State& s, const DrawTextures& stages) const;
@@ -3028,7 +3029,8 @@ bool VulkanBackend::CreateSwapchain() {
     }
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     ci.surface = surface_;
-    ci.minImageCount = std::max(caps.minImageCount, 3u);
+    // on screen, queued, drawing and recording: GPU bound, Acquire never waits for a vblank flip
+    ci.minImageCount = std::max(caps.minImageCount + 1, 4u);
     if (caps.maxImageCount) ci.minImageCount = std::min(ci.minImageCount, caps.maxImageCount);
     ci.imageFormat = chosen.format;
     ci.imageColorSpace = chosen.colorSpace;
@@ -4354,8 +4356,10 @@ VkBorderColor Border(uint32_t argb) {
     return sum >= 384 ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
 }
 
-VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures& stages, bool clamp) {
+VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures& stages, bool clamp, bool fixed) {
     const auto& t = s.tss[size_t(i)];
+    // Keep wrapping on texture stages with a texture matrix or texgen (XboxXBERecomp 6c63e71).
+    if (fixed && ((t[kTssTexCoordIndex] >> 16 & 7) || (t[kTssTextureTransformFlags] & 7))) clamp = false;
     const uint32_t user_aniso = app::Get().aniso;
     const uint32_t shadow_func = stages.info[i].shadow ? CmpIndex(s.rs[kRsShadowFunc]) : 0u;
     const bool filterable = stages.fmt[i] != VK_FORMAT_R32_SFLOAT || r32f_linear_;
@@ -4734,6 +4738,14 @@ void VulkanBackend::EnsureVertexShader(const State& s, const Assembled& a, DrawS
         return;
     }
     std::string src = VertexHlsl(s, a, sh);
+    // Screen-space vertex programs draw with w = 1 (XboxXBERecomp a50a366).
+    {
+        constexpr char kOldW[] = "p.w = magclamp(p.w);";
+        size_t wpos = src.find(kOldW);
+        if (wpos != std::string::npos) {
+            src.replace(wpos, sizeof(kOldW) - 1, "p.w = p.w == 0 ? 1 : magclamp(p.w);");
+        }
+    }
     const char* entry = "main";
     if (a.topology == Topology::Points) {
         std::string points = PointsHlsl(src);
@@ -4747,9 +4759,11 @@ void VulkanBackend::EnsureVertexShader(const State& s, const Assembled& a, DrawS
 }
 
 constexpr uint64_t kSignedPixelSalt = 0x5164E5B1E4D00001ull;
+constexpr uint64_t kNoAlphaTestSalt = 0xA1FA7E5700000001ull;
 
-void VulkanBackend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool signed_src) {
-    uint64_t key = sh.pkey ^ kPixelKeySalt ^ (signed_src ? kSignedPixelSalt : 0ull);
+void VulkanBackend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool signed_src, bool alphatest) {
+    uint64_t key = sh.pkey ^ kPixelKeySalt ^ (signed_src ? kSignedPixelSalt : 0ull) ^
+                   (alphatest ? 0ull : kNoAlphaTestSalt);
     if (mru_ps_ != VK_NULL_HANDLE && mru_pkey_ == key) {
         sh.ph = mru_ph_;
         sh.ps = mru_ps_;
@@ -4764,6 +4778,23 @@ void VulkanBackend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool 
         return;
     }
     std::string hlsl = PixelHlsl(pk);
+    // Combiner output clamps before the alpha test (XboxXBERecomp d834100).
+    {
+        constexpr char kOldComb[] = "float4 outc = float4(lerp(fogin.rgb, r0.rgb, fogin.a), r0.a);";
+        size_t cpos = hlsl.find(kOldComb);
+        if (cpos != std::string::npos) {
+            hlsl.replace(cpos, sizeof(kOldComb) - 1,
+                         "float4 outc = float4(lerp(fogin.rgb, saturate(r0.rgb), fogin.a), saturate(r0.a));");
+        }
+    }
+    // Alpha test only when enabled so mobile TBDR GPUs keep hardware Early-Z on opaque draws (XboxXBERecomp 7beac8c).
+    if (!alphatest) {
+        constexpr char kAtCall[] = "alphatest(outc.a);";
+        size_t apos = hlsl.rfind(kAtCall);
+        if (apos != std::string::npos) {
+            hlsl.erase(apos, sizeof(kAtCall) - 1);
+        }
+    }
     if (signed_src) {
         // Xbox NV2A D3DBLENDOP_REVSUBTRACTSIGNED (0xF005) and ADDSIGNED (0xF006) reinterpret
         // each 8-bit unsigned fragment output channel as a 2's complement signed byte
@@ -5383,8 +5414,27 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         }
     }
     PixelKey pk = MakePixelKey(s, stages.info);
+    // Fixed-function stages without a bound texture pass current colour (XboxXBERecomp c9cda4a).
+    if (!pk.programmable) {
+        auto reads_tex = [](uint32_t op, const uint32_t* args, bool alpha) {
+            if (op == 14u || op == 16u) return true;  // D3DTOP_BLENDTEXTUREALPHA / PM
+            const bool a1_only = alpha && op >= 18u && op <= 21u;
+            const bool u1 = (op != 3u), u2 = (op != 2u) && !a1_only, u0 = (op == 23u || op == 24u);
+            auto is_tex = [](uint32_t a) { return (a & 0xFu) == 2u; };
+            return (u1 && is_tex(args[0])) || (u2 && is_tex(args[1])) || (u0 && is_tex(args[2]));
+        };
+        for (int i = 0; i < 4; ++i) {
+            if (!stages.info[i].kind) {
+                uint32_t* f = pk.ff[i];
+                if (f[0] > 1u && reads_tex(f[0], f + 1, false)) { f[0] = 2u; f[1] = 1u; }
+                if (f[4] > 1u && reads_tex(f[4], f + 5, true))  { f[4] = 2u; f[5] = 1u; }
+            }
+            if (pk.ff[i][0] <= 1u) break;
+        }
+    }
     sh.pkey = Hash(&pk, sizeof(pk));
-    EnsurePixelShader(pk, sh, signed_src);
+    const bool alphatest = (s.simple[kMAlphaTestEnable >> 2] != 0u);
+    EnsurePixelShader(pk, sh, signed_src, alphatest);
     if (!sh.vs || !sh.ps) return;
 
     const bool batch_fill_ok = (s.rs[kRsFillMode] == 0u || s.rs[kRsFillMode] == 0x1B02u);
@@ -5469,8 +5519,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         }
     }
     bool clamp = AnyStageWraps(s) && UnitTexcoords(a);
+    const bool fixed = !a.pretransformed && !((s.vs_handle & 1) && s.vs && !s.vs->program.empty());
     VkSampler samplers[4];
-    for (int i = 0; i < 4; i++) samplers[i] = s.textures[size_t(i)] ? StageSampler(s, i, stages, clamp) : point_;
+    for (int i = 0; i < 4; i++) samplers[i] = s.textures[size_t(i)] ? StageSampler(s, i, stages, clamp, fixed) : point_;
     VkDescriptorSet set = Set(stages.view, samplers);
 
     const bool use_msaa = (msaa_samples_ > VK_SAMPLE_COUNT_1_BIT) && (draw_rt_ || draw_ds_) &&

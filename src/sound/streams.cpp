@@ -248,4 +248,11 @@ STREAM(SetPosition, 5) {
     return 0;
 }
 STREAM(SetVelocity, 5) { return 0; }
-STREAM(SetI3DL2Source, 3) { return 0; }
+STREAM(SetI3DL2Source, 3) {
+    if (a[1]) {
+        v.direct_mb = int32_t(R32(a[1]));
+        v.room_mb = int32_t(R32(a[1] + 8));
+        v.room_rolloff = F32(R32(a[1] + 0x10));
+    }
+    return 0;
+}
