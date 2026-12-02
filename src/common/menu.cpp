@@ -629,7 +629,10 @@ void PaceAt(uint32_t cap) {
     auto period = std::chrono::nanoseconds(1000000000ull / cap);
     next += period;
     if (next < now - period) next = now;
-    while (clock::now() + std::chrono::milliseconds(2) < next) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    constexpr auto kSpinWindow = std::chrono::microseconds(250);
+    if (now + kSpinWindow < next) {
+        std::this_thread::sleep_until(next - kSpinWindow);
+    }
     while (clock::now() < next) std::this_thread::yield();
 }
 

@@ -67,7 +67,7 @@ void StartHardwareTicker() {
                 *reinterpret_cast<volatile uint32_t*>(base + 0xFD002400u) |= 0x00000010u;
                 *reinterpret_cast<volatile uint32_t*>(base + 0xFD003214u) |= 0x00000010u;
             }
-            std::this_thread::sleep_for(std::chrono::microseconds(500));
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
     });
     g_ticker_thread.detach();
@@ -1415,16 +1415,17 @@ X86_FUNC(sub_00017121) {
     LOGI("guest: sub_00017121 (CreateSemaphoreA) completed, handle=0x%08X", ctx.eax);
 }
 
-// Thread-safe multi-threaded guest file I/O mutex (Racas architecture for Android SMP)
-static std::recursive_mutex g_guest_io_mutex;
+// Per-handle striped guest file I/O locks so radio/audio reads never stall behind world-chunk reads.
+constexpr uint32_t kGuestIoStripes = 64u;
+static std::recursive_mutex g_guest_io_locks[kGuestIoStripes];
 
 // sub_0001751A: Win32 ReadFile(hFile, lpBuffer, nBytesToRead, lpNumberOfBytesRead, lpOverlapped)
-// Protect concurrent background streaming threads from corrupting shared file position & buffer pointers.
+// Protect concurrent background streaming threads sharing the same handle without global serialization.
 X86_EXTERN_FUNC(__imp__sub_0001751A);
 X86_FUNC(sub_0001751A) {
-    std::lock_guard<std::recursive_mutex> lock(g_guest_io_mutex);
-    uint32_t hFile = X86_MEM32(ctx.esp + 4);
-    uint32_t nBytes = X86_MEM32(ctx.esp + 12);
+    const uint32_t hFile = X86_MEM32(ctx.esp + 4);
+    const uint32_t nBytes = X86_MEM32(ctx.esp + 12);
+    std::lock_guard<std::recursive_mutex> lock(g_guest_io_locks[(hFile >> 2) & (kGuestIoStripes - 1u)]);
     __imp__sub_0001751A(ctx, base);
     if (!ctx.eax) {
         LOGW("guest: sub_0001751A (ReadFile) failed, handle=0x%08X, req=%u", hFile, nBytes);
@@ -1946,6 +1947,91 @@ X86_FUNC(sub_001E3260) {
     if (saved_rb) {
         WriteGuestFloat(base, mgr_va + 0x3Cu, orig_rb);
     }
+}
+
+// Career percentage logic: optional / city ("Filler") races do not increase completion percentages.
+//   - US Career (sub_00277760, [mcPgCareer+0x58]): vanilla already excludes US Filler races
+//     (NumFillerRacesWon[0..2]); only Hookman story races, Car Clubs, US Tournaments, and
+//     CareerStart count.
+//   - Tokyo Challenge (sub_002770A0, [mcPgCareer+0x5C]): vanilla adds NumTokyoRaces (34) and
+//     min(NumTokyoRaces, NumFillerRacesWon[3]) to both Tokyo % and Overall % ([mcPgCareer+0x60]).
+//     Strip optional Tokyo city races from outTotal/outDone and ST(0), while preserving vanilla
+//     Tokyo % for unlock-rule threshold checks (sub_0028A310 case 12) so progression never softlocks.
+namespace {
+uint32_t g_vanilla_tokyo_career_va = 0u;
+float g_vanilla_tokyo_pct = 0.0f;
+bool g_has_vanilla_tokyo_pct = false;
+}  // namespace
+
+X86_EXTERN_FUNC(__imp__sub_00277CA0);
+X86_FUNC(sub_00277CA0) {
+    g_vanilla_tokyo_career_va = 0u;
+    g_vanilla_tokyo_pct = 0.0f;
+    g_has_vanilla_tokyo_pct = false;
+    __imp__sub_00277CA0(ctx, base);
+}
+
+X86_EXTERN_FUNC(__imp__sub_002770A0);
+X86_FUNC(sub_002770A0) {
+    const uint32_t career_va = ctx.ecx;
+    const uint32_t out_total_va = game::safe_mem::Read32(ctx.esp + 4u, 0u);
+    const uint32_t out_done_va = game::safe_mem::Read32(ctx.esp + 8u, 0u);
+
+    __imp__sub_002770A0(ctx, base);
+
+    const float vanilla_pct = static_cast<float>(X87_ST(0));
+    if (career_va != 0u && std::isfinite(vanilla_pct)) {
+        g_vanilla_tokyo_career_va = career_va;
+        g_vanilla_tokyo_pct = vanilla_pct;
+        g_has_vanilla_tokyo_pct = true;
+    }
+
+    if (career_va == 0u || out_total_va == 0u || out_done_va == 0u) {
+        return;
+    }
+    const uint32_t data_va = game::safe_mem::Read32(career_va + 0x0Cu, 0u);
+    if (data_va == 0u ||
+        !game::safe_mem::CanAccess(data_va + 0xA88u, 4u) ||
+        !game::safe_mem::CanAccess(data_va + 0xCC4u, 4u)) {
+        return;
+    }
+
+    const int32_t num_tokyo_races = static_cast<int32_t>(game::safe_mem::Read32(data_va + 0xCC4u, 0u));
+    const int32_t tokyo_opt_won = static_cast<int32_t>(game::safe_mem::Read32(data_va + 0xA88u, 0u));
+    const int32_t tokyo_opt_done = std::min(num_tokyo_races, tokyo_opt_won);
+
+    float vanilla_total = 0.0f;
+    float vanilla_done = 0.0f;
+    if (num_tokyo_races <= 0 ||
+        !ReadGuestFloat(base, out_total_va, vanilla_total) || !std::isfinite(vanilla_total) ||
+        !ReadGuestFloat(base, out_done_va, vanilla_done) || !std::isfinite(vanilla_done)) {
+        return;
+    }
+
+    const float filtered_total = std::max(0.0f, vanilla_total - static_cast<float>(num_tokyo_races));
+    const float filtered_done = std::clamp(vanilla_done - static_cast<float>(tokyo_opt_done), 0.0f, filtered_total);
+    WriteGuestFloat(base, out_total_va, filtered_total);
+    WriteGuestFloat(base, out_done_va, filtered_done);
+
+    const float filtered_pct = (filtered_total > 0.0f) ? ((filtered_done / filtered_total) * 100.0f) : 0.0f;
+    X87_ST(0) = x87_prec(ctx, static_cast<double>(filtered_pct));
+}
+
+X86_EXTERN_FUNC(__imp__sub_0028A310);
+X86_FUNC(sub_0028A310) {
+    const uint32_t cond_type = game::safe_mem::Read32(ctx.esp + 4u, 0xFFFFFFFFu);
+    if (cond_type == 12u && g_has_vanilla_tokyo_pct) {
+        const uint32_t career_va = game::safe_mem::Read32(0x00557F0Cu, 0u);
+        float saved_tokyo_pct = 0.0f;
+        if (career_va != 0u && career_va == g_vanilla_tokyo_career_va &&
+            ReadGuestFloat(base, career_va + 0x5Cu, saved_tokyo_pct)) {
+            WriteGuestFloat(base, career_va + 0x5Cu, g_vanilla_tokyo_pct);
+            __imp__sub_0028A310(ctx, base);
+            WriteGuestFloat(base, career_va + 0x5Cu, saved_tokyo_pct);
+            return;
+        }
+    }
+    __imp__sub_0028A310(ctx, base);
 }
 
 

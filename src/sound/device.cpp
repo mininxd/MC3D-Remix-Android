@@ -133,7 +133,7 @@ HLE_STDCALL(IDirectSound_SetI3DL2Listener, 3) {
     }
     LOG_FIRST(32, "dsound: listener room %.0f reflections %.0f after %.3f s, reverb %.0f after %.3f s, decay %.2f s",
               p[0], p[5], p[6], p[7], p[8], p[3]);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<std::mutex> lock(g_reverb_lock);
     g_reverb.Set(p);
     return 0;
 }
@@ -165,7 +165,7 @@ HLE_STDCALL(DirectSoundDoWork, 0) {
 // starts together every voice played or unpaused with the synch playback flag
 HLE_STDCALL(IDirectSound_SynchPlayback, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
-    for (auto& [obj, v] : g_voices) v.sync = false;
+    for (auto& slot : g_voices) slot.voice->sync = false;
     return 0;
 }
 
