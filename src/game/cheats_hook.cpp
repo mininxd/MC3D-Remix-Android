@@ -2019,7 +2019,8 @@ static bool DetectNavButtonSprite(uint32_t inst_va, uint32_t name_va, int8_t& ou
         return false;
     }
     const uint32_t obj_va = kernel::R32(inst_va + 0x04u);
-    if (obj_va == 0u || !game::safe_mem::CanAccess(obj_va + 0x04u, 1u) || kernel::R8(obj_va + 0x04u) != 2u) {
+    if (obj_va == 0u || !game::safe_mem::CanAccess(obj_va + 0x04u, 1u) ||
+        game::safe_mem::Read8(obj_va + 0x04u, 0u) != 2u) {
         return false;  // only match swfSPRITE containers
     }
 
@@ -2032,14 +2033,14 @@ static bool DetectNavButtonSprite(uint32_t inst_va, uint32_t name_va, int8_t& ou
         if (!game::safe_mem::CanAccess(child + 0x04u, 4u) || !game::safe_mem::CanAccess(child + 0x78u, 4u)) break;
         const uint32_t cobj = kernel::R32(child + 0x04u);
         if (cobj != 0u && game::safe_mem::CanAccess(cobj + 0x04u, 1u)) {
-            const uint8_t ctype = kernel::R8(cobj + 0x04u);
+            const uint8_t ctype = game::safe_mem::Read8(cobj + 0x04u, 0u);
             if (ctype == 1u || ctype == 2u) {
                 has_shape_or_circle = true;
             } else if (ctype == 7u && game::safe_mem::CanAccess(cobj + 0x08u, 4u)) {
                 const uint32_t txt_va = kernel::R32(cobj + 0x08u);
                 if (txt_va != 0u && game::safe_mem::CanAccess(txt_va, 2u)) {
-                    const char c0 = static_cast<char>(kernel::R8(txt_va));
-                    const char c1 = static_cast<char>(kernel::R8(txt_va + 1u));
+                    const char c0 = static_cast<char>(game::safe_mem::Read8(txt_va, 0u));
+                    const char c1 = static_cast<char>(game::safe_mem::Read8(txt_va + 1u, 0u));
                     if (c1 == '\0') {
                         if (c0 == 'a' || c0 == 'A') letter_btn = 0;
                         else if (c0 == 'b' || c0 == 'B') letter_btn = 1;
@@ -2075,7 +2076,7 @@ X86_FUNC(sub_000659D0) {
             tel.in_city_map.load(std::memory_order_relaxed) &&
             !tel.nav_triggers_capture.load(std::memory_order_relaxed) &&
             game::safe_mem::CanAccess(ctx.ecx + 0x6Cu, 1u) &&
-            (kernel::R8(ctx.ecx + 0x6Cu) & 0x20u) != 0u) {
+            (game::safe_mem::Read8(ctx.ecx + 0x6Cu, 0u) & 0x20u) != 0u) {
             int8_t b1 = -1, b2 = -1;
             if (DetectNavButtonSprite(ctx.ecx, name_va, b1, b2)) {
                 tel.nav_triggers_valid.store(false, std::memory_order_relaxed);
