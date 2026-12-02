@@ -1281,15 +1281,46 @@ std::string PointsHlsl(const std::string& src) {
     return out + "\nVOut main_points(" + type + " i, out float psize : PSIZE) { psize = 1; return vs_body(i); }\n";
 }
 
+// Map fractional guest bounds conservatively to integer target pixels so right/bottom edges match draws.
+inline VkRect2D ClampScaledRect(float x0, float y0, float x1, float y1, float sc, int32_t max_w, int32_t max_h) {
+    constexpr float kEps = 1e-4f;
+    const int32_t l = std::clamp(int32_t(std::floor(x0 * sc + kEps)), 0, max_w);
+    const int32_t tp = std::clamp(int32_t(std::floor(y0 * sc + kEps)), 0, max_h);
+    const int32_t r = std::clamp(int32_t(std::ceil(x1 * sc - kEps)), 0, max_w);
+    const int32_t b = std::clamp(int32_t(std::ceil(y1 * sc - kEps)), 0, max_h);
+    return {{l, tp}, {uint32_t(std::max(r - l, 0)), uint32_t(std::max(b - tp, 0))}};
+}
+
+inline void ScaledScissorBounds(const State& s, float sc, int32_t max_w, int32_t max_h,
+                                int32_t& x0, int32_t& y0, int32_t& x1, int32_t& y1) {
+    float fx0 = s.viewport.x, fy0 = s.viewport.y;
+    float fx1 = s.viewport.x + s.viewport.w, fy1 = s.viewport.y + s.viewport.h;
+    if (s.scissor_count) {
+        fx0 = std::max(fx0, float(s.scissors[0]));
+        fy0 = std::max(fy0, float(s.scissors[1]));
+        fx1 = std::min(fx1, float(s.scissors[2]));
+        fy1 = std::min(fy1, float(s.scissors[3]));
+    }
+    const VkRect2D rc = ClampScaledRect(fx0, fy0, fx1, fy1, sc, max_w, max_h);
+    x0 = rc.offset.x;
+    y0 = rc.offset.y;
+    x1 = rc.offset.x + int32_t(rc.extent.width);
+    y1 = rc.offset.y + int32_t(rc.extent.height);
+}
+
 bool UnitTexcoords(const Assembled& a) {
     constexpr float kLo = -1e-4f, kHi = 1.0001f;
     constexpr uint32_t kSmallDrawVertices = 4096;
-    if (!a.vertices.empty() || !a.vertex_count || a.vertex_count > kSmallDrawVertices) return false;
+    if (!a.vertex_count || a.vertex_count > kSmallDrawVertices) return false;
     bool any = false;
     constexpr int kPositionRegister = 0;  // D3DVSDE_POSITION; 2D sprites send x, y in pixels as FLOAT2
     for (int r = kPositionRegister + 1; r < 16; r++) {
         const VertexElement& e = a.elements[size_t(r)];
-        if (!(a.regs >> r & 1) || e.format != DXGI_FORMAT_R32G32_FLOAT) continue;
+        if (!(a.regs >> r & 1)) continue;
+        if (e.format != DXGI_FORMAT_R32G32_FLOAT && e.format != DXGI_FORMAT_R32G32B32_FLOAT &&
+            e.format != DXGI_FORMAT_R32G32B32A32_FLOAT) {
+            continue;
+        }
         const VertexBuffer& vb = a.buffers[e.buffer];
         if (!vb.src || !vb.stride || uint64_t(a.vertex_count) * vb.stride > vb.bytes) return false;
         for (uint32_t v = 0; v < a.vertex_count; v++) {
@@ -5614,18 +5645,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     {
         const float W = float(bt_pre.w), H = float(bt_pre.h);
         const float sc = W / size.w;
-        int32_t x0 = int32_t(s.viewport.x * sc), y0 = int32_t(s.viewport.y * sc);
-        int32_t x1 = int32_t((s.viewport.x + s.viewport.w) * sc), y1 = int32_t((s.viewport.y + s.viewport.h) * sc);
-        if (s.scissor_count) {
-            x0 = std::max(x0, int32_t(s.scissors[0] * sc));
-            y0 = std::max(y0, int32_t(s.scissors[1] * sc));
-            x1 = std::min(x1, int32_t(s.scissors[2] * sc));
-            y1 = std::min(y1, int32_t(s.scissors[3] * sc));
-        }
-        x0 = std::clamp(x0, 0, int32_t(W));
-        y0 = std::clamp(y0, 0, int32_t(H));
-        x1 = std::clamp(x1, 0, int32_t(W));
-        y1 = std::clamp(y1, 0, int32_t(H));
+        int32_t x0, y0, x1, y1;
+        ScaledScissorBounds(s, sc, int32_t(W), int32_t(H), x0, y0, x1, y1);
         if (x1 <= x0 || y1 <= y0) {
             ++perf_scissor_culled_;
             ++frame_culled_;
@@ -5848,10 +5869,13 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             after.has_last_dc = true;
         }
     }
-    bool clamp = AnyStageWraps(s) && UnitTexcoords(a);
+    const bool clamp_all = AnyStageWraps(s) && UnitTexcoords(a);
     const bool fixed = !a.pretransformed && !((s.vs_handle & 1) && s.vs && !s.vs->program.empty());
     VkSampler samplers[4];
-    for (int i = 0; i < 4; i++) samplers[i] = s.textures[size_t(i)] ? StageSampler(s, i, stages, clamp, fixed) : point_;
+    for (int i = 0; i < 4; i++) {
+        const bool clamp = clamp_all || (a.pretransformed && stages.rt[i]);
+        samplers[i] = s.textures[size_t(i)] ? StageSampler(s, i, stages, clamp, fixed) : point_;
+    }
     VkDescriptorSet set = Set(stages.view, samplers);
 
     const bool use_msaa = (msaa_samples_ > VK_SAMPLE_COUNT_1_BIT) && (draw_rt_ || draw_ds_) &&
@@ -5863,16 +5887,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     Target& bt = draw_rt_ ? *draw_rt_ : *draw_ds_;
     float W = float(bt.w), H = float(bt.h);
     float sc = W / size.w;
-    int32_t x0 = int32_t(s.viewport.x * sc), y0 = int32_t(s.viewport.y * sc);
-    int32_t x1 = int32_t((s.viewport.x + s.viewport.w) * sc), y1 = int32_t((s.viewport.y + s.viewport.h) * sc);
-    if (s.scissor_count) {
-        x0 = std::max(x0, int32_t(s.scissors[0] * sc));
-        y0 = std::max(y0, int32_t(s.scissors[1] * sc));
-        x1 = std::min(x1, int32_t(s.scissors[2] * sc));
-        y1 = std::min(y1, int32_t(s.scissors[3] * sc));
-    }
-    const int32_t sc_x0 = std::clamp(x0, 0, int32_t(W)), sc_y0 = std::clamp(y0, 0, int32_t(H));
-    const int32_t sc_x1 = std::clamp(x1, 0, int32_t(W)), sc_y1 = std::clamp(y1, 0, int32_t(H));
+    int32_t sc_x0, sc_y0, sc_x1, sc_y1;
+    ScaledScissorBounds(s, sc, int32_t(W), int32_t(H), sc_x0, sc_y0, sc_x1, sc_y1);
     float bf[4];
     Color(SimpleState(s, kMBlendColor), bf);
     const uint32_t sref = SimpleState(s, kMStencilRef) & 0xFF;
@@ -6006,10 +6022,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 }
 
 VkRect2D ScaledRect(const Target& t, int x0, int y0, int x1, int y1) {
-    float sc = float(t.w) / t.gw;
-    int32_t l = std::clamp(int32_t(x0 * sc), 0, int32_t(t.w)), tp = std::clamp(int32_t(y0 * sc), 0, int32_t(t.h));
-    int32_t r = std::clamp(int32_t(x1 * sc), 0, int32_t(t.w)), b = std::clamp(int32_t(y1 * sc), 0, int32_t(t.h));
-    return {{l, tp}, {uint32_t(std::max(r - l, 0)), uint32_t(std::max(b - tp, 0))}};
+    return ClampScaledRect(float(x0), float(y0), float(x1), float(y1), float(t.w) / t.gw, int32_t(t.w), int32_t(t.h));
 }
 
 void VulkanBackend::OnDepthCleared(const Target* ds, uint32_t count, const uint8_t* rects, const Viewport& vp, float z) {

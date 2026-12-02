@@ -1477,38 +1477,116 @@ X86_FUNC(sub_00012EF9) {
 
 // ============================================================================
 // Native Guest Heap Allocator Subsystem
-// Replaces buggy, fragmented Windows NT Heap manager recompiled from XDK 5849.
-// Fully compliant with Microsoft NT HEAP_ENTRY header layout so CRT malloc, calloc,
-// free, realloc, and RtlSizeHeap function with 100% binary accuracy.
+// Intrusive segregated boundary-tag coalescing allocator (zero host malloc per
+// alloc/free, O(1) immediate forward/backward coalescing & wilderness shrink).
+// Fully compliant with Microsoft NT HEAP_ENTRY header layout at [user_ptr - 16].
 // ============================================================================
 namespace guest_heap {
 
+constexpr uint8_t kEntryBusy = 0x01u;
+constexpr uint8_t kPrevFree  = 0x02u;
+constexpr uint32_t kMinChunk = 32u;
+constexpr uint32_t kNumBins  = 32u;
+
 static std::mutex g_heap_mutex;
-static uint32_t g_heap_base = 0x00590000;
-static uint32_t g_heap_top = 0x00591000;
-static uint32_t g_heap_committed = 0;
-static std::multimap<uint32_t, uint32_t> g_free_chunks;
+static uint32_t g_heap_base = 0x00590000u;
+static uint32_t g_heap_start = 0x00591000u;
+static uint32_t g_heap_top = 0x00591000u;
+static uint32_t g_heap_committed = 0u;
+static uint32_t g_bins[kNumBins] = {};
+static uint32_t g_bin_mask = 0u;
+
+static inline uint32_t BinForSize(uint32_t total) {
+    // Bins 0..15: exact 16-byte classes for 32, 48, ..., 272 bytes.
+    if (total <= 272u) {
+        return (total - 32u) >> 4;
+    }
+    // Bins 16..31: power-of-two size classes from 288..511 up to >= 8 MB.
+    uint32_t lg = 31u - static_cast<uint32_t>(__builtin_clz(total));
+    uint32_t idx = (lg >= 8u) ? (16u + (lg - 8u)) : 16u;
+    return (idx < kNumBins) ? idx : (kNumBins - 1u);
+}
+
+static inline uint32_t ReadU32(const uint8_t* host_base, uint32_t va) {
+    uint32_t v = 0u;
+    std::memcpy(&v, host_base + va, sizeof(v));
+    return v;
+}
+
+static inline void WriteU32(uint8_t* host_base, uint32_t va, uint32_t v) {
+    std::memcpy(host_base + va, &v, sizeof(v));
+}
+
+static inline void WriteHeader(uint8_t* host_base, uint32_t chunk_va, uint32_t total,
+                               uint8_t flags, uint32_t user_size) {
+    uint8_t* hdr = host_base + chunk_va;
+    const uint32_t units = total >> 4;
+    const uint16_t size_units = (units <= 0xFFFFu) ? static_cast<uint16_t>(units) : 0xFFFFu;
+    const uint32_t unused = (total >= user_size) ? (total - user_size) : 0u;
+    std::memcpy(hdr + 0, &size_units, 2);
+    hdr[2] = 0;
+    hdr[3] = 0;
+    hdr[4] = 0;
+    hdr[5] = flags;
+    hdr[6] = (unused <= 0xFFu) ? static_cast<uint8_t>(unused) : 0xFFu;
+    hdr[7] = 0;
+    WriteU32(host_base, chunk_va + 8u, total);
+    WriteU32(host_base, chunk_va + 12u, user_size);
+}
+
+static void BinInsert(uint8_t* host_base, uint32_t chunk_va, uint32_t total) {
+    const uint32_t bin = BinForSize(total);
+    const uint32_t head = g_bins[bin];
+    WriteU32(host_base, chunk_va + 16u, 0u);    // prev_free
+    WriteU32(host_base, chunk_va + 20u, head);  // next_free
+    if (head != 0u) {
+        WriteU32(host_base, head + 16u, chunk_va);
+    }
+    g_bins[bin] = chunk_va;
+    g_bin_mask |= (1u << bin);
+    // Boundary-tag footer for O(1) backward coalescing.
+    WriteU32(host_base, chunk_va + total - 4u, total);
+}
+
+static void BinUnlink(uint8_t* host_base, uint32_t chunk_va, uint32_t total) {
+    const uint32_t bin = BinForSize(total);
+    const uint32_t prev = ReadU32(host_base, chunk_va + 16u);
+    const uint32_t next = ReadU32(host_base, chunk_va + 20u);
+    if (prev != 0u) {
+        WriteU32(host_base, prev + 20u, next);
+    } else {
+        g_bins[bin] = next;
+        if (next == 0u) g_bin_mask &= ~(1u << bin);
+    }
+    if (next != 0u) {
+        WriteU32(host_base, next + 16u, prev);
+    }
+}
 
 static void EnsureHeap(uint32_t base_addr, uint8_t* host_base) {
-    if (g_heap_committed == 0 || (base_addr != 0 && base_addr != g_heap_base)) {
-        if (base_addr != 0) g_heap_base = base_addr;
-        g_heap_top = g_heap_base + 0x1000;
-        uint32_t initial_commit = 16u * 1024 * 1024;
+    if (g_heap_committed == 0u || (base_addr != 0u && base_addr != g_heap_base)) {
+        if (base_addr != 0u) g_heap_base = base_addr;
+        g_heap_start = g_heap_base + 0x1000u;
+        g_heap_top = g_heap_start;
+        std::memset(g_bins, 0, sizeof(g_bins));
+        g_bin_mask = 0u;
+        uint32_t initial_commit = 16u * 1024u * 1024u;
         mem::Commit(g_heap_base, initial_commit);
         g_heap_committed = g_heap_base + initial_commit;
 
-        std::memset(host_base + g_heap_base, 0, 0x1000);
+        std::memset(host_base + g_heap_base, 0, 0x1000u);
         // Standard NT Heap signature
-        *reinterpret_cast<uint32_t*>(host_base + g_heap_base + 0x10) = 0xEEFFEEFF;
-        *reinterpret_cast<uint32_t*>(host_base + 0x00569434) = g_heap_base;
-        LOGI("guest_heap: initialized native heap at 0x%08X (committed %u MB)",
-             g_heap_base, initial_commit / (1024 * 1024));
+        *reinterpret_cast<uint32_t*>(host_base + g_heap_base + 0x10u) = 0xEEFFEEFFu;
+        *reinterpret_cast<uint32_t*>(host_base + 0x00569434u) = g_heap_base;
+        LOGI("guest_heap: initialized coalescing native heap at 0x%08X (committed %u MB)",
+             g_heap_base, initial_commit / (1024u * 1024u));
     }
 }
 
 static uint32_t CreateHeap(uint32_t flags, uint32_t base_addr, uint32_t reserve, uint32_t commit, uint8_t* host_base) {
+    (void)flags; (void)reserve; (void)commit;
     std::lock_guard<std::mutex> lock(g_heap_mutex);
-    if (!base_addr) base_addr = 0x00590000;
+    if (!base_addr) base_addr = 0x00590000u;
     EnsureHeap(base_addr, host_base);
     return base_addr;
 }
@@ -1518,27 +1596,58 @@ static uint32_t Allocate(uint32_t heap, uint32_t flags, uint32_t size, uint8_t* 
     if (!heap) heap = g_heap_base;
     EnsureHeap(heap, host_base);
 
-    if (size == 0) size = 1;
+    if (size == 0u) size = 1u;
+    if (size > 0x08000000u) return 0u;
 
-    // Total chunk size: 16-byte header + user payload, aligned to 16 bytes.
-    uint32_t total = (size + 31) & ~15u;
-    uint32_t chunk_va = 0;
+    // Total chunk size: 16-byte header + user payload, 16-byte aligned, >= 32 bytes.
+    uint32_t total = std::max<uint32_t>(kMinChunk, (size + 31u) & ~15u);
+    uint32_t chunk_va = 0u;
+    uint32_t chunk_sz = 0u;
 
-    auto it = g_free_chunks.lower_bound(total);
-    if (it != g_free_chunks.end()) {
-        chunk_va = it->second;
-        uint32_t chunk_sz = it->first;
-        g_free_chunks.erase(it);
+    const uint32_t start_bin = BinForSize(total);
+    uint32_t avail_mask = g_bin_mask & (~0u << start_bin);
+    while (avail_mask != 0u) {
+        const uint32_t b = static_cast<uint32_t>(__builtin_ctz(avail_mask));
+        avail_mask &= ~(1u << b);
+        uint32_t cur = g_bins[b];
+        if (b > start_bin || b < 16u) {
+            if (cur != 0u) {
+                const uint32_t sz = ReadU32(host_base, cur + 8u);
+                if (sz >= total) {
+                    chunk_va = cur;
+                    chunk_sz = sz;
+                    break;
+                }
+            }
+        } else {
+            for (uint32_t probes = 0u; cur != 0u && probes < 16u; ++probes) {
+                const uint32_t sz = ReadU32(host_base, cur + 8u);
+                if (sz >= total) {
+                    chunk_va = cur;
+                    chunk_sz = sz;
+                    break;
+                }
+                cur = ReadU32(host_base, cur + 20u);
+            }
+            if (chunk_va != 0u) break;
+        }
+    }
 
-        if (chunk_sz >= total + 32) {
-            uint32_t rem_va = chunk_va + total;
-            uint32_t rem_sz = chunk_sz - total;
-            uint8_t* rem_hdr = host_base + rem_va;
-            *reinterpret_cast<uint16_t*>(rem_hdr + 0) = (uint16_t)(rem_sz >> 4);
-            rem_hdr[5] = 0x00; // not busy
-            g_free_chunks.emplace(rem_sz, rem_va);
+    if (chunk_va != 0u) {
+        BinUnlink(host_base, chunk_va, chunk_sz);
+        if (chunk_sz >= total + kMinChunk) {
+            const uint32_t rem_va = chunk_va + total;
+            const uint32_t rem_sz = chunk_sz - total;
+            WriteHeader(host_base, rem_va, rem_sz, 0u, 0u);
+            BinInsert(host_base, rem_va, rem_sz);
+            if (rem_va + rem_sz < g_heap_top) {
+                host_base[rem_va + rem_sz + 5u] |= kPrevFree;
+            }
         } else {
             total = chunk_sz;
+            if (chunk_va + total < g_heap_top) {
+                host_base[chunk_va + total + 5u] &= static_cast<uint8_t>(~kPrevFree);
+            }
         }
     } else {
         chunk_va = g_heap_top;
@@ -1546,74 +1655,111 @@ static uint32_t Allocate(uint32_t heap, uint32_t flags, uint32_t size, uint8_t* 
 
         if (g_heap_top > g_heap_committed) {
             uint32_t need = g_heap_top - g_heap_committed;
-            uint32_t commit_sz = (need + 0xFFFFF) & ~0xFFFFFu; // 1 MB increments
+            uint32_t commit_sz = (need + 0xFFFFFu) & ~0xFFFFFu;  // 1 MB increments
             mem::Commit(g_heap_committed, commit_sz);
             g_heap_committed += commit_sz;
         }
     }
 
-    uint32_t user_ptr = chunk_va + 16;
-    uint16_t size_units = (uint16_t)(total >> 4);
-    uint8_t unused_bytes = (uint8_t)(total - size);
-
-    // Exact NT HEAP_ENTRY header at [user_ptr - 16 .. user_ptr - 1]
-    uint8_t* hdr = host_base + chunk_va;
-    *reinterpret_cast<uint16_t*>(hdr + 0) = size_units;
-    *reinterpret_cast<uint16_t*>(hdr + 2) = 0;
-    hdr[4] = 0;
-    hdr[5] = 0x01; // HEAP_ENTRY_BUSY
-    hdr[6] = unused_bytes;
-    hdr[7] = 0;
-    *reinterpret_cast<uint32_t*>(hdr + 8) = 0;
-    *reinterpret_cast<uint32_t*>(hdr + 12) = 0;
-
-    if (flags & 0x08) { // HEAP_ZERO_MEMORY
+    WriteHeader(host_base, chunk_va, total, kEntryBusy, size);
+    const uint32_t user_ptr = chunk_va + 16u;
+    if (flags & 0x08u) {  // HEAP_ZERO_MEMORY
         std::memset(host_base + user_ptr, 0, size);
     }
-
     return user_ptr;
 }
 
 static uint32_t Free(uint32_t heap, uint32_t flags, uint32_t ptr, uint8_t* host_base) {
-    if (!ptr) return 1;
+    (void)heap; (void)flags;
+    if (!ptr) return 1u;
     std::lock_guard<std::mutex> lock(g_heap_mutex);
 
-    uint32_t chunk_va = ptr - 16;
-    if (chunk_va < g_heap_base || chunk_va >= g_heap_top) {
-        return 1;
+    uint32_t chunk_va = ptr - 16u;
+    if (chunk_va < g_heap_start || chunk_va >= g_heap_top) {
+        return 1u;
     }
 
-    uint8_t* hdr = host_base + chunk_va;
-    uint16_t size_units = *reinterpret_cast<uint16_t*>(hdr);
-    uint32_t total = (uint32_t)size_units << 4;
-    if (total == 0 || total > (64u * 1024 * 1024)) {
-        return 1;
+    const uint8_t hdr_flags = host_base[chunk_va + 5u];
+    if ((hdr_flags & kEntryBusy) == 0u) {
+        return 1u;  // ignore duplicate free safely
+    }
+    uint32_t total = ReadU32(host_base, chunk_va + 8u);
+    if (total < kMinChunk || chunk_va + total > g_heap_top) {
+        return 1u;
     }
 
-    hdr[5] = 0x00; // clear HEAP_ENTRY_BUSY
-    g_free_chunks.emplace(total, chunk_va);
-    return 1;
+    // Immediate backward coalescing via boundary-tag footer
+    if ((hdr_flags & kPrevFree) != 0u && chunk_va > g_heap_start) {
+        const uint32_t prev_total = ReadU32(host_base, chunk_va - 4u);
+        if (prev_total >= kMinChunk && prev_total <= (chunk_va - g_heap_start)) {
+            const uint32_t prev_va = chunk_va - prev_total;
+            if ((host_base[prev_va + 5u] & kEntryBusy) == 0u &&
+                ReadU32(host_base, prev_va + 8u) == prev_total) {
+                BinUnlink(host_base, prev_va, prev_total);
+                chunk_va = prev_va;
+                total += prev_total;
+            }
+        }
+    }
+
+    // Immediate forward coalescing
+    uint32_t next_va = chunk_va + total;
+    if (next_va < g_heap_top && (host_base[next_va + 5u] & kEntryBusy) == 0u) {
+        const uint32_t next_total = ReadU32(host_base, next_va + 8u);
+        if (next_total >= kMinChunk && next_va + next_total <= g_heap_top) {
+            BinUnlink(host_base, next_va, next_total);
+            total += next_total;
+            next_va = chunk_va + total;
+        }
+    }
+
+    // Wilderness shrink: reclaim directly into g_heap_top
+    if (next_va == g_heap_top) {
+        g_heap_top = chunk_va;
+        return 1u;
+    }
+
+    WriteHeader(host_base, chunk_va, total, 0u, 0u);
+    BinInsert(host_base, chunk_va, total);
+    host_base[next_va + 5u] |= kPrevFree;
+    return 1u;
 }
 
 static uint32_t GetSize(uint32_t heap, uint32_t flags, uint32_t ptr, uint8_t* host_base) {
-    if (!ptr) return 0xFFFFFFFF;
-    uint32_t chunk_va = ptr - 16;
-    if (chunk_va < g_heap_base || chunk_va >= g_heap_top) return 0xFFFFFFFF;
-    uint8_t* hdr = host_base + chunk_va;
-    if ((hdr[5] & 0x01) == 0) return 0xFFFFFFFF;
-    uint16_t size_units = *reinterpret_cast<uint16_t*>(hdr);
-    uint8_t unused_bytes = hdr[6];
-    return ((uint32_t)size_units << 4) - unused_bytes;
+    (void)heap; (void)flags;
+    if (!ptr) return 0xFFFFFFFFu;
+    uint32_t chunk_va = ptr - 16u;
+    if (chunk_va < g_heap_start || chunk_va >= g_heap_top) return 0xFFFFFFFFu;
+    if ((host_base[chunk_va + 5u] & kEntryBusy) == 0u) return 0xFFFFFFFFu;
+    return ReadU32(host_base, chunk_va + 12u);
 }
 
 static uint32_t ReAllocate(uint32_t heap, uint32_t flags, uint32_t ptr, uint32_t size, uint8_t* host_base) {
     if (!ptr) return Allocate(heap, flags, size, host_base);
-    if (size == 0) {
+    if (size == 0u) {
         Free(heap, flags, ptr, host_base);
-        return 0;
+        return 0u;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_heap_mutex);
+        const uint32_t chunk_va = ptr - 16u;
+        if (chunk_va >= g_heap_start && chunk_va < g_heap_top &&
+            (host_base[chunk_va + 5u] & kEntryBusy) != 0u) {
+            const uint32_t total = ReadU32(host_base, chunk_va + 8u);
+            const uint32_t old_size = ReadU32(host_base, chunk_va + 12u);
+            if (total >= 16u && size <= total - 16u) {
+                if ((flags & 0x08u) && size > old_size) {
+                    std::memset(host_base + ptr + old_size, 0, size - old_size);
+                }
+                WriteU32(host_base, chunk_va + 12u, size);
+                const uint32_t unused = total - size;
+                host_base[chunk_va + 6u] = (unused <= 0xFFu) ? static_cast<uint8_t>(unused) : 0xFFu;
+                return ptr;
+            }
+        }
     }
     uint32_t old_size = GetSize(heap, flags, ptr, host_base);
-    if (old_size == 0xFFFFFFFF) old_size = 0;
+    if (old_size == 0xFFFFFFFFu) old_size = 0u;
 
     uint32_t new_ptr = Allocate(heap, flags, size, host_base);
     if (new_ptr && ptr) {
@@ -1623,7 +1769,7 @@ static uint32_t ReAllocate(uint32_t heap, uint32_t flags, uint32_t ptr, uint32_t
     return new_ptr;
 }
 
-} // namespace guest_heap
+}  // namespace guest_heap
 
 // sub_00015A76: RtlCreateHeap(Flags, Base, Reserve, Commit, Lock, Parameters)
 X86_FUNC(sub_00015A76) {

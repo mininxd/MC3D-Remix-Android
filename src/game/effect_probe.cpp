@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 
+#include "common/options.h"
 #include "game/d3d_guest_sync.h"
 #include "game/guest_mem_safe.h"
 #include "game/render_accuracy_internal.h"
@@ -187,6 +188,10 @@ VertexProbeInfo ResolveVertexProbe(const gpu::State& s) {
 }
 
 void CapturePreSyncSimpleDesync(const gpu::State& s) {
+    if (!game::Opt().debug_logging) {
+        if (!tl_pre_sync_desync.empty()) tl_pre_sync_desync.clear();
+        return;
+    }
     tl_pre_sync_desync.clear();
     if (s.ps != nullptr) return;
 
