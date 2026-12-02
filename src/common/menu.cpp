@@ -87,6 +87,8 @@ constexpr uint32_t kQualityLevelValues[] = {0, 1, 2};
 const char* const kQualityLevelNames[] = {"Off", "Low", "High"};
 constexpr uint32_t kDifficultyValues[] = {0, 1, 2};
 const char* const kDifficultyNames[] = {"Easy", "Normal", "Hard"};
+constexpr uint32_t kButtonStyleValues[] = {0, 1};
+const char* const kButtonStyleNames[] = {"Xbox", "PlayStation"};
 constexpr uint32_t kFmvScales[] = {0, 1};
 const char* const kFmvScaleNames[] = {"Fill", "4:3"};
 constexpr uint32_t kScreenFilters[] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
@@ -163,7 +165,8 @@ enum RowId { kRenderResolution, kMaxFps, kVsync, kFpsCounter, kAniso, kReloadBlu
              kCheckUpdates, kTouchSensitivity, kLeftDeadzone, kRightDeadzone, kLeftSensitivity, kRightSensitivity,
              kScreenFilter, kGyroInvertX, kGyroInvertY, kTouchSkin, kCredit, kBloom,
              kAntiAliasing, kMotionBlur, kReflections, kVolumetric, kTouchStick, kDynamicRes, kDynamicTarget, kDynamicMin,
-             kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kAutoBurnout, kDisplayLogs, kResetHints, kDifficulty };
+             kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kAutoBurnout, kDisplayLogs, kResetHints, kDifficulty,
+             kButtonStyle };
 
 using rows::Kind;
 using rows::Row;
@@ -191,6 +194,7 @@ constexpr Row kQualityRows[] = {
 // appended under MC3's stock Game Options rows
 constexpr Row kGameOptionsRows[] = {
     {Kind::Value, kDifficulty, "Difficulty"},
+    {Kind::Value, kButtonStyle, "Button Style"},
 };
 
 // native Touchscreen Options rows (visibility is dynamic: 200ms auto fade-out on controller / fade-in on touch)
@@ -421,6 +425,9 @@ void StepInputRow(int id, int step, char (&text)[64]) {
             break;
         case kDifficulty:
             std::snprintf(text, sizeof(text), "%s", kDifficultyNames[StepTable(kDifficultyValues, o.ai_difficulty, step)]);
+            break;
+        case kButtonStyle:
+            std::snprintf(text, sizeof(text), "%s", kButtonStyleNames[StepTable(kButtonStyleValues, o.button_style, step)]);
             break;
         case kSensitivity:
             // 0.1 to 5.0 in steps of 0.1

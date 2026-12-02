@@ -94,6 +94,7 @@ const app::GameInfo app::kGame = {
     .options = {{"fps_counter", &game::Opt().fps_counter, nullptr},
                 {"display_logs", nullptr, &game::Opt().display_logs},
                 {"ai_difficulty", nullptr, &game::Opt().ai_difficulty},
+                {"button_style", nullptr, &game::Opt().button_style},
                 {"tutorial_seen", nullptr, &game::Opt().tutorial_seen},
                 {"bloom", &game::Opt().bloom, nullptr},
                 {"motion_blur", nullptr, &game::Opt().motion_blur},

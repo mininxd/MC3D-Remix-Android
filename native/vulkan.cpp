@@ -1048,6 +1048,8 @@ struct Tex {
     uint64_t palette = 0;
     uint32_t stable_frames = 0;
     int8_t xbox_btn = -1;
+    int8_t font_patch_style = -1;
+    const struct XboxFontPagePatch* font_patch = nullptr;
 };
 
 enum XboxBtnId : int8_t {
@@ -1066,8 +1068,14 @@ enum XboxBtnId : int8_t {
     kXbBtnCount
 };
 
+constexpr uint32_t kBtnStyleCount = 2u;  // 0 = Xbox, 1 = PlayStation
+
 constexpr const char* kXboxBtnFiles[kXbBtnCount] = {
     "A", "B", "X", "Y", "LB", "RB", "LT", "RT", "LS", "RS", "Back", "Menu"
+};
+
+constexpr const char* kPsBtnFiles[kXbBtnCount] = {
+    "Cross", "Circle", "Square", "Triangle", "L1", "R1", "L2", "R2", "L3", "R3", "Create", "Options"
 };
 
 int8_t MatchNativeXboxButton(const TextureDesc& d, const FormatInfo& fi, const uint8_t* p) {
@@ -1091,18 +1099,28 @@ int8_t MatchNativeXboxButton(const TextureDesc& d, const FormatInfo& fi, const u
         case 0x1DD0E98BBA3C4734ull:  // bg_main/career/arcade/options/savegame/network A (32x32)
         case 0x1ED1B38A3D02B131ull:  // garage A (32x32)
         case 0x3C6575BC5BE467FBull:  // dlres.xpr A (32x32)
+        case 0xB0E921D42887BA10ull:  // bg_arcade Cross -> A (32x32)
+        case 0x198F877C115898C9ull:  // garage Cross -> A (32x32)
         case 0xE5AEDF4EBE0269CDull:  // texture_x/prompt_a.tex (16x16)
+        case 0x0B3DCBEFB6A5D878ull:  // texture_x/prompt_cross.tex -> A (16x16)
+        case 0xFC6F79629D5D80B7ull:  // navsys_inrace Cross -> A (16x16)
             return kXbBtnA;
         case 0x79B8B118FC3EB8BEull:  // bg_main/career/arcade/options/savegame/network B (32x32)
         case 0x123758910B270312ull:  // garage B (32x32)
         case 0xDBB29DCEB911C824ull:  // dlres.xpr B (32x32)
         case 0x4D41A681C7989624ull:  // texture_x/prompt_b.tex (16x16)
+        case 0x1BE0862F0249EF54ull:  // texture_x/prompt_circle.tex -> B (16x16)
             return kXbBtnB;
         case 0xA9859379F06D3FC6ull:  // bg_options/network X (32x32)
         case 0xF768BCD0D5B08F40ull:  // dlres.xpr X (32x32)
+        case 0x624670AF6539A50Cull:  // bg_network Square -> X (32x32)
             return kXbBtnX;
         case 0x5F557F6159E7BF1Full:  // bg_arcade/savegame Y (32x32)
+        case 0xA3426850FD0EF55Aull:  // bg_arcade Triangle -> Y (32x32)
+        case 0xF7B1FD6B3E10E285ull:  // garage Triangle -> Y (32x32)
         case 0xC319C319AC2F52B6ull:  // texture_x/prompt_y.tex (16x16)
+        case 0xE480851D05C9C32Full:  // texture_x/prompt_triangle.tex -> Y (16x16)
+        case 0xED50FA3ECBEFE8F5ull:  // navsys_inrace Triangle -> Y (16x16)
             return kXbBtnY;
         case 0x5A44409BE31259E8ull:  // toplevel_x White -> LB (32x32)
             return kXbBtnLB;
@@ -2490,7 +2508,7 @@ private:
     bool CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key);
     void UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p, const uint32_t* colours);
     bool UploadXboxFontPage(Tex& tx, const TextureDesc& d, const uint8_t* p, const uint32_t* colours,
-                            const XboxFontPagePatch& patch);
+                            const XboxFontPagePatch& patch, uint32_t style);
     void FlushPendingPromotes();
     void BuildPipelineKey(const State& s, const Assembled& a, const DrawShaders& sh, PsoKey& k);
     void KeyDepthStencil(const State& s, const Assembled& a, PsoKey& k);
@@ -2681,8 +2699,8 @@ private:
     bool ramp_dirty_ = false;
     Image skin_;  // the touch controls' button skins (touch.cpp), made once
     bool skin_tried_ = false;
-    Image xbox_btns_[kXbBtnCount];  // 64x64 HD replacement icons for MC3D's native Xbox prompt textures
-    std::vector<uint8_t> xbox_btn_rgba_[kXbBtnCount];  // 64x64 CPU RGBA copies for HD font atlas compositing
+    Image xbox_btns_[kBtnStyleCount][kXbBtnCount];  // 64x64 HD prompt icons (0=Xbox, 1=PlayStation)
+    std::vector<uint8_t> xbox_btn_rgba_[kBtnStyleCount][kXbBtnCount];  // 64x64 CPU RGBA copies for HD font atlas compositing
     bool gamma_ = false;
     uint64_t present_pipe_key_ = 0;
     VkPipeline present_pipe_ = VK_NULL_HANDLE;
@@ -4874,8 +4892,9 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
 }
 
 bool VulkanBackend::UploadXboxFontPage(Tex& tx, const TextureDesc& d, const uint8_t* p, const uint32_t* colours,
-                                       const XboxFontPagePatch& patch) {
+                                       const XboxFontPagePatch& patch, uint32_t style) {
     if (!p || !colours) return false;
+    const uint32_t s = (style < kBtnStyleCount) ? style : 0u;
     uint32_t pitch = 0;
     std::vector<uint8_t>& px = upload_px_;
     DecodeLevel(d, 0, 0, p, colours, px, pitch);
@@ -4928,7 +4947,7 @@ bool VulkanBackend::UploadXboxFontPage(Tex& tx, const TextureDesc& d, const uint
     for (uint32_t si = 0; si < patch.count; ++si) {
         const XboxFontGlyphSlot& sl = patch.slots[si];
         if (sl.btn < 0 || sl.btn >= kXbBtnCount) continue;
-        const auto& icon = xbox_btn_rgba_[sl.btn];
+        const auto& icon = !xbox_btn_rgba_[s][sl.btn].empty() ? xbox_btn_rgba_[s][sl.btn] : xbox_btn_rgba_[0][sl.btn];
         if (icon.size() != size_t(kIconDim) * kIconDim * 4u) continue;
 
         const uint32_t rx0 = uint32_t(sl.x) * kScale;
@@ -5033,11 +5052,17 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
                 t.sig = sig;
                 t.stable_frames = 0;
                 const auto* raw_ptr = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
+                const uint32_t btn_style = std::min(game::Opt().button_style, kBtnStyleCount - 1u);
                 t.xbox_btn = MatchNativeXboxButton(d, fi, raw_ptr);
-                if (t.xbox_btn < 0 || !xbox_btns_[t.xbox_btn].view) {
+                t.font_patch = nullptr;
+                t.font_patch_style = -1;
+                if (t.xbox_btn < 0 || !xbox_btns_[btn_style][t.xbox_btn].view) {
                     const XboxFontPagePatch* font_patch =
                         palette.va ? MatchXboxFontPage(d, raw_ptr) : nullptr;
-                    if (!font_patch || !UploadXboxFontPage(t, d, raw_ptr, palette.colours, *font_patch)) {
+                    if (font_patch && UploadXboxFontPage(t, d, raw_ptr, palette.colours, *font_patch, btn_style)) {
+                        t.font_patch = font_patch;
+                        t.font_patch_style = int8_t(btn_style);
+                    } else {
                         UploadTexture(t, d, fi, raw_ptr, palette.va ? palette.colours : nullptr);
                     }
                 }
@@ -5046,10 +5071,21 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
             }
         }
     }
-    if (t.xbox_btn >= 0 && t.xbox_btn < kXbBtnCount && xbox_btns_[t.xbox_btn].view) {
-        stages.fmt[stage] = VK_FORMAT_R8G8B8A8_UNORM;
-        stages.levels[stage] = 1;
-        return xbox_btns_[t.xbox_btn].view;
+    const uint32_t btn_style = std::min(game::Opt().button_style, kBtnStyleCount - 1u);
+    if (t.font_patch && t.font_patch_style != int8_t(btn_style) && palette.va) {
+        const auto* raw_ptr = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
+        if (UploadXboxFontPage(t, d, raw_ptr, palette.colours, *t.font_patch, btn_style)) {
+            t.font_patch_style = int8_t(btn_style);
+        }
+    }
+    if (t.xbox_btn >= 0 && t.xbox_btn < kXbBtnCount) {
+        const Image& btn_img = xbox_btns_[btn_style][t.xbox_btn].view ? xbox_btns_[btn_style][t.xbox_btn]
+                                                                      : xbox_btns_[0][t.xbox_btn];
+        if (btn_img.view) {
+            stages.fmt[stage] = VK_FORMAT_R8G8B8A8_UNORM;
+            stages.levels[stage] = 1;
+            return btn_img.view;
+        }
     }
     Transition(t.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
@@ -6368,38 +6404,42 @@ void VulkanBackend::UploadXboxButtons() {
     constexpr uint32_t kBtnDim = 64u;
     constexpr size_t kBtnBytes = size_t(kBtnDim) * kBtnDim * 4u;
     constexpr VkImageUsageFlags kSampled = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    int loaded = 0;
-    for (int i = 0; i < kXbBtnCount; ++i) {
-        const std::string asset = std::string("xbox_button/") + kXboxBtnFiles[i] + ".rgba";
-        size_t sz = 0;
-        void* data = SDL_LoadFile(asset.c_str(), &sz);
-        if (!data || sz != kBtnBytes) {
-            if (data) SDL_free(data);
-            LOGW("vulkan: missing or invalid %s (%zu bytes)", asset.c_str(), sz);
-            continue;
-        }
-        if (!CreateImage(xbox_btns_[i], VK_FORMAT_R8G8B8A8_UNORM, kBtnDim, kBtnDim, 1, 1, 1, kSampled,
-                         VK_IMAGE_VIEW_TYPE_2D)) {
+    constexpr const char* kDirs[kBtnStyleCount] = {"xbox_button/", "playstation_button/"};
+    const char* const* kFiles[kBtnStyleCount] = {kXboxBtnFiles, kPsBtnFiles};
+    for (uint32_t st = 0; st < kBtnStyleCount; ++st) {
+        int loaded = 0;
+        for (int i = 0; i < kXbBtnCount; ++i) {
+            const std::string asset = std::string(kDirs[st]) + kFiles[st][i] + ".rgba";
+            size_t sz = 0;
+            void* data = SDL_LoadFile(asset.c_str(), &sz);
+            if (!data || sz != kBtnBytes) {
+                if (data) SDL_free(data);
+                LOGW("vulkan: missing or invalid %s (%zu bytes)", asset.c_str(), sz);
+                continue;
+            }
+            if (!CreateImage(xbox_btns_[st][i], VK_FORMAT_R8G8B8A8_UNORM, kBtnDim, kBtnDim, 1, 1, 1, kSampled,
+                             VK_IMAGE_VIEW_TYPE_2D)) {
+                SDL_free(data);
+                continue;
+            }
+            Alloc a = Upload(kBtnBytes, 16);
+            if (!a.cpu) {
+                Destroy(xbox_btns_[st][i]);
+                SDL_free(data);
+                continue;
+            }
+            std::memcpy(a.cpu, data, kBtnBytes);
+            xbox_btn_rgba_[st][i].assign(static_cast<const uint8_t*>(data),
+                                         static_cast<const uint8_t*>(data) + kBtnBytes);
             SDL_free(data);
-            continue;
+            Transition(xbox_btns_[st][i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkBufferImageCopy c{a.off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {kBtnDim, kBtnDim, 1}};
+            vkCmdCopyBufferToImage(Cb(), a.buf, xbox_btns_[st][i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+            Transition(xbox_btns_[st][i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            ++loaded;
         }
-        Alloc a = Upload(kBtnBytes, 16);
-        if (!a.cpu) {
-            Destroy(xbox_btns_[i]);
-            SDL_free(data);
-            continue;
-        }
-        std::memcpy(a.cpu, data, kBtnBytes);
-        xbox_btn_rgba_[i].assign(static_cast<const uint8_t*>(data),
-                                 static_cast<const uint8_t*>(data) + kBtnBytes);
-        SDL_free(data);
-        Transition(xbox_btns_[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        VkBufferImageCopy c{a.off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {kBtnDim, kBtnDim, 1}};
-        vkCmdCopyBufferToImage(Cb(), a.buf, xbox_btns_[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
-        Transition(xbox_btns_[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        ++loaded;
+        LOGI("[OK] vulkan: loaded %d/%d %s prompt icons", loaded, int(kXbBtnCount), st == 0 ? "Xbox" : "PlayStation");
     }
-    LOGI("[OK] vulkan: loaded %d/%d native Xbox button prompt icons", loaded, int(kXbBtnCount));
 }
 
 void VulkanBackend::FlushPendingPromotes() {

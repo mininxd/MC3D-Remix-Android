@@ -1730,6 +1730,40 @@ void WriteGuestFloat(uint8_t* base, uint32_t addr, float value) {
     X86_MEM32(addr) = bits;
 }
 
+uint32_t g_prev_special_car = 0u;
+float g_prev_special_fill = 0.0f;
+
+// Scale Special Ability (Zone/Agro/Roar) recharge rate by Game Options -> Difficulty:
+//   Easy (0):   1.25x faster (+25% recharge delta)
+//   Normal (1): 1.00x stock
+//   Hard (2):   1.25x slower (0.80x = -20% recharge delta)
+void UpdateSpecialRechargeForDifficulty(uint8_t* base) {
+    const uint32_t car_mgr = game::safe_mem::Read32(0x00558814u, 0u);
+    const uint32_t player_car = car_mgr ? game::safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
+    if (!player_car || !game::safe_mem::CanAccess(player_car + 0xD4u, 0x28u)) {
+        g_prev_special_car = 0u;
+        return;
+    }
+    const int32_t stype = static_cast<int32_t>(game::safe_mem::Read32(player_car + 0xF8u, 0xFFFFFFFFu));
+    const int32_t sstate = static_cast<int32_t>(game::safe_mem::Read32(player_car + 0xF4u, 0u));
+    float sfill = 0.0f;
+    if (stype < 0 || stype > 2 || !ReadGuestFloat(base, player_car + 0xD4u, sfill) || !std::isfinite(sfill)) {
+        g_prev_special_car = 0u;
+        return;
+    }
+    const uint32_t diff = game::Opt().ai_difficulty;
+    if (diff != 1u && sstate != 3 && player_car == g_prev_special_car) {
+        const float delta = sfill - g_prev_special_fill;
+        if (delta > 0.0f && delta < 0.25f) {
+            const float adj = (diff == 0u) ? (delta * 0.25f) : (-delta * 0.20f);
+            sfill = std::clamp(sfill + adj, 0.0f, 1.0f);
+            WriteGuestFloat(base, player_car + 0xD4u, sfill);
+        }
+    }
+    g_prev_special_car = player_car;
+    g_prev_special_fill = sfill;
+}
+
 }  // namespace
 
 X86_EXTERN_FUNC(__imp__sub_0020B6F0);
@@ -1767,6 +1801,9 @@ X86_FUNC(sub_0020B6F0) {
     __imp__sub_0020B6F0(ctx, base);
     if (scaled_ts && game::safe_mem::CanAccess(0x004B2D6Cu, 4u)) {
         X86_MEM32(0x004B2D6Cu) = saved_ts_bits;
+    }
+    if (!replaying) {
+        UpdateSpecialRechargeForDifficulty(base);
     }
     game::cheats::OnFrameTick();
     game::cheats::SyncPromptVisibility(ctx, base);
