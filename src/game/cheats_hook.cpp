@@ -1988,11 +1988,29 @@ X86_FUNC(sub_00065950) {
 // across Main Menu, Save/Load, Options, Pause, Garage, Vinyl, and Full City Map while touchscreen is active.
 // Restores immediately on the next frame whenever an external controller button is pressed.
 X86_FUNC(sub_000659D0) {
-    if (input::TouchActive() && ctx.ecx != 0u && game::safe_mem::CanAccess(ctx.ecx + 0x7Cu, 4u)) {
+    if (ctx.ecx != 0u && game::safe_mem::CanAccess(ctx.ecx + 0x7Cu, 4u)) {
         const uint32_t name_va = kernel::R32(ctx.ecx + 0x7Cu);
-        if (name_va != 0u && game::cheats::IsControllerPromptClip(name_va)) {
-            ctx.esp += 8u;  // __thiscall ret 0x04
-            return;
+        if (name_va != 0u) {
+            if (input::TouchActive() && game::cheats::IsControllerPromptClip(name_va)) {
+                ctx.esp += 8u;  // __thiscall ret 0x04
+                return;
+            }
+            // In navsys_x.xbck, "triggers" (Change Cities L/R) is drawn as untextured Flash vector shapes.
+            // Capture its transformed NDC bounds in d3d8 and replace with our HD LT/RT (or L2/R2) icons.
+            if (!input::TouchActive() && game::safe_mem::CanAccess(name_va, 9u)) {
+                const auto* s = static_cast<const char*>(kernel::HostPtr(name_va));
+                if (std::memcmp(s, "triggers", 9u) == 0) {
+                    auto& tel = game::Telemetry();
+                    tel.nav_triggers_nx0.store(1e9f, std::memory_order_relaxed);
+                    tel.nav_triggers_ny0.store(1e9f, std::memory_order_relaxed);
+                    tel.nav_triggers_nx1.store(-1e9f, std::memory_order_relaxed);
+                    tel.nav_triggers_ny1.store(-1e9f, std::memory_order_relaxed);
+                    tel.nav_triggers_capture.store(true, std::memory_order_relaxed);
+                    __imp__sub_000659D0(ctx, base);
+                    tel.nav_triggers_capture.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
         }
     }
     __imp__sub_000659D0(ctx, base);

@@ -69,6 +69,14 @@ struct TouchTelemetry {
     float garage_orbit_dpitch = 0.0f;
     float garage_orbit_dzoom = 0.0f;
     std::atomic<bool> garage_orbit_touching{false};
+
+    // Fullscreen City Map (navsys_x.xbck) vector "triggers" (L/R Change Cities) NDC capture -> HD button replacement
+    std::atomic<bool> nav_triggers_capture{false};
+    std::atomic<bool> nav_triggers_valid{false};
+    std::atomic<float> nav_triggers_nx0{1e9f};
+    std::atomic<float> nav_triggers_ny0{1e9f};
+    std::atomic<float> nav_triggers_nx1{-1e9f};
+    std::atomic<float> nav_triggers_ny1{-1e9f};
 };
 
 inline TouchTelemetry& Telemetry() {

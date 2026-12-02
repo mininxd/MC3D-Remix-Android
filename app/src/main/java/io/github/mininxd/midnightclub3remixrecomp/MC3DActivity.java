@@ -21,6 +21,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Toast;
 
@@ -128,6 +129,8 @@ public class MC3DActivity extends SDLActivity {
                 if (v != null) v.setOnCapturedPointerListener(MC3DActivity::onCapturedPointer);
         } catch (Throwable ignored) {
         }
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+                | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
         hideSoftKeyboard();
         File own = getExternalFilesDir(null);
         if (own != null) new File(own, "assets").mkdirs();
@@ -245,6 +248,8 @@ public class MC3DActivity extends SDLActivity {
         super.onResume();
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         resumed = true;
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+                | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
         hideSoftKeyboard();
         askForGame();
         tellOfUpdate();
@@ -263,32 +268,49 @@ public class MC3DActivity extends SDLActivity {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             hideSystemBars();
-            hideSoftKeyboard();
+            getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+                | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+        hideSoftKeyboard();
         } else if (!mBrokenLibraries) {
             nativeLooseRelease();  // its ups go elsewhere while the game is not in front
         }
     }
 
     private void hideSoftKeyboard() {
-        try {
-            if (mTextEdit != null) {
-                mTextEdit.setVisibility(View.GONE);
-                mTextEdit.setFocusable(false);
-                mTextEdit.setFocusableInTouchMode(false);
-                mTextEdit.clearFocus();
+        Runnable hideNow = () -> {
+            try {
+                if (mTextEdit != null) {
+                    mTextEdit.setVisibility(View.GONE);
+                    mTextEdit.setFocusable(false);
+                    mTextEdit.setFocusableInTouchMode(false);
+                    if (Build.VERSION.SDK_INT >= 21) {
+                        mTextEdit.setShowSoftInputOnFocus(false);
+                    }
+                    mTextEdit.clearFocus();
+                }
+                if (Build.VERSION.SDK_INT >= 30) {
+                    WindowInsetsController c = getWindow().getInsetsController();
+                    if (c != null) c.hide(WindowInsets.Type.ime());
+                }
+                InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                View focusView = getCurrentFocus();
+                if (focusView == null) focusView = mSurface != null ? mSurface : getWindow().getDecorView();
+                if (imm != null && focusView != null && focusView.getWindowToken() != null) {
+                    imm.hideSoftInputFromWindow(focusView.getWindowToken(), 0);
+                }
+                if (mSurface != null) {
+                    mSurface.setFocusable(true);
+                    mSurface.setFocusableInTouchMode(true);
+                    mSurface.requestFocus();
+                }
+            } catch (Throwable ignored) {
             }
-            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-            View focusView = getCurrentFocus();
-            if (focusView == null) focusView = mSurface != null ? mSurface : getWindow().getDecorView();
-            if (imm != null && focusView != null && focusView.getWindowToken() != null) {
-                imm.hideSoftInputFromWindow(focusView.getWindowToken(), 0);
-            }
-            if (mSurface != null) {
-                mSurface.setFocusable(true);
-                mSurface.setFocusableInTouchMode(true);
-                mSurface.requestFocus();
-            }
-        } catch (Throwable ignored) {
+        };
+        hideNow.run();
+        View decor = getWindow() != null ? getWindow().getDecorView() : null;
+        if (decor != null) {
+            decor.post(hideNow);
+            decor.postDelayed(hideNow, 250);
         }
     }
 
@@ -304,7 +326,7 @@ public class MC3DActivity extends SDLActivity {
         }
         WindowInsetsController c = getWindow().getInsetsController();
         if (c == null) return;
-        c.hide(WindowInsets.Type.systemBars());
+        c.hide(WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
         c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
     }
 

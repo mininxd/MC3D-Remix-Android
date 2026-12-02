@@ -701,7 +701,7 @@ struct Place {
 };
 using Layout = std::array<Place, kButtonCount>;
 
-constexpr float kDefaultOpacity = 0.47f;
+constexpr float kDefaultOpacity = 0.50f;
 
 // Exact NFSU2 RacingControlsView virtual-dp scale (~820..880dp wide x ~375..460dp tall on mobile landscape)
 float UiScale(float screen_w, float screen_h) {
@@ -711,21 +711,21 @@ float UiScale(float screen_w, float screen_h) {
 // Default touch layout baked directly from tuned adjustable.cfg + new Save Delete & City Map arrows
 Layout ComputeDefaultLayout(float, float) {
     Layout L{};
-    L[kIdxSteerLeft]      = {0.1250f, 0.6750f, 0.1120f, false};
-    L[kIdxSteerRight]     = {0.2611f, 0.6750f, 0.1120f, false};
-    L[kIdxSteerStick]     = {0.1500f, 0.7000f, 0.1402f, false};
+    L[kIdxSteerLeft]      = {0.1250f, 0.7000f, 0.1120f, false};
+    L[kIdxSteerRight]     = {0.2750f, 0.7000f, 0.1120f, false};
+    L[kIdxSteerStick]     = {0.2000f, 0.7000f, 0.1696f, false};
     L[kIdxGas]            = {0.9250f, 0.7000f, 0.2288f, false};
     L[kIdxBrake]          = {0.8250f, 0.8000f, 0.1309f, false};
     L[kIdxHandbrake]      = {0.8250f, 0.5500f, 0.0936f, false};
-    L[kIdxWeightTransfer] = {0.2611f, 0.3000f, 0.0936f, false};
+    L[kIdxWeightTransfer] = {0.2750f, 0.3250f, 0.0936f, false};
     L[kIdxBurnout]        = {0.9250f, 0.3250f, 0.0994f, false};
     L[kIdxNitro]          = {0.7389f, 0.8500f, 0.0938f, false};
-    L[kIdxSpecial]        = {0.7389f, 0.5750f, 0.0850f, false};
+    L[kIdxSpecial]        = {0.8250f, 0.3250f, 0.0937f, false};
     L[kIdxPause]          = {0.0500f, 0.0750f, 0.0645f, false};
     L[kIdxCamera]         = {0.1250f, 0.0750f, 0.0646f, false};
     L[kIdxMap]            = {0.2000f, 0.0750f, 0.0645f, false};
     L[kIdxFlash]          = {0.3750f, 0.8250f, 0.0587f, false};
-    L[kIdxLookBack]       = {0.6250f, 0.8250f, 0.0587f, false};
+    L[kIdxLookBack]       = {0.2750f, 0.0750f, 0.0646f, false};
     L[kIdxModeSwap]       = {0.8750f, 0.0750f, 0.0587f, false};
     L[kIdxEditBtn]        = {0.9500f, 0.0750f, 0.0710f, false};
     L[kIdxDpadUp]         = {0.1750f, 0.5750f, 0.1015f, false};

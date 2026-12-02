@@ -13,6 +13,7 @@
 #include "core/diag.h"
 #include "d3d/gpu_frame.h"
 #include "game/aspect_fix.h"
+#include "game/touch_context.h"
 #include "gpu/backend.h"
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
@@ -1220,9 +1221,66 @@ uint32_t UpVertices(const void* src, uint32_t bytes) {
     return g_up_header;
 }
 
+bool CaptureNavTriggersBounds(const void* vertices, uint32_t count, uint32_t stride, const uint16_t* indices) {
+    auto& tel = game::Telemetry();
+    if (!tel.nav_triggers_capture.load(std::memory_order_relaxed)) return false;
+    if (!vertices || count == 0u || stride < 8u) return true;
+
+    const auto* vb = static_cast<const uint8_t*>(vertices);
+    const bool pretransformed = !(g_state.vs_handle & 1u) && ((g_state.vs_handle & 0xEu) == 4u);
+    auto mul4 = [](const float v[4], const float m[16], float out[4]) {
+        for (int j = 0; j < 4; ++j) {
+            out[j] = v[0] * m[0 + j] + v[1] * m[4 + j] + v[2] * m[8 + j] + v[3] * m[12 + j];
+        }
+    };
+
+    float nx0 = tel.nav_triggers_nx0.load(std::memory_order_relaxed);
+    float ny0 = tel.nav_triggers_ny0.load(std::memory_order_relaxed);
+    float nx1 = tel.nav_triggers_nx1.load(std::memory_order_relaxed);
+    float ny1 = tel.nav_triggers_ny1.load(std::memory_order_relaxed);
+    bool any = false;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t vi = indices ? uint32_t(indices[i]) : i;
+        float pos[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        std::memcpy(&pos[0], vb + size_t(vi) * stride, sizeof(float) * 2u);
+        if (stride >= 12u) std::memcpy(&pos[2], vb + size_t(vi) * stride + 8u, sizeof(float));
+
+        float nx = 0.0f, ny = 0.0f;
+        if (pretransformed) {
+            nx = pos[0] / 360.0f - 1.0f;
+            ny = 1.0f - pos[1] / 240.0f;
+        } else {
+            float wv[4], vv[4], clip[4];
+            mul4(pos, g_state.transforms[256], wv);
+            mul4(wv, g_state.transforms[2], vv);
+            mul4(vv, g_state.transforms[3], clip);
+            if (std::fabs(clip[3]) < 1e-6f) continue;
+            nx = clip[0] / clip[3];
+            ny = clip[1] / clip[3];
+        }
+        if (std::isfinite(nx) && std::isfinite(ny) && nx >= -1.2f && nx <= 1.2f && ny >= -1.2f && ny <= 1.2f) {
+            nx0 = std::min(nx0, nx);
+            ny0 = std::min(ny0, ny);
+            nx1 = std::max(nx1, nx);
+            ny1 = std::max(ny1, ny);
+            any = true;
+        }
+    }
+    if (any) {
+        tel.nav_triggers_nx0.store(nx0, std::memory_order_relaxed);
+        tel.nav_triggers_ny0.store(ny0, std::memory_order_relaxed);
+        tel.nav_triggers_nx1.store(nx1, std::memory_order_relaxed);
+        tel.nav_triggers_ny1.store(ny1, std::memory_order_relaxed);
+        tel.nav_triggers_valid.store(true, std::memory_order_relaxed);
+    }
+    return true;
+}
+
 void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride) {
     if (!g_backend || !count || !stride) return;
     SyncDeferred();
+    if (CaptureNavTriggersBounds(vertices, count, stride, nullptr)) return;
     auto stream = g_state.streams[0];
     g_state.streams[0] = {UpVertices(vertices, count * stride), stride};
     g_backend->Draw(g_state, prim, 0, count, nullptr);
@@ -1243,6 +1301,7 @@ void DrawIndexedUp(uint32_t prim, uint32_t count, const void* indices, const voi
     if (!stride) stride = VertexBytes();
     if (!stride) return;
     SyncDeferred();
+    if (CaptureNavTriggersBounds(vertices, count, stride, static_cast<const uint16_t*>(indices))) return;
 
     const uint16_t* idx16 = static_cast<const uint16_t*>(indices);
     uint32_t max_idx = 0;
