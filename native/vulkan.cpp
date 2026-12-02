@@ -5302,10 +5302,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             ++frame_culled_;
             return;
         }
-        const float min_px = in_city_map ? 4.0f : 0.25f;
         if (bounds.valid && bounds.all_front_w &&
-            (bounds.max_nx - bounds.min_nx) * float(size.w) < min_px &&
-            (bounds.max_ny - bounds.min_ny) * float(size.h) < min_px) {
+            (bounds.max_nx - bounds.min_nx) * float(size.w) < 0.25f &&
+            (bounds.max_ny - bounds.min_ny) * float(size.h) < 0.25f) {
             ++perf_scissor_culled_;
             ++frame_culled_;
             return;

@@ -73,6 +73,7 @@ extern "C" void sub_000BA210(X86Context& ctx, uint8_t* base) {
 extern "C" void __imp__sub_000C3660(X86Context& ctx, uint8_t* base);
 extern "C" void sub_000C3660(X86Context& ctx, uint8_t* base) {
     game::aspect_fix::ScopedMinimapClear guard;
+    game::aspect_fix::ScopedCityMapDraw map_guard;
     __imp__sub_000C3660(ctx, base);
 }
 
