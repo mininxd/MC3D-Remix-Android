@@ -54,7 +54,7 @@ void Change(uint32_t to, bool up, clock::time_point now) {
     Restart(now + kSettle);
 }
 
-constexpr uint32_t kDynamicMinPercent = 30;
+constexpr uint32_t kDynamicMinPercent = 25;
 constexpr uint32_t kDynamicMaxPercent = 90;
 
 uint32_t TargetFps() {

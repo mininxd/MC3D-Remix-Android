@@ -50,8 +50,8 @@ X86_FUNC(sub_003C36E9) {
     const uint32_t hr = ctx.eax;
     const uint32_t created_obj = game::safe_mem::Read32(pp_stream, 0u);
     const uint64_t n = ++game::dsound_bridge::g_streams_created;
-    if (n <= 16u || hr != 0u) {
-        LOGI("dsound_bridge: IDirectSound::CreateSoundStream #%llu pdssd=0x%08X -> obj=0x%08X hr=0x%08X",
+    if (hr != 0u) {
+        LOGW("dsound_bridge: IDirectSound::CreateSoundStream #%llu pdssd=0x%08X -> obj=0x%08X hr=0x%08X",
              static_cast<unsigned long long>(n), pdssd, created_obj, hr);
     }
 

@@ -148,7 +148,7 @@ uint32_t NormalizedMaxFps(uint32_t fps_cap) {
 }
 
 void SyncDynamicResolutionBounds(game::Options& o, uint32_t fps_cap) {
-    o.dynamic_min_percent = 30;
+    o.dynamic_min_percent = 25;
     o.dynamic_max_percent = 90;
     o.dynamic_target_fps = NormalizedMaxFps(fps_cap);
 }

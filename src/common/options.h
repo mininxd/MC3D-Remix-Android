@@ -31,7 +31,7 @@ struct Options {
     bool dynamic_resolution = false;
     bool frameskip = false;       // auto frameskip targeting 30 FPS when FPS drops below 30
     uint32_t dynamic_target_fps = 60;
-    uint32_t dynamic_min_percent = 30;
+    uint32_t dynamic_min_percent = 25;
     uint32_t dynamic_max_percent = 90;
     uint32_t dynamic_hold = 5;
     float mouse_sensitivity = 1.0f;

@@ -569,7 +569,7 @@ void PhoneFrameDefaults(Settings& s) {
     s.vsync = false;
     game::Options& o = game::Opt();
     o.dynamic_resolution = false;
-    o.dynamic_min_percent = 30;
+    o.dynamic_min_percent = 25;
     o.dynamic_max_percent = 90;
     o.dynamic_target_fps = s.fps_cap;
 }

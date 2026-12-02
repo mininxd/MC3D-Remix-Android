@@ -219,7 +219,9 @@ void Write(Level lv, const char* fmt, ...) {
     EnsureLogFileOpenLocked();
     if (g_file) {
         std::fprintf(g_file, "[%9.3f] [%-6s] [t%04x] %s\n", t, LevelName(lv), tid, msg);
-        std::fflush(g_file);
+        if (lv == Level::Warn || lv == Level::Error) {
+            std::fflush(g_file);
+        }
     }
 }
 
