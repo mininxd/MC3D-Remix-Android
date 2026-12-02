@@ -1835,7 +1835,10 @@ X86_FUNC(sub_00044230) {
 }
 
 // Dynamic 256x256 cubemap reflections toggle (sub_00332EF0 + sub_00332460).
-// Reflections option: 0 = Off (seed initial cubemap only), >= 1 = On (full every-frame high reflections).
+// Reflections option:
+//   0 = Off      (seed initial cubemap only)
+//   1 = Balanced (half-rate: update cubemap every 2nd frame -> ~50% less reflection CPU/GPU cost)
+//   2 = High     (full every-frame dynamic reflections)
 namespace {
 uint32_t g_envmap_last_mgr = 0u;
 uint32_t g_envmap_frame = 0u;
@@ -1844,14 +1847,15 @@ bool g_envmap_run_pass = true;
 
 X86_EXTERN_FUNC(__imp__sub_00332EF0);
 X86_FUNC(sub_00332EF0) {
-    const bool enabled = game::Opt().reflections != 0u;
+    const uint32_t refl = game::Opt().reflections;
     if (ctx.ecx != g_envmap_last_mgr) {
         g_envmap_last_mgr = ctx.ecx;
         g_envmap_frame = 0u;
     }
     const uint32_t frame = g_envmap_frame++;
     const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
-    g_envmap_run_pass = !in_city_map && (enabled || (frame < 2u));
+    const bool want_update = (refl >= 2u) || (refl == 1u && (frame & 1u) == 0u) || (frame < 2u);
+    g_envmap_run_pass = !in_city_map && want_update;
     if (!g_envmap_run_pass) {
         ctx.esp += 4u;  // __thiscall ret 0
         return;
@@ -1862,7 +1866,7 @@ X86_FUNC(sub_00332EF0) {
 X86_EXTERN_FUNC(__imp__sub_00332460);
 X86_FUNC(sub_00332460) {
     if (game::Telemetry().in_city_map.load(std::memory_order_relaxed) ||
-        (game::Opt().reflections == 0u && ctx.ecx == g_envmap_last_mgr && !g_envmap_run_pass)) {
+        (ctx.ecx == g_envmap_last_mgr && !g_envmap_run_pass)) {
         ctx.esp += 4u;  // __thiscall ret 0
         return;
     }

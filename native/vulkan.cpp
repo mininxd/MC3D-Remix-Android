@@ -4,6 +4,7 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -2027,26 +2028,36 @@ struct CoarseHiZ {
     static constexpr int kTH = (kH + 3) / 4;  // 18
 
     bool valid = false;
+    bool has_occluders = false;
+    bool grid_dirty = true;
+    float clear_z_ = 1.0f;
     float l0[kW * kH] = {};
     float l1[kTW * kTH] = {};
     uint8_t occ_mask_[kW * kH] = {};
     float occ_z_[kW * kH] = {};
 
-    void Invalidate() { valid = false; }
+    void Invalidate() {
+        valid = false;
+        has_occluders = false;
+        grid_dirty = true;
+    }
 
     void Reset(float clear_z = 1.0f) {
         const float z = std::clamp(clear_z, 0.0f, 1.0f);
+        has_occluders = false;
         if (z < 0.99f) {
             valid = false;
+            grid_dirty = true;
             return;
         }
-        std::fill(std::begin(l0), std::end(l0), z);
-        std::fill(std::begin(l1), std::end(l1), z);
+        // Defer 39 KB l0/l1 fill until an occluder actually rasterizes into this pass.
+        clear_z_ = z;
+        grid_dirty = true;
         valid = true;
     }
 
     bool IsOccluded(float min_nx, float max_nx, float min_ny, float max_ny, float min_nz) const {
-        if (!valid) return false;
+        if (!valid || !has_occluders) return false;
         if (max_nx < 0.0f || min_nx >= 1.0f || max_ny < 0.0f || min_ny >= 1.0f) return false;
         const int x0 = std::clamp(int(std::floor(min_nx * float(kW) - 1e-3f)), 0, kW - 1);
         const int x1 = std::clamp(int(std::floor(max_nx * float(kW) + 1e-3f)), 0, kW - 1);
@@ -2089,6 +2100,11 @@ struct CoarseHiZ {
         if (a.index_count && !a.index_src) return 0u;
         const uint32_t tri_count = DrawTriCount(a);
         if (tri_count == 0u || tri_count > 1536u) return 0u;
+        if (grid_dirty) {
+            std::fill(std::begin(l0), std::end(l0), clear_z_);
+            std::fill(std::begin(l1), std::end(l1), clear_z_);
+            grid_dirty = false;
+        }
 
         const bool cull_cw = (cull_mode == 0x900u);
         float gx[4096], gy[4096], gz[4096], gw[4096];
@@ -2242,6 +2258,7 @@ struct CoarseHiZ {
                 }
             }
         }
+        if (cells_written > 0u) has_occluders = true;
         return cells_written;
     }
 };
@@ -2249,9 +2266,18 @@ struct CoarseHiZ {
 void FillTransformConstants(const State& s, const float wv[16], const float full[16], DrawConstants& c) {
     Transpose(full, c.wvp);
     Transpose(wv, c.wv);
-    float n[16] = {};
-    InverseTranspose3x3(wv, n);
-    Transpose(n, c.wvn);
+    // Cache InverseTranspose3x3 for consecutive submeshes sharing the same world-view matrix (same car/building).
+    static bool has_cached_wv = false;
+    static float cached_wv[16] = {};
+    static float cached_wvn[16] = {};
+    if (!has_cached_wv || std::memcmp(cached_wv, wv, sizeof(cached_wv)) != 0) {
+        std::memcpy(cached_wv, wv, sizeof(cached_wv));
+        float n[16] = {};
+        InverseTranspose3x3(wv, n);
+        Transpose(n, cached_wvn);
+        has_cached_wv = true;
+    }
+    std::memcpy(c.wvn, cached_wvn, sizeof(cached_wvn));
     for (int t = 0; t < 4; t++) Transpose(s.transforms[kTsTexture0 + size_t(t)].data(), c.tm[t]);
 }
 
@@ -2396,6 +2422,12 @@ private:
         size_t pool_at = 0;  // the descriptor pool sets come from
         size_t total_sets = 0;
         std::unordered_map<uint64_t, VkDescriptorSet> sets;
+        struct SetMru {
+            uint64_t key = 0;
+            VkDescriptorSet set = VK_NULL_HANDLE;
+        };
+        SetMru set_mru[4] = {};
+        uint32_t set_mru_next = 0;
         std::unordered_map<VkImageView, std::vector<uint64_t>> view_keys;
         VkSemaphore acquire = VK_NULL_HANDLE;
     };
@@ -2455,7 +2487,7 @@ private:
     void PollFences();
     void ResetFrame(Frame& f);
     void Transition(Image& im, VkImageLayout to);
-    void BeginRender(Image* color, Image* depth, Image* resolve = nullptr);
+    void BeginRender(Image* color, Image* depth, Image* resolve = nullptr, bool dont_care_c = false);
     void BeginRenderClear(Image* color, Image* depth, bool clear_c, const float cc[4], bool clear_z, float z,
                           bool clear_s, uint32_t stencil, Image* resolve = nullptr);
     void EndRender();
@@ -2598,6 +2630,9 @@ private:
     size_t cache_saved_ = 0;
     size_t pipelines_created_ = 0;
     size_t pipelines_saved_ = 0;
+    uint64_t last_pipe_frame_ = 0;
+    uint64_t last_cache_save_frame_ = 0;
+    float last_raw_frame_ms_ = 16.67f;
     std::mutex pso_cache_lock_;
     std::vector<PsoKey> pso_records_;
     std::unordered_set<uint64_t> pso_record_hashes_;
@@ -2711,6 +2746,24 @@ private:
     std::unordered_map<uint64_t, Target> targets_;
     std::unordered_map<uint64_t, Tex> textures_;
     std::unordered_map<uint64_t, StaticBuf> static_bufs_;
+    struct TexMru {
+        uint64_t key = 0;
+        Tex* ptr = nullptr;
+    };
+    struct SbufMru {
+        uint64_t key = 0;
+        StaticBuf* ptr = nullptr;
+    };
+    TexMru tex_mru_[4] = {};
+    uint32_t tex_mru_next_ = 0;
+    SbufMru sbuf_mru_[4] = {};
+    uint32_t sbuf_mru_next_ = 0;
+    void ClearTexMru() {
+        for (auto& e : tex_mru_) e.ptr = nullptr;
+    }
+    void ClearSbufMru() {
+        for (auto& e : sbuf_mru_) e.ptr = nullptr;
+    }
     std::vector<PendingStaticPromote> pending_promotes_;
     VkDeviceSize static_buf_bytes_ = 0;
     VkDeviceSize static_buf_budget_ = 256ull << 20;
@@ -3269,7 +3322,7 @@ void VulkanBackend::WarmShaderAndPipelineCache() {
                 }
                 const auto elapsed_ms =
                     std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-                if (elapsed_ms < 2500) {
+                if (elapsed_ms < 1200) {
                     if (EnsurePipeline(k, vit->second, pit->second, false) != VK_NULL_HANDLE) {
                         ++warmed_pipes;
                     }
@@ -3430,6 +3483,7 @@ void VulkanBackend::Destroy(Image& im) {
             auto vit = fr.view_keys.find(im.view);
             if (vit != fr.view_keys.end()) {
                 for (uint64_t key : vit->second) fr.sets.erase(key);
+                for (auto& m : fr.set_mru) m.set = VK_NULL_HANDLE;
                 fr.view_keys.erase(vit);
             }
         }
@@ -3482,24 +3536,56 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
             const uint32_t guest_va = uint32_t(p - base);
             const uint64_t key = (uint64_t(guest_va) << 32) | uint64_t(bytes);
             const uint64_t ep = DirtyEpoch(guest_va);
-            const uint64_t sig = FastBufSig(src, bytes);
+            bool have_sig = false;
+            uint64_t sig = 0;
+            auto get_sig = [&]() -> uint64_t {
+                if (!have_sig) {
+                    sig = FastBufSig(src, bytes);
+                    have_sig = true;
+                }
+                return sig;
+            };
 
             // 1. Persistent DEVICE_LOCAL Static Object / Geometry Cache (zero per-frame memcpy, fast VRAM reads!)
             // Cap total tracked keys so transient dynamic buffers never bloat static_bufs_, and NEVER split
-            // an active render pass on mobile TBDR GPUs: promotions are batched outside render passes in FlushPendingPromotes().
+            // an active render pass on mobile TBDR GPUs: promotions are gently paced outside render passes in FlushPendingPromotes().
             ++frame_buf_lookups_;
-            constexpr size_t kMaxPromotesPerFrame = 96u;
-            auto sit = static_bufs_.find(key);
-            if (sit != static_bufs_.end() || static_bufs_.size() < max_static_buf_entries_) {
-                StaticBuf& sb = (sit != static_bufs_.end()) ? sit->second : static_bufs_[key];
-                if (sb.promoted && sb.gpu.buf && sb.bytes == bytes && sb.epoch == ep &&
-                    (sb.last_frame == presents_ + 1 || sb.fast_sig == sig)) {
-                    sb.last_frame = presents_ + 1;
-                    ++perf_static_buf_hits_;
-                    ++frame_buf_hits_;
-                    return {sb.gpu.buf, 0, nullptr};
+            const size_t max_promotes_frame = (last_raw_frame_ms_ > 20.0f) ? 2u : 8u;
+            StaticBuf* sb_ptr = nullptr;
+            for (const auto& m : sbuf_mru_) {
+                if (m.ptr && m.key == key) {
+                    sb_ptr = m.ptr;
+                    break;
                 }
-                if (sb.promoted && (sb.bytes != bytes || sb.epoch != ep || sb.fast_sig != sig)) {
+            }
+            if (!sb_ptr) {
+                auto sit = static_bufs_.find(key);
+                if (sit != static_bufs_.end()) {
+                    sb_ptr = &sit->second;
+                } else if (static_bufs_.size() < max_static_buf_entries_) {
+                    sb_ptr = &static_bufs_[key];
+                }
+                if (sb_ptr) {
+                    sbuf_mru_[sbuf_mru_next_++ & 3u] = {key, sb_ptr};
+                }
+            }
+            if (sb_ptr) {
+                StaticBuf& sb = *sb_ptr;
+                if (sb.promoted && sb.gpu.buf && sb.bytes == bytes && sb.epoch == ep) {
+                    // Lazy FastBufSig: same-frame hits and mature static buffers skip cold RAM probes
+                    // (re-verified 1-in-32 frames and always guarded by DirtyEpoch every frame).
+                    const bool skip_probe =
+                        (sb.last_frame == presents_ + 1) ||
+                        (sb.stable_frames >= 8u && (((presents_ + (guest_va >> 6)) & 31u) != 0u));
+                    if (skip_probe || sb.fast_sig == get_sig()) {
+                        if (sb.last_frame != presents_ + 1 && sb.stable_frames < 64u) ++sb.stable_frames;
+                        sb.last_frame = presents_ + 1;
+                        ++perf_static_buf_hits_;
+                        ++frame_buf_hits_;
+                        return {sb.gpu.buf, 0, nullptr};
+                    }
+                }
+                if (sb.promoted && (sb.bytes != bytes || sb.epoch != ep || sb.fast_sig != get_sig())) {
                     if (sb.gpu.buf) {
                         static_buf_bytes_ -= std::min<VkDeviceSize>(static_buf_bytes_, sb.bytes);
                         Retire(sb.gpu);
@@ -3510,30 +3596,32 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
                     sb.has_aabb = false;
                 }
                 if (!sb.promoted) {
-                    if (sb.bytes == bytes && sb.epoch == ep && sb.fast_sig == sig) {
+                    const uint64_t cur_sig = get_sig();
+                    if (sb.bytes == bytes && sb.epoch == ep && sb.fast_sig == cur_sig) {
                         if (sb.last_frame != presents_ + 1) ++sb.stable_frames;
                     } else {
                         sb.bytes = bytes;
                         sb.epoch = ep;
-                        sb.fast_sig = sig;
+                        sb.fast_sig = cur_sig;
                         sb.stable_frames = 0;
                         sb.queued = false;
                         sb.has_aabb = false;
                     }
                     sb.last_frame = presents_ + 1;
-                    if (sb.stable_frames >= 2u && !sb.queued && bytes <= (8u << 20) &&
+                    if (sb.stable_frames >= 4u && !sb.queued && bytes <= (8u << 20) &&
                         static_buf_bytes_ + bytes <= static_buf_budget_ &&
-                        pending_promotes_.size() < kMaxPromotesPerFrame) {
+                        pending_promotes_.size() < max_promotes_frame) {
                         sb.queued = true;
-                        pending_promotes_.push_back({key, guest_va, bytes, ep, sig});
+                        pending_promotes_.push_back({key, guest_va, bytes, ep, cur_sig});
                     }
                 }
             }
 
             // 2. Intra-frame upload ring deduplication cache
+            const uint64_t cur_sig = get_sig();
             Frame& f = CurrentFrame();
             auto it = f.buf_cache.find(key);
-            if (it != f.buf_cache.end() && it->second.epoch == ep && it->second.sig == sig) {
+            if (it != f.buf_cache.end() && it->second.epoch == ep && it->second.sig == cur_sig) {
                 ++perf_vb_hits_;
                 ++frame_buf_hits_;
                 return it->second.alloc;
@@ -3542,7 +3630,7 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
             if (a.cpu) {
                 std::memcpy(a.cpu, src, bytes);
                 // Re-fetch CurrentFrame() in case Upload() flushed & reset the ring.
-                CurrentFrame().buf_cache[key] = {a, ep, sig};
+                CurrentFrame().buf_cache[key] = {a, ep, cur_sig};
             }
             return a;
         }
@@ -3669,6 +3757,7 @@ void VulkanBackend::ResetFrame(Frame& f) {
         for (VkDescriptorPool p : f.pools) vkResetDescriptorPool(dev_, p, 0);
         f.pool_at = 0;
         f.sets.clear();
+        for (auto& m : f.set_mru) m.set = VK_NULL_HANDLE;
         f.view_keys.clear();
         f.total_sets = 0;
     }
@@ -3746,7 +3835,7 @@ void VulkanBackend::Transition(Image& im, VkImageLayout to) {
 
 // a rendering over the whole of the attachments, which keep what they hold; the one under way carries on when it
 // has the same ones
-void VulkanBackend::BeginRender(Image* color, Image* depth, Image* resolve) {
+void VulkanBackend::BeginRender(Image* color, Image* depth, Image* resolve, bool dont_care_c) {
     if (batch_active_) FlushBatch();
     if (rendering_ && color == rend_color_ && depth == rend_depth_ && resolve == rend_resolve_) return;
     EndRender();
@@ -3779,7 +3868,7 @@ void VulkanBackend::BeginRender(Image* color, Image* depth, Image* resolve) {
     if (!dynamic_) {
         VkFormat cf = color ? color->fmt : VK_FORMAT_UNDEFINED, df = depth ? depth->fmt : VK_FORMAT_UNDEFINED;
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        bi.renderPass = Pass(cf, df, false, false, samples, has_resolve);
+        bi.renderPass = Pass(cf, df, false, false, samples, has_resolve, dont_care_c);
         bi.framebuffer = Framebuffer(cf, df, color ? color->attach : VK_NULL_HANDLE,
                                      depth ? depth->attach : VK_NULL_HANDLE, any->w, any->h,
                                      has_resolve ? resolve->attach : VK_NULL_HANDLE, samples);
@@ -3795,7 +3884,7 @@ void VulkanBackend::BeginRender(Image* color, Image* depth, Image* resolve) {
     if (color) {
         ca.imageView = color->attach;
         ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        ca.loadOp = dont_care_c ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
         ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         if (has_resolve) {
             ca.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
@@ -4113,7 +4202,16 @@ VkDescriptorSet VulkanBackend::Set(const VkImageView views[4], const VkSampler s
     }
     Frame& f = CurrentFrame();
     uint64_t key = Hash(views, sizeof(VkImageView) * 4, Hash(samplers, sizeof(VkSampler) * 4));
+    for (const auto& m : f.set_mru) {
+        if (m.set && m.key == key) {
+            std::memcpy(last_set_views_, views, sizeof(VkImageView) * 4);
+            std::memcpy(last_set_samplers_, samplers, sizeof(VkSampler) * 4);
+            last_set_ = m.set;
+            return m.set;
+        }
+    }
     if (auto it = f.sets.find(key); it != f.sets.end()) {
+        f.set_mru[f.set_mru_next++ & 3u] = {key, it->second};
         std::memcpy(last_set_views_, views, sizeof(VkImageView) * 4);
         std::memcpy(last_set_samplers_, samplers, sizeof(VkSampler) * 4);
         last_set_ = it->second;
@@ -4165,6 +4263,7 @@ VkDescriptorSet VulkanBackend::Set(const VkImageView views[4], const VkSampler s
     }
     vkUpdateDescriptorSets(dev_, vkshader::kBindings, w, 0, nullptr);
     f.sets[key] = set;
+    f.set_mru[f.set_mru_next++ & 3u] = {key, set};
     ++f.total_sets;
     for (int i = 0; i < 4; i++) {
         if (views[i]) f.view_keys[views[i]].push_back(key);
@@ -4277,7 +4376,10 @@ VkPipeline VulkanBackend::FullScreenPipeline(const char* hlsl, const char* ps_en
         {
             std::lock_guard<std::mutex> lk(pso_cache_lock_);
             if (vkCreateGraphicsPipelines(dev_, cache_, 1, &pi, nullptr, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
-            else if (pipe != VK_NULL_HANDLE) ++pipelines_created_;
+            else if (pipe != VK_NULL_HANDLE) {
+                ++pipelines_created_;
+                last_pipe_frame_ = presents_;
+            }
         }
     }
     pipelines_[key] = pipe;
@@ -4385,7 +4487,10 @@ VkPipeline VulkanBackend::OverlayPipeline(bool sdf, VkFormat color) {
         {
             std::lock_guard<std::mutex> lk(pso_cache_lock_);
             if (vkCreateGraphicsPipelines(dev_, cache_, 1, &pi, nullptr, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
-            else if (pipe != VK_NULL_HANDLE) ++pipelines_created_;
+            else if (pipe != VK_NULL_HANDLE) {
+                ++pipelines_created_;
+                last_pipe_frame_ = presents_;
+            }
         }
     }
     pipelines_[key] = pipe;
@@ -4501,8 +4606,11 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
             pipe = VK_NULL_HANDLE;
         } else if (pipe != VK_NULL_HANDLE) {
             ++pipelines_created_;
-            if (record && pso_records_.size() < 8192u && pso_record_hashes_.insert(h).second) {
-                pso_records_.push_back(k);
+            if (record) {
+                last_pipe_frame_ = presents_;
+                if (pso_records_.size() < 8192u && pso_record_hashes_.insert(h).second) {
+                    pso_records_.push_back(k);
+                }
             }
         }
     }
@@ -4799,7 +4907,9 @@ void VulkanBackend::Blit(Image& dst, const VkRect2D& to, Image& src, const float
     const VkImageView views[4] = {src.view, lut_.view, VK_NULL_HANDLE, VK_NULL_HANDLE};
     const VkSampler samplers[4] = {linear_, point_, point_, point_};
     VkDescriptorSet set = Set(views, samplers);
-    BeginRender(&dst, nullptr);
+    const bool full_overwrite =
+        !o.over && to.offset.x == 0 && to.offset.y == 0 && to.extent.width == dst.w && to.extent.height == dst.h;
+    BeginRender(&dst, nullptr, nullptr, full_overwrite);
     BindPipeline(pipe);
     BindSet(set, cb.off, cb.off);
     SetViewport(float(to.offset.x), float(to.offset.y), float(to.extent.width), float(to.extent.height));
@@ -5050,6 +5160,7 @@ bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInf
     VkImageViewType vt = d.cube ? VK_IMAGE_VIEW_TYPE_CUBE : d.depth > 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
     if (!CreateImage(tx.img, tx.fmt, w, h, d.cube ? 1 : d.depth, d.cube ? 6 : 1, tx.levels,
                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, vt, d.cube)) {
+        ClearTexMru();
         textures_.erase(key);
         return false;
     }
@@ -5236,10 +5347,21 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     StagePalette palette;
     ReadStagePalette(s, stage, d, palette);
     const uint64_t key = uint64_t(palette.va) << 32 | d.data;
-    Tex& tx = textures_[key];
+    Tex* tx_ptr = nullptr;
+    for (const auto& m : tex_mru_) {
+        if (m.ptr && m.key == key) {
+            tx_ptr = m.ptr;
+            break;
+        }
+    }
+    if (!tx_ptr) {
+        tx_ptr = &textures_[key];
+        tex_mru_[tex_mru_next_++ & 3u] = {key, tx_ptr};
+    }
+    Tex& tx = *tx_ptr;
     bool same = SameTexture(tx, d);
     if (!same && !CreateTexture(tx, d, fi, key)) return VK_NULL_HANDLE;
-    Tex& t = textures_[key];
+    Tex& t = tx;
     if (t.frame != presents_ + 1 || !same || t.palette != palette.hash) {
         const bool pal_changed = (t.palette != palette.hash);
         t.frame = presents_ + 1;
@@ -5553,14 +5675,15 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             ++frame_culled_;
             return;
         }
+        const float min_px = in_city_map ? 0.25f : 1.25f;
         if (bounds.valid && bounds.all_front_w &&
-            (bounds.max_nx - bounds.min_nx) * float(size.w) < 0.25f &&
-            (bounds.max_ny - bounds.min_ny) * float(size.h) < 0.25f) {
+            (bounds.max_nx - bounds.min_nx) * float(size.w) < min_px &&
+            (bounds.max_ny - bounds.min_ny) * float(size.h) < min_px) {
             ++perf_scissor_culled_;
             ++frame_culled_;
             return;
         }
-        if (main_scene_3d && bounds.valid && bounds.all_front_w) {
+        if (main_scene_3d && hiz_.has_occluders && bounds.valid && bounds.all_front_w) {
             ++perf_hiz_tested_;
             const float occ_z = SimpleState(s, kMSolidOffsetEnable)
                                     ? std::max(0.0f, bounds.min_nz - 2.5e-4f)
@@ -6313,7 +6436,7 @@ void VulkanBackend::ApplyScenePostFx() {
         const VkImageView views[4] = {scene_rt_->img.view, depth_src.view, VK_NULL_HANDLE, VK_NULL_HANDLE};
         const VkSampler samplers[4] = {linear_, point_, point_, point_};
         VkDescriptorSet set = Set(views, samplers);
-        BeginRender(&fx_half_a_, nullptr);
+        BeginRender(&fx_half_a_, nullptr, nullptr, true);
         BindPipeline(prep);
         BindSet(set, cb.off, cb.off);
         SetViewport(0, 0, float(fx_half_a_.w), float(fx_half_a_.h));
@@ -6341,7 +6464,7 @@ void VulkanBackend::ApplyScenePostFx() {
             const VkImageView views[4] = {fx_half_a_.view, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
             const VkSampler samplers[4] = {linear_, point_, point_, point_};
             VkDescriptorSet set = Set(views, samplers);
-            BeginRender(&fx_vol_, nullptr);
+            BeginRender(&fx_vol_, nullptr, nullptr, true);
             BindPipeline(vpipe);
             BindSet(set, cb.off, cb.off);
             SetViewport(0, 0, float(fx_vol_.w), float(fx_vol_.h));
@@ -6766,7 +6889,9 @@ void VulkanBackend::FlushPendingPromotes() {
     }
     // Always runs outside any render pass (right after Begin() in Present()) so mobile TBDR GPUs
     // never suffer mid-frame render-pass splits when city/map geometry streams in.
-    constexpr VkDeviceSize kMaxPromoteBytesPerFrame = 6ull << 20;
+    // Relaxed pacing: cap staging bytes per frame (512 KiB, or 128 KiB after a heavy frame) so
+    // collecting city geometry never causes frame-time spikes while still filling VRAM smoothly.
+    const VkDeviceSize max_promote_bytes = (last_raw_frame_ms_ > 20.0f) ? (128ull << 10) : (512ull << 10);
     VkDeviceSize promoted_this_frame = 0;
     std::vector<VkBufferMemoryBarrier> barriers;
     barriers.reserve(pending_promotes_.size());
@@ -6777,7 +6902,7 @@ void VulkanBackend::FlushPendingPromotes() {
         sb.queued = false;
         if (sb.promoted || sb.bytes != req.bytes || sb.epoch != req.epoch || sb.fast_sig != req.fast_sig) continue;
         if (static_buf_bytes_ + req.bytes > static_buf_budget_) continue;
-        if (promoted_this_frame > 0 && promoted_this_frame + req.bytes > kMaxPromoteBytesPerFrame) continue;
+        if (promoted_this_frame > 0 && promoted_this_frame + req.bytes > max_promote_bytes) continue;
         const uint8_t* src = static_cast<const uint8_t*>(kernel::HostPtr(req.guest_va));
         if (!src || DirtyEpoch(req.guest_va) != req.epoch || FastBufSig(src, req.bytes) != req.fast_sig) continue;
         const uint32_t alloc_bytes = std::max<uint32_t>(req.bytes, 4u);
@@ -6818,7 +6943,7 @@ void VulkanBackend::FlushPendingPromotes() {
 
 void VulkanBackend::ReleaseOldTextures() {
     const bool emergency_trim = low_mem_trim_.exchange(false, std::memory_order_acq_rel);
-    constexpr uint64_t kSweepEvery = 120;
+    constexpr uint64_t kSweepEvery = 240;
     if (!emergency_trim && (presents_ % kSweepEvery != 0)) return;
 
     // Keep city models, objects, and textures resident for long play sessions (~10-20 minutes idle)
@@ -6919,6 +7044,9 @@ void VulkanBackend::ReleaseOldTextures() {
         }
     }
 
+    ClearTexMru();
+    ClearSbufMru();
+
     if (emergency_trim) {
         LOGR("[WARN] vulkan: low-memory trim -> tex=%zu (%llu MB) objBufs=%zu (%llu MB)",
              textures_.size(), (unsigned long long)(texture_bytes_ >> 20),
@@ -6955,6 +7083,8 @@ void VulkanBackend::SavePipelineCache(bool sync) {
     std::vector<char> blob;
     {
         std::lock_guard<std::mutex> lk(pso_cache_lock_);
+        // Skip driver serialization completely when no new pipelines were built since the last save.
+        if (pipelines_created_ == pipelines_saved_ && cache_saved_ != 0) return;
         size_t size = 0;
         if (vkGetPipelineCacheData(dev_, cache_, &size, nullptr) != VK_SUCCESS || size == 0) return;
         if (size == cache_saved_ && pipelines_created_ == pipelines_saved_) return;
@@ -6985,6 +7115,7 @@ void VulkanBackend::SavePipelineCache(bool sync) {
     }
     cache_saving_.store(true, std::memory_order_relaxed);
     std::thread([this, fn = std::move(write_fn)]() mutable {
+        setpriority(PRIO_PROCESS, 0, 10);
         fn();
         cache_saving_.store(false, std::memory_order_relaxed);
     }).detach();
@@ -7033,6 +7164,7 @@ void VulkanBackend::SavePsoKeys(bool sync) {
     }
     pso_saving_.store(true, std::memory_order_relaxed);
     std::thread([this, fn = std::move(write_fn)]() mutable {
+        setpriority(PRIO_PROCESS, 0, 10);
         fn();
         pso_saving_.store(false, std::memory_order_relaxed);
     }).detach();
@@ -7094,6 +7226,7 @@ void VulkanBackend::Present(const Surface& front) {
     const float raw_frame_ms = std::chrono::duration<float, std::milli>(now - last_present_t_).count();
     last_present_t_ = now;
     if (raw_frame_ms > 0.2f && raw_frame_ms < 250.0f) {
+        last_raw_frame_ms_ = raw_frame_ms;
         ema_frame_ms_ = ema_frame_ms_ * 0.85f + raw_frame_ms * 0.15f;
     }
     double el = std::chrono::duration<double>(now - fps_t_).count();
@@ -7132,7 +7265,14 @@ void VulkanBackend::Present(const Surface& front) {
     frame_culled_ = 0;
     frame_buf_lookups_ = 0;
     frame_buf_hits_ = 0;
-    if (presents_ == 60 || presents_ == 180 || presents_ % 300 == 0) {
+    // Relaxed shader/pipeline cache saving: wait until pipeline creation has been quiet for >= 180 frames
+    // (~3-6s) and space periodic saves to >= 1800 frames (~30-60s) so collecting cache never stalls gameplay.
+    // Background/exit hooks (FlushShaderCaches) still guarantee immediate synchronous persistence.
+    const bool first_save_due = (last_cache_save_frame_ == 0 && presents_ >= 300);
+    const bool periodic_due = (last_cache_save_frame_ != 0 && presents_ >= last_cache_save_frame_ + 1800);
+    const bool pipe_quiet = (presents_ >= last_pipe_frame_ + 180);
+    if ((first_save_due || periodic_due) && pipe_quiet && (presents_ % 240 != 0)) {
+        last_cache_save_frame_ = presents_;
         SavePipelineCache(false);
         SavePsoKeys(false);
     }
