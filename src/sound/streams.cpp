@@ -23,6 +23,24 @@ constexpr uint32_t kStreamDescCallback = 12;
 constexpr uint32_t kStreamDescContext = 16;
 constexpr uint32_t kStreamDescMixBins = 20;
 
+static uint32_t ActiveStreamCountLocked() {
+    uint32_t n = 0u;
+    for (const auto& kv : g_voices) {
+        if (kv.second.stream && kv.second.active) ++n;
+    }
+    return n;
+}
+
+static uint32_t HashPcmPrefix(const std::vector<uint8_t>& buf) {
+    uint32_t h = 2166136261u;
+    const size_t n = std::min<size_t>(buf.size(), 128u);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= buf[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
 HLE_STDCALL(DirectSoundCreateStream, 2) {
     XDK_REQUIRE("dsound", XDK_KEY(CDirectSoundStream_Vtable), XDK_KEY(CDirectSoundStream_Vtable2),
                 XDK_DATA(DSound_StreamVtable), XDK_DATA(DSound_StreamVtable2));
@@ -67,24 +85,6 @@ HLE_STDCALL(DirectSoundCreateStream, 2) {
         return r;                                               \
     }                                                           \
     static uint32_t str_##name([[maybe_unused]] Voice& v, [[maybe_unused]] const Args& a)
-
-static uint32_t ActiveStreamCountLocked() {
-    uint32_t n = 0u;
-    for (const auto& kv : g_voices) {
-        if (kv.second.stream && kv.second.active) ++n;
-    }
-    return n;
-}
-
-static uint32_t HashPcmPrefix(const std::vector<uint8_t>& buf) {
-    uint32_t h = 2166136261u;
-    const size_t n = std::min<size_t>(buf.size(), 128u);
-    for (size_t i = 0; i < n; ++i) {
-        h ^= buf[i];
-        h *= 16777619u;
-    }
-    return h;
-}
 
 // the stream's callbacks still queued and those of its flushed packets, in order, go to the calling thread
 static void FlushStream(Voice& v) {
