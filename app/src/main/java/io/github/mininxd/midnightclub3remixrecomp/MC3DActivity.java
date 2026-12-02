@@ -283,9 +283,6 @@ public class MC3DActivity extends SDLActivity {
                     mTextEdit.setVisibility(View.GONE);
                     mTextEdit.setFocusable(false);
                     mTextEdit.setFocusableInTouchMode(false);
-                    if (Build.VERSION.SDK_INT >= 21) {
-                        mTextEdit.setShowSoftInputOnFocus(false);
-                    }
                     mTextEdit.clearFocus();
                 }
                 if (Build.VERSION.SDK_INT >= 30) {
