@@ -113,7 +113,14 @@ STREAM(GetInfo, 2) {
     return 0;
 }
 STREAM(GetStatus, 2) {
-    W32(a[1], v.packets.size() < v.max_packets ? 1u : 0u);  // XMEDIASTATUS_ACCEPT_INPUT
+    // XDK 5849 DSSTREAMSTATUS_* flags (CXACTVoice::IsPlaying tests DSSTREAMSTATUS_PLAYING = 0x10000).
+    uint32_t status = 0u;
+    if (v.packets.size() < v.max_packets) status |= 0x00000001u;  // DSSTREAMSTATUS_READY / XMEDIASTATUS_ACCEPT_INPUT
+    if (v.active && !v.paused && !v.sync) status |= 0x00010000u;  // DSSTREAMSTATUS_PLAYING
+    if (v.paused) status |= 0x00020000u;                          // DSSTREAMSTATUS_PAUSED
+    if (v.active && v.packets.empty()) status |= 0x00040000u;     // DSSTREAMSTATUS_STARVED
+    if (v.sync) status |= 0x00080000u;                            // DSSTREAMSTATUS_PAUSEDEX
+    W32(a[1], status);
     return 0;
 }
 STREAM(Process, 3) {

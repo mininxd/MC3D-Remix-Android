@@ -443,7 +443,7 @@ void ApplyNativeScreenTitle(X86Context& ctx, uint8_t* base, NativePage page) {
         if (page == NativePage::Display) title = "Display Options";
         else if (page == NativePage::Quality) title = "Quality Options";
         else if (page == NativePage::CheatCollections) title = "Cheat Collections";
-        else title = "Touchscreen Options";
+        else title = "Touchscreen";
     }
 
     auto* dst = static_cast<char*>(kernel::HostPtr(title_buf_va));

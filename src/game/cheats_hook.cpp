@@ -1828,6 +1828,57 @@ X86_FUNC(sub_000B2F80) {
     __imp__sub_000B2F80(ctx, base);
 }
 
+namespace {
+thread_local uint32_t t_hi_fps_swf_tick = 0u;
+
+bool IsHighFpsOptionsArrowClip(uint32_t name_va) {
+    if (name_va == 0u || !game::safe_mem::CanAccess(name_va, 1u)) return false;
+    char buf[24];
+    size_t i = 0;
+    for (; i + 1 < sizeof(buf); ++i) {
+        if (!game::safe_mem::CanAccess(name_va + static_cast<uint32_t>(i), 1u)) break;
+        const char c = static_cast<char>(game::safe_mem::Read8(name_va + static_cast<uint32_t>(i), 0u));
+        buf[i] = c;
+        if (c == '\0') break;
+    }
+    buf[i] = '\0';
+    return std::strcmp(buf, "twoside_left") == 0 ||
+           std::strcmp(buf, "twoside_right") == 0 ||
+           std::strcmp(buf, "leftArrow") == 0 ||
+           std::strcmp(buf, "rightArrow") == 0 ||
+           std::strcmp(buf, "RightArrow") == 0 ||
+           std::strcmp(buf, "animarrow") == 0;
+}
+}  // namespace
+
+// Flash swfINSTANCE::AdvanceFrame: __thiscall void sub_00065950() [ret 0].
+// pause_x.xbck is authored at 60 FPS (frameRate = 0x3C00) while reusing the same 25-frame
+// option-arrow pulse sprites from 15 FPS bg_options.xbck (frameRate = 0x0F00), causing the
+// left/right arrows in Pause Options to blink 4x too fast (~2.4 Hz). Throttle arrow sprites
+// in >30 FPS SWF movies to 1/4 rate (15 FPS) so they pulse smoothly like Main Menu Options.
+X86_FUNC(sub_00065950) {
+    if (ctx.ecx != 0u) {
+        const uint32_t swf_file_va = game::safe_mem::Read32(0x00501418u, 0u);
+        if (swf_file_va != 0u && game::safe_mem::CanAccess(swf_file_va + 0x28u, 2u)) {
+            const uint16_t frame_rate = kernel::R16(swf_file_va + 0x28u);
+            if (frame_rate > 0x1E00u) {  // > 30.0 FPS (e.g., 60 FPS pause_x.xbck = 0x3C00)
+                const uint32_t root_va = game::safe_mem::Read32(0x00501424u, 0u);
+                if (ctx.ecx == root_va) {
+                    ++t_hi_fps_swf_tick;
+                } else if ((t_hi_fps_swf_tick & 3u) != 0u &&
+                           game::safe_mem::CanAccess(ctx.ecx + 0x7Cu, 4u)) {
+                    const uint32_t name_va = kernel::R32(ctx.ecx + 0x7Cu);
+                    if (IsHighFpsOptionsArrowClip(name_va)) {
+                        ctx.esp += 4u;  // __thiscall ret 0
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    __imp__sub_00065950(ctx, base);
+}
+
 // Flash swfINSTANCE::Draw: __thiscall void sub_000659D0(swfDRAWSTATE* state) [ret 0x04].
 // Skips drawing ALL Xbox controller button icons & prompt clips (A/B/X/Y/L/R/triggers/RStick/prompt*)
 // across Main Menu, Save/Load, Options, Pause, Garage, Vinyl, and Full City Map while touchscreen is active.
