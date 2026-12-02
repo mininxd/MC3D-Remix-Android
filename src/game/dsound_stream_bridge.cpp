@@ -11,6 +11,7 @@
 
 // SYM_DirectSoundCreateStream in generated/game/image_symbols.h
 extern "C" void sub_003C391A(X86Context& ctx, uint8_t* base);
+X86_EXTERN_FUNC(__imp__sub_00407F5F);
 
 namespace game {
 namespace dsound_bridge {
@@ -56,4 +57,17 @@ X86_FUNC(sub_003C36E9) {
     }
 
     ctx.esp = saved_esp + 20u;
+}
+
+// Strong override for XACT WaveBank::GetPacketSize (sub_00407F5F, __thiscall ret 0x08).
+// For 44.1 kHz stereo WMA radio tracks (mx.xwb), XACT computes 500ms * 176400 B/s = 90,112 bytes
+// per packet (11 * 8192), forcing WmaCreateDecoder to read a 720 KB lookahead buffer and
+// synchronously decode 180 KB (1.02s) of WMA on the main thread on every radio track switch.
+// Clamping to XACT's own native 16,384-byte (0x4000 = 2 * 8192 = 8 sectors, 128 KB lookahead)
+// WMA packet size keeps ~186ms double-buffered audio while cutting radio-switch stutter by ~5.5x.
+X86_FUNC(sub_00407F5F) {
+    __imp__sub_00407F5F(ctx, base);
+    if (ctx.eax >= 65536u && (ctx.eax % 2048u) == 0u) {
+        ctx.eax = 0x4000u;  // 16,384 bytes (93ms/pkt, 186ms total double-buffered)
+    }
 }

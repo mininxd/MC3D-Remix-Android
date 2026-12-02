@@ -19,15 +19,35 @@ namespace {
 
 using clock = std::chrono::steady_clock;
 
-constexpr auto kWindow = std::chrono::seconds(2);            // sustained window to damp 1s corner jitter
+constexpr auto kWindow = std::chrono::milliseconds(1500);    // responsive sustained measurement window
 constexpr auto kHitch = std::chrono::milliseconds(250);      // a frame this long is a load or a pause: no measure
-constexpr auto kSettle = std::chrono::milliseconds(800);     // after a change, let pipeline & queues settle
-constexpr auto kCeilingFor = std::chrono::seconds(60);       // a failed step up is locked out longer to prevent ping-pong
-constexpr auto kRaiseFailWindow = std::chrono::seconds(12);  // drop within 12s after step-up marks that tier too heavy
+constexpr auto kSettle = std::chrono::milliseconds(700);     // after a change, let pipeline & queues settle
+constexpr auto kCeilingFor = std::chrono::seconds(25);       // temporary lockout after a failed step-up
+constexpr auto kRaiseFailWindow = std::chrono::seconds(8);   // drop within 8s after step-up marks that tier too heavy
 constexpr uint32_t kStep = 5;                                // percent, as the RENDER RESOLUTION row steps
-constexpr float kLow = 0.87f;   // of the target: under this (twice, or severely) the resolution steps down
-constexpr float kSevereLow = 0.78f;  // immediate drop threshold for heavy bottleneck
-constexpr float kHeld = 0.98f;  // and at this the target is held
+
+// Per-tier FPS hysteresis bands:
+//   - <= 30 FPS cap: comfort 26..30 (~5 FPS margin); raise at >= 26, drop only below 24.
+//   - ~60 FPS cap:   comfort 46..60 (~15 FPS margin); raise at >= 46, drop only below 43.
+//   - > 60 FPS cap:  floor at 60 FPS (~5 FPS margin); never drop while >= 55, raise at >= 58.
+struct FpsBand {
+    float drop_fps;
+    float severe_fps;
+    float raise_fps;
+    float scale_ref;
+};
+
+FpsBand BandForTarget(float target) {
+    if (target <= 35.0f) {
+        return {std::max(18.0f, target - 6.0f), std::max(15.0f, target - 9.0f),
+                std::max(20.0f, target - 4.0f), std::max(24.0f, target - 2.0f)};
+    }
+    if (target <= 65.0f) {
+        return {target - 17.0f, target - 23.0f, target - 14.0f, target - 10.0f};
+    }
+    // High refresh / >60 FPS cap: hold 60 FPS as the baseline so running 55-60+ never lowers scale.
+    return {55.0f, 48.0f, 58.0f, 60.0f};
+}
 
 std::atomic<uint32_t> g_percent{0};  // 0 until play starts it, then the resolution in use
 
@@ -109,20 +129,21 @@ void Frame() {
     float fps = float(g_frames) / std::chrono::duration<float>(el).count();
     Restart(now);
     float target = float(TargetFps());
+    const FpsBand band = BandForTarget(target);
     uint32_t lo = kDynamicMinPercent, hi = kDynamicMaxPercent;
-    if (fps < target * kLow) {
+    if (fps < band.drop_fps) {
         if (p <= lo) {
             g_low_streak = 0;
             return;
         }
         const bool just_raised_drop = g_raised && (now - g_changed < kRaiseFailWindow);
-        const bool severe_drop = fps < target * kSevereLow;
+        const bool severe_drop = fps < band.severe_fps;
         ++g_low_streak;
         if (!just_raised_drop && !severe_drop && g_low_streak < 2u) {
             return;
         }
         // the cost goes with the pixels, the square of the percent
-        uint32_t to = Floor(uint32_t(float(p) * std::sqrt(fps / target)));
+        uint32_t to = Floor(uint32_t(float(p) * std::sqrt(fps / band.scale_ref)));
         to = std::clamp(std::min(to, p - kStep), lo, hi);
         // a step up that the drop followed within kRaiseFailWindow: lock out that tier
         if (just_raised_drop) {
@@ -133,8 +154,8 @@ void Frame() {
         return;
     }
     g_low_streak = 0;
-    if (fps < target * kHeld || p >= hi) return;
-    if (now - g_changed < std::chrono::seconds(std::max(o.dynamic_hold, 8u))) return;
+    if (fps < band.raise_fps || p >= hi) return;
+    if (now - g_changed < std::chrono::seconds(std::max(o.dynamic_hold, 4u))) return;
     uint32_t to = std::min(p + kStep, hi);
     if (now < g_ceiling_until && to >= g_ceiling) return;
     Change(to, true, now);

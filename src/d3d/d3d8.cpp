@@ -1172,9 +1172,22 @@ HLE_STDCALL(D3DDevice_SetPixelShaderConstant, 3) {
 
 // drawing
 
+namespace {
+bool CaptureNavTriggersBounds(const void* vertices, uint32_t count, uint32_t stride, const uint16_t* indices);
+}  // namespace
+
 HLE_STDCALL(D3DDevice_DrawVertices, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     SyncDeferred();
+    auto& tel = game::Telemetry();
+    if (tel.nav_triggers_capture.load(std::memory_order_relaxed) ||
+        tel.nav_prompt_capture.load(std::memory_order_relaxed)) {
+        const auto& st = g_state.streams[0];
+        const void* verts = (st.vb && st.stride)
+            ? static_cast<const uint8_t*>(HostPtr(mem::VirtualFromPhysical(R32(st.vb + kResData)))) + size_t(a[1]) * st.stride
+            : nullptr;
+        if (CaptureNavTriggersBounds(verts, a[2], st.stride, nullptr)) return 0;
+    }
     if (g_backend) g_backend->Draw(g_state, a[0], a[1], a[2], nullptr);
     return 0;
 }
@@ -1184,6 +1197,15 @@ HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
     Walk(Dev(kDevPush));
     SyncDeferred();
     const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
+    auto& tel = game::Telemetry();
+    if (tel.nav_triggers_capture.load(std::memory_order_relaxed) ||
+        tel.nav_prompt_capture.load(std::memory_order_relaxed)) {
+        const auto& st = g_state.streams[0];
+        const void* verts = (st.vb && st.stride)
+            ? static_cast<const uint8_t*>(HostPtr(mem::VirtualFromPhysical(R32(st.vb + kResData)))) + size_t(g_state.base_vertex) * st.stride
+            : nullptr;
+        if (CaptureNavTriggersBounds(verts, a[1], st.stride, reinterpret_cast<const uint16_t*>(indices))) return 0;
+    }
     if (g_backend) g_backend->Draw(g_state, a[0], 0, a[1], indices);
     return 0;
 }
