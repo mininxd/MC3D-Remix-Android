@@ -420,11 +420,10 @@ public class MC3DActivity extends SDLActivity {
         if (!r.changes.isEmpty()) msg.append("\n\nWhat's new:\n").append(r.changes);
         msg.append("\n\nInstall it over this one: your settings and saves stay.");
         dialog = new AlertDialog.Builder(this)
-                .setTitle("Update available")
+                .setTitle("Update available " + r.tag)
                 .setMessage(msg)
-                .setPositiveButton("Download", (d, w) -> open(r.apk != null ? r.apk : r.page))
-                .setNeutralButton("Skip this version", (d, w) -> UpdateChecker.skip(this, r.tag))
-                .setNegativeButton("Later", null)
+                .setPositiveButton("Update", (d, w) -> open(r.apk != null ? r.apk : r.page))
+                .setNegativeButton("Don't show again", (d, w) -> UpdateChecker.skip(this, r.tag))
                 .show();
     }
 

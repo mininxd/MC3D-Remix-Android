@@ -99,7 +99,7 @@ final class UpdateChecker {
         c.setConnectTimeout(TIMEOUT_MS);
         c.setReadTimeout(TIMEOUT_MS);
         c.setRequestProperty("Accept", "application/vnd.github+json");
-        c.setRequestProperty("User-Agent", "Black-Android");
+        c.setRequestProperty("User-Agent", "MC3D-Remix-Android");
         try {
             if (c.getResponseCode() != 200) return null;  // 404 when there is no release yet
             JSONObject j = new JSONObject(read(c.getInputStream()));
