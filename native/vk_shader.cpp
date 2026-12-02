@@ -2,6 +2,7 @@
 #include "vk_shader.h"
 
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -10,6 +11,7 @@
 #include <regex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <SPIRV/GlslangToSpv.h>
 #include <glslang/Public/ResourceLimits.h>
@@ -25,6 +27,7 @@ std::filesystem::path g_dir;
 std::mutex g_lock;
 std::mutex g_cache_lock;
 std::unordered_map<uint64_t, std::vector<uint32_t>> g_mem_cache;
+std::unordered_set<uint64_t> g_persisted;
 
 // Async background writer for packed SPIR-V archive (eliminates Android FUSE open/write stalls on render thread)
 struct PendingSpv {
@@ -33,8 +36,10 @@ struct PendingSpv {
 };
 std::mutex g_io_lock;
 std::condition_variable g_io_cv;
+std::condition_variable g_io_done_cv;
 std::deque<PendingSpv> g_io_queue;
 bool g_io_started = false;
+bool g_io_busy = false;
 
 // bumped when the translation below changes, so older cached modules are not used
 constexpr uint32_t kCacheVersion = 3;
@@ -138,24 +143,47 @@ void StartIoThreadLocked() {
     const std::filesystem::path pack_path = PackPath();
     std::thread([pack_path] {
         for (;;) {
-            PendingSpv job;
+            std::deque<PendingSpv> batch;
             {
                 std::unique_lock lk(g_io_lock);
                 g_io_cv.wait(lk, [] { return !g_io_queue.empty(); });
-                job = std::move(g_io_queue.front());
-                g_io_queue.pop_front();
+                batch.swap(g_io_queue);
+                g_io_busy = true;
             }
-            std::ofstream f(pack_path, std::ios::binary | std::ios::app);
-            if (!f) continue;
-            struct EntryHeader {
-                uint32_t magic;
-                uint32_t word_count;
-                uint64_t hash;
-            } hdr{kPackMagic, uint32_t(job.spirv.size()), job.hash};
-            f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
-            f.write(reinterpret_cast<const char*>(job.spirv.data()), std::streamsize(job.spirv.size() * 4));
+            {
+                std::ofstream f(pack_path, std::ios::binary | std::ios::app);
+                if (f) {
+                    struct EntryHeader {
+                        uint32_t magic;
+                        uint32_t word_count;
+                        uint64_t hash;
+                    };
+                    for (const PendingSpv& job : batch) {
+                        EntryHeader hdr{kPackMagic, uint32_t(job.spirv.size()), job.hash};
+                        f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+                        f.write(reinterpret_cast<const char*>(job.spirv.data()),
+                                std::streamsize(job.spirv.size() * 4));
+                    }
+                    f.flush();
+                }
+            }
+            {
+                std::lock_guard lk(g_io_lock);
+                g_io_busy = false;
+            }
+            g_io_done_cv.notify_all();
         }
     }).detach();
+}
+
+void QueuePersistLocked(uint64_t hash, const std::vector<uint32_t>& spirv) {
+    if (g_dir.empty() || !g_persisted.insert(hash).second) return;
+    {
+        std::lock_guard lk(g_io_lock);
+        StartIoThreadLocked();
+        g_io_queue.push_back({hash, spirv});
+    }
+    g_io_cv.notify_one();
 }
 
 void LoadPackIntoMemory() {
@@ -174,10 +202,12 @@ void LoadPackIntoMemory() {
         std::vector<uint32_t> spv(hdr.word_count);
         if (!f.read(reinterpret_cast<char*>(spv.data()), std::streamsize(size_t(hdr.word_count) * 4))) break;
         g_mem_cache[hdr.hash] = std::move(spv);
+        g_persisted.insert(hdr.hash);
         ++loaded;
     }
     if (loaded > 0) {
-        LOGI("[OK] vkshader: preloaded %zu cached SPIR-V shaders from shaders_pack_v%u.bin", loaded, kCacheVersion);
+        LOGI("[OK] vkshader: preloaded %zu unique cached SPIR-V shaders from shaders_pack_v%u.bin",
+             g_mem_cache.size(), kCacheVersion);
     }
 }
 
@@ -202,28 +232,15 @@ bool Load(uint64_t hash, std::vector<uint32_t>& spirv) {
     {
         std::lock_guard lk(g_cache_lock);
         g_mem_cache[hash] = spirv;
+        QueuePersistLocked(hash, spirv);
     }
-    {
-        std::lock_guard lk(g_io_lock);
-        StartIoThreadLocked();
-        g_io_queue.push_back({hash, spirv});
-    }
-    g_io_cv.notify_one();
     return true;
 }
 
 void Store(uint64_t hash, const std::vector<uint32_t>& spirv) {
-    {
-        std::lock_guard lk(g_cache_lock);
-        g_mem_cache[hash] = spirv;
-    }
-    if (g_dir.empty()) return;
-    {
-        std::lock_guard lk(g_io_lock);
-        StartIoThreadLocked();
-        g_io_queue.push_back({hash, spirv});
-    }
-    g_io_cv.notify_one();
+    std::lock_guard lk(g_cache_lock);
+    g_mem_cache[hash] = spirv;
+    QueuePersistLocked(hash, spirv);
 }
 
 // Safe SPIR-V RelaxedPrecision (FP16) decoration pass for MC3D pixel shader combiner math.
@@ -377,6 +394,28 @@ bool Compile(const std::string& hlsl, const char* entry, Stage stage, uint64_t h
     }
     Store(hash, spirv);
     return true;
+}
+
+void ForEachCached(const std::function<void(uint64_t, const std::vector<uint32_t>&)>& fn) {
+    if (!fn) return;
+    std::vector<std::pair<uint64_t, std::vector<uint32_t>>> snap;
+    {
+        std::lock_guard lk(g_cache_lock);
+        snap.reserve(g_mem_cache.size());
+        for (const auto& [h, spv] : g_mem_cache) snap.emplace_back(h, spv);
+    }
+    for (const auto& [h, spv] : snap) fn(h, spv);
+}
+
+size_t CachedCount() {
+    std::lock_guard lk(g_cache_lock);
+    return g_mem_cache.size();
+}
+
+void Flush() {
+    std::unique_lock lk(g_io_lock);
+    if (!g_io_started) return;
+    g_io_done_cv.wait_for(lk, std::chrono::milliseconds(750), [] { return g_io_queue.empty() && !g_io_busy; });
 }
 
 }  // namespace vkshader

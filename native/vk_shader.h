@@ -1,6 +1,8 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -19,5 +21,10 @@ enum class Stage { Vertex, Pixel };
 void Init(const std::filesystem::path& cache_dir);
 // the SPIR-V of hlsl's entry point, named "main" in the module; false after logging why
 bool Compile(const std::string& hlsl, const char* entry, Stage stage, uint64_t hash, std::vector<uint32_t>& spirv);
+// Iterate every preloaded/compiled SPIR-V binary in RAM (used to warm VkShaderModules on startup)
+void ForEachCached(const std::function<void(uint64_t, const std::vector<uint32_t>&)>& fn);
+size_t CachedCount();
+// Wait for any queued SPIR-V disk writes to flush cleanly (called on Android background/exit)
+void Flush();
 
 }  // namespace vkshader

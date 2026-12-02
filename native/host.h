@@ -79,6 +79,12 @@ namespace input {
 void OnPadEvent(const SDL_Event& e);
 }
 
+// GPU shader/pipeline/object cache hooks (vulkan.cpp)
+namespace gpu {
+void FlushShaderCaches();
+void RequestLowMemoryTrim();
+}  // namespace gpu
+
 // the touch controls and SDL's keyboard and mouse (touch.cpp)
 namespace touch {
 // Native Vulkan 2D overlay primitive (mode 0 = textured SVG/font atlas, mode 1 = SDF rounded panel/border)

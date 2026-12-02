@@ -735,11 +735,13 @@ void Dispatch(const SDL_Event& e) {
     switch (e.type) {
         case SDL_EVENT_QUIT:
         case SDL_EVENT_TERMINATING:
+            gpu::FlushShaderCaches();
             logx::Flush();
             kernel::Shutdown(0);
             break;
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
             SetForeground(false);
+            gpu::FlushShaderCaches();
             break;
         case SDL_EVENT_DID_ENTER_FOREGROUND:
             SetForeground(true);
@@ -751,6 +753,7 @@ void Dispatch(const SDL_Event& e) {
             break;
         case SDL_EVENT_LOW_MEMORY:
             LOGW("app: Android is low on memory");
+            gpu::RequestLowMemoryTrim();
             break;
         case SDL_EVENT_SENSOR_UPDATE:
         case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
