@@ -83,6 +83,8 @@ struct Voice {
     uint32_t callback = 0;
     uint32_t context = 0;
     std::deque<Packet> packets;
+    uint32_t last_logged_status = 0xFFFFFFFFu;
+    uint32_t pkts_since_reset = 0u;
     // levels
     float volume = 1;
     float headroom = 1;
