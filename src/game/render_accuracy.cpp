@@ -66,6 +66,7 @@ uint32_t g_last_dev_pal[4] = {};
 std::unordered_map<uint32_t, uint32_t> g_ps_orig_def54;
 
 struct PsMetaEntry {
+    const void* ps_ptr = nullptr;
     uint32_t handle = 0u;
     uint32_t orig_def54 = 0u;
     uint32_t read_mask = 0u;
@@ -265,10 +266,11 @@ void SyncProgrammablePixelShader(gpu::State& s, const std::array<gpu::TextureDes
     const uint32_t rs_state = s.rs[gpu::kRsPsTextureModes];
 
     const uint32_t ps_handle = s.ps->handle;
+    const void* ps_ptr = s.ps.get();
     PsMetaEntry& slot = g_ps_meta_cache[(ps_handle ^ (ps_handle >> 8)) & (kPsMetaSlots - 1u)];
     uint32_t orig_def54 = s.ps->def[54];
     uint32_t read_mask = 0u;
-    if (slot.valid && slot.handle == ps_handle) {
+    if (slot.valid && slot.ps_ptr == ps_ptr && slot.handle == ps_handle) {
         orig_def54 = slot.orig_def54;
         read_mask = slot.read_mask;
     } else {
@@ -278,7 +280,7 @@ void SyncProgrammablePixelShader(gpu::State& s, const std::array<gpu::TextureDes
             orig_def54 = it->second;
         }
         read_mask = ScanCombinerTexRegisterMask(s.ps->def);
-        slot = {ps_handle, orig_def54, read_mask, true};
+        slot = {ps_ptr, ps_handle, orig_def54, read_mask, true};
     }
 
     uint32_t eff_modes = orig_def54;

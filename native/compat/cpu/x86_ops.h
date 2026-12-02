@@ -30,13 +30,13 @@ typedef double __attribute__((aligned(1), may_alias)) x86_f64u;
 #define X86_MEMF64(a) (*(x86_f64u*)(base + (uint32_t)(a)))
 #define X86_PTR(T, a) ((T*)(base + (uint32_t)(a)))
 
-#define X86_FUNC(name) extern "C" void name(X86Context& __restrict ctx, uint8_t* __restrict base)
-#define X86_EXTERN_FUNC(name) extern "C" void name(X86Context& __restrict ctx, uint8_t* __restrict base)
+#define X86_FUNC(name) extern "C" void name(X86Context& ctx, uint8_t* base)
+#define X86_EXTERN_FUNC(name) extern "C" void name(X86Context& ctx, uint8_t* base)
 #define X86_WEAK_FUNC(name, impl) \
-    extern "C" __attribute__((weak, alias(#impl))) void name(X86Context& __restrict ctx, uint8_t* __restrict base);
+    extern "C" __attribute__((weak, alias(#impl))) void name(X86Context& ctx, uint8_t* base);
 // [xbe] trace: logs the caller and arguments on entry, eax on return
 #define X86_TRACED_FUNC(name, impl, va)                                                                    \
-    extern "C" __attribute__((weak, noinline)) void name(X86Context& __restrict ctx, uint8_t* __restrict base) { \
+    extern "C" __attribute__((weak, noinline)) void name(X86Context& ctx, uint8_t* base) { \
         uint32_t x86_ret = x86_trace(ctx, va, 0);                                                          \
         impl(ctx, base);                                                                                   \
         x86_trace(ctx, va, x86_ret);                                                                       \
@@ -52,12 +52,8 @@ typedef double __attribute__((aligned(1), may_alias)) x86_f64u;
 #define X86_SAVE_FLAGS() (ctx.cf = cf, ctx.zf = zf, ctx.sf = sf, ctx.of = of, ctx.pf = pf)
 #define X86_LOAD_FLAGS() uint32_t cf = ctx.cf, zf = ctx.zf, sf = ctx.sf, of = ctx.of, pf = ctx.pf
 
-#if UINTPTR_MAX > 0xFFFFFFFFu
-using x86_guest_space_t = uint8_t[0xFFFFFFFFu];
-#define X86_BARRIER() __asm__ volatile("" : "+m"(*reinterpret_cast<x86_guest_space_t*>(base)))
-#else
+// Full compiler memory barrier so recompiler atomics/fences never hoist across guest or ctx state.
 #define X86_BARRIER() __asm__ volatile("" ::: "memory")
-#endif
 
 #define X86_PARITY(r) ((uint32_t)(__builtin_parity((uint32_t)(r)&0xFF) ^ 1))
 

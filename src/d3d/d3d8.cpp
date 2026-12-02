@@ -129,8 +129,9 @@ void Release(X86Context& ctx, uint32_t res) {
     if (!res) return;
     uint32_t common = R32(res + kResCommon);
     // Fast path when internal refcount stays > 0, or drops to 0 on a non-surface still held by title refs.
-    if ((common & kInternalRefs) != kInternalRef ||
-        ((common & kTypeMask) != kTypeSurface && (common & kTitleRefs) != 0u)) {
+    // Use > kInternalRef (never !=) so an already-zero internal refcount never underflows into type/flag bits.
+    if ((common & kInternalRefs) > kInternalRef ||
+        ((common & kInternalRefs) == kInternalRef && (common & kTypeMask) != kTypeSurface && (common & kTitleRefs) != 0u)) {
         W32(res, common - kInternalRef);
         return;
     }
@@ -234,7 +235,7 @@ void UpdateViewportConstants() {
     float x = v.x + g_state.ss_offset_x + hw;
     float y = v.y + g_state.ss_offset_y + hh;
     g_state.vsc[kViewportOffset] = {x, y, v.min_z * g_state.zscale, 0};
-    gpu::MarkStateDirty(gpu::kDirtyVsc | gpu::kDirtyScissor);
+    gpu::MarkStateDirty(gpu::kDirtyVsc | gpu::kDirtyScissor | gpu::kDirtyLighting);
 }
 
 void SetComplex(uint32_t rs, uint32_t v) {

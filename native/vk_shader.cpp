@@ -44,7 +44,7 @@ bool g_io_busy = false;
 bool g_io_flush_req = false;
 
 // bumped when the translation below changes, so older cached modules are not used
-constexpr uint32_t kCacheVersion = 4;
+constexpr uint32_t kCacheVersion = 5;
 constexpr uint32_t kPackMagic = 0x53505650u;  // 'SPVP'
 
 struct Param {
@@ -255,10 +255,10 @@ void Store(uint64_t hash, const std::vector<uint32_t>& spirv) {
     QueuePersistLocked(hash, spirv);
 }
 
-// Safe SPIR-V RelaxedPrecision (FP16) decoration pass for MC3D pixel shaders.
-// Targets core SPIR-V 1.0/1.3 OpDecorate RelaxedPrecision (no device extensions required, up to 2x ALU
-// throughput on Mali, Adreno, and PowerVR) while preserving full FP32 on UV coordinates, FragCoord,
-// derivatives, shadow comparisons, and divisions.
+// Safe SPIR-V RelaxedPrecision (FP16) decoration pass for MC3D pixel shader combiner math.
+// Targets core SPIR-V 1.0/1.3 OpDecorate RelaxedPrecision (no device extensions required, 2x ALU
+// throughput on Mali-G57 & Adreno) while preserving full FP32 on UV coordinates, derivatives,
+// shadow comparisons, and divisions.
 void DecoratePixelCombinerFp16(std::vector<uint32_t>& spv) {
     if (spv.size() < 6 || spv[0] != 0x07230203u) return;
     const uint32_t bound = spv[3];
@@ -268,7 +268,7 @@ void DecoratePixelCombinerFp16(std::vector<uint32_t>& spv) {
     std::vector<uint8_t> fp32_protected(bound, 0);
     std::vector<uint8_t> already_relaxed(bound, 0);
     std::vector<uint32_t> candidates;
-    std::vector<std::pair<uint32_t, std::array<uint32_t, 4>>> producers;
+    std::vector<std::pair<uint32_t, std::array<uint32_t, 3>>> producers;
     uint32_t glsl_ext_id = 0;
     size_t insert_pos = 0;
 
@@ -286,66 +286,40 @@ void DecoratePixelCombinerFp16(std::vector<uint32_t>& spv) {
             if (wc >= 5 && spv[i + 2] == 0x4C534C47u) glsl_ext_id = id;  // "GLSL"
         } else if (op == 71u && wc >= 3) {  // OpDecorate
             if (spv[i + 1] < bound && spv[i + 2] == 0u) already_relaxed[spv[i + 1]] = 1;
-            // Protect BuiltIn FragCoord(15) and FragDepth(22)
-            if (wc >= 4 && spv[i + 1] < bound && spv[i + 2] == 11u && (spv[i + 3] == 15u || spv[i + 3] == 22u)) {
-                fp32_protected[spv[i + 1]] = 1;
-            }
         } else if (op == 22u && wc >= 3) {  // OpTypeFloat
             if (spv[i + 1] < bound && spv[i + 2] == 32u) is_float_type[spv[i + 1]] = 1;
         } else if (op == 23u && wc >= 4) {  // OpTypeVector
             if (spv[i + 1] < bound && spv[i + 2] < bound && is_float_type[spv[i + 2]]) {
                 is_float_type[spv[i + 1]] = 1;
             }
-        } else if (op == 61u && wc >= 4) {  // OpLoad: propagate protection from FragCoord/protected pointers
-            if (spv[i + 2] < bound && spv[i + 3] < bound && fp32_protected[spv[i + 3]]) {
-                fp32_protected[spv[i + 2]] = 1;
-            }
         } else if ((op >= 87u && op <= 94u) || (op >= 207u && op <= 218u)) {
             // OpImageSample* (87..94) and OpDPdx/OpDPdy/OpFwidth* (207..218): protect coord/input IDs as FP32!
             for (uint32_t k = 3; k < wc; ++k) {
                 if (spv[i + k] < bound) fp32_protected[spv[i + k]] = 1;
             }
-        } else if ((op == 136u || op == 140u || op == 141u) && wc >= 5) {
-            // OpFDiv(136), OpFRem(140), OpFMod(141): keep divisions/modulos and their operands FP32
+        } else if (op == 136u && wc >= 5) {  // OpFDiv: protect division result & operands in FP32
             if (spv[i + 2] < bound) fp32_protected[spv[i + 2]] = 1;
             if (spv[i + 3] < bound) fp32_protected[spv[i + 3]] = 1;
             if (spv[i + 4] < bound) fp32_protected[spv[i + 4]] = 1;
-        } else if (op == 79u || op == 80u || op == 81u) {
-            // OpVectorShuffle(79), OpCompositeConstruct(80), OpCompositeExtract(81): track dataflow + relax
-            if (wc >= 4 && spv[i + 1] < bound && spv[i + 2] < bound && is_float_type[spv[i + 1]]) {
-                const uint32_t res = spv[i + 2];
-                std::array<uint32_t, 4> ops = {0u, 0u, 0u, 0u};
-                const uint32_t max_op = (op == 79u) ? std::min<uint32_t>(wc, 5u) : std::min<uint32_t>(wc, 7u);
-                for (uint32_t k = 3; k < max_op; ++k) ops[k - 3] = spv[i + k];
-                candidates.push_back(res);
-                producers.push_back({res, ops});
-            }
-        } else if (op == 127u || op == 129u || op == 131u || op == 133u || op == 142u || op == 148u || op == 169u) {
-            // OpFNegate(127), OpFAdd(129), OpFSub(131), OpFMul(133), OpVectorTimesScalar(142), OpDot(148), OpSelect(169)
+        } else if (op == 127u || op == 129u || op == 131u || op == 133u || op == 142u || op == 148u) {
+            // OpFNegate(127), OpFAdd(129), OpFSub(131), OpFMul(133), OpVectorTimesScalar(142), OpDot(148)
             if (wc >= 4 && spv[i + 1] < bound && spv[i + 2] < bound && is_float_type[spv[i + 1]]) {
                 const uint32_t res = spv[i + 2];
                 candidates.push_back(res);
-                std::array<uint32_t, 4> ops = {
-                    spv[i + 3],
-                    wc >= 5 ? spv[i + 4] : 0u,
-                    wc >= 6 ? spv[i + 5] : 0u,
-                    0u,
-                };
+                std::array<uint32_t, 3> ops = {spv[i + 3], wc >= 5 ? spv[i + 4] : 0u, 0u};
                 producers.push_back({res, ops});
             }
         } else if (op == 12u && wc >= 6 && glsl_ext_id != 0 && spv[i + 3] == glsl_ext_id) {
-            // GLSL.std.450: FAbs(4), Sqrt(31), InverseSqrt(32), FMin(37), FMax(40), FClamp(43), FMix(46), SmoothStep(49), Fma(50)
+            // GLSL.std.450: FMin(37), FMax(40), FClamp(43), FMix(46)
             const uint32_t ext_op = spv[i + 4];
-            if ((ext_op == 4u || ext_op == 31u || ext_op == 32u || ext_op == 37u || ext_op == 40u ||
-                 ext_op == 43u || ext_op == 46u || ext_op == 49u || ext_op == 50u) &&
+            if ((ext_op == 37u || ext_op == 40u || ext_op == 43u || ext_op == 46u) &&
                 spv[i + 1] < bound && spv[i + 2] < bound && is_float_type[spv[i + 1]]) {
                 const uint32_t res = spv[i + 2];
                 candidates.push_back(res);
-                std::array<uint32_t, 4> ops = {
+                std::array<uint32_t, 3> ops = {
                     wc >= 6 ? spv[i + 5] : 0u,
                     wc >= 7 ? spv[i + 6] : 0u,
                     wc >= 8 ? spv[i + 7] : 0u,
-                    0u,
                 };
                 producers.push_back({res, ops});
             }
@@ -355,8 +329,8 @@ void DecoratePixelCombinerFp16(std::vector<uint32_t>& spv) {
 
     if (insert_pos == 0 || candidates.empty()) return;
 
-    // Propagate FP32 protection 3 hops backward from image sample coordinates / FragCoord / derivatives / divisions
-    for (int pass = 0; pass < 3; ++pass) {
+    // Propagate FP32 protection 2 hops backward from image sample coordinates / derivatives / divisions
+    for (int pass = 0; pass < 2; ++pass) {
         for (const auto& [res, ops] : producers) {
             if (!fp32_protected[res]) continue;
             for (uint32_t u : ops) {
@@ -427,10 +401,7 @@ bool Compile(const std::string& hlsl, const char* entry, Stage stage, uint64_t h
     spirv.clear();
     glslang::GlslangToSpv(*program.getIntermediate(lang), spirv, &options);
     if (spirv.empty()) return false;
-    if (stage == Stage::Pixel &&
-        hlsl.find("SV_Depth") == std::string::npos &&
-        hlsl.find("step(float4(128.0") == std::string::npos &&
-        hlsl.find("gwh") == std::string::npos) {
+    if (stage == Stage::Pixel && hlsl.find("SV_IsFrontFace") != std::string::npos) {
         DecoratePixelCombinerFp16(spirv);
     }
     Store(hash, spirv);
