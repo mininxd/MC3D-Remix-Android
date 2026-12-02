@@ -17,6 +17,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/options.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "d3d/gpu_frame.h"
@@ -153,6 +154,7 @@ public:
     bool Init(uint32_t width, uint32_t height) override { return inner_->Init(width, height); }
 
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
+        if (skip_frame_) return;
         auto t = Clock::now();
         SendState(s);
         Cmd c{Op::Draw};
@@ -176,6 +178,7 @@ public:
 
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                uint32_t stencil) override {
+        if (skip_frame_) return;
         auto t = Clock::now();
         SendState(s);
         Cmd c{Op::Clear};
@@ -215,17 +218,20 @@ public:
     }
 
     void Present(const Surface& front) override {
-        auto t = Clock::now();
-        Cmd c{Op::Present};
-        c.s1 = front;
-        c.s1.header = Header(front.header);
-        cur_->cmds.push_back(c);
-        Use(front.header);
-        uint64_t id = Submit();
-        g_perf_capture_ns += Ns(t);
-        // the title records one frame while the one before it draws
-        Wait(last_present_, WaitFor::Frame, nullptr);
-        last_present_ = id;
+        if (!skip_frame_) {
+            auto t = Clock::now();
+            Cmd c{Op::Present};
+            c.s1 = front;
+            c.s1.header = Header(front.header);
+            cur_->cmds.push_back(c);
+            Use(front.header);
+            uint64_t id = Submit();
+            g_perf_capture_ns += Ns(t);
+            // the title records one frame while the one before it draws
+            Wait(last_present_, WaitFor::Frame, nullptr);
+            last_present_ = id;
+        }
+        UpdateAutoFrameskip();
     }
 
     void Sync(uint32_t data, uint32_t) override { ReadBack(data, false); }
@@ -528,6 +534,45 @@ private:
     std::unordered_set<uint64_t> logged_;   // perf diagnostic: read-backs named once, by address and kind
     uint64_t next_id_ = 0;
     uint64_t last_present_ = 0;
+
+    // Auto frameskip targeting 30 FPS (33.33ms): triggers only when FPS drops below 30,
+    // regardless of Max FPS setting; skips at most 1 consecutive frame to keep motion smooth.
+    void UpdateAutoFrameskip() {
+        const auto now = Clock::now();
+        if (!game::Opt().frameskip) {
+            skip_frame_ = false;
+            consecutive_skips_ = 0u;
+            behind_ms_ = 0.0f;
+            last_frame_tp_ = now;
+            has_frame_tp_ = true;
+            return;
+        }
+        if (has_frame_tp_) {
+            constexpr float kTarget30Ms = 1000.0f / 30.0f;
+            const float dt_ms = std::chrono::duration<float, std::milli>(now - last_frame_tp_).count();
+            if (dt_ms < 250.0f) {  // ignore loading/pause hitches
+                behind_ms_ = std::clamp(behind_ms_ + (dt_ms - kTarget30Ms), 0.0f, kTarget30Ms * 2.0f);
+            } else {
+                behind_ms_ = 0.0f;
+            }
+            if (behind_ms_ >= 12.0f && consecutive_skips_ == 0u) {
+                skip_frame_ = true;
+                consecutive_skips_ = 1u;
+                behind_ms_ = std::max(0.0f, behind_ms_ - kTarget30Ms);
+            } else {
+                skip_frame_ = false;
+                consecutive_skips_ = 0u;
+            }
+        }
+        last_frame_tp_ = now;
+        has_frame_tp_ = true;
+    }
+
+    bool skip_frame_ = false;
+    uint32_t consecutive_skips_ = 0u;
+    float behind_ms_ = 0.0f;
+    Clock::time_point last_frame_tp_{};
+    bool has_frame_tp_ = false;
 
     // the render thread
     State state_;

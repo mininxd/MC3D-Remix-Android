@@ -166,7 +166,7 @@ enum RowId { kRenderResolution, kMaxFps, kVsync, kFpsCounter, kAniso, kReloadBlu
              kScreenFilter, kGyroInvertX, kGyroInvertY, kTouchSkin, kCredit, kBloom,
              kAntiAliasing, kMotionBlur, kReflections, kVolumetric, kTouchStick, kDynamicRes, kDynamicTarget, kDynamicMin,
              kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kAutoBurnout, kDisplayLogs, kResetHints, kDifficulty,
-             kButtonStyle };
+             kButtonStyle, kFrameskip };
 
 using rows::Kind;
 using rows::Row;
@@ -176,6 +176,7 @@ constexpr Row kDisplayRows[] = {
     {Kind::Value, kRenderResolution, "Render Scale"},
     {Kind::Value, kDynamicRes, "Dynamic Resolution"},
     {Kind::Value, kMaxFps, "Max FPS"},
+    {Kind::Value, kFrameskip, "Frameskip"},
     {Kind::Value, kScreenFilter, "Screen Filter"},
     {Kind::Value, kDisplayLogs, "Display Logs"},
     {Kind::Value, kVsync, "VSync"},
@@ -294,6 +295,7 @@ bool* ToggleFlag(Settings& s, int id) {
         case kInvertMouse: return &o.invert_mouse;
         case kHoldAim: return &o.hold_aim;
         case kDynamicRes: return &o.dynamic_resolution;
+        case kFrameskip: return &o.frameskip;
         case kAutoBurnout: return &o.auto_burnout;
         default: return nullptr;
     }

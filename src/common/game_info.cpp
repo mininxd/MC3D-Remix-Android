@@ -105,6 +105,7 @@ const app::GameInfo app::kGame = {
                 {"left_stick_deadzone", nullptr, &game::Opt().left_deadzone},
                 {"right_stick_deadzone", nullptr, &game::Opt().right_deadzone},
                 {"dynamic_resolution", &game::Opt().dynamic_resolution, nullptr},
+                {"frameskip", &game::Opt().frameskip, nullptr},
                 {"dynamic_target_fps", nullptr, &game::Opt().dynamic_target_fps},
                 {"dynamic_min_percent", nullptr, &game::Opt().dynamic_min_percent},
                 {"dynamic_max_percent", nullptr, &game::Opt().dynamic_max_percent},
