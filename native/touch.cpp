@@ -2194,6 +2194,30 @@ void EmitRing(std::vector<Quad>& out, float cx, float cy, float radius_px, float
                        0, 0, 1, 1, r, g, b, a, progress, thickness_px, br, bg, bb, ba, 2u});
 }
 
+// Soft radial glow halo + expanding ripple ring + glowing hug ring around a highlighted button.
+// Returns the outer halo radius so callers (e.g. callout cards) can clear the glow cleanly.
+float EmitButtonFlashEffect(std::vector<Quad>& out, float cx, float cy, float rad, float screen_h,
+                            uint64_t now, float ar, float ag, float ab, float alpha) {
+    const float pulse = 0.5f + 0.5f * std::sin(float(now % 6283u) * 0.007f);
+    const float ripple = float(now % 1100u) / 1100.0f;
+
+    const float halo_r = rad * (1.32f + 0.08f * pulse);
+    EmitPanel(out, cx - halo_r, cy - halo_r, cx + halo_r, cy + halo_r,
+              ar, ag, ab, (0.20f + 0.12f * pulse) * alpha, halo_r);
+
+    const float rip_r = rad * (1.10f + 0.48f * ripple);
+    EmitRing(out, cx, cy, rip_r, std::max(3.0f, screen_h * 0.006f), 1.0f,
+             ar, ag, ab, (1.0f - ripple) * 0.85f * alpha,
+             ar, ag, ab, 0.0f);
+
+    const float ring_r = rad * (1.10f + 0.05f * pulse);
+    EmitRing(out, cx, cy, ring_r, std::max(4.0f, screen_h * 0.0085f), 1.0f,
+             ar, ag, ab, 0.98f * alpha,
+             1.0f, 1.0f, 1.0f, 0.18f * alpha);
+
+    return halo_r;
+}
+
 float MeasureTextWidth(float line_h, const char* text) {
     if (!text || !text[0] || !g_skin_ready.load(std::memory_order_relaxed)) return 0.0f;
     const size_t len = std::strlen(text);
@@ -3155,28 +3179,41 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
                           bw * 0.28f + glow_pad * 0.4f, th * 1.15f, gr, gg, gb, ga);
             }
 
+            const bool turbo_morph = !editing && (i == kIdxNitro) && ctx == game::UiContext::Gameplay &&
+                                     game::Telemetry().turbo_ready.load(std::memory_order_relaxed);
+            if (turbo_morph && !(g_tut_dim > 0.005f && g_tut_visual == TutKind::Turbo)) {
+                const float trad = std::max(bw, bh) * 0.5f;
+                EmitButtonFlashEffect(out, cx, cy, trad, h, now,
+                                      0.25f, 0.78f, 1.00f, std::min(1.0f, eff_vis + 0.15f));
+            }
+
             const AtlasUv& uv = g_atlas_uv[skin][static_cast<size_t>(icon)];
             if (atlas_ok && uv.valid) {
-                const bool turbo_morph = !editing && (i == kIdxNitro) &&
-                                         game::Telemetry().turbo_ready.load(std::memory_order_relaxed);
                 float tr = 1.0f, tg = 1.0f, tb = 1.0f, ta = std::min(1.0f, eff_vis);
+                float qx0 = dx0, qy0 = dy0, qx1 = dx1, qy1 = dy1;
                 if (turbo_morph) {
-                    tr = 1.0f;
-                    tg = 1.0f;
-                    tb = 1.0f;
+                    const float pulse = 0.5f + 0.5f * std::sin(float(now % 6283u) * 0.007f);
+                    const float bscale = on ? press_scale : (1.0f + 0.06f * pulse);
+                    qx0 = cx - bw * 0.5f * bscale;
+                    qy0 = cy - bh * 0.5f * bscale;
+                    qx1 = cx + bw * 0.5f * bscale;
+                    qy1 = cy + bh * 0.5f * bscale;
+                    tr = 0.28f;
+                    tg = 0.80f;
+                    tb = 1.00f;
                     ta = std::min(1.0f, eff_vis + 0.30f);
                 } else if (race_about_to_start) {
                     tr = on ? 0.55f : 0.42f;
                     tg = 1.00f;
                     tb = on ? 0.65f : 0.54f;
-                    ta = std::min(1.0f, eff_vis + 0.08f);
+                    ta = std::min(1.0f, eff_vis + (gas_locked_vis ? 0.30f : 0.08f));
                 } else if (gas_locked_vis) {
                     tr = 0.784f;
                     tg = 0.941f;
                     tb = 0.533f;
-                    ta = std::min(1.0f, eff_vis + 0.10f);
+                    ta = std::min(1.0f, eff_vis + 0.30f);
                 }
-                out.push_back(Quad{dx0, dy0, dx1, dy1, uv.u0, uv.v0, uv.u1, uv.v1,
+                out.push_back(Quad{qx0, qy0, qx1, qy1, uv.u0, uv.v0, uv.u1, uv.v1,
                                    tr, tg, tb, ta, 0, 0, 0, 0, 0, 0, 0u});
             } else {
                 EmitPanel(out, dx0, dy0, dx1, dy1,
@@ -3258,7 +3295,8 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
             const AutoGasTarget ag = ComputeAutoGasTarget();
             const float s = UiScale(w, h);
             const bool active_highlight = show_editor ? g_auto_gas_editing_drag : (gas_armed || g_auto_gas);
-            const float vis_a = show_editor ? 0.96f : (fade_alpha * g_opacity);
+            const float play_opacity = std::min(1.0f, g_opacity + (g_auto_gas ? 0.30f : 0.0f));
+            const float vis_a = show_editor ? 0.96f : (fade_alpha * play_opacity);
 
             const float cr = active_highlight ? 0.784f : (show_editor ? 1.000f : 1.0f);
             const float cg = active_highlight ? 0.941f : (show_editor ? 0.820f : 1.0f);
@@ -3395,24 +3433,7 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
             }
 
             const float pulse = 0.5f + 0.5f * std::sin(float(now % 6283u) * 0.007f);
-            const float ripple = float(now % 1100u) / 1100.0f;
-
-            // Soft luminous radial glow halo behind button
-            const float halo_r = trad * (1.32f + 0.08f * pulse);
-            EmitPanel(out, tcx - halo_r, tcy - halo_r, tcx + halo_r, tcy + halo_r,
-                      ar, ag, ab, (0.20f + 0.12f * pulse) * e, halo_r);
-
-            // Expanding animated ripple ring drawing eye to tap target
-            const float rip_r = trad * (1.10f + 0.48f * ripple);
-            EmitRing(out, tcx, tcy, rip_r, std::max(3.0f, h * 0.006f), 1.0f,
-                     ar, ag, ab, (1.0f - ripple) * 0.85f * e,
-                     ar, ag, ab, 0.0f);
-
-            // Crisp glowing ring hugging the spotlighted button
-            const float ring_r = trad * (1.10f + 0.05f * pulse);
-            EmitRing(out, tcx, tcy, ring_r, std::max(4.0f, h * 0.0085f), 1.0f,
-                     ar, ag, ab, 0.98f * e,
-                     1.0f, 1.0f, 1.0f, 0.18f * e);
+            const float halo_r = EmitButtonFlashEffect(out, tcx, tcy, trad, h, now, ar, ag, ab, e);
 
             // Re-render the target button icon on top of the dim layer at full brightness with gentle pulse
             const float bscale = 1.0f + 0.06f * pulse;

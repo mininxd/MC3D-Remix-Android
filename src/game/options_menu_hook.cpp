@@ -117,6 +117,10 @@ struct NativeEntry {
 NativeEntry g_entries[kMaxListItems]{};
 uint32_t g_entry_count = 0u;
 
+constexpr uint32_t kStockGameOptionBaseIdx = 3u;
+NativeEntry g_stock_game_entries[kMaxListItems]{};
+uint32_t g_stock_game_entry_count = 0u;
+
 struct SavedRegs {
     uint32_t esp, eax, ebx, ecx, edx, esi, edi, ebp;
 
@@ -358,6 +362,61 @@ void RefreshVisibleRows(X86Context& ctx, uint8_t* base) {
     if (game::safe_mem::CanAccess(list_va + 0x331u, 1u)) {
         X86_MEM8(list_va + 0x331u) = 1u;
     }
+}
+
+void AppendStockGameOptionRows(X86Context& ctx, uint8_t* base, uint32_t screen_va) {
+    const uint32_t list_va = GetOptionScreenList();
+    if (!list_va || !screen_va || ctx.esp <= kScratchBytes + 128u) return;
+
+    const SavedRegs saved = SavedRegs::Save(ctx);
+    const uint32_t list_cap = std::min<uint32_t>(
+        kMaxListItems, std::max<uint32_t>(1u, game::safe_mem::Read32(list_va + 0x230u, kMaxListItems)));
+
+    g_stock_game_entry_count = 0u;
+    size_t total = 0;
+    const app::rows::Row* rows = app::rows::Page(app::rows::kGameOptionsPage, &total);
+    for (size_t i = 0; i < total && (kStockGameOptionBaseIdx + g_stock_game_entry_count) < list_cap; ++i) {
+        if (rows[i].kind == app::rows::Kind::Value || rows[i].kind == app::rows::Kind::Action) {
+            NativeEntry entry{};
+            entry.row = rows[i];
+            g_stock_game_entries[g_stock_game_entry_count++] = entry;
+        }
+    }
+
+    const uint32_t scratch_va = saved.esp - kScratchBytes;
+    if (game::safe_mem::CanAccess(scratch_va, kScratchBytes)) {
+        for (uint32_t i = 0; i < g_stock_game_entry_count; ++i) {
+            NativeEntry& e = g_stock_game_entries[i];
+            const uint32_t row_idx = kStockGameOptionBaseIdx + i;
+            const uint32_t row_type = (e.row.kind == app::rows::Kind::Action) ? 0u : 2u;
+            ctx.esp = scratch_va;
+            X86_PUSH32(2u);
+            X86_PUSH32(1u);
+            X86_PUSH32(kFnSettingCallback);
+            X86_PUSH32(screen_va);
+            X86_PUSH32(row_type);
+            X86_PUSH32(0u);
+            X86_PUSH32(row_idx);
+            ctx.ecx = list_va;
+            X86_PUSH32(0u);
+            __imp__sub_00348BE0(ctx, base);
+
+            e.handle = ctx.eax;
+            if (e.handle != 0u && game::safe_mem::CanAccess(e.handle, 16u)) {
+                ctx.esp = scratch_va;
+                const std::string text = FormatEntryLabel(e);
+                WriteGuestUtf16Ascii(scratch_va, text.c_str(), kScratchBytes / 2u);
+                X86_PUSH32(scratch_va);
+                X86_PUSH32(2u);
+                X86_PUSH32(e.handle);
+                ctx.ecx = list_va;
+                X86_PUSH32(0u);
+                __imp__sub_00348D70(ctx, base);
+            }
+        }
+    }
+
+    saved.Restore(ctx);
 }
 
 void ApplyNativeScreenTitle(X86Context& ctx, uint8_t* base, NativePage page) {
@@ -632,11 +691,14 @@ extern "C" void sub_00163C40(X86Context& ctx, uint8_t* base) {
     __imp__sub_00163C40(ctx, base);
 }
 
-// Populate mcMenuGameOptions with Display, Quality, or Touchscreen Options rows when active.
+// Populate mcMenuGameOptions with Display, Quality, or Touchscreen Options rows when active,
+// or append custom Game Options rows (e.g. Difficulty) under MC3's stock Game Options rows.
 extern "C" void sub_0018DD50(X86Context& ctx, uint8_t* base) {
     const auto page = static_cast<NativePage>(g_native_page.load());
     if (page == NativePage::None) {
+        const uint32_t screen_va = ctx.ecx;
         __imp__sub_0018DD50(ctx, base);
+        AppendStockGameOptionRows(ctx, base, screen_va);
         return;
     }
     PopulateNativeOptionsList(ctx, base, ctx.ecx, page);
@@ -648,6 +710,26 @@ extern "C" void sub_0018DD50(X86Context& ctx, uint8_t* base) {
 extern "C" void sub_0018DB10(X86Context& ctx, uint8_t* base) {
     const auto page = static_cast<NativePage>(g_native_page.load());
     if (page == NativePage::None) {
+        const uint32_t list_va = GetOptionScreenList();
+        if (list_va && g_stock_game_entry_count > 0u) {
+            const uint32_t col = game::safe_mem::Read32(list_va + 0x25Cu, 0u);
+            const uint32_t sel_idx = (col < 4u) ? game::safe_mem::Read32(list_va + (col << 4) + 0x268u, 0u) : 0u;
+            if (sel_idx >= kStockGameOptionBaseIdx &&
+                sel_idx < kStockGameOptionBaseIdx + g_stock_game_entry_count) {
+                const int32_t raw_dir = static_cast<int32_t>(game::safe_mem::Read32(ctx.esp + 4u, 1u));
+                const int step = (raw_dir < 0) ? -1 : 1;
+                const NativeEntry& entry = g_stock_game_entries[sel_idx - kStockGameOptionBaseIdx];
+                (void)app::rows::Value(entry.row, step);
+                if (entry.handle) {
+                    UpdateListRowText(ctx, base, list_va, entry.handle, FormatEntryLabel(entry));
+                }
+                if (game::safe_mem::CanAccess(list_va + 0x331u, 1u)) {
+                    X86_MEM8(list_va + 0x331u) = 1u;
+                }
+                ctx.esp += 8u;  // __thiscall ret 0x04
+                return;
+            }
+        }
         __imp__sub_0018DB10(ctx, base);
         return;
     }

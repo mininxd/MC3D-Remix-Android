@@ -1832,5 +1832,84 @@ X86_FUNC(sub_00332460) {
     __imp__sub_00332460(ctx, base);
 }
 
+// AI Dynamic Difficulty & Rubberbanding control (Game Options -> Difficulty):
+//   0 = Easy   (relaxed progression + softer rubberbanding)
+//   1 = Normal (stock base game, untouched)
+//   2 = Hard   (1.15x harder ratio, escalation mapping, and rubberbanding)
+// sub_001E4200: __thiscall float ApplyDifficultyRatio(float ratio) [ret 0x04]
+// sub_001E3260: __thiscall void ApplyRubberbandMultipliers(const void* in, void* out) [ret 0x08]
+X86_EXTERN_FUNC(__imp__sub_001E4200);
+X86_FUNC(sub_001E4200) {
+    const uint32_t diff = game::Opt().ai_difficulty;
+    if (diff == 1u) {
+        __imp__sub_001E4200(ctx, base);
+        return;
+    }
+
+    const uint32_t mgr_va = ctx.ecx;
+    const uint32_t ratio_va = ctx.esp + 4u;
+    float ratio = 1.0f;
+    if (ReadGuestFloat(base, ratio_va, ratio) && std::isfinite(ratio)) {
+        if (diff == 0u) {
+            if (ratio > 1.0f) {
+                ratio = 1.0f + (ratio - 1.0f) * 0.40f;
+            }
+            ratio = std::max(0.50f, ratio * 0.90f);
+        } else {
+            ratio = std::clamp(ratio * 1.15f, 0.50f, 2.50f);
+        }
+        WriteGuestFloat(base, ratio_va, ratio);
+    }
+
+    float orig_inc = 0.0f;
+    float orig_hi = 0.0f;
+    bool saved_inc = false;
+    bool saved_hi = false;
+    if (mgr_va != 0u) {
+        if (ReadGuestFloat(base, mgr_va + 0x14u, orig_inc) && std::isfinite(orig_inc)) {
+            saved_inc = true;
+            WriteGuestFloat(base, mgr_va + 0x14u, orig_inc * (diff == 0u ? 0.55f : 1.15f));
+        }
+        if (ReadGuestFloat(base, mgr_va + 0x20u, orig_hi) && std::isfinite(orig_hi)) {
+            saved_hi = true;
+            const float new_hi = (diff == 0u) ? std::min(orig_hi, 0.55f) : std::min(1.0f, orig_hi * 1.15f);
+            WriteGuestFloat(base, mgr_va + 0x20u, new_hi);
+        }
+    }
+
+    __imp__sub_001E4200(ctx, base);
+
+    if (saved_inc) {
+        WriteGuestFloat(base, mgr_va + 0x14u, orig_inc);
+    }
+    if (saved_hi) {
+        WriteGuestFloat(base, mgr_va + 0x20u, orig_hi);
+    }
+}
+
+X86_EXTERN_FUNC(__imp__sub_001E3260);
+X86_FUNC(sub_001E3260) {
+    const uint32_t diff = game::Opt().ai_difficulty;
+    if (diff == 1u) {
+        __imp__sub_001E3260(ctx, base);
+        return;
+    }
+
+    const uint32_t mgr_va = ctx.ecx;
+    float orig_rb = 0.0f;
+    bool saved_rb = false;
+    if (mgr_va != 0u && ReadGuestFloat(base, mgr_va + 0x3Cu, orig_rb) && std::isfinite(orig_rb)) {
+        saved_rb = true;
+        const float scale = (diff == 0u) ? 0.85f : 1.15f;
+        WriteGuestFloat(base, mgr_va + 0x3Cu, std::clamp(orig_rb * scale, 0.0f, 1.0f));
+    }
+
+    __imp__sub_001E3260(ctx, base);
+
+    if (saved_rb) {
+        WriteGuestFloat(base, mgr_va + 0x3Cu, orig_rb);
+    }
+}
+
 
 

@@ -85,6 +85,8 @@ constexpr uint32_t kReflectionValues[] = {0, 1};
 const char* const kReflectionNames[] = {"Off", "On"};
 constexpr uint32_t kQualityLevelValues[] = {0, 1, 2};
 const char* const kQualityLevelNames[] = {"Off", "Low", "High"};
+constexpr uint32_t kDifficultyValues[] = {0, 1, 2};
+const char* const kDifficultyNames[] = {"Easy", "Normal", "Hard"};
 constexpr uint32_t kFmvScales[] = {0, 1};
 const char* const kFmvScaleNames[] = {"Fill", "4:3"};
 constexpr uint32_t kScreenFilters[] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
@@ -161,7 +163,7 @@ enum RowId { kRenderResolution, kMaxFps, kVsync, kFpsCounter, kAniso, kReloadBlu
              kCheckUpdates, kTouchSensitivity, kLeftDeadzone, kRightDeadzone, kLeftSensitivity, kRightSensitivity,
              kScreenFilter, kGyroInvertX, kGyroInvertY, kTouchSkin, kCredit, kBloom,
              kAntiAliasing, kMotionBlur, kReflections, kVolumetric, kTouchStick, kDynamicRes, kDynamicTarget, kDynamicMin,
-             kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kAutoBurnout, kDisplayLogs, kResetHints };
+             kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kAutoBurnout, kDisplayLogs, kResetHints, kDifficulty };
 
 using rows::Kind;
 using rows::Row;
@@ -184,6 +186,11 @@ constexpr Row kQualityRows[] = {
     {Kind::Value, kReflections, "Reflections"},
     {Kind::Value, kAniso, "Anisotropic Filtering"},
     {Kind::Value, kVolumetric, "Volumetric Lighting"},
+};
+
+// appended under MC3's stock Game Options rows
+constexpr Row kGameOptionsRows[] = {
+    {Kind::Value, kDifficulty, "Difficulty"},
 };
 
 // native Touchscreen Options rows (visibility is dynamic: 200ms auto fade-out on controller / fade-in on touch)
@@ -412,6 +419,9 @@ void StepInputRow(int id, int step, char (&text)[64]) {
         case kAudioOutput:
             std::snprintf(text, sizeof(text), "%s", kAudioOutputNames[StepTable(kAudioOutputs, o.audio_output, step)]);
             break;
+        case kDifficulty:
+            std::snprintf(text, sizeof(text), "%s", kDifficultyNames[StepTable(kDifficultyValues, o.ai_difficulty, step)]);
+            break;
         case kSensitivity:
             // 0.1 to 5.0 in steps of 0.1
             if (step) {
@@ -639,6 +649,10 @@ const rows::Row* rows::Page(int page, size_t* count) {
     }
     if (page == rows::kCheatCollectionsPage) {
         return game::cheats::CollectionRows(count);
+    }
+    if (page == rows::kGameOptionsPage) {
+        *count = std::size(kGameOptionsRows);
+        return kGameOptionsRows;
     }
     if (page == rows::kTouchPage) {
         if (game::Opt().tutorial_seen != 0u) {
