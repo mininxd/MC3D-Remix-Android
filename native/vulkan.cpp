@@ -2670,7 +2670,12 @@ private:
     std::vector<OverlaySdfVert> ui_sdf_verts_;
     std::vector<OverlayRun> ui_runs_;
     Alloc ui_tex_alloc_{};
+    struct NavIconDraw {
+        int8_t btn_id;
+        uint32_t first_vert;
+    };
     Alloc nav_trig_alloc_{};
+    std::vector<NavIconDraw> nav_icon_draws_;
     Alloc ui_sdf_alloc_{};
 
     uint64_t mru_vkey_ = 0;
@@ -6268,50 +6273,63 @@ void VulkanBackend::PrepareUi(float w, float h) {
     ui_tex_alloc_ = {};
     ui_sdf_alloc_ = {};
     nav_trig_alloc_ = {};
+    nav_icon_draws_.clear();
 
-    // Prepare HD LT/RT (or L2/R2) icon quads if navsys_x.xbck drew its vector "triggers" clip this frame.
+    // Prepare HD Xbox/PlayStation icon quads for any navsys_x.xbck vector prompt buttons captured this frame.
     {
         auto& tel = game::Telemetry();
-        if (tel.nav_triggers_valid.exchange(false, std::memory_order_relaxed) && w > 1.0f && h > 1.0f) {
-            const float gnx0 = tel.nav_triggers_nx0.load(std::memory_order_relaxed);
-            const float gny0 = tel.nav_triggers_ny0.load(std::memory_order_relaxed);
-            const float gnx1 = tel.nav_triggers_nx1.load(std::memory_order_relaxed);
-            const float gny1 = tel.nav_triggers_ny1.load(std::memory_order_relaxed);
-            if (gnx1 > gnx0 && gny1 > gny0) {
-                const float aspect = game::Aspect();
-                const float vw = std::min(w, h * aspect);
-                const float vh = vw / aspect;
-                const float vp_x = (w - vw) * 0.5f;
-                const float vp_y = (h - vh) * 0.5f;
-                const float sx0 = vp_x + (gnx0 * 0.5f + 0.5f) * vw;
-                const float sx1 = vp_x + (gnx1 * 0.5f + 0.5f) * vw;
-                const float sy0 = vp_y + (0.5f - gny1 * 0.5f) * vh;
-                const float sy1 = vp_y + (0.5f - gny0 * 0.5f) * vh;
+        std::vector<game::TouchTelemetry::NavVectorIcon> icons;
+        {
+            std::lock_guard<std::mutex> lock(tel.nav_icons_lock);
+            icons.swap(tel.nav_icons);
+        }
+        if (!icons.empty() && w > 1.0f && h > 1.0f) {
+            const float aspect = game::Aspect();
+            const float vw = std::min(w, h * aspect);
+            const float vh = vw / aspect;
+            const float vp_x = (w - vw) * 0.5f;
+            const float vp_y = (h - vh) * 0.5f;
+            const float inv_w = 2.0f / w;
+            const float inv_h = 2.0f / h;
+            std::vector<OverlayTexVert> verts;
+            verts.reserve(icons.size() * 12u);
+            auto push_quad = [&](int8_t bid, float qx0, float qy0, float qx1, float qy1) {
+                const uint32_t first = uint32_t(verts.size());
+                const float nx0 = qx0 * inv_w - 1.0f;
+                const float nx1 = qx1 * inv_w - 1.0f;
+                const float ny0 = 1.0f - qy0 * inv_h;
+                const float ny1 = 1.0f - qy1 * inv_h;
+                verts.push_back({nx0, ny0, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f});
+                verts.push_back({nx1, ny0, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f});
+                verts.push_back({nx0, ny1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f});
+                verts.push_back({nx1, ny0, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f});
+                verts.push_back({nx1, ny1, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f});
+                verts.push_back({nx0, ny1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f});
+                nav_icon_draws_.push_back({bid, first});
+            };
+            for (const auto& ic : icons) {
+                const float sx0 = vp_x + (ic.nx0 * 0.5f + 0.5f) * vw;
+                const float sx1 = vp_x + (ic.nx1 * 0.5f + 0.5f) * vw;
+                const float sy0 = vp_y + (0.5f - ic.ny1 * 0.5f) * vh;
+                const float sy1 = vp_y + (0.5f - ic.ny0 * 0.5f) * vh;
                 const float box_w = sx1 - sx0;
                 const float box_h = sy1 - sy0;
-                const float icon_sz = std::max(box_h * 1.15f, std::min(box_w * 0.48f, box_h * 1.35f));
                 const float cx = (sx0 + sx1) * 0.5f;
                 const float cy = (sy0 + sy1) * 0.5f;
-                const float gap = icon_sz * 0.10f;
-                const float inv_w = 2.0f / w;
-                const float inv_h = 2.0f / h;
-                OverlayVertex verts[12];
-                auto fill_quad = [&](int base_i, float qx0, float qy0, float qx1, float qy1) {
-                    const float nx0 = qx0 * inv_w - 1.0f;
-                    const float nx1 = qx1 * inv_w - 1.0f;
-                    const float ny0 = 1.0f - qy0 * inv_h;
-                    const float ny1 = 1.0f - qy1 * inv_h;
-                    verts[base_i + 0] = {nx0, ny0, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-                    verts[base_i + 1] = {nx1, ny0, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-                    verts[base_i + 2] = {nx0, ny1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-                    verts[base_i + 3] = {nx1, ny0, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-                    verts[base_i + 4] = {nx1, ny1, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-                    verts[base_i + 5] = {nx0, ny1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-                };
-                fill_quad(0, cx - gap * 0.5f - icon_sz, cy - icon_sz * 0.5f, cx - gap * 0.5f, cy + icon_sz * 0.5f);
-                fill_quad(6, cx + gap * 0.5f, cy - icon_sz * 0.5f, cx + gap * 0.5f + icon_sz, cy + icon_sz * 0.5f);
-                nav_trig_alloc_ = Upload(sizeof(verts), 16);
-                if (nav_trig_alloc_.cpu) std::memcpy(nav_trig_alloc_.cpu, verts, sizeof(verts));
+                if (ic.btn_id2 >= 0) {
+                    const float icon_sz = std::max(box_h * 1.15f, std::min(box_w * 0.48f, box_h * 1.35f));
+                    const float gap = icon_sz * 0.10f;
+                    push_quad(ic.btn_id, cx - gap * 0.5f - icon_sz, cy - icon_sz * 0.5f, cx - gap * 0.5f, cy + icon_sz * 0.5f);
+                    push_quad(ic.btn_id2, cx + gap * 0.5f, cy - icon_sz * 0.5f, cx + gap * 0.5f + icon_sz, cy + icon_sz * 0.5f);
+                } else {
+                    const float icon_sz = std::max(box_w, box_h) * 1.08f;
+                    push_quad(ic.btn_id, cx - icon_sz * 0.5f, cy - icon_sz * 0.5f, cx + icon_sz * 0.5f, cy + icon_sz * 0.5f);
+                }
+            }
+            if (!verts.empty()) {
+                const size_t bytes = verts.size() * sizeof(OverlayTexVert);
+                nav_trig_alloc_ = Upload(bytes, 16);
+                if (nav_trig_alloc_.cpu) std::memcpy(nav_trig_alloc_.cpu, verts.data(), bytes);
             }
         }
     }
@@ -6380,26 +6398,25 @@ void VulkanBackend::PrepareUi(float w, float h) {
 
 void VulkanBackend::RenderUi() {
     VkCommandBuffer cb = Cb();
-    if (nav_trig_alloc_.buf) {
+    if (nav_trig_alloc_.buf && !nav_icon_draws_.empty()) {
         const uint32_t btn_style = std::min(game::Opt().button_style, kBtnStyleCount - 1u);
-        const Image& lt_img = xbox_btns_[btn_style][kXbBtnLT].view ? xbox_btns_[btn_style][kXbBtnLT]
-                                                                   : xbox_btns_[0][kXbBtnLT];
-        const Image& rt_img = xbox_btns_[btn_style][kXbBtnRT].view ? xbox_btns_[btn_style][kXbBtnRT]
-                                                                   : xbox_btns_[0][kXbBtnRT];
         VkPipeline pipe = OverlayPipeline(false, swap_fmt_);
-        if (pipe && lt_img.view && rt_img.view) {
+        if (pipe) {
             SetViewport(0, 0, float(swap_extent_.width), float(swap_extent_.height));
             SetScissor(0, 0, int32_t(swap_extent_.width), int32_t(swap_extent_.height));
             BindPipeline(pipe);
             vkCmdBindVertexBuffers(cb, 0, 1, &nav_trig_alloc_.buf, &nav_trig_alloc_.off);
             cmd_vb_count_ = 0;
             const VkSampler samplers[4] = {linear_, point_, point_, point_};
-            const VkImageView lt_views[4] = {lt_img.view, dummy_[0].view, VK_NULL_HANDLE, VK_NULL_HANDLE};
-            BindSet(Set(lt_views, samplers), 0, 0);
-            vkCmdDraw(cb, 6u, 1u, 0u, 0u);
-            const VkImageView rt_views[4] = {rt_img.view, dummy_[0].view, VK_NULL_HANDLE, VK_NULL_HANDLE};
-            BindSet(Set(rt_views, samplers), 0, 0);
-            vkCmdDraw(cb, 6u, 1u, 6u, 0u);
+            for (const auto& d : nav_icon_draws_) {
+                if (d.btn_id < 0 || d.btn_id >= kXbBtnCount) continue;
+                const Image& img = xbox_btns_[btn_style][d.btn_id].view ? xbox_btns_[btn_style][d.btn_id]
+                                                                        : xbox_btns_[0][d.btn_id];
+                if (!img.view) continue;
+                const VkImageView views[4] = {img.view, dummy_[0].view, VK_NULL_HANDLE, VK_NULL_HANDLE};
+                BindSet(Set(views, samplers), 0, 0);
+                vkCmdDraw(cb, 6u, 1u, d.first_vert, 0u);
+            }
         }
     }
     if (ui_runs_.empty()) return;

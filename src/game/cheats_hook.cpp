@@ -1995,12 +1995,42 @@ X86_FUNC(sub_000659D0) {
                 ctx.esp += 8u;  // __thiscall ret 0x04
                 return;
             }
-            // In navsys_x.xbck, "triggers" (Change Cities L/R) is drawn as untextured Flash vector shapes.
-            // Capture its transformed NDC bounds in d3d8 and replace with our HD LT/RT (or L2/R2) icons.
-            if (!input::TouchActive() && game::safe_mem::CanAccess(name_va, 9u)) {
-                const auto* s = static_cast<const char*>(kernel::HostPtr(name_va));
-                if (std::memcmp(s, "triggers", 9u) == 0) {
+            // In navsys_x.xbck, ALL prompt buttons (L/R triggers, A, B, X, Y, Back) are drawn as
+            // untextured Flash vector shapes. Capture each clip's untextured NDC bounds in d3d8
+            // (while letting textured text labels draw normally) and replace with our 64x64 HD icons.
+            if (!input::TouchActive() &&
+                game::Telemetry().in_city_map.load(std::memory_order_relaxed) &&
+                !game::Telemetry().nav_triggers_capture.load(std::memory_order_relaxed) &&
+                game::safe_mem::CanAccess(name_va, 4u)) {
+                char clip[20];
+                size_t clen = 0;
+                for (; clen + 1 < sizeof(clip); ++clen) {
+                    if (!game::safe_mem::CanAccess(name_va + static_cast<uint32_t>(clen), 1u)) break;
+                    const char c = static_cast<char>(game::safe_mem::Read8(name_va + static_cast<uint32_t>(clen), 0u));
+                    clip[clen] = c;
+                    if (c == '\0') break;
+                }
+                clip[clen] = '\0';
+
+                int8_t b1 = -1, b2 = -1;
+                if (std::strcmp(clip, "triggers") == 0) {
+                    b1 = 6; b2 = 7;  // LT + RT (L2 + R2)
+                } else if (std::strcmp(clip, "btn_tri") == 0 || std::strcmp(clip, "slotchangerace") == 0) {
+                    b1 = 3;          // Y (Triangle)
+                } else if (std::strcmp(clip, "slotOK") == 0 || std::strcmp(clip, "theOK") == 0 ||
+                           std::strcmp(clip, "onlyOK") == 0) {
+                    b1 = 0;          // A (Cross)
+                } else if (std::strcmp(clip, "slotback") == 0) {
+                    b1 = 1;          // B (Circle)
+                } else if (std::strcmp(clip, "slottutorials") == 0) {
+                    b1 = 2;          // X (Square)
+                } else if (std::strcmp(clip, "slotnavsys") == 0) {
+                    b1 = 10;         // Back (Select)
+                }
+
+                if (b1 >= 0) {
                     auto& tel = game::Telemetry();
+                    tel.nav_triggers_valid.store(false, std::memory_order_relaxed);
                     tel.nav_triggers_nx0.store(1e9f, std::memory_order_relaxed);
                     tel.nav_triggers_ny0.store(1e9f, std::memory_order_relaxed);
                     tel.nav_triggers_nx1.store(-1e9f, std::memory_order_relaxed);
@@ -2008,6 +2038,20 @@ X86_FUNC(sub_000659D0) {
                     tel.nav_triggers_capture.store(true, std::memory_order_relaxed);
                     __imp__sub_000659D0(ctx, base);
                     tel.nav_triggers_capture.store(false, std::memory_order_relaxed);
+                    if (tel.nav_triggers_valid.exchange(false, std::memory_order_relaxed)) {
+                        const float nx0 = tel.nav_triggers_nx0.load(std::memory_order_relaxed);
+                        const float ny0 = tel.nav_triggers_ny0.load(std::memory_order_relaxed);
+                        const float nx1 = tel.nav_triggers_nx1.load(std::memory_order_relaxed);
+                        const float ny1 = tel.nav_triggers_ny1.load(std::memory_order_relaxed);
+                        const float bw = nx1 - nx0;
+                        const float bh = ny1 - ny0;
+                        if (bw > 0.005f && bh > 0.005f && bw < 0.45f && bh < 0.25f) {
+                            std::lock_guard<std::mutex> lock(tel.nav_icons_lock);
+                            if (tel.nav_icons.size() < 16u) {
+                                tel.nav_icons.push_back({b1, b2, nx0, ny0, nx1, ny1});
+                            }
+                        }
+                    }
                     return;
                 }
             }

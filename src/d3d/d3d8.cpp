@@ -1224,6 +1224,8 @@ uint32_t UpVertices(const void* src, uint32_t bytes) {
 bool CaptureNavTriggersBounds(const void* vertices, uint32_t count, uint32_t stride, const uint16_t* indices) {
     auto& tel = game::Telemetry();
     if (!tel.nav_triggers_capture.load(std::memory_order_relaxed)) return false;
+    // Only capture/suppress untextured Flash vector shapes (textured draws are text labels like "OK"/"Back").
+    if (g_state.textures[0] != 0u) return false;
     if (!vertices || count == 0u || stride < 8u) return true;
 
     const auto* vb = static_cast<const uint8_t*>(vertices);
