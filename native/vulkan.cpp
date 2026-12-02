@@ -2487,14 +2487,15 @@ private:
     void PollFences();
     void ResetFrame(Frame& f);
     void Transition(Image& im, VkImageLayout to);
-    void BeginRender(Image* color, Image* depth, Image* resolve = nullptr);
+    void BeginRender(Image* color, Image* depth, Image* resolve = nullptr, bool dont_care_c = false);
     void BeginRenderClear(Image* color, Image* depth, bool clear_c, const float cc[4], bool clear_z, float z,
                           bool clear_s, uint32_t stencil, Image* resolve = nullptr);
     void EndRender();
     void FlushBatch();
     // without dynamic rendering: render passes that only load and store, and framebuffers per pair of views
     VkRenderPass Pass(VkFormat color, VkFormat depth, bool clear_c = false, bool clear_ds = false,
-                      VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool has_resolve = false);
+                      VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool has_resolve = false,
+                      bool dont_care_c = false);
     VkFramebuffer Framebuffer(VkFormat color_fmt, VkFormat depth_fmt, VkImageView color, VkImageView depth,
                               uint32_t w, uint32_t h, VkImageView resolve = VK_NULL_HANDLE,
                               VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT);
@@ -2599,7 +2600,6 @@ private:
     struct Pending {
         uint64_t value;
         VkFence fence;
-        uint32_t waiters = 0;
     };
     std::mutex fence_lock_;  // the game thread waits on frames too
     std::vector<Pending> pending_;
@@ -3569,17 +3569,23 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
                     sbuf_mru_[sbuf_mru_next_++ & 3u] = {key, sb_ptr};
                 }
             }
-            const uint64_t cur_sig = get_sig();
             if (sb_ptr) {
                 StaticBuf& sb = *sb_ptr;
-                if (sb.promoted && sb.gpu.buf && sb.bytes == bytes && sb.epoch == ep && sb.fast_sig == cur_sig) {
-                    if (sb.last_frame != presents_ + 1 && sb.stable_frames < 64u) ++sb.stable_frames;
-                    sb.last_frame = presents_ + 1;
-                    ++perf_static_buf_hits_;
-                    ++frame_buf_hits_;
-                    return {sb.gpu.buf, 0, nullptr};
+                if (sb.promoted && sb.gpu.buf && sb.bytes == bytes && sb.epoch == ep) {
+                    // Lazy FastBufSig: same-frame hits and mature static buffers skip cold RAM probes
+                    // (re-verified 1-in-32 frames and always guarded by DirtyEpoch every frame).
+                    const bool skip_probe =
+                        (sb.last_frame == presents_ + 1) ||
+                        (sb.stable_frames >= 8u && (((presents_ + (guest_va >> 6)) & 31u) != 0u));
+                    if (skip_probe || sb.fast_sig == get_sig()) {
+                        if (sb.last_frame != presents_ + 1 && sb.stable_frames < 64u) ++sb.stable_frames;
+                        sb.last_frame = presents_ + 1;
+                        ++perf_static_buf_hits_;
+                        ++frame_buf_hits_;
+                        return {sb.gpu.buf, 0, nullptr};
+                    }
                 }
-                if (sb.promoted && (sb.bytes != bytes || sb.epoch != ep || sb.fast_sig != cur_sig)) {
+                if (sb.promoted && (sb.bytes != bytes || sb.epoch != ep || sb.fast_sig != get_sig())) {
                     if (sb.gpu.buf) {
                         static_buf_bytes_ -= std::min<VkDeviceSize>(static_buf_bytes_, sb.bytes);
                         Retire(sb.gpu);
@@ -3590,6 +3596,7 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
                     sb.has_aabb = false;
                 }
                 if (!sb.promoted) {
+                    const uint64_t cur_sig = get_sig();
                     if (sb.bytes == bytes && sb.epoch == ep && sb.fast_sig == cur_sig) {
                         if (sb.last_frame != presents_ + 1) ++sb.stable_frames;
                     } else {
@@ -3611,6 +3618,7 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
             }
 
             // 2. Intra-frame upload ring deduplication cache
+            const uint64_t cur_sig = get_sig();
             Frame& f = CurrentFrame();
             auto it = f.buf_cache.find(key);
             if (it != f.buf_cache.end() && it->second.epoch == ep && it->second.sig == cur_sig) {
@@ -3693,24 +3701,14 @@ uint64_t VulkanBackend::Completed() {
 
 // the signalled fences, oldest first, back to the spares; called with fence_lock_ held
 void VulkanBackend::PollFences() {
-    size_t out = 0;
-    bool hit_unsignalled = false;
-    for (size_t i = 0; i < pending_.size(); ++i) {
-        Pending& p = pending_[i];
-        if (!hit_unsignalled && vkGetFenceStatus(dev_, p.fence) == VK_SUCCESS) {
-            if (p.value > fenced_) fenced_ = p.value;
-            if (p.waiters == 0u) {
-                vkResetFences(dev_, 1, &p.fence);
-                spare_fences_.push_back(p.fence);
-                continue;
-            }
-        } else {
-            hit_unsignalled = true;
-        }
-        if (out != i) pending_[out] = p;
-        ++out;
+    size_t done = 0;
+    while (done < pending_.size() && vkGetFenceStatus(dev_, pending_[done].fence) == VK_SUCCESS) {
+        fenced_ = pending_[done].value;
+        vkResetFences(dev_, 1, &pending_[done].fence);
+        spare_fences_.push_back(pending_[done].fence);
+        done++;
     }
-    pending_.resize(out);
+    pending_.erase(pending_.begin(), pending_.begin() + done);
 }
 
 // the fence the submit of this value signals; called with fence_lock_ held
@@ -3723,39 +3721,21 @@ VkFence VulkanBackend::SubmitFence(uint64_t value) {
         VkFenceCreateInfo ci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         if (vkCreateFence(dev_, &ci, nullptr, &f) != VK_SUCCESS) return VK_NULL_HANDLE;
     }
-    pending_.push_back({value, f, 0u});
+    pending_.push_back({value, f});
     return f;
 }
 
 void VulkanBackend::WaitValue(uint64_t v) {
     if (!v || Completed() >= v) return;
     if (!timeline_ok_) {
-        // Pin the target fence with a waiter refcount and drop fence_lock_ across vkWaitForFences
-        // so the render thread's Submit() never stalls behind a game-thread wait.
-        VkFence target_fence = VK_NULL_HANDLE;
-        {
-            std::lock_guard lock(fence_lock_);
-            PollFences();
-            if (fenced_ >= v) return;
-            for (Pending& p : pending_) {
-                if (p.value >= v) {
-                    target_fence = p.fence;
-                    ++p.waiters;
-                    break;
-                }
+        // the lock is held through the wait so no fence is reset under it; the GPU needs no thread to get there
+        std::lock_guard lock(fence_lock_);
+        for (const Pending& p : pending_)
+            if (p.value >= v) {
+                vkWaitForFences(dev_, 1, &p.fence, VK_TRUE, UINT64_MAX);
+                break;
             }
-        }
-        if (target_fence != VK_NULL_HANDLE) {
-            vkWaitForFences(dev_, 1, &target_fence, VK_TRUE, UINT64_MAX);
-            std::lock_guard lock(fence_lock_);
-            for (Pending& p : pending_) {
-                if (p.fence == target_fence) {
-                    if (p.waiters > 0u) --p.waiters;
-                    break;
-                }
-            }
-            PollFences();
-        }
+        PollFences();
         return;
     }
     VkSemaphoreWaitInfoKHR wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO_KHR};
@@ -3855,7 +3835,7 @@ void VulkanBackend::Transition(Image& im, VkImageLayout to) {
 
 // a rendering over the whole of the attachments, which keep what they hold; the one under way carries on when it
 // has the same ones
-void VulkanBackend::BeginRender(Image* color, Image* depth, Image* resolve) {
+void VulkanBackend::BeginRender(Image* color, Image* depth, Image* resolve, bool dont_care_c) {
     if (batch_active_) FlushBatch();
     if (rendering_ && color == rend_color_ && depth == rend_depth_ && resolve == rend_resolve_) return;
     EndRender();
@@ -3888,7 +3868,7 @@ void VulkanBackend::BeginRender(Image* color, Image* depth, Image* resolve) {
     if (!dynamic_) {
         VkFormat cf = color ? color->fmt : VK_FORMAT_UNDEFINED, df = depth ? depth->fmt : VK_FORMAT_UNDEFINED;
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        bi.renderPass = Pass(cf, df, false, false, samples, has_resolve);
+        bi.renderPass = Pass(cf, df, false, false, samples, has_resolve, dont_care_c);
         bi.framebuffer = Framebuffer(cf, df, color ? color->attach : VK_NULL_HANDLE,
                                      depth ? depth->attach : VK_NULL_HANDLE, any->w, any->h,
                                      has_resolve ? resolve->attach : VK_NULL_HANDLE, samples);
@@ -3904,7 +3884,7 @@ void VulkanBackend::BeginRender(Image* color, Image* depth, Image* resolve) {
     if (color) {
         ca.imageView = color->attach;
         ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        ca.loadOp = dont_care_c ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
         ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         if (has_resolve) {
             ca.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
@@ -4084,9 +4064,10 @@ void VulkanBackend::EndRender() {
 // the layouts stay the attachment ones throughout, as with dynamic rendering: barriers outside do the transitions.
 // pipelines only need a compatible pass, which load ops are not part of
 VkRenderPass VulkanBackend::Pass(VkFormat color, VkFormat depth, bool clear_c, bool clear_ds,
-                                 VkSampleCountFlagBits samples, bool has_resolve) {
+                                 VkSampleCountFlagBits samples, bool has_resolve, bool dont_care_c) {
     const bool resolve = has_resolve && (color != VK_FORMAT_UNDEFINED) && (samples > VK_SAMPLE_COUNT_1_BIT);
-    const uint64_t k[6] = {uint64_t(color), uint64_t(depth), uint64_t(clear_c), uint64_t(clear_ds),
+    const uint64_t c_op = dont_care_c ? 2ull : (clear_c ? 1ull : 0ull);
+    const uint64_t k[6] = {uint64_t(color), uint64_t(depth), c_op, uint64_t(clear_ds),
                            uint64_t(samples), uint64_t(resolve)};
     uint64_t key = Hash(k, sizeof(k));
     if (auto it = passes_.find(key); it != passes_.end()) return it->second;
@@ -4098,7 +4079,9 @@ VkRenderPass VulkanBackend::Pass(VkFormat color, VkFormat depth, bool clear_c, b
     sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     uint32_t n = 0;
     if (color != VK_FORMAT_UNDEFINED) {
-        at[n] = {0, color, samples, clear_c ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+        const VkAttachmentLoadOp color_load = dont_care_c ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                                                          : (clear_c ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD);
+        at[n] = {0, color, samples, color_load,
                  VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
         cr.attachment = n++;
@@ -4924,7 +4907,9 @@ void VulkanBackend::Blit(Image& dst, const VkRect2D& to, Image& src, const float
     const VkImageView views[4] = {src.view, lut_.view, VK_NULL_HANDLE, VK_NULL_HANDLE};
     const VkSampler samplers[4] = {linear_, point_, point_, point_};
     VkDescriptorSet set = Set(views, samplers);
-    BeginRender(&dst, nullptr);
+    const bool full_overwrite =
+        !o.over && to.offset.x == 0 && to.offset.y == 0 && to.extent.width == dst.w && to.extent.height == dst.h;
+    BeginRender(&dst, nullptr, nullptr, full_overwrite);
     BindPipeline(pipe);
     BindSet(set, cb.off, cb.off);
     SetViewport(float(to.offset.x), float(to.offset.y), float(to.extent.width), float(to.extent.height));
@@ -5690,9 +5675,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             ++frame_culled_;
             return;
         }
+        const float min_px = in_city_map ? 0.25f : 1.25f;
         if (bounds.valid && bounds.all_front_w &&
-            (bounds.max_nx - bounds.min_nx) * float(size.w) < 0.25f &&
-            (bounds.max_ny - bounds.min_ny) * float(size.h) < 0.25f) {
+            (bounds.max_nx - bounds.min_nx) * float(size.w) < min_px &&
+            (bounds.max_ny - bounds.min_ny) * float(size.h) < min_px) {
             ++perf_scissor_culled_;
             ++frame_culled_;
             return;
@@ -6450,7 +6436,7 @@ void VulkanBackend::ApplyScenePostFx() {
         const VkImageView views[4] = {scene_rt_->img.view, depth_src.view, VK_NULL_HANDLE, VK_NULL_HANDLE};
         const VkSampler samplers[4] = {linear_, point_, point_, point_};
         VkDescriptorSet set = Set(views, samplers);
-        BeginRender(&fx_half_a_, nullptr);
+        BeginRender(&fx_half_a_, nullptr, nullptr, true);
         BindPipeline(prep);
         BindSet(set, cb.off, cb.off);
         SetViewport(0, 0, float(fx_half_a_.w), float(fx_half_a_.h));
@@ -6478,7 +6464,7 @@ void VulkanBackend::ApplyScenePostFx() {
             const VkImageView views[4] = {fx_half_a_.view, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
             const VkSampler samplers[4] = {linear_, point_, point_, point_};
             VkDescriptorSet set = Set(views, samplers);
-            BeginRender(&fx_vol_, nullptr);
+            BeginRender(&fx_vol_, nullptr, nullptr, true);
             BindPipeline(vpipe);
             BindSet(set, cb.off, cb.off);
             SetViewport(0, 0, float(fx_vol_.w), float(fx_vol_.h));
@@ -6586,10 +6572,11 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
         const VkSampler samplers[4] = {linear_, point_, point_, point_};
         set = Set(views, samplers);
     }
+    const bool full_cover = (pipe != VK_NULL_HANDLE) && (vw >= w - 1.0f) && (vh >= h - 1.0f);
     VkRenderingAttachmentInfoKHR ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR};
     ca.imageView = swap_views_[index];
     ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    ca.loadOp = full_cover ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR;
     ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     ca.clearValue.color = {{0, 0, 0, 1}};
     VkRenderingInfoKHR ri{VK_STRUCTURE_TYPE_RENDERING_INFO_KHR};
@@ -6601,12 +6588,12 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
         begin_rendering_(cb, &ri);
     } else {
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        bi.renderPass = Pass(swap_fmt_, VK_FORMAT_UNDEFINED, true, false);
+        bi.renderPass = Pass(swap_fmt_, VK_FORMAT_UNDEFINED, !full_cover, false, VK_SAMPLE_COUNT_1_BIT, false, full_cover);
         bi.framebuffer = Framebuffer(swap_fmt_, VK_FORMAT_UNDEFINED, swap_views_[index], VK_NULL_HANDLE,
                                      swap_extent_.width, swap_extent_.height);
         bi.renderArea = ri.renderArea;
-        bi.clearValueCount = 1u;
-        bi.pClearValues = &ca.clearValue;
+        bi.clearValueCount = full_cover ? 0u : 1u;
+        bi.pClearValues = full_cover ? nullptr : &ca.clearValue;
         vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
     }
     if (pipe) {

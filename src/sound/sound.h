@@ -6,7 +6,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
-#include <memory>
+#include <map>
 #include <mutex>
 #include <vector>
 
@@ -133,15 +133,9 @@ struct Done {
     uint32_t status;
 };
 
-struct VoiceSlot {
-    uint32_t obj = 0;
-    std::unique_ptr<Voice> voice;
-};
-
 inline std::recursive_mutex g_lock;
-inline std::mutex g_reverb_lock;
 inline std::mutex g_callback_lock;
-inline std::vector<VoiceSlot> g_voices;
+inline std::map<uint32_t, Voice> g_voices;
 inline float g_listener[3] = {};
 inline float g_front[3] = {0, 0, 1};
 inline float g_top[3] = {0, 1, 0};
@@ -183,29 +177,8 @@ inline void Deactivate(Voice& v) {
 }
 
 inline Voice* Find(uint32_t obj) {
-    for (auto& slot : g_voices) {
-        if (slot.obj == obj) return slot.voice.get();
-    }
-    return nullptr;
-}
-
-inline Voice& AddVoice(uint32_t obj) {
-    if (Voice* existing = Find(obj)) return *existing;
-    auto v = std::make_unique<Voice>();
-    v->obj = obj;
-    Voice& ref = *v;
-    g_voices.push_back({obj, std::move(v)});
-    return ref;
-}
-
-inline void RemoveVoice(uint32_t obj) {
-    for (size_t i = 0; i < g_voices.size(); ++i) {
-        if (g_voices[i].obj == obj) {
-            if (i + 1 < g_voices.size()) g_voices[i] = std::move(g_voices.back());
-            g_voices.pop_back();
-            return;
-        }
-    }
+    auto it = g_voices.find(obj);
+    return it == g_voices.end() ? nullptr : &it->second;
 }
 
 inline float F32(uint32_t v) {

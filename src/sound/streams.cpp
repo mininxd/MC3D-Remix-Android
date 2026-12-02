@@ -33,7 +33,7 @@ HLE_STDCALL(DirectSoundCreateStream, 2) {
     std::memset(HostPtr(obj), 0, 0x80);
     W32(obj + XDK_CDirectSoundStream_Vtable, kStreamVtable);
     W32(obj + XDK_CDirectSoundStream_Vtable2, kStreamVtable2);
-    Voice& v = AddVoice(obj);
+    Voice& v = g_voices[obj];
     v.obj = obj;
     v.stream = true;
     uint32_t flags = R32(desc + kStreamDescFlags);
@@ -105,7 +105,7 @@ STREAM(Release, 1) {
     if (--v.refs > 0) return uint32_t(v.refs);
     FlushStream(v);
     uint32_t obj = v.obj;
-    RemoveVoice(obj);
+    g_voices.erase(obj);
     mem::FreeSystem(obj);
     return 0;
 }
@@ -128,11 +128,9 @@ STREAM(GetStatus, 2) {
     W32(a[1], status);
     return 0;
 }
-// Snapshot packet bytes outside sound::g_lock so large 16-90 KB copies never stall the audio mixer thread.
-HLE_STDCALL(CDirectSoundStream_Process, 3) {
+STREAM(Process, 3) {
     uint32_t in = a[1];
     if (!in) return 0;
-
     // XMEDIAPACKET: data, size, completed size, status, context
     Packet pk{};
     pk.data = R32(in);
@@ -144,58 +142,51 @@ HLE_STDCALL(CDirectSoundStream_Process, 3) {
     if (pk.completed_ptr) W32(pk.completed_ptr, 0);
     if (pk.status_ptr) W32(pk.status_ptr, kPacketPending);
 
-    constexpr uint32_t kMaxSnapshotBytes = 2u * 1024u * 1024u;
-    bool bad_packet = false;
-    if (pk.size > 0u) {
-        if (pk.data && pk.size <= kMaxSnapshotBytes && game::safe_mem::CanAccess(pk.data, pk.size)) {
-            pk.buf.resize(pk.size);
-            std::memcpy(pk.buf.data(), HostPtr(pk.data), pk.size);
-        } else {
-            bad_packet = true;
-        }
+    // Zero-length XMEDIAPACKETs are no-ops on Xbox DirectSound: complete immediately as S_OK
+    // without queuing or activating a stopped/flushed stream (prevents zombie radio streams).
+    if (pk.size == 0u) {
+        Complete(v, pk, 0);
+        return 0;
     }
 
-    uint32_t r = 0;
-    std::vector<Done> flushed;
-    {
-        std::lock_guard<std::recursive_mutex> lock(g_lock);
-        Voice* vp = Find(a[0]);
-        if (!vp) {
-            r = kErrorFail;
-        } else {
-            Voice& v = *vp;
-            if (pk.size == 0u) {
-                Complete(v, pk, 0);
-            } else if (v.stopping) {
-                game::objlog::RecordAudioPacketEvent(2);
-                Complete(v, pk, kFlushed);
-            } else {
-                if (bad_packet) {
-                    char msg[128];
-                    std::snprintf(msg, sizeof(msg), "bad_packet data=0x%08X size=%u", pk.data, pk.size);
-                    game::objlog::LogAudioIssue(true, "STREAM_BAD_PKT", v.obj, msg);
-                }
-                const uint32_t block_bytes = (v.tag == kFormatXboxAdpcm)
-                    ? (kAdpcmBlockBytes * v.channels)
-                    : std::max<uint32_t>(v.align, 1u);
-                if (block_bytes > 0u && (pk.size % block_bytes) != 0u) {
-                    game::objlog::RecordAudioPacketEvent(4);
-                    char msg[128];
-                    std::snprintf(msg, sizeof(msg), "unaligned_pkt size=%u align=%u fmt=0x%X ch=%u",
-                                  pk.size, block_bytes, v.tag, v.channels);
-                    game::objlog::LogAudioIssue(false, "STREAM_MISALIGN", v.obj, msg);
-                }
-                game::objlog::RecordAudioPacketEvent(0);
-                ++v.pkts_since_reset;
-                v.packets.push_back(std::move(pk));
-                v.active = true;
-                v.ending = false;
-            }
-            flushed.swap(t_flushed);
-        }
+    // Stream was stopped via FlushEx(DSFLUSHEX_ENVELOPE/ENVELOPE2): reject/abort late feeder packets
+    // so the dying stream stays inactive (DSSTREAMSTATUS_PLAYING=0) and XACT cleanly releases it.
+    if (v.stopping) {
+        game::objlog::RecordAudioPacketEvent(2);
+        Complete(v, pk, kFlushed);
+        return 0;
     }
-    Run(ctx, flushed);
-    return r;
+
+    // Snapshot packet audio bytes immediately so guest XACT/radio ring-buffer reuse or disk-IO
+    // threads cannot overwrite sample data while the AAudio mixer thread is decoding it.
+    constexpr uint32_t kMaxSnapshotBytes = 2u * 1024u * 1024u;
+    if (pk.data && pk.size > 0u && pk.size <= kMaxSnapshotBytes &&
+        game::safe_mem::CanAccess(pk.data, pk.size)) {
+        pk.buf.resize(pk.size);
+        std::memcpy(pk.buf.data(), HostPtr(pk.data), pk.size);
+    } else if (pk.size > 0u) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "bad_packet data=0x%08X size=%u", pk.data, pk.size);
+        game::objlog::LogAudioIssue(true, "STREAM_BAD_PKT", v.obj, msg);
+    }
+
+    const uint32_t block_bytes = (v.tag == kFormatXboxAdpcm)
+        ? (kAdpcmBlockBytes * v.channels)
+        : std::max<uint32_t>(v.align, 1u);
+    if (pk.size > 0u && block_bytes > 0u && (pk.size % block_bytes) != 0u) {
+        game::objlog::RecordAudioPacketEvent(4);
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "unaligned_pkt size=%u align=%u fmt=0x%X ch=%u",
+                      pk.size, block_bytes, v.tag, v.channels);
+        game::objlog::LogAudioIssue(false, "STREAM_MISALIGN", v.obj, msg);
+    }
+
+    game::objlog::RecordAudioPacketEvent(0);
+    ++v.pkts_since_reset;
+    v.packets.push_back(std::move(pk));
+    v.active = true;
+    v.ending = false;
+    return 0;
 }
 STREAM(Discontinuity, 1) {
     if (!v.packets.empty()) v.ending = true;

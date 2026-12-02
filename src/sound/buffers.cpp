@@ -16,7 +16,7 @@ static uint32_t NewBuffer(uint32_t desc, uint32_t out) {
     Start();
     uint32_t obj = mem::AllocSystem(0x40);
     std::memset(HostPtr(obj), 0, 0x40);
-    Voice& v = AddVoice(obj);
+    Voice& v = g_voices[obj];
     v.obj = obj;
     uint32_t flags = R32(desc + kBufferDescFlags);
     uint32_t bytes = R32(desc + kBufferDescBytes);
@@ -52,7 +52,7 @@ BUFFER(Release, 1) {
     if (--v.refs > 0) return uint32_t(v.refs);
     uint32_t obj = v.obj;
     if (v.owned) mem::FreeContiguous(v.owned);
-    RemoveVoice(obj);
+    g_voices.erase(obj);
     mem::FreeSystem(obj);
     return 0;
 }

@@ -155,9 +155,7 @@ public:
 
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
         if (skip_frame_) return;
-        const bool perf = diag::Perf();
-        Clock::time_point t{};
-        if (perf) t = Clock::now();
+        auto t = Clock::now();
         SendState(s);
         Cmd c{Op::Draw};
         c.a = prim;
@@ -168,28 +166,20 @@ public:
             c.data = Put(indices, size_t(count) * 2);
         }
         cur_->cmds.push_back(c);
-        for (uint32_t tex : s.textures) {
-            if (tex) Use(tex);
-        }
-        for (uint32_t pal : s.palettes) {
-            if (pal) Use(pal);
-        }
-        for (const auto& st : s.streams) {
-            if (st.vb) Use(st.vb);
-        }
-        if (s.rt.header) Use(s.rt.header);
-        if (s.zs.header) Use(s.zs.header);
+        for (uint32_t tex : s.textures) Use(tex);
+        for (uint32_t pal : s.palettes) Use(pal);
+        for (const auto& st : s.streams) Use(st.vb);
+        Use(s.rt.header);
+        Use(s.zs.header);
         Written(s.rt);
         if (cur_->cmds.size() >= kBatchCommands) Submit();
-        if (perf) g_perf_capture_ns += Ns(t);
+        g_perf_capture_ns += Ns(t);
     }
 
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                uint32_t stencil) override {
         if (skip_frame_) return;
-        const bool perf = diag::Perf();
-        Clock::time_point t{};
-        if (perf) t = Clock::now();
+        auto t = Clock::now();
         SendState(s);
         Cmd c{Op::Clear};
         c.a = count;
@@ -202,19 +192,17 @@ public:
             c.size = count * 16;
         }
         cur_->cmds.push_back(c);
-        if (s.rt.header) Use(s.rt.header);
-        if (s.zs.header) Use(s.zs.header);
+        Use(s.rt.header);
+        Use(s.zs.header);
         if (flags & kClearTarget) Written(s.rt);
-        if (perf) g_perf_capture_ns += Ns(t);
+        g_perf_capture_ns += Ns(t);
     }
 
     // rects and points are taken now; the copy itself, CPU or GPU, runs in order like the console's
     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects,
               uint32_t dst_points) override {
         if (skip_frame_) return;
-        const bool perf = diag::Perf();
-        Clock::time_point t{};
-        if (perf) t = Clock::now();
+        auto t = Clock::now();
         Cmd c{Op::Copy};
         c.a = count;
         c.b = count && src_rects ? Scratch(kernel::HostPtr(src_rects), count * 16) : 0;
@@ -224,24 +212,22 @@ public:
         c.s2 = dst;
         c.s2.header = Header(dst.header);
         cur_->cmds.push_back(c);
-        if (src.header) Use(src.header);
-        if (dst.header) Use(dst.header);
+        Use(src.header);
+        Use(dst.header);
         Written(dst);
-        if (perf) g_perf_capture_ns += Ns(t);
+        g_perf_capture_ns += Ns(t);
     }
 
     void Present(const Surface& front) override {
         if (!skip_frame_) {
-            const bool perf = diag::Perf();
-            Clock::time_point t{};
-            if (perf) t = Clock::now();
+            auto t = Clock::now();
             Cmd c{Op::Present};
             c.s1 = front;
             c.s1.header = Header(front.header);
             cur_->cmds.push_back(c);
-            if (front.header) Use(front.header);
+            Use(front.header);
             uint64_t id = Submit();
-            if (perf) g_perf_capture_ns += Ns(t);
+            g_perf_capture_ns += Ns(t);
             // the title records one frame while the one before it draws
             Wait(last_present_, WaitFor::Frame, nullptr);
             last_present_ = id;
@@ -320,7 +306,6 @@ private:
     void ReadBack(uint32_t data, bool late) {
         // only surfaces the GPU wrote since the last read-back hold anything newer than guest memory
         if (!written_.erase(data)) return;
-        if (last_written_rt_ == data) last_written_rt_ = 0u;
         (late ? g_perf_sync_late : g_perf_sync_block)++;
         if (diag::Perf() && logged_.insert(uint64_t(data) << 1 | (late ? 1 : 0)).second) {
             const char* why = late ? "a NOOVERWRITE lock without a finished copy" : "a lock / BlockOnResource";
@@ -394,50 +379,21 @@ private:
                 if (dirty & r.dirty_bit) SendRange(now, r);
             }
         }
-        bool tex_changed = false;
         std::array<uint32_t, 4> textures;
-        for (size_t i = 0; i < 4; i++) {
-            const uint32_t h = s.textures[i] ? Header(s.textures[i]) : 0u;
-            textures[i] = h;
-            if (h != sent_.textures[i]) tex_changed = true;
-        }
-        if (tex_changed) Delta(&sent_.textures, &textures, sizeof(textures));
-
-        bool pal_changed = false;
+        for (size_t i = 0; i < 4; i++) textures[i] = Header(s.textures[i]);
+        Delta(&sent_.textures, &textures, sizeof(textures));
         std::array<uint32_t, 4> palettes;
-        for (size_t i = 0; i < 4; i++) {
-            const uint32_t h = s.palettes[i] ? Header(s.palettes[i]) : 0u;
-            palettes[i] = h;
-            if (h != sent_.palettes[i]) pal_changed = true;
-        }
-        if (pal_changed) Delta(&sent_.palettes, &palettes, sizeof(palettes));
-
-        bool streams_changed = false;
+        for (size_t i = 0; i < 4; i++) palettes[i] = Header(s.palettes[i]);
+        Delta(&sent_.palettes, &palettes, sizeof(palettes));
         auto streams = s.streams;
-        for (size_t i = 0; i < streams.size(); i++) {
-            const auto& prev = sent_.streams[i];
-            if (streams[i].vb == 0u && prev.vb == 0u && streams[i].stride == prev.stride) {
-                continue;
-            }
-            if (streams[i].vb) streams[i].vb = Header(streams[i].vb);
-            if (streams[i].vb != prev.vb || streams[i].stride != prev.stride) {
-                streams_changed = true;
-            }
-        }
-        if (streams_changed) Delta(&sent_.streams, &streams, sizeof(streams));
-
+        for (auto& st : streams) st.vb = Header(st.vb);
+        Delta(&sent_.streams, &streams, sizeof(streams));
         Surface rt = s.rt;
-        rt.header = rt.header ? Header(rt.header) : 0u;
-        if (rt.header != sent_.rt.header || rt.data != sent_.rt.data ||
-            rt.format != sent_.rt.format || rt.size != sent_.rt.size) {
-            Delta(&sent_.rt, &rt, sizeof(rt));
-        }
         Surface zs = s.zs;
-        zs.header = zs.header ? Header(zs.header) : 0u;
-        if (zs.header != sent_.zs.header || zs.data != sent_.zs.data ||
-            zs.format != sent_.zs.format || zs.size != sent_.zs.size) {
-            Delta(&sent_.zs, &zs, sizeof(zs));
-        }
+        rt.header = Header(rt.header);
+        zs.header = Header(zs.header);
+        Delta(&sent_.rt, &rt, sizeof(rt));
+        Delta(&sent_.zs, &zs, sizeof(zs));
         if (s.vs.get() != sent_.vs.get()) {
             sent_.vs = s.vs;
             c.vs = int32_t(cur_->vs.size());
@@ -462,11 +418,7 @@ private:
         *r.value = cur_->id;
     }
     void Written(const Surface& s) {
-        if (!s.header) return;
-        const uint32_t va = mem::VirtualFromPhysical(s.data);
-        if (va == last_written_rt_) return;
-        last_written_rt_ = va;
-        written_.insert(va);
+        if (s.header) written_.insert(mem::VirtualFromPhysical(s.data));
     }
 
     uint64_t Submit() {
@@ -580,7 +532,6 @@ private:
     State sent_;  // the state as the render thread will have it
     std::unordered_map<uint32_t, uint64_t> last_use_;
     std::unordered_set<uint32_t> written_;  // surfaces drawn since their last read-back, by data address
-    uint32_t last_written_rt_ = 0u;
     std::unordered_set<uint64_t> logged_;   // perf diagnostic: read-backs named once, by address and kind
     uint64_t next_id_ = 0;
     uint64_t last_present_ = 0;
