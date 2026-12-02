@@ -1,11 +1,7 @@
 #include "game/d3d_guest_sync.h"
 
-#include <array>
-#include <atomic>
 #include <cstring>
-#include <mutex>
 
-#include "d3d/gpu_frame.h"
 #include "game/guest_mem_safe.h"
 #include "game/render_accuracy_internal.h"
 #include "kernel/kernel.h"
@@ -17,35 +13,13 @@ namespace {
 
 constexpr uint32_t kDummySimpleMethod = 0x1D90u;
 
-std::array<uint32_t, gpu::kRsDeferredFirst> g_simple_method_lut{};
-std::atomic<bool> g_simple_lut_ready{false};
-std::mutex g_simple_lut_mu;
-
-void InitSimpleMethodLut() {
-    std::lock_guard<std::mutex> lock(g_simple_lut_mu);
-    if (g_simple_lut_ready.load(std::memory_order_relaxed)) return;
-    if (!safe_mem::CanAccess(kD3dSimpleEncodeTable, gpu::kRsDeferredFirst * 4u)) return;
-    const auto* tbl = static_cast<const uint32_t*>(kernel::HostPtr(kD3dSimpleEncodeTable));
-    for (uint32_t rs = 0; rs < gpu::kRsDeferredFirst; ++rs) {
-        const uint32_t method = tbl[rs] & 0x1FFCu;
-        g_simple_method_lut[rs] = (method == kDummySimpleMethod) ? 0u : method;
-    }
-    g_simple_lut_ready.store(true, std::memory_order_release);
-}
-
 }  // namespace
 
 uint32_t SimpleMethodForRs(uint32_t rs) {
     if (rs >= gpu::kRsDeferredFirst) return 0u;
-    if (!g_simple_lut_ready.load(std::memory_order_acquire)) {
-        InitSimpleMethodLut();
-        if (!g_simple_lut_ready.load(std::memory_order_acquire)) {
-            const uint32_t enc = safe_mem::Read32(kD3dSimpleEncodeTable + rs * 4u, 0u);
-            const uint32_t method = enc & 0x1FFCu;
-            return (method == kDummySimpleMethod) ? 0u : method;
-        }
-    }
-    return g_simple_method_lut[rs];
+    const uint32_t enc = safe_mem::Read32(kD3dSimpleEncodeTable + rs * 4u, 0u);
+    const uint32_t method = enc & 0x1FFCu;
+    return (method == kDummySimpleMethod) ? 0u : method;
 }
 
 uint32_t D3d8TransformType(uint32_t xdk_type) {
@@ -116,26 +90,21 @@ void ApplyRenderState(gpu::State& s, uint32_t rs, uint32_t val) {
     if (rs >= gpu::kRsMax) return;
     if (rs < gpu::kRsDeferredFirst) {
         const uint32_t method = SimpleMethodForRs(rs);
-        if (method && (method >> 2) < s.simple.size() && s.simple[method >> 2] != val) {
+        if (method && (method >> 2) < s.simple.size()) {
             s.simple[method >> 2] = val;
-            gpu::MarkStateDirty(gpu::kDirtySimple);
         }
-    } else if (s.rs[rs] != val) {
+    } else {
         s.rs[rs] = val;
-        gpu::MarkStateDirty(gpu::kDirtyRsTss);
     }
     const uint32_t ea = render_accuracy::addr::kD3dRenderState + rs * 4u;
-    if (safe_mem::CanAccess(ea, 4u) && kernel::R32(ea) != val) kernel::W32(ea, val);
+    if (safe_mem::CanAccess(ea, 4u)) kernel::W32(ea, val);
 }
 
 void ApplyTextureStageState(gpu::State& s, uint32_t stage, uint32_t slot, uint32_t val) {
     if (stage >= 4u || slot >= gpu::kTssCount) return;
-    if (s.tss[stage][slot] != val) {
-        s.tss[stage][slot] = val;
-        gpu::MarkStateDirty(gpu::kDirtyRsTss);
-    }
+    s.tss[stage][slot] = val;
     const uint32_t ea = render_accuracy::addr::kD3dDeferredTss + stage * 0x80u + slot * 4u;
-    if (safe_mem::CanAccess(ea, 4u) && kernel::R32(ea) != val) kernel::W32(ea, val);
+    if (safe_mem::CanAccess(ea, 4u)) kernel::W32(ea, val);
 }
 
 void LoadPixelShaderIntoState(gpu::State& s, const std::shared_ptr<gpu::PixelShader>& ps) {
@@ -147,14 +116,7 @@ void LoadPixelShaderIntoState(gpu::State& s, const std::shared_ptr<gpu::PixelSha
     if (!ps) return;
 
     const uint32_t* d = ps->def;
-    bool simple_changed = false;
-    auto put = [&](uint32_t method, uint32_t v) {
-        const uint32_t idx = method >> 2;
-        if (s.simple[idx] != v) {
-            s.simple[idx] = v;
-            simple_changed = true;
-        }
-    };
+    auto put = [&](uint32_t method, uint32_t v) { s.simple[method >> 2] = v; };
     for (uint32_t i = 0; i < 8u; ++i) {
         put(gpu::kMPsAlphaInputs + i * 4u, d[0u + i]);
         put(gpu::kMPsConstant0 + i * 4u, d[10u + i]);
@@ -171,7 +133,6 @@ void LoadPixelShaderIntoState(gpu::State& s, const std::shared_ptr<gpu::PixelSha
     put(gpu::kMPsCombinerCount, d[53]);
     put(gpu::kMPsDotMapping, d[55]);
     put(gpu::kMPsInputTexture, d[56]);
-    if (simple_changed) gpu::MarkStateDirty(gpu::kDirtySimple);
     ApplyRenderState(s, gpu::kRsPsTextureModes, d[54]);
 
     if (safe_mem::CanAccess(render_accuracy::addr::kD3dRenderState, 57u * 4u)) {
