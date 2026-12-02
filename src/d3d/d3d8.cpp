@@ -1252,9 +1252,9 @@ bool CaptureNavTriggersBounds(const void* vertices, uint32_t count, uint32_t str
             ny = 1.0f - pos[1] / 240.0f;
         } else {
             float wv[4], vv[4], clip[4];
-            mul4(pos, g_state.transforms[256], wv);
-            mul4(wv, g_state.transforms[2], vv);
-            mul4(vv, g_state.transforms[3], clip);
+            mul4(pos, g_state.transforms[256].data(), wv);
+            mul4(wv, g_state.transforms[2].data(), vv);
+            mul4(vv, g_state.transforms[3].data(), clip);
             if (std::fabs(clip[3]) < 1e-6f) continue;
             nx = clip[0] / clip[3];
             ny = clip[1] / clip[3];
