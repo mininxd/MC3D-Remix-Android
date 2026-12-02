@@ -13,6 +13,7 @@
 #include "core/diag.h"
 #include "d3d/gpu_frame.h"
 #include "game/aspect_fix.h"
+#include "game/object_logger.h"
 #include "game/touch_context.h"
 #include "gpu/backend.h"
 #include "gpu/texture.h"
@@ -124,17 +125,24 @@ void AddRef(X86Context& ctx, uint32_t res) {
         if (uint32_t parent = R32(res + kSurfaceParent)) W32(parent, R32(parent) + kInternalRef);
     }
     W32(res, common + kInternalRef);
+    game::objlog::BumpRenderStat(game::objlog::RenderStat::D3dAddFast);
 }
 void Release(X86Context& ctx, uint32_t res) {
     if (!res) return;
     uint32_t common = R32(res + kResCommon);
+    if ((common & kInternalRefs) == 0u) {
+        game::objlog::BumpRenderStat(game::objlog::RenderStat::D3dRelZeroGuard);
+        game::objlog::LogRenderAudit(false, "D3D_REL_ZERO", res, "res=0x%08X common=0x%08X", res, common);
+    }
     // Fast path when internal refcount stays > 0, or drops to 0 on a non-surface still held by title refs.
     // Use > kInternalRef so an already-zero internal refcount never underflows into type/flag bits.
     if ((common & kInternalRefs) > kInternalRef ||
         ((common & kInternalRefs) == kInternalRef && (common & kTypeMask) != kTypeSurface && (common & kTitleRefs) != 0u)) {
         W32(res, common - kInternalRef);
+        game::objlog::BumpRenderStat(game::objlog::RenderStat::D3dRelFast);
         return;
     }
+    game::objlog::BumpRenderStat(game::objlog::RenderStat::D3dRelSlow);
 #if HAS_D3D_InternalRelease
     GUEST_CALL(D3D_InternalRelease, ctx, {res});
 #else
@@ -683,6 +691,7 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     }
     if (do_wait) gpu::WaitGpuFrame(wait_frame);
     app::PaceFrame();
+    game::objlog::BumpRenderStat(game::objlog::RenderStat::D3dSwapNoLock);
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     RotateBuffers();
     g_state.rt = SurfaceOf(Dev(kDevRenderTarget));

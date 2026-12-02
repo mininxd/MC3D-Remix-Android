@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -32,6 +33,7 @@ constexpr size_t kMaxLoggedDraws = 1536;
 constexpr size_t kMaxLoggedEffects = 384;
 constexpr size_t kMaxLoggedAnomalies = 512;
 constexpr size_t kMaxLoggedAudio = 384;
+constexpr size_t kMaxLoggedRenderAudits = 128;
 constexpr size_t kTlFastCacheSize = 16384;  // power of two: O(1) direct-mapped ring cache, never permanently freezes
 
 thread_local const char* tl_draw_tag = nullptr;
@@ -44,6 +46,8 @@ std::unordered_set<uint64_t> g_logged_draws;
 std::unordered_set<uint64_t> g_logged_effects;
 std::unordered_set<uint64_t> g_logged_anomalies;
 std::unordered_set<uint64_t> g_logged_audio;
+std::unordered_set<uint64_t> g_logged_render_audits;
+std::array<std::atomic<uint64_t>, static_cast<size_t>(RenderStat::Count)> g_render_stats{};
 
 std::atomic<uint64_t> g_total_draws{0};
 std::atomic<uint64_t> g_anomalous_draws{0};
@@ -516,6 +520,38 @@ void RecordAudioOutputStats(float peak_l, float peak_r, uint32_t clipped_samples
     UpdateAtomicMaxU32(g_audio_peak_r_milli, static_cast<uint32_t>(std::min(peak_r, 99.0f) * 1000.0f));
 }
 
+void BumpRenderStat(RenderStat stat, uint64_t delta) {
+    if (!game::Opt().debug_logging || delta == 0u) return;
+    const size_t idx = static_cast<size_t>(stat);
+    if (idx < g_render_stats.size()) {
+        g_render_stats[idx].fetch_add(delta, std::memory_order_relaxed);
+    }
+}
+
+void LogRenderAudit(bool is_error, const char* tag, uint64_t dedup_key, const char* fmt, ...) {
+    if (!game::Opt().debug_logging) return;
+    Init();
+
+    const char* safe_tag = (tag && tag[0]) ? tag : "AUDIT";
+    uint64_t sig = Mix64(dedup_key, is_error ? 1ull : 0ull);
+    for (const char* p = safe_tag; *p; ++p) sig = Mix64(sig, static_cast<uint8_t>(*p));
+
+    char detail_buf[512];
+    detail_buf[0] = '\0';
+    if (fmt && fmt[0]) {
+        va_list ap;
+        va_start(ap, fmt);
+        std::vsnprintf(detail_buf, sizeof(detail_buf), fmt, ap);
+        va_end(ap);
+    }
+
+    std::lock_guard<std::mutex> lk(detail::IoMutex());
+    if (!detail::InsertBoundedLocked(g_logged_render_audits, sig, kMaxLoggedRenderAudits)) return;
+    detail::WriteLineLocked(
+        is_error ? logfmt::Severity::Error : logfmt::Severity::Warn, is_error,
+        "[RENDER_AUDIT] tag=%s %s", safe_tag, detail_buf);
+}
+
 void OnSwapSummary() {
     if (!game::Opt().debug_logging) return;
     Init();
@@ -624,6 +660,44 @@ void OnSwapSummary() {
         static_cast<unsigned long long>(clips),
         static_cast<unsigned long long>(d_clips),
         static_cast<unsigned long long>(nans));
+
+    auto rstat = [&](RenderStat st) -> uint64_t {
+        return g_render_stats[static_cast<size_t>(st)].load(std::memory_order_relaxed);
+    };
+    const uint64_t dirty_desync = rstat(RenderStat::RtDirtyDesync);
+    const uint64_t skip_err = rstat(RenderStat::RtSkipDiffErr);
+    const uint64_t rel_zero = rstat(RenderStat::D3dRelZeroGuard);
+    const logfmt::Severity rlv =
+        (dirty_desync > 0u || skip_err > 0u) ? logfmt::Severity::Error :
+        (rel_zero > 0u) ? logfmt::Severity::Warn : logfmt::Severity::Info;
+    detail::WriteLineLocked(
+        rlv, dirty_desync > 0u || skip_err > 0u,
+        "[RENDER_SUMMARY] swap=%llu d3d=(addF=%llu relF=%llu relS=%llu relZero=%llu swapUnlock=%llu) "
+        "rt=(sends=%llu texD=%llu palD=%llu vbD=%llu tgtD=%llu wrDedup=%llu rb=%llu dirtyDesync=%llu skipErr=%llu) "
+        "vk=(draws=%llu culled=%llu subClr=%llu clampUV=%llu clampPreRT=%llu waitVal=%llu s3d=%llu postfx=%llu)",
+        static_cast<unsigned long long>(f),
+        static_cast<unsigned long long>(rstat(RenderStat::D3dAddFast)),
+        static_cast<unsigned long long>(rstat(RenderStat::D3dRelFast)),
+        static_cast<unsigned long long>(rstat(RenderStat::D3dRelSlow)),
+        static_cast<unsigned long long>(rel_zero),
+        static_cast<unsigned long long>(rstat(RenderStat::D3dSwapNoLock)),
+        static_cast<unsigned long long>(rstat(RenderStat::RtSends)),
+        static_cast<unsigned long long>(rstat(RenderStat::RtTexDelta)),
+        static_cast<unsigned long long>(rstat(RenderStat::RtPalDelta)),
+        static_cast<unsigned long long>(rstat(RenderStat::RtVbDelta)),
+        static_cast<unsigned long long>(rstat(RenderStat::RtTgtDelta)),
+        static_cast<unsigned long long>(rstat(RenderStat::RtWrDedup)),
+        static_cast<unsigned long long>(rstat(RenderStat::RtReadBack)),
+        static_cast<unsigned long long>(dirty_desync),
+        static_cast<unsigned long long>(skip_err),
+        static_cast<unsigned long long>(rstat(RenderStat::VkDraws)),
+        static_cast<unsigned long long>(rstat(RenderStat::VkCulled)),
+        static_cast<unsigned long long>(rstat(RenderStat::VkSubClears)),
+        static_cast<unsigned long long>(rstat(RenderStat::VkClampUnitUv)),
+        static_cast<unsigned long long>(rstat(RenderStat::VkClampPreRt)),
+        static_cast<unsigned long long>(rstat(RenderStat::VkWaitValBlocked)),
+        static_cast<unsigned long long>(rstat(RenderStat::VkScene3dDraws)),
+        static_cast<unsigned long long>(rstat(RenderStat::VkPostFxPasses)));
 }
 
 }  // namespace objlog

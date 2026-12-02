@@ -21,6 +21,7 @@
 #include "core/diag.h"
 #include "core/log.h"
 #include "d3d/gpu_frame.h"
+#include "game/object_logger.h"
 #include "gpu/backend.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -321,6 +322,7 @@ private:
         // only surfaces the GPU wrote since the last read-back hold anything newer than guest memory
         if (!written_.erase(data)) return;
         if (last_written_rt_ == data) last_written_rt_ = 0u;
+        game::objlog::BumpRenderStat(game::objlog::RenderStat::RtReadBack);
         (late ? g_perf_sync_late : g_perf_sync_block)++;
         if (diag::Perf() && logged_.insert(uint64_t(data) << 1 | (late ? 1 : 0)).second) {
             const char* why = late ? "a NOOVERWRITE lock without a finished copy" : "a lock / BlockOnResource";
@@ -387,6 +389,33 @@ private:
     void SendState(const State& s) {
         const uint8_t* now = reinterpret_cast<const uint8_t*>(&s);
         const uint32_t dirty = ConsumeStateDirty();
+        const bool audit = game::Opt().debug_logging;
+        if (audit) {
+            game::objlog::BumpRenderStat(game::objlog::RenderStat::RtSends);
+            const uint8_t* sent = reinterpret_cast<const uint8_t*>(&sent_);
+            for (const Range& r : ranges_) {
+                if ((dirty & r.dirty_bit) == 0u && std::memcmp(sent + r.off, now + r.off, r.len) != 0) {
+                    size_t mismatch_off = r.off;
+                    uint32_t old_w = 0u, new_w = 0u;
+                    for (size_t off = r.off; off + 4u <= r.off + r.len; off += 4u) {
+                        uint32_t a = 0u, b = 0u;
+                        std::memcpy(&a, sent + off, 4u);
+                        std::memcpy(&b, now + off, 4u);
+                        if (a != b) {
+                            mismatch_off = off;
+                            old_w = a;
+                            new_w = b;
+                            break;
+                        }
+                    }
+                    game::objlog::BumpRenderStat(game::objlog::RenderStat::RtDirtyDesync);
+                    game::objlog::LogRenderAudit(
+                        true, "DIRTY_DESYNC", (uint64_t(r.dirty_bit) << 32) | mismatch_off,
+                        "bit=0x%X dirty=0x%X off=%zu sent=0x%08X now=0x%08X",
+                        r.dirty_bit, dirty, mismatch_off, old_w, new_w);
+                }
+            }
+        }
         Cmd c{Op::State};
         size_t first = cur_->bytes.size();
         if (dirty != 0u) {
@@ -401,7 +430,13 @@ private:
             textures[i] = h;
             if (h != sent_.textures[i]) tex_changed = true;
         }
-        if (tex_changed) Delta(&sent_.textures, &textures, sizeof(textures));
+        if (tex_changed) {
+            Delta(&sent_.textures, &textures, sizeof(textures));
+            if (audit) game::objlog::BumpRenderStat(game::objlog::RenderStat::RtTexDelta);
+        } else if (audit && std::memcmp(&sent_.textures, &textures, sizeof(textures)) != 0) {
+            game::objlog::BumpRenderStat(game::objlog::RenderStat::RtSkipDiffErr);
+            game::objlog::LogRenderAudit(true, "TEX_SKIP_ERR", 1u, "sent textures mismatch");
+        }
 
         bool pal_changed = false;
         std::array<uint32_t, 4> palettes;
@@ -410,7 +445,13 @@ private:
             palettes[i] = h;
             if (h != sent_.palettes[i]) pal_changed = true;
         }
-        if (pal_changed) Delta(&sent_.palettes, &palettes, sizeof(palettes));
+        if (pal_changed) {
+            Delta(&sent_.palettes, &palettes, sizeof(palettes));
+            if (audit) game::objlog::BumpRenderStat(game::objlog::RenderStat::RtPalDelta);
+        } else if (audit && std::memcmp(&sent_.palettes, &palettes, sizeof(palettes)) != 0) {
+            game::objlog::BumpRenderStat(game::objlog::RenderStat::RtSkipDiffErr);
+            game::objlog::LogRenderAudit(true, "PAL_SKIP_ERR", 2u, "sent palettes mismatch");
+        }
 
         bool streams_changed = false;
         auto streams = s.streams;
@@ -424,19 +465,33 @@ private:
                 streams_changed = true;
             }
         }
-        if (streams_changed) Delta(&sent_.streams, &streams, sizeof(streams));
+        if (streams_changed) {
+            Delta(&sent_.streams, &streams, sizeof(streams));
+            if (audit) game::objlog::BumpRenderStat(game::objlog::RenderStat::RtVbDelta);
+        } else if (audit && std::memcmp(&sent_.streams, &streams, sizeof(streams)) != 0) {
+            game::objlog::BumpRenderStat(game::objlog::RenderStat::RtSkipDiffErr);
+            game::objlog::LogRenderAudit(true, "VB_SKIP_ERR", 3u, "sent streams mismatch");
+        }
 
         Surface rt = s.rt;
         rt.header = rt.header ? Header(rt.header) : 0u;
         if (rt.header != sent_.rt.header || rt.data != sent_.rt.data ||
             rt.format != sent_.rt.format || rt.size != sent_.rt.size) {
             Delta(&sent_.rt, &rt, sizeof(rt));
+            if (audit) game::objlog::BumpRenderStat(game::objlog::RenderStat::RtTgtDelta);
+        } else if (audit && std::memcmp(&sent_.rt, &rt, sizeof(rt)) != 0) {
+            game::objlog::BumpRenderStat(game::objlog::RenderStat::RtSkipDiffErr);
+            game::objlog::LogRenderAudit(true, "RT_SKIP_ERR", 4u, "sent rt mismatch");
         }
         Surface zs = s.zs;
         zs.header = zs.header ? Header(zs.header) : 0u;
         if (zs.header != sent_.zs.header || zs.data != sent_.zs.data ||
             zs.format != sent_.zs.format || zs.size != sent_.zs.size) {
             Delta(&sent_.zs, &zs, sizeof(zs));
+            if (audit) game::objlog::BumpRenderStat(game::objlog::RenderStat::RtTgtDelta);
+        } else if (audit && std::memcmp(&sent_.zs, &zs, sizeof(zs)) != 0) {
+            game::objlog::BumpRenderStat(game::objlog::RenderStat::RtSkipDiffErr);
+            game::objlog::LogRenderAudit(true, "ZS_SKIP_ERR", 5u, "sent zs mismatch");
         }
         if (s.vs.get() != sent_.vs.get()) {
             sent_.vs = s.vs;
@@ -464,7 +519,10 @@ private:
     void Written(const Surface& s) {
         if (!s.header) return;
         const uint32_t va = mem::VirtualFromPhysical(s.data);
-        if (va == last_written_rt_) return;
+        if (va == last_written_rt_) {
+            game::objlog::BumpRenderStat(game::objlog::RenderStat::RtWrDedup);
+            return;
+        }
         last_written_rt_ = va;
         written_.insert(va);
     }

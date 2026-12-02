@@ -33,6 +33,7 @@
 #include "common/options.h"
 #include "core/log.h"
 #include "d3d/gpu_frame.h"
+#include "game/object_logger.h"
 #include "game/touch_context.h"
 #include "gpu/backend.h"
 #include "gpu/shaders.h"
@@ -3786,6 +3787,7 @@ void VulkanBackend::WaitValue(uint64_t v) {
             }
         }
         if (target_fence != VK_NULL_HANDLE) {
+            game::objlog::BumpRenderStat(game::objlog::RenderStat::VkWaitValBlocked);
             vkWaitForFences(dev_, 1, &target_fence, VK_TRUE, UINT64_MAX);
             std::lock_guard lock(fence_lock_);
             for (Pending& p : pending_) {
@@ -3802,6 +3804,7 @@ void VulkanBackend::WaitValue(uint64_t v) {
     wi.semaphoreCount = 1;
     wi.pSemaphores = &timeline_;
     wi.pValues = &v;
+    game::objlog::BumpRenderStat(game::objlog::RenderStat::VkWaitValBlocked);
     wait_semaphores_(dev_, &wi, UINT64_MAX);
 }
 
@@ -5871,9 +5874,24 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
     const bool clamp_all = AnyStageWraps(s) && UnitTexcoords(a);
     const bool fixed = !a.pretransformed && !((s.vs_handle & 1) && s.vs && !s.vs->program.empty());
+    const bool audit_log = game::Opt().debug_logging;
+    if (audit_log && clamp_all) {
+        game::objlog::BumpRenderStat(game::objlog::RenderStat::VkClampUnitUv);
+        if (!a.vertices.empty()) {
+            game::objlog::LogRenderAudit(false, "VK_CLAMP_INLINE", s.vs_handle,
+                                         "pre=%u verts=%u rt0=%u", a.pretransformed ? 1u : 0u,
+                                         a.vertex_count, stages.rt[0] ? 1u : 0u);
+        }
+    }
     VkSampler samplers[4];
     for (int i = 0; i < 4; i++) {
         const bool clamp = clamp_all || (a.pretransformed && stages.rt[i]);
+        if (audit_log && s.textures[size_t(i)] && a.pretransformed && stages.rt[i]) {
+            game::objlog::BumpRenderStat(game::objlog::RenderStat::VkClampPreRt);
+            game::objlog::LogRenderAudit(false, "VK_CLAMP_PRE_RT",
+                                         (uint64_t(i) << 32) | (s.ps ? s.ps->handle : 0u),
+                                         "st=%d gw=%u ps=0x%X", i, stages.gw[i], s.ps ? s.ps->handle : 0u);
+        }
         samplers[i] = s.textures[size_t(i)] ? StageSampler(s, i, stages, clamp, fixed) : point_;
     }
     VkDescriptorSet set = Set(stages.view, samplers);
@@ -6089,7 +6107,19 @@ void VulkanBackend::ClearTarget(Target& t, const State& s, uint32_t count, const
         for (uint32_t i = 0; i < count; i++) {
             int32_t r[4];
             std::memcpy(r, rects + size_t(i) * sizeof(r), sizeof(r));
-            add(ScaledRect(t, r[0], r[1], r[2], r[3]));
+            const VkRect2D sr = ScaledRect(t, r[0], r[1], r[2], r[3]);
+            add(sr);
+            if (game::Opt().debug_logging) {
+                game::objlog::BumpRenderStat(game::objlog::RenderStat::VkSubClears);
+                if (t.w != t.gw || t.h != t.gh) {
+                    const uint64_t key = (uint64_t(t.w) << 40) ^ (uint64_t(r[0]) << 24) ^ (uint64_t(r[2]) << 8) ^ (flags & 0xFFu);
+                    game::objlog::LogRenderAudit(
+                        false, "VK_SUB_CLEAR", key,
+                        "tgt=%ux%u->%ux%u guest=(%d,%d,%d,%d) sc=(%d,%d,%u,%u) fl=0x%X col=0x%08X",
+                        t.gw, t.gh, t.w, t.h, r[0], r[1], r[2], r[3],
+                        sr.offset.x, sr.offset.y, sr.extent.width, sr.extent.height, flags, color);
+                }
+            }
         }
     } else {
         const auto& v = s.viewport;
@@ -6463,6 +6493,7 @@ void VulkanBackend::ApplyScenePostFx() {
     const bool msaa_depth = (depth_src.samples > VK_SAMPLE_COUNT_1_BIT);
 
     if (!EnsurePostFxTargets(scene_rt_->w, scene_rt_->h)) return;
+    game::objlog::BumpRenderStat(game::objlog::RenderStat::VkPostFxPasses);
 
     EndRender();
     Transition(scene_rt_->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -7298,6 +7329,11 @@ void VulkanBackend::Present(const Surface& front) {
         }
     } else {
         map_frame_streak_ = 0;
+    }
+    if (game::Opt().debug_logging) {
+        game::objlog::BumpRenderStat(game::objlog::RenderStat::VkDraws, frame_draws_);
+        game::objlog::BumpRenderStat(game::objlog::RenderStat::VkCulled, frame_culled_);
+        game::objlog::BumpRenderStat(game::objlog::RenderStat::VkScene3dDraws, scene_3d_draws_);
     }
     map_3d_verts_ = 0;
     map_2d_verts_ = 0;
