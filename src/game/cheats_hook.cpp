@@ -45,6 +45,8 @@ X86_EXTERN_FUNC(__imp__sub_00144C90);
 X86_EXTERN_FUNC(__imp__sub_001474A0);
 X86_EXTERN_FUNC(__imp__sub_0014E300);
 X86_EXTERN_FUNC(__imp__sub_000B2F80);
+X86_EXTERN_FUNC(__imp__sub_00269720);
+X86_EXTERN_FUNC(__imp__sub_0026BD10);
 X86_EXTERN_FUNC(__imp__sub_00065950);
 X86_EXTERN_FUNC(__imp__sub_000659D0);
 X86_EXTERN_FUNC(__imp__sub_00209000);
@@ -1830,6 +1832,50 @@ X86_FUNC(sub_000B2F80) {
 }
 
 namespace {
+struct Ps2DefaultBinding {
+    uint32_t action_id;
+    uint32_t dev;
+    uint32_t key;
+};
+
+// Official Midnight Club 3: DUB Edition / Remix PS2 DualShock 2 Default driving layout
+// (MC3D dev=6 button masks: L2=0x0001, R2=0x0002, L1=0x0004, R1=0x0008,
+//  Triangle=0x0010, Circle=0x0020, Cross=0x0040, Square=0x0080, L3=0x0200).
+constexpr Ps2DefaultBinding kPs2DefaultBindings[] = {
+    {0x02u, 6u, 0x0040u},  // GAS: Cross (A)
+    {0x03u, 6u, 0x0080u},  // BRAKE: Square (X)
+    {0x04u, 6u, 0x0040u},  // REDUNDANT_GAS: Cross (A)
+    {0x07u, 6u, 0x0008u},  // HANDBRAKE: R1 (RB)
+    {0x08u, 6u, 0x0004u},  // WEIGHT_XFER: L1 (LB)
+    {0x09u, 6u, 0x0002u},  // NITRO: R2 (RT)
+    {0x0Au, 6u, 0x0001u},  // LOOKBACK: L2 (LT)
+    {0x0Bu, 6u, 0x0010u},  // CAM_UP (Change Camera): Triangle (Y)
+    {0x10u, 6u, 0x0020u},  // HEADLIGHTS (Flash / Challenge): Circle (B)
+    {0x23u, 6u, 0x0200u},  // IN_ZONE (Special Ability): L3
+};
+
+void ApplyPs2DefaultLayoutToSlot(uint32_t slot_va) {
+    if (slot_va == 0u || !game::safe_mem::CanAccess(slot_va, 0x140u)) return;
+    for (const auto& b : kPs2DefaultBindings) {
+        kernel::W32(slot_va + b.action_id * 8u, b.dev);
+        kernel::W32(slot_va + b.action_id * 8u + 4u, b.key);
+    }
+}
+
+bool IsStockXboxDefaultSlot(uint32_t slot_va) {
+    if (slot_va == 0u || !game::safe_mem::CanAccess(slot_va, 0x140u)) return false;
+    const uint32_t gas_dev = kernel::R32(slot_va + 0x02u * 8u);
+    const uint32_t gas_key = kernel::R32(slot_va + 0x02u * 8u + 4u);
+    const uint32_t brk_dev = kernel::R32(slot_va + 0x03u * 8u);
+    const uint32_t brk_key = kernel::R32(slot_va + 0x03u * 8u + 4u);
+    const uint32_t hbk_dev = kernel::R32(slot_va + 0x07u * 8u);
+    const uint32_t hbk_key = kernel::R32(slot_va + 0x07u * 8u + 4u);
+    // Stock Xbox Default: GAS = RT (6, 0x0002), BRAKE = LT (6, 0x0001), HANDBRAKE = A (6, 0x0040)
+    return gas_dev == 6u && gas_key == 0x0002u &&
+           brk_dev == 6u && brk_key == 0x0001u &&
+           hbk_dev == 6u && hbk_key == 0x0040u;
+}
+
 thread_local uint32_t t_hi_fps_swf_tick = 0u;
 
 bool IsHighFpsOptionsArrowClip(uint32_t name_va) {
@@ -1851,6 +1897,39 @@ bool IsHighFpsOptionsArrowClip(uint32_t name_va) {
            std::strcmp(buf, "animarrow") == 0;
 }
 }  // namespace
+
+// Controller Preset Manager Load: __thiscall void sub_00269720() [ret 0].
+// Patch Preset 0 ("Default") from stock Xbox layout to the official PS2 DualShock 2 layout
+// so new profiles and Control Options -> Default always use PS2 controls regardless of Button Style.
+X86_FUNC(sub_00269720) {
+    const uint32_t preset_mgr = ctx.ecx;
+    __imp__sub_00269720(ctx, base);
+    if (preset_mgr != 0u && game::safe_mem::CanAccess(preset_mgr + 0x04u, 8u)) {
+        const uint32_t presets_arr = kernel::R32(preset_mgr + 0x04u);
+        const uint32_t preset_count = kernel::R32(preset_mgr + 0x08u);
+        if (presets_arr != 0u && preset_count > 0u) {
+            ApplyPs2DefaultLayoutToSlot(presets_arr);
+            LOGR("[OK] controls: patched Default preset (0) to PS2 layout");
+        }
+    }
+}
+
+// Profile Load: __thiscall void sub_0026BD10(const void* src) [ret 0x04].
+// If an existing save file still holds the untouched stock Xbox Default controls, migrate it
+// automatically to the PS2 Default layout (leaving custom user remaps untouched).
+X86_FUNC(sub_0026BD10) {
+    const uint32_t dst = ctx.ecx;
+    __imp__sub_0026BD10(ctx, base);
+    if (dst == 0x0053F308u) {
+        for (uint32_t slot = 0u; slot < 2u; ++slot) {
+            const uint32_t slot_va = dst + slot * 0x140u;
+            if (IsStockXboxDefaultSlot(slot_va)) {
+                ApplyPs2DefaultLayoutToSlot(slot_va);
+                LOGR("[OK] controls: migrated save slot %u from stock Xbox Default to PS2 layout", slot);
+            }
+        }
+    }
+}
 
 // Flash swfINSTANCE::AdvanceFrame: __thiscall void sub_00065950() [ret 0].
 // pause_x.xbck is authored at 60 FPS (frameRate = 0x3C00) while reusing the same 25-frame
