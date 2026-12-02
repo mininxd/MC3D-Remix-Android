@@ -707,11 +707,17 @@ void ApplyFullThrottleNos() {
     const uint32_t veh_phys = safe_mem::Read32(veh_p14 + 0x08u, 0u);
     if (!veh_phys) return;
     const uint32_t nitro = safe_mem::Read32(veh_phys + 0x180u, 0u);
-    if (!nitro || !safe_mem::CanAccess(nitro + 0x0Eu, 6u)) return;
-    const int16_t max_nos = static_cast<int16_t>(kernel::R16(nitro + 0x0Eu));
+    if (!nitro || !safe_mem::CanAccess(nitro + 0x04u, 0x10u)) return;
+    // Match MC3D's vehNitro::Refill (sub_00128C20, checkpoint refill):
+    // refill only up to the car's equipped stock nitros (min(*[nitro+0x04], [nitro+0x10])), never 5.
+    const uint32_t stock_ptr = safe_mem::Read32(nitro + 0x04u, 0u);
+    if (!stock_ptr || !safe_mem::CanAccess(stock_ptr, 2u)) return;
+    const int16_t stock_nos = static_cast<int16_t>(kernel::R16(stock_ptr));
+    const int16_t cap_nos = static_cast<int16_t>(kernel::R16(nitro + 0x10u));
+    const int16_t target_nos = std::min(stock_nos, cap_nos);
     const int16_t cur_nos = static_cast<int16_t>(kernel::R16(nitro + 0x12u));
-    if (max_nos > 0 && cur_nos <= 0) {
-        kernel::W16(nitro + 0x12u, static_cast<uint16_t>(max_nos));
+    if (target_nos > 0 && cur_nos <= 0) {
+        kernel::W16(nitro + 0x12u, static_cast<uint16_t>(target_nos));
     }
 }
 
@@ -1996,11 +2002,11 @@ X86_FUNC(sub_000659D0) {
                 return;
             }
             // In navsys_x.xbck, ALL prompt buttons (L/R triggers, A, B, X, Y, Back) are drawn as
-            // untextured Flash vector shapes. Capture each clip's untextured NDC bounds in d3d8
-            // (while letting textured text labels draw normally) and replace with our 64x64 HD icons.
+            // untextured Flash vector shapes. "triggers" is its own clip, while A/B/X/Back (and Y
+            // via btn_tri) are untextured shapes inside "prompt" next to the text clips slotOK,
+            // slotback, slottutorials, slotchangerace, and slotnavsys.
             if (!input::TouchActive() &&
                 game::Telemetry().in_city_map.load(std::memory_order_relaxed) &&
-                !game::Telemetry().nav_triggers_capture.load(std::memory_order_relaxed) &&
                 game::safe_mem::CanAccess(name_va, 4u)) {
                 char clip[20];
                 size_t clen = 0;
@@ -2012,47 +2018,111 @@ X86_FUNC(sub_000659D0) {
                 }
                 clip[clen] = '\0';
 
-                int8_t b1 = -1, b2 = -1;
-                if (std::strcmp(clip, "triggers") == 0) {
-                    b1 = 6; b2 = 7;  // LT + RT (L2 + R2)
-                } else if (std::strcmp(clip, "btn_tri") == 0 || std::strcmp(clip, "slotchangerace") == 0) {
-                    b1 = 3;          // Y (Triangle)
-                } else if (std::strcmp(clip, "slotOK") == 0 || std::strcmp(clip, "theOK") == 0 ||
-                           std::strcmp(clip, "onlyOK") == 0) {
-                    b1 = 0;          // A (Cross)
-                } else if (std::strcmp(clip, "slotback") == 0) {
-                    b1 = 1;          // B (Circle)
-                } else if (std::strcmp(clip, "slottutorials") == 0) {
-                    b1 = 2;          // X (Square)
-                } else if (std::strcmp(clip, "slotnavsys") == 0) {
-                    b1 = 10;         // Back (Select)
-                }
-
-                if (b1 >= 0) {
-                    auto& tel = game::Telemetry();
-                    tel.nav_triggers_valid.store(false, std::memory_order_relaxed);
-                    tel.nav_triggers_nx0.store(1e9f, std::memory_order_relaxed);
-                    tel.nav_triggers_ny0.store(1e9f, std::memory_order_relaxed);
-                    tel.nav_triggers_nx1.store(-1e9f, std::memory_order_relaxed);
-                    tel.nav_triggers_ny1.store(-1e9f, std::memory_order_relaxed);
-                    tel.nav_triggers_capture.store(true, std::memory_order_relaxed);
+                auto& tel = game::Telemetry();
+                if (tel.nav_prompt_capture.load(std::memory_order_relaxed)) {
+                    // Inside "prompt": track each text label's screen position and tag btn_tri as Y.
+                    if (std::strcmp(clip, "btn_tri") == 0) {
+                        const int8_t prev = tel.nav_prompt_shape_btn.exchange(3, std::memory_order_relaxed);
+                        __imp__sub_000659D0(ctx, base);
+                        tel.nav_prompt_shape_btn.store(prev, std::memory_order_relaxed);
+                        return;
+                    }
+                    int8_t lbtn = -1;
+                    if (std::strcmp(clip, "slotOK") == 0) lbtn = 0;
+                    else if (std::strcmp(clip, "slotback") == 0) lbtn = 1;
+                    else if (std::strcmp(clip, "slottutorials") == 0) lbtn = 2;
+                    else if (std::strcmp(clip, "slotchangerace") == 0) lbtn = 3;
+                    else if (std::strcmp(clip, "slotnavsys") == 0) lbtn = 10;
+                    if (lbtn >= 0) {
+                        const int8_t prev = tel.nav_label_btn_id.exchange(lbtn, std::memory_order_relaxed);
+                        __imp__sub_000659D0(ctx, base);
+                        tel.nav_label_btn_id.store(prev, std::memory_order_relaxed);
+                        return;
+                    }
+                } else if (std::strcmp(clip, "prompt") == 0) {
+                    tel.nav_prompt_shapes.clear();
+                    tel.nav_prompt_labels.clear();
+                    tel.nav_prompt_shape_btn.store(-1, std::memory_order_relaxed);
+                    tel.nav_label_btn_id.store(-1, std::memory_order_relaxed);
+                    tel.nav_prompt_capture.store(true, std::memory_order_relaxed);
                     __imp__sub_000659D0(ctx, base);
-                    tel.nav_triggers_capture.store(false, std::memory_order_relaxed);
-                    if (tel.nav_triggers_valid.exchange(false, std::memory_order_relaxed)) {
-                        const float nx0 = tel.nav_triggers_nx0.load(std::memory_order_relaxed);
-                        const float ny0 = tel.nav_triggers_ny0.load(std::memory_order_relaxed);
-                        const float nx1 = tel.nav_triggers_nx1.load(std::memory_order_relaxed);
-                        const float ny1 = tel.nav_triggers_ny1.load(std::memory_order_relaxed);
-                        const float bw = nx1 - nx0;
-                        const float bh = ny1 - ny0;
-                        if (bw > 0.005f && bh > 0.005f && bw < 0.45f && bh < 0.25f) {
-                            std::lock_guard<std::mutex> lock(tel.nav_icons_lock);
-                            if (tel.nav_icons.size() < 16u) {
-                                tel.nav_icons.push_back({b1, b2, nx0, ny0, nx1, ny1});
+                    tel.nav_prompt_capture.store(false, std::memory_order_relaxed);
+
+                    // Cluster nearby small untextured vector draws into individual button icon boxes.
+                    std::vector<game::TouchTelemetry::NavBox> clusters;
+                    constexpr float kPad = 0.025f;
+                    for (const auto& s : tel.nav_prompt_shapes) {
+                        bool merged = false;
+                        for (auto& c : clusters) {
+                            const bool ox = (s.nx0 <= c.nx1 + kPad) && (s.nx1 >= c.nx0 - kPad);
+                            const bool oy = (s.ny0 <= c.ny1 + kPad) && (s.ny1 >= c.ny0 - kPad);
+                            if (ox && oy) {
+                                c.nx0 = std::min(c.nx0, s.nx0);
+                                c.ny0 = std::min(c.ny0, s.ny0);
+                                c.nx1 = std::max(c.nx1, s.nx1);
+                                c.ny1 = std::max(c.ny1, s.ny1);
+                                if (c.btn_id < 0 && s.btn_id >= 0) c.btn_id = s.btn_id;
+                                merged = true;
+                                break;
                             }
+                        }
+                        if (!merged) clusters.push_back(s);
+                    }
+                    // Match each untagged button icon cluster to the nearest text label on its right.
+                    std::lock_guard<std::mutex> lock(tel.nav_icons_lock);
+                    for (const auto& c : clusters) {
+                        int8_t bid = c.btn_id;
+                        if (bid < 0) {
+                            const float cx = (c.nx0 + c.nx1) * 0.5f;
+                            const float cy = (c.ny0 + c.ny1) * 0.5f;
+                            float best_dx = 0.28f;
+                            for (const auto& lb : tel.nav_prompt_labels) {
+                                const float tcy = (lb.ny0 + lb.ny1) * 0.5f;
+                                if (std::fabs(tcy - cy) > 0.10f) continue;
+                                const float dx = lb.nx0 - cx;
+                                if (dx >= -0.03f && dx < best_dx) {
+                                    best_dx = dx;
+                                    bid = lb.btn_id;
+                                }
+                            }
+                        }
+                        if (bid >= 0 && tel.nav_icons.size() < 16u) {
+                            tel.nav_icons.push_back({bid, -1, c.nx0, c.ny0, c.nx1, c.ny1});
                         }
                     }
                     return;
+                } else if (!tel.nav_triggers_capture.load(std::memory_order_relaxed)) {
+                    int8_t b1 = -1, b2 = -1;
+                    if (std::strcmp(clip, "triggers") == 0) {
+                        b1 = 6; b2 = 7;  // LT + RT (L2 + R2)
+                    } else if (std::strcmp(clip, "theOK") == 0 || std::strcmp(clip, "onlyOK") == 0) {
+                        b1 = 0;          // A (Cross)
+                    }
+                    if (b1 >= 0) {
+                        tel.nav_triggers_valid.store(false, std::memory_order_relaxed);
+                        tel.nav_triggers_nx0.store(1e9f, std::memory_order_relaxed);
+                        tel.nav_triggers_ny0.store(1e9f, std::memory_order_relaxed);
+                        tel.nav_triggers_nx1.store(-1e9f, std::memory_order_relaxed);
+                        tel.nav_triggers_ny1.store(-1e9f, std::memory_order_relaxed);
+                        tel.nav_triggers_capture.store(true, std::memory_order_relaxed);
+                        __imp__sub_000659D0(ctx, base);
+                        tel.nav_triggers_capture.store(false, std::memory_order_relaxed);
+                        if (tel.nav_triggers_valid.exchange(false, std::memory_order_relaxed)) {
+                            const float nx0 = tel.nav_triggers_nx0.load(std::memory_order_relaxed);
+                            const float ny0 = tel.nav_triggers_ny0.load(std::memory_order_relaxed);
+                            const float nx1 = tel.nav_triggers_nx1.load(std::memory_order_relaxed);
+                            const float ny1 = tel.nav_triggers_ny1.load(std::memory_order_relaxed);
+                            const float bw = nx1 - nx0;
+                            const float bh = ny1 - ny0;
+                            if (bw > 0.005f && bh > 0.005f && bw < 0.45f && bh < 0.25f) {
+                                std::lock_guard<std::mutex> lock(tel.nav_icons_lock);
+                                if (tel.nav_icons.size() < 16u) {
+                                    tel.nav_icons.push_back({b1, b2, nx0, ny0, nx1, ny1});
+                                }
+                            }
+                        }
+                        return;
+                    }
                 }
             }
         }

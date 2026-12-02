@@ -201,6 +201,7 @@ public:
     // rects and points are taken now; the copy itself, CPU or GPU, runs in order like the console's
     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects,
               uint32_t dst_points) override {
+        if (skip_frame_) return;
         auto t = Clock::now();
         Cmd c{Op::Copy};
         c.a = count;
@@ -535,33 +536,38 @@ private:
     uint64_t next_id_ = 0;
     uint64_t last_present_ = 0;
 
-    // Auto frameskip targeting 30 FPS (33.33ms): triggers only when FPS drops below 30,
-    // regardless of Max FPS setting; skips at most 1 consecutive frame to keep motion smooth.
+    // Auto frameskip targeting 30 FPS (33.33ms): triggers only when sustained rendered-frame
+    // time exceeds 35.5ms (< 28 FPS), regardless of Max FPS setting. Never skips 2 frames in a row
+    // and never triggers when running at or above 30 FPS.
     void UpdateAutoFrameskip() {
         const auto now = Clock::now();
         if (!game::Opt().frameskip) {
             skip_frame_ = false;
             consecutive_skips_ = 0u;
-            behind_ms_ = 0.0f;
+            ema_ms_ = 1000.0f / 30.0f;
+            last_frame_tp_ = now;
+            has_frame_tp_ = true;
+            return;
+        }
+        const bool was_skipped = skip_frame_;
+        if (was_skipped) {
+            // Skipped frame finished: always render the next frame and decay EMA slightly
+            // so we stop skipping as soon as GPU pressure eases.
+            skip_frame_ = false;
+            consecutive_skips_ = 0u;
+            ema_ms_ = std::max(16.0f, ema_ms_ * 0.85f);
             last_frame_tp_ = now;
             has_frame_tp_ = true;
             return;
         }
         if (has_frame_tp_) {
-            constexpr float kTarget30Ms = 1000.0f / 30.0f;
             const float dt_ms = std::chrono::duration<float, std::milli>(now - last_frame_tp_).count();
-            if (dt_ms < 250.0f) {  // ignore loading/pause hitches
-                behind_ms_ = std::clamp(behind_ms_ + (dt_ms - kTarget30Ms), 0.0f, kTarget30Ms * 2.0f);
-            } else {
-                behind_ms_ = 0.0f;
+            if (dt_ms > 2.0f && dt_ms < 200.0f) {  // ignore loading/pause hitches
+                ema_ms_ = ema_ms_ * 0.75f + dt_ms * 0.25f;
             }
-            if (behind_ms_ >= 12.0f && consecutive_skips_ == 0u) {
+            if (ema_ms_ > 35.5f && consecutive_skips_ == 0u) {
                 skip_frame_ = true;
                 consecutive_skips_ = 1u;
-                behind_ms_ = std::max(0.0f, behind_ms_ - kTarget30Ms);
-            } else {
-                skip_frame_ = false;
-                consecutive_skips_ = 0u;
             }
         }
         last_frame_tp_ = now;
@@ -570,7 +576,7 @@ private:
 
     bool skip_frame_ = false;
     uint32_t consecutive_skips_ = 0u;
-    float behind_ms_ = 0.0f;
+    float ema_ms_ = 1000.0f / 30.0f;
     Clock::time_point last_frame_tp_{};
     bool has_frame_tp_ = false;
 

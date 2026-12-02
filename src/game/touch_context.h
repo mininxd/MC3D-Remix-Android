@@ -77,12 +77,21 @@ struct TouchTelemetry {
         int8_t btn_id2 = -1;    // optional second icon for pairs (e.g. LT + RT for "triggers")
         float nx0 = 0.0f, ny0 = 0.0f, nx1 = 0.0f, ny1 = 0.0f;
     };
+    struct NavBox {
+        int8_t btn_id = -1;
+        float nx0 = 0.0f, ny0 = 0.0f, nx1 = 0.0f, ny1 = 0.0f;
+    };
     std::atomic<bool> nav_triggers_capture{false};
     std::atomic<bool> nav_triggers_valid{false};
     std::atomic<float> nav_triggers_nx0{1e9f};
     std::atomic<float> nav_triggers_ny0{1e9f};
     std::atomic<float> nav_triggers_nx1{-1e9f};
     std::atomic<float> nav_triggers_ny1{-1e9f};
+    std::atomic<bool> nav_prompt_capture{false};
+    std::atomic<int8_t> nav_prompt_shape_btn{-1};
+    std::atomic<int8_t> nav_label_btn_id{-1};
+    std::vector<NavBox> nav_prompt_shapes;
+    std::vector<NavBox> nav_prompt_labels;
     std::mutex nav_icons_lock;
     std::vector<NavVectorIcon> nav_icons;
 };

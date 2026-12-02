@@ -1223,10 +1223,14 @@ uint32_t UpVertices(const void* src, uint32_t bytes) {
 
 bool CaptureNavTriggersBounds(const void* vertices, uint32_t count, uint32_t stride, const uint16_t* indices) {
     auto& tel = game::Telemetry();
-    if (!tel.nav_triggers_capture.load(std::memory_order_relaxed)) return false;
-    // Only capture/suppress untextured Flash vector shapes (textured draws are text labels like "OK"/"Back").
-    if (g_state.textures[0] != 0u) return false;
-    if (!vertices || count == 0u || stride < 8u) return true;
+    const bool cap_trig = tel.nav_triggers_capture.load(std::memory_order_relaxed);
+    const bool cap_prompt = tel.nav_prompt_capture.load(std::memory_order_relaxed);
+    if (!cap_trig && !cap_prompt) return false;
+
+    const bool textured = (g_state.textures[0] != 0u);
+    const int8_t label_btn = cap_prompt ? tel.nav_label_btn_id.load(std::memory_order_relaxed) : int8_t(-1);
+    if (textured && label_btn < 0) return false;
+    if (!vertices || count == 0u || stride < 8u) return !textured && cap_trig;
 
     const auto* vb = static_cast<const uint8_t*>(vertices);
     const bool pretransformed = !(g_state.vs_handle & 1u) && ((g_state.vs_handle & 0xEu) == 4u);
@@ -1236,10 +1240,7 @@ bool CaptureNavTriggersBounds(const void* vertices, uint32_t count, uint32_t str
         }
     };
 
-    float nx0 = tel.nav_triggers_nx0.load(std::memory_order_relaxed);
-    float ny0 = tel.nav_triggers_ny0.load(std::memory_order_relaxed);
-    float nx1 = tel.nav_triggers_nx1.load(std::memory_order_relaxed);
-    float ny1 = tel.nav_triggers_ny1.load(std::memory_order_relaxed);
+    float dx0 = 1e9f, dy0 = 1e9f, dx1 = -1e9f, dy1 = -1e9f;
     bool any = false;
 
     for (uint32_t i = 0; i < count; ++i) {
@@ -1262,21 +1263,56 @@ bool CaptureNavTriggersBounds(const void* vertices, uint32_t count, uint32_t str
             ny = clip[1] / clip[3];
         }
         if (std::isfinite(nx) && std::isfinite(ny) && nx >= -1.2f && nx <= 1.2f && ny >= -1.2f && ny <= 1.2f) {
-            nx0 = std::min(nx0, nx);
-            ny0 = std::min(ny0, ny);
-            nx1 = std::max(nx1, nx);
-            ny1 = std::max(ny1, ny);
+            dx0 = std::min(dx0, nx);
+            dy0 = std::min(dy0, ny);
+            dx1 = std::max(dx1, nx);
+            dy1 = std::max(dy1, ny);
             any = true;
         }
     }
-    if (any) {
-        tel.nav_triggers_nx0.store(nx0, std::memory_order_relaxed);
-        tel.nav_triggers_ny0.store(ny0, std::memory_order_relaxed);
-        tel.nav_triggers_nx1.store(nx1, std::memory_order_relaxed);
-        tel.nav_triggers_ny1.store(ny1, std::memory_order_relaxed);
-        tel.nav_triggers_valid.store(true, std::memory_order_relaxed);
+
+    if (cap_trig && !textured) {
+        if (any) {
+            tel.nav_triggers_nx0.store(std::min(tel.nav_triggers_nx0.load(std::memory_order_relaxed), dx0), std::memory_order_relaxed);
+            tel.nav_triggers_ny0.store(std::min(tel.nav_triggers_ny0.load(std::memory_order_relaxed), dy0), std::memory_order_relaxed);
+            tel.nav_triggers_nx1.store(std::max(tel.nav_triggers_nx1.load(std::memory_order_relaxed), dx1), std::memory_order_relaxed);
+            tel.nav_triggers_ny1.store(std::max(tel.nav_triggers_ny1.load(std::memory_order_relaxed), dy1), std::memory_order_relaxed);
+            tel.nav_triggers_valid.store(true, std::memory_order_relaxed);
+        }
+        return true;
     }
-    return true;
+
+    if (cap_prompt && any) {
+        if (textured) {
+            if (label_btn >= 0) {
+                bool merged = false;
+                for (auto& lb : tel.nav_prompt_labels) {
+                    if (lb.btn_id == label_btn) {
+                        lb.nx0 = std::min(lb.nx0, dx0);
+                        lb.ny0 = std::min(lb.ny0, dy0);
+                        lb.nx1 = std::max(lb.nx1, dx1);
+                        lb.ny1 = std::max(lb.ny1, dy1);
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged && tel.nav_prompt_labels.size() < 16u) {
+                    tel.nav_prompt_labels.push_back({label_btn, dx0, dy0, dx1, dy1});
+                }
+            }
+            return false;  // always draw text normally
+        }
+        const float bw = dx1 - dx0;
+        const float bh = dy1 - dy0;
+        if (bw > 0.002f && bh > 0.002f && bw < 0.16f && bh < 0.18f) {
+            if (tel.nav_prompt_shapes.size() < 64u) {
+                const int8_t sbtn = tel.nav_prompt_shape_btn.load(std::memory_order_relaxed);
+                tel.nav_prompt_shapes.push_back({sbtn, dx0, dy0, dx1, dy1});
+            }
+            return true;  // suppress original untextured vector button icon
+        }
+    }
+    return false;
 }
 
 void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride) {

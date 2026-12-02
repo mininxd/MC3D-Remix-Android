@@ -6322,7 +6322,7 @@ void VulkanBackend::PrepareUi(float w, float h) {
                     push_quad(ic.btn_id, cx - gap * 0.5f - icon_sz, cy - icon_sz * 0.5f, cx - gap * 0.5f, cy + icon_sz * 0.5f);
                     push_quad(ic.btn_id2, cx + gap * 0.5f, cy - icon_sz * 0.5f, cx + gap * 0.5f + icon_sz, cy + icon_sz * 0.5f);
                 } else {
-                    const float icon_sz = std::max(box_w, box_h) * 1.08f;
+                    const float icon_sz = std::clamp(std::max(box_w, box_h) * 1.12f, vh * 0.030f, vh * 0.065f);
                     push_quad(ic.btn_id, cx - icon_sz * 0.5f, cy - icon_sz * 0.5f, cx + icon_sz * 0.5f, cy + icon_sz * 0.5f);
                 }
             }
