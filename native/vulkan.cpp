@@ -5683,6 +5683,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             ++perf_hiz_fail_st_;
         }
     }
+    const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
     if (has_proj) {
         if (EvaluateDrawBoundsAndFrustumCull(a, proj, presents_ + 1, static_bufs_, max_static_buf_entries_, bounds)) {
             ++perf_frustum_culled_;
@@ -6585,11 +6586,10 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
         const VkSampler samplers[4] = {linear_, point_, point_, point_};
         set = Set(views, samplers);
     }
-    const bool full_cover = (pipe != VK_NULL_HANDLE) && (vw >= w - 1.0f) && (vh >= h - 1.0f);
     VkRenderingAttachmentInfoKHR ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR};
     ca.imageView = swap_views_[index];
     ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    ca.loadOp = full_cover ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR;
+    ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     ca.clearValue.color = {{0, 0, 0, 1}};
     VkRenderingInfoKHR ri{VK_STRUCTURE_TYPE_RENDERING_INFO_KHR};
@@ -6601,12 +6601,12 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
         begin_rendering_(cb, &ri);
     } else {
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        bi.renderPass = Pass(swap_fmt_, VK_FORMAT_UNDEFINED, !full_cover, false, VK_SAMPLE_COUNT_1_BIT, false, full_cover);
+        bi.renderPass = Pass(swap_fmt_, VK_FORMAT_UNDEFINED, true, false);
         bi.framebuffer = Framebuffer(swap_fmt_, VK_FORMAT_UNDEFINED, swap_views_[index], VK_NULL_HANDLE,
                                      swap_extent_.width, swap_extent_.height);
         bi.renderArea = ri.renderArea;
-        bi.clearValueCount = full_cover ? 0u : 1u;
-        bi.pClearValues = full_cover ? nullptr : &ca.clearValue;
+        bi.clearValueCount = 1u;
+        bi.pClearValues = &ca.clearValue;
         vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
     }
     if (pipe) {
