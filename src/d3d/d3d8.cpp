@@ -1180,8 +1180,7 @@ HLE_STDCALL(D3DDevice_DrawVertices, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     SyncDeferred();
     auto& tel = game::Telemetry();
-    if (tel.nav_triggers_capture.load(std::memory_order_relaxed) ||
-        tel.nav_prompt_capture.load(std::memory_order_relaxed)) {
+    if (tel.nav_triggers_capture.load(std::memory_order_relaxed)) {
         const auto& st = g_state.streams[0];
         const void* verts = (st.vb && st.stride)
             ? static_cast<const uint8_t*>(HostPtr(mem::VirtualFromPhysical(R32(st.vb + kResData)))) + size_t(a[1]) * st.stride
@@ -1198,8 +1197,7 @@ HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
     SyncDeferred();
     const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
     auto& tel = game::Telemetry();
-    if (tel.nav_triggers_capture.load(std::memory_order_relaxed) ||
-        tel.nav_prompt_capture.load(std::memory_order_relaxed)) {
+    if (tel.nav_triggers_capture.load(std::memory_order_relaxed)) {
         const auto& st = g_state.streams[0];
         const void* verts = (st.vb && st.stride)
             ? static_cast<const uint8_t*>(HostPtr(mem::VirtualFromPhysical(R32(st.vb + kResData)))) + size_t(g_state.base_vertex) * st.stride
@@ -1247,16 +1245,14 @@ uint32_t UpVertices(const void* src, uint32_t bytes) {
 bool CaptureNavTriggersBounds(const void* vertices, uint32_t count, uint32_t stride, const uint16_t* indices) {
     auto& tel = game::Telemetry();
     const bool cap_trig = tel.nav_triggers_capture.load(std::memory_order_relaxed);
-    const bool cap_prompt = tel.nav_prompt_capture.load(std::memory_order_relaxed);
-    if (!cap_trig && !cap_prompt) return false;
+    if (!cap_trig) return false;
 
     const bool textured = (g_state.textures[0] != 0u);
-    const int8_t label_btn = cap_prompt ? tel.nav_label_btn_id.load(std::memory_order_relaxed) : int8_t(-1);
-    if (textured && label_btn < 0) return false;
-    if (!vertices || count == 0u || stride < 8u) return !textured && cap_trig;
+    if (!vertices || count == 0u || stride < 8u) return true;
 
     const auto* vb = static_cast<const uint8_t*>(vertices);
-    const bool pretransformed = !(g_state.vs_handle & 1u) && ((g_state.vs_handle & 0xEu) == 4u);
+    const bool pretransformed = (!(g_state.vs_handle & 1u) && ((g_state.vs_handle & 0xEu) == 4u)) ||
+                                ((g_state.vs_handle & 1u) && g_state.vs && ((g_state.vs->program_type & 0xEu) == 4u));
     auto mul4 = [](const float v[4], const float m[16], float out[4]) {
         for (int j = 0; j < 4; ++j) {
             out[j] = v[0] * m[0 + j] + v[1] * m[4 + j] + v[2] * m[8 + j] + v[3] * m[12 + j];
@@ -1294,40 +1290,16 @@ bool CaptureNavTriggersBounds(const void* vertices, uint32_t count, uint32_t str
         }
     }
 
-    if (cap_trig && !textured) {
-        if (any) {
-            tel.nav_triggers_nx0.store(std::min(tel.nav_triggers_nx0.load(std::memory_order_relaxed), dx0), std::memory_order_relaxed);
-            tel.nav_triggers_ny0.store(std::min(tel.nav_triggers_ny0.load(std::memory_order_relaxed), dy0), std::memory_order_relaxed);
-            tel.nav_triggers_nx1.store(std::max(tel.nav_triggers_nx1.load(std::memory_order_relaxed), dx1), std::memory_order_relaxed);
-            tel.nav_triggers_ny1.store(std::max(tel.nav_triggers_ny1.load(std::memory_order_relaxed), dy1), std::memory_order_relaxed);
-            tel.nav_triggers_valid.store(true, std::memory_order_relaxed);
-        }
-        return true;
+    // Prefer untextured button circle/trigger bounds; fall back to textured bounds only if no shape drew.
+    // Always return true to suppress BOTH the vector circle/trigger AND the old 'a'/'b'/'x'/'L'/'r' font letter!
+    if (any && (!textured || !tel.nav_triggers_valid.load(std::memory_order_relaxed))) {
+        tel.nav_triggers_nx0.store(std::min(tel.nav_triggers_nx0.load(std::memory_order_relaxed), dx0), std::memory_order_relaxed);
+        tel.nav_triggers_ny0.store(std::min(tel.nav_triggers_ny0.load(std::memory_order_relaxed), dy0), std::memory_order_relaxed);
+        tel.nav_triggers_nx1.store(std::max(tel.nav_triggers_nx1.load(std::memory_order_relaxed), dx1), std::memory_order_relaxed);
+        tel.nav_triggers_ny1.store(std::max(tel.nav_triggers_ny1.load(std::memory_order_relaxed), dy1), std::memory_order_relaxed);
+        tel.nav_triggers_valid.store(true, std::memory_order_relaxed);
     }
-
-    if (cap_prompt) {
-        if (!textured) {
-            return true;  // suppress all untextured Flash vector button icons inside "prompt"
-        }
-        if (any && label_btn >= 0) {
-            bool merged = false;
-            for (auto& lb : tel.nav_prompt_labels) {
-                if (lb.btn_id == label_btn) {
-                    lb.nx0 = std::min(lb.nx0, dx0);
-                    lb.ny0 = std::min(lb.ny0, dy0);
-                    lb.nx1 = std::max(lb.nx1, dx1);
-                    lb.ny1 = std::max(lb.ny1, dy1);
-                    merged = true;
-                    break;
-                }
-            }
-            if (!merged && tel.nav_prompt_labels.size() < 16u) {
-                tel.nav_prompt_labels.push_back({label_btn, dx0, dy0, dx1, dy1});
-            }
-        }
-        return false;  // always draw text normally
-    }
-    return false;
+    return true;
 }
 
 void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride) {
