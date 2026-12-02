@@ -170,6 +170,13 @@ STREAM(Process, 3) {
     if (pk.completed_ptr) W32(pk.completed_ptr, 0);
     if (pk.status_ptr) W32(pk.status_ptr, kPacketPending);
 
+    // Zero-length XMEDIAPACKETs are no-ops on Xbox DirectSound: complete immediately as S_OK
+    // without queuing or activating a stopped/flushed stream (prevents zombie radio streams).
+    if (pk.size == 0u) {
+        Complete(v, pk, 0);
+        return 0;
+    }
+
     // Snapshot packet audio bytes immediately so guest XACT/radio ring-buffer reuse or disk-IO
     // threads cannot overwrite sample data while the AAudio mixer thread is decoding it.
     constexpr uint32_t kMaxSnapshotBytes = 2u * 1024u * 1024u;
@@ -234,8 +241,9 @@ STREAM(FlushEx, 4) {
 STREAM(Pause, 2) {
     LOGR("[RADIO_STREAM] ev=PAUSE obj=0x%08X ch=%u rate=%u val=%u pkts=%zu active=%d",
          v.obj, v.channels, v.rate, a[1], v.packets.size(), v.active ? 1 : 0);
-    v.paused = a[1] == 1;
-    v.sync = a[1] == 2;
+    // DSSTREAMPAUSE_RESUME=0, DSSTREAMPAUSE_PAUSE=1, DSSTREAMPAUSE_PAUSEEX=2 (bitmask, e.g. 3 = both)
+    v.paused = (a[1] & 1u) != 0u;
+    v.sync = (a[1] & 2u) != 0u;
     return 0;
 }
 STREAM(SetVolume, 2) {

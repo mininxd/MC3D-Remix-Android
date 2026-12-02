@@ -1838,17 +1838,18 @@ struct Ps2DefaultBinding {
     uint32_t key;
 };
 
-// Official Midnight Club 3: DUB Edition / Remix PS2 DualShock 2 Default driving layout
-// (MC3D dev=6 button masks: L2=0x0001, R2=0x0002, L1=0x0004, R1=0x0008,
-//  Triangle=0x0010, Circle=0x0020, Cross=0x0040, Square=0x0080, L3=0x0200).
+// Official Midnight Club 3: DUB Edition / Remix PS2 DualShock 2 Default driving layout.
+// Verified MC3D Xbox dev=6 bitmask (see native/touch.cpp:2783-2790):
+//   0x0001=LB(L1/White), 0x0002=RB(R1/Black), 0x0004=LT(L2), 0x0008=RT(R2),
+//   0x0010=Y(Triangle), 0x0020=B(Circle), 0x0040=A(Cross), 0x0080=X(Square), 0x0200=L3.
 constexpr Ps2DefaultBinding kPs2DefaultBindings[] = {
     {0x02u, 6u, 0x0040u},  // GAS: Cross (A)
     {0x03u, 6u, 0x0080u},  // BRAKE: Square (X)
-    {0x04u, 6u, 0x0040u},  // REDUNDANT_GAS: Cross (A)
-    {0x07u, 6u, 0x0008u},  // HANDBRAKE: R1 (RB)
-    {0x08u, 6u, 0x0004u},  // WEIGHT_XFER: L1 (LB)
-    {0x09u, 6u, 0x0002u},  // NITRO: R2 (RT)
-    {0x0Au, 6u, 0x0001u},  // LOOKBACK: L2 (LT)
+    {0x04u, 0u, 0x0000u},  // REDUNDANT_GAS: unbound (avoid conflicting with GAS or NITRO/RT)
+    {0x07u, 6u, 0x0002u},  // HANDBRAKE: R1 (RB / Black)
+    {0x08u, 6u, 0x0001u},  // WEIGHT_XFER: L1 (LB / White)
+    {0x09u, 6u, 0x0008u},  // NITRO: R2 (RT)
+    {0x0Au, 6u, 0x0004u},  // LOOKBACK: L2 (LT)
     {0x0Bu, 6u, 0x0010u},  // CAM_UP (Change Camera): Triangle (Y)
     {0x10u, 6u, 0x0020u},  // HEADLIGHTS (Flash / Challenge): Circle (B)
     {0x23u, 6u, 0x0200u},  // IN_ZONE (Special Ability): L3
@@ -1862,7 +1863,7 @@ void ApplyPs2DefaultLayoutToSlot(uint32_t slot_va) {
     }
 }
 
-bool IsStockXboxDefaultSlot(uint32_t slot_va) {
+bool ShouldMigrateToPs2Default(uint32_t slot_va) {
     if (slot_va == 0u || !game::safe_mem::CanAccess(slot_va, 0x140u)) return false;
     const uint32_t gas_dev = kernel::R32(slot_va + 0x02u * 8u);
     const uint32_t gas_key = kernel::R32(slot_va + 0x02u * 8u + 4u);
@@ -1870,13 +1871,25 @@ bool IsStockXboxDefaultSlot(uint32_t slot_va) {
     const uint32_t brk_key = kernel::R32(slot_va + 0x03u * 8u + 4u);
     const uint32_t hbk_dev = kernel::R32(slot_va + 0x07u * 8u);
     const uint32_t hbk_key = kernel::R32(slot_va + 0x07u * 8u + 4u);
-    // Stock Xbox Default: GAS = RT (6, 0x0002), BRAKE = LT (6, 0x0001), HANDBRAKE = A (6, 0x0040)
-    return gas_dev == 6u && gas_key == 0x0002u &&
-           brk_dev == 6u && brk_key == 0x0001u &&
-           hbk_dev == 6u && hbk_key == 0x0040u;
+    const uint32_t nit_dev = kernel::R32(slot_va + 0x09u * 8u);
+    const uint32_t nit_key = kernel::R32(slot_va + 0x09u * 8u + 4u);
+    // 1. Stock Xbox Default: GAS = analog RT (8, 0x0009) or digital RT (6, 0x0008),
+    //    BRAKE = analog LT (8, 0x0008) or digital LT (6, 0x0004), HANDBRAKE = A (6, 0x0040)
+    const bool is_stock_xbox =
+        ((gas_dev == 8u && gas_key == 0x0009u) || (gas_dev == 6u && gas_key == 0x0008u)) &&
+        ((brk_dev == 8u && brk_key == 0x0008u) || (brk_dev == 6u && brk_key == 0x0004u)) &&
+        (hbk_dev == 6u && hbk_key == 0x0040u);
+    // 2. Previous inverted PS2 preset (build 9e11e38): GAS = A, HANDBRAKE = RT (0x0008), NITRO = RB (0x0002)
+    const bool is_prev_inverted_ps2 =
+        (gas_dev == 6u && gas_key == 0x0040u) &&
+        (brk_dev == 6u && brk_key == 0x0080u) &&
+        (hbk_dev == 6u && hbk_key == 0x0008u) &&
+        (nit_dev == 6u && nit_key == 0x0002u);
+    return is_stock_xbox || is_prev_inverted_ps2;
 }
 
 thread_local uint32_t t_hi_fps_swf_tick = 0u;
+thread_local bool t_in_swf_frame_update = false;
 
 bool IsHighFpsOptionsArrowClip(uint32_t name_va) {
     if (name_va == 0u || !game::safe_mem::CanAccess(name_va, 1u)) return false;
@@ -1923,9 +1936,9 @@ X86_FUNC(sub_0026BD10) {
     if (dst == 0x0053F308u) {
         for (uint32_t slot = 0u; slot < 2u; ++slot) {
             const uint32_t slot_va = dst + slot * 0x140u;
-            if (IsStockXboxDefaultSlot(slot_va)) {
+            if (ShouldMigrateToPs2Default(slot_va)) {
                 ApplyPs2DefaultLayoutToSlot(slot_va);
-                LOGR("[OK] controls: migrated save slot %u from stock Xbox Default to PS2 layout", slot);
+                LOGR("[OK] controls: migrated save slot %u to PS2 Default layout", slot);
             }
         }
     }
@@ -1936,6 +1949,8 @@ X86_FUNC(sub_0026BD10) {
 // option-arrow pulse sprites from 15 FPS bg_options.xbck (frameRate = 0x0F00), causing the
 // left/right arrows in Pause Options to blink 4x too fast (~2.4 Hz). Throttle arrow sprites
 // in >30 FPS SWF movies to 1/4 rate (15 FPS) so they pulse smoothly like Main Menu Options.
+// IMPORTANT: Never throttle during initial movie load (sub_00064670, ret_va=0x64713) or before
+// a clip's children ([ecx+0x74]) are initialized, otherwise ActionScript dereferences NULL.
 X86_FUNC(sub_00065950) {
     if (ctx.ecx != 0u) {
         const uint32_t swf_file_va = game::safe_mem::Read32(0x00501418u, 0u);
@@ -1944,11 +1959,19 @@ X86_FUNC(sub_00065950) {
             if (frame_rate > 0x1E00u) {  // > 30.0 FPS (e.g., 60 FPS pause_x.xbck = 0x3C00)
                 const uint32_t root_va = game::safe_mem::Read32(0x00501424u, 0u);
                 if (ctx.ecx == root_va) {
-                    ++t_hi_fps_swf_tick;
-                } else if ((t_hi_fps_swf_tick & 3u) != 0u &&
-                           game::safe_mem::CanAccess(ctx.ecx + 0x7Cu, 4u)) {
+                    const uint32_t ret_va = game::safe_mem::Read32(ctx.esp, 0u);
+                    t_in_swf_frame_update = (ret_va == 0x00064874u);  // sub_000647A0 normal update only
+                    if (t_in_swf_frame_update) {
+                        ++t_hi_fps_swf_tick;
+                    }
+                    __imp__sub_00065950(ctx, base);
+                    t_in_swf_frame_update = false;
+                    return;
+                } else if (t_in_swf_frame_update && (t_hi_fps_swf_tick & 3u) != 0u &&
+                           game::safe_mem::CanAccess(ctx.ecx + 0x74u, 12u)) {
+                    const uint32_t first_child = kernel::R32(ctx.ecx + 0x74u);
                     const uint32_t name_va = kernel::R32(ctx.ecx + 0x7Cu);
-                    if (IsHighFpsOptionsArrowClip(name_va)) {
+                    if (first_child != 0u && IsHighFpsOptionsArrowClip(name_va)) {
                         ctx.esp += 4u;  // __thiscall ret 0
                         return;
                     }
