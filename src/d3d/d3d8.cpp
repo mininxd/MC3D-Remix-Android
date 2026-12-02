@@ -114,36 +114,36 @@ uint32_t Dev(uint32_t off) { return R32(kDevice + off); }
 void SetDev(uint32_t off, uint32_t v) { W32(kDevice + off, v); }
 
 // The device's own references: a count in bits 19 to 22 of the resource's first dword. A surface's first one
-// also holds its parent. The library's functions do it when the image has them, inlined ones are done here.
+// also holds its parent. Verified identical to XDK D3D_InternalAddRef (0x00414590) / D3D_InternalRelease (0x00414730):
+// handle the common non-freeing refcount updates inline to avoid GUEST_CALL / x86_icall on every bind.
 void AddRef(X86Context& ctx, uint32_t res) {
-    if (!res) return;
-#if HAS_D3D_InternalAddRef
-    GUEST_CALL(D3D_InternalAddRef, ctx, {res});
-#else
     (void)ctx;
+    if (!res) return;
     uint32_t common = R32(res + kResCommon);
-    bool surface = (common & kTypeMask) == kTypeSurface;
-    if (!(common & kInternalRefs) && surface) {
+    if (!(common & kInternalRefs) && (common & kTypeMask) == kTypeSurface) {
         if (uint32_t parent = R32(res + kSurfaceParent)) W32(parent, R32(parent) + kInternalRef);
     }
-    W32(res, R32(res) + kInternalRef);
-#endif
+    W32(res, common + kInternalRef);
 }
 void Release(X86Context& ctx, uint32_t res) {
     if (!res) return;
+    uint32_t common = R32(res + kResCommon);
+    // Fast path when internal refcount stays > 0, or drops to 0 on a non-surface still held by title refs.
+    if ((common & kInternalRefs) != kInternalRef ||
+        ((common & kTypeMask) != kTypeSurface && (common & kTitleRefs) != 0u)) {
+        W32(res, common - kInternalRef);
+        return;
+    }
 #if HAS_D3D_InternalRelease
     GUEST_CALL(D3D_InternalRelease, ctx, {res});
 #else
     (void)ctx;
-    // the library frees a resource nothing holds any more; without its function the memory stays
     auto drop = [](uint32_t r) {
         W32(r, R32(r) - kInternalRef);
         bool unheld = !(R32(r) & (kInternalRefs | kTitleRefs));
         if (unheld) LOG_FIRST(8, "d3d: resource %08X is not freed, the image has no D3D_InternalRelease", r);
     };
-    uint32_t common = R32(res + kResCommon);
-    bool surface = (common & kTypeMask) == kTypeSurface;
-    if ((common & kInternalRefs) == kInternalRef && surface) {
+    if ((common & kTypeMask) == kTypeSurface) {
         if (uint32_t parent = R32(res + kSurfaceParent)) drop(parent);
     }
     drop(res);
@@ -660,20 +660,29 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
         }
         app::FinishHandover();
     }
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
-    g_presents++;
-    LOG_FIRST(16, "d3d: Swap called (present count=%u)", (uint32_t)g_presents.load());
-    // the kept display is shown until the title presents its own
-    kernel::SetSavedDataAddress(0);
-    ApplyPendingGamma();
-    if (g_backend) {
-        g_backend->Present(SurfaceOf(g_buffers[1]));
-        // the title records one frame while the GPU draws the one before it: a GPU bound frame rate then paces the
-        // game like a frame rate cap, and the frame times the game measures match the frames shown
-        if (g_backend_presents) gpu::WaitGpuFrame(g_backend_presents - 1);
-        g_backend_presents++;
+    uint64_t wait_frame = 0;
+    bool do_wait = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        g_presents++;
+        LOG_FIRST(16, "d3d: Swap called (present count=%u)", (uint32_t)g_presents.load());
+        // the kept display is shown until the title presents its own
+        kernel::SetSavedDataAddress(0);
+        ApplyPendingGamma();
+        if (g_backend) {
+            g_backend->Present(SurfaceOf(g_buffers[1]));
+            // the title records one frame while the GPU draws the one before it: a GPU bound frame rate then paces the
+            // game like a frame rate cap, and the frame times the game measures match the frames shown
+            if (g_backend_presents) {
+                wait_frame = g_backend_presents - 1;
+                do_wait = true;
+            }
+            g_backend_presents++;
+        }
     }
+    if (do_wait) gpu::WaitGpuFrame(wait_frame);
     app::PaceFrame();
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
     RotateBuffers();
     g_state.rt = SurfaceOf(Dev(kDevRenderTarget));
     uint32_t n = Dev(kDevSwapCount) + 1;

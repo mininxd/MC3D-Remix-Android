@@ -2600,6 +2600,7 @@ private:
     struct Pending {
         uint64_t value;
         VkFence fence;
+        uint32_t waiters = 0;
     };
     std::mutex fence_lock_;  // the game thread waits on frames too
     std::vector<Pending> pending_;
@@ -3701,14 +3702,24 @@ uint64_t VulkanBackend::Completed() {
 
 // the signalled fences, oldest first, back to the spares; called with fence_lock_ held
 void VulkanBackend::PollFences() {
-    size_t done = 0;
-    while (done < pending_.size() && vkGetFenceStatus(dev_, pending_[done].fence) == VK_SUCCESS) {
-        fenced_ = pending_[done].value;
-        vkResetFences(dev_, 1, &pending_[done].fence);
-        spare_fences_.push_back(pending_[done].fence);
-        done++;
+    size_t out = 0;
+    bool hit_unsignalled = false;
+    for (size_t i = 0; i < pending_.size(); ++i) {
+        Pending& p = pending_[i];
+        if (!hit_unsignalled && vkGetFenceStatus(dev_, p.fence) == VK_SUCCESS) {
+            if (p.value > fenced_) fenced_ = p.value;
+            if (p.waiters == 0u) {
+                vkResetFences(dev_, 1, &p.fence);
+                spare_fences_.push_back(p.fence);
+                continue;
+            }
+        } else {
+            hit_unsignalled = true;
+        }
+        if (out != i) pending_[out] = p;
+        ++out;
     }
-    pending_.erase(pending_.begin(), pending_.begin() + done);
+    pending_.resize(out);
 }
 
 // the fence the submit of this value signals; called with fence_lock_ held
@@ -3721,21 +3732,39 @@ VkFence VulkanBackend::SubmitFence(uint64_t value) {
         VkFenceCreateInfo ci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         if (vkCreateFence(dev_, &ci, nullptr, &f) != VK_SUCCESS) return VK_NULL_HANDLE;
     }
-    pending_.push_back({value, f});
+    pending_.push_back({value, f, 0u});
     return f;
 }
 
 void VulkanBackend::WaitValue(uint64_t v) {
     if (!v || Completed() >= v) return;
     if (!timeline_ok_) {
-        // the lock is held through the wait so no fence is reset under it; the GPU needs no thread to get there
-        std::lock_guard lock(fence_lock_);
-        for (const Pending& p : pending_)
-            if (p.value >= v) {
-                vkWaitForFences(dev_, 1, &p.fence, VK_TRUE, UINT64_MAX);
-                break;
+        // Pin the target fence with a waiter refcount and drop fence_lock_ across vkWaitForFences
+        // so the render thread's Submit() never stalls behind a game-thread wait.
+        VkFence target_fence = VK_NULL_HANDLE;
+        {
+            std::lock_guard lock(fence_lock_);
+            PollFences();
+            if (fenced_ >= v) return;
+            for (Pending& p : pending_) {
+                if (p.value >= v) {
+                    target_fence = p.fence;
+                    ++p.waiters;
+                    break;
+                }
             }
-        PollFences();
+        }
+        if (target_fence != VK_NULL_HANDLE) {
+            vkWaitForFences(dev_, 1, &target_fence, VK_TRUE, UINT64_MAX);
+            std::lock_guard lock(fence_lock_);
+            for (Pending& p : pending_) {
+                if (p.fence == target_fence) {
+                    if (p.waiters > 0u) --p.waiters;
+                    break;
+                }
+            }
+            PollFences();
+        }
         return;
     }
     VkSemaphoreWaitInfoKHR wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO_KHR};

@@ -438,10 +438,13 @@ void MixVoice(Voice& v, float* out, float* send, uint32_t frames) {
     Lanes lanes = AudibleLanes(v.gain, dg);
     Region region = RegionOf(v);
     double step = double(v.freq ? v.freq : v.rate) / audio::kRate;
-    // Always drop stale ADPCM block caches at block start so rewritten buffer/ring memory is decoded fresh.
-    v.block = -1;
-    v.spare_block = -1;
-    v.block_decoded_now = false;
+    // Drop stale ADPCM block caches for guest-RAM buffers that the title may rewrite in place;
+    // stream packets hold immutable host byte snapshots (StreamFrame/Flush/SetFormat reset on packet change).
+    if (!v.stream || v.packets.empty() || v.packets.front().buf.empty()) {
+        v.block = -1;
+        v.spare_block = -1;
+        v.block_decoded_now = false;
+    }
     for (uint32_t i = 0; i < frames; i++) {
         float s[kRows];
         bool more = v.stream ? StreamFrame(v, s) : BufferFrame(v, region, s);
@@ -470,7 +473,8 @@ void Render(float* out, uint32_t frames) {
     float rev_peak = 0.0f;
     {
         std::lock_guard<std::recursive_mutex> lock(g_lock);
-        for (auto& [obj, v] : g_voices) {
+        for (auto& slot : g_voices) {
+            Voice& v = *slot.voice;
             if (v.paused || v.sync || (!v.stream && !v.playing)) continue;
             if (v.stream) {
                 if (!v.packets.empty()) ++active_streams;
@@ -479,6 +483,10 @@ void Render(float* out, uint32_t frames) {
             }
             MixVoice(v, out, send.data(), frames);
         }
+    }
+    // Run 14-delay-line I3DL2 reverb DSP outside sound::g_lock so game-thread DirectSound calls never stall.
+    {
+        std::lock_guard<std::mutex> rev_lock(g_reverb_lock);
         rev_peak = g_reverb.Run(send.data(), out, frames);
     }
     g_active_streams.store(active_streams, std::memory_order_relaxed);

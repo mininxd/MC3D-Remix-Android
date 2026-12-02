@@ -23,7 +23,7 @@ struct Options {
     bool reload_blur = true;
     bool bloom = true;
     uint32_t motion_blur = 1;   // 0 Off, 1 On (Low reduced native blur, default On)
-    uint32_t reflections = 1;   // 0 Off, 1 Balanced (half-rate cubemap), 2 High (every-frame cubemap)
+    uint32_t reflections = 1;   // 0 Off, 1 On (full dynamic cubemap)
     bool debug_logging = true;  // object_logs.txt telemetry for rendering & audio accuracy analysis
     uint32_t anti_aliasing = 0;  // 0 Off, 1 FXAA, 2 MSAA, 4 SSAA
     uint32_t volumetric = 0;     // 0 Off, 1 Low, 2 High

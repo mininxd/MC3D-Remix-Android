@@ -81,8 +81,8 @@ constexpr uint32_t kMotionBlurs[] = {0, 1};
 const char* const kMotionBlurNames[] = {"Off", "On"};
 constexpr uint32_t kDisplayLogsValues[] = {0, 1, 2, 3};
 const char* const kDisplayLogsNames[] = {"Off", "Minimal", "Full", "Debug"};
-constexpr uint32_t kReflectionValues[] = {0, 1, 2};
-const char* const kReflectionNames[] = {"Off", "Balanced", "High"};
+constexpr uint32_t kReflectionValues[] = {0, 1};
+const char* const kReflectionNames[] = {"Off", "On"};
 constexpr uint32_t kQualityLevelValues[] = {0, 1, 2};
 const char* const kQualityLevelNames[] = {"Off", "Low", "High"};
 constexpr uint32_t kDifficultyValues[] = {0, 1, 2};
@@ -629,7 +629,10 @@ void PaceAt(uint32_t cap) {
     auto period = std::chrono::nanoseconds(1000000000ull / cap);
     next += period;
     if (next < now - period) next = now;
-    while (clock::now() + std::chrono::milliseconds(2) < next) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    constexpr auto kSpinWindow = std::chrono::microseconds(250);
+    if (now + kSpinWindow < next) {
+        std::this_thread::sleep_until(next - kSpinWindow);
+    }
     while (clock::now() < next) std::this_thread::yield();
 }
 
