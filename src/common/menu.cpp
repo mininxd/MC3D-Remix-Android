@@ -176,7 +176,6 @@ constexpr Row kDisplayRows[] = {
     {Kind::Value, kRenderResolution, "Render Scale"},
     {Kind::Value, kDynamicRes, "Dynamic Resolution"},
     {Kind::Value, kMaxFps, "Max FPS"},
-    {Kind::Value, kFrameskip, "Frameskip"},
     {Kind::Value, kScreenFilter, "Screen Filter"},
     {Kind::Value, kDisplayLogs, "Display Logs"},
     {Kind::Value, kVsync, "VSync"},

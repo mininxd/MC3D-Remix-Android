@@ -23,24 +23,6 @@ constexpr uint32_t kStreamDescCallback = 12;
 constexpr uint32_t kStreamDescContext = 16;
 constexpr uint32_t kStreamDescMixBins = 20;
 
-static uint32_t ActiveStreamCountLocked() {
-    uint32_t n = 0u;
-    for (const auto& kv : g_voices) {
-        if (kv.second.stream && kv.second.active) ++n;
-    }
-    return n;
-}
-
-static uint32_t HashPcmPrefix(const std::vector<uint8_t>& buf) {
-    uint32_t h = 2166136261u;
-    const size_t n = std::min<size_t>(buf.size(), 128u);
-    for (size_t i = 0; i < n; ++i) {
-        h ^= buf[i];
-        h *= 16777619u;
-    }
-    return h;
-}
-
 HLE_STDCALL(DirectSoundCreateStream, 2) {
     XDK_REQUIRE("dsound", XDK_KEY(CDirectSoundStream_Vtable), XDK_KEY(CDirectSoundStream_Vtable2),
                 XDK_DATA(DSound_StreamVtable), XDK_DATA(DSound_StreamVtable2));
@@ -64,8 +46,6 @@ HLE_STDCALL(DirectSoundCreateStream, 2) {
     v.headroom = DefaultHeadroom(flags);
     game::objlog::LogAudioVoice("CREATE", obj, true, v.tag, v.channels, v.rate, v.bits, v.is3d,
                                 v.nbins, v.bin, v.bin_mb, v.max_packets, v.callback);
-    LOGR("[RADIO_STREAM] ev=CREATE obj=0x%08X fmt=0x%X ch=%u rate=%u maxPkt=%u activeStr=%u",
-         obj, v.tag, v.channels, v.rate, v.max_packets, ActiveStreamCountLocked());
     W32(a[1], obj);
     return 0;
 }
@@ -117,16 +97,12 @@ STREAM(SetFormat, 2) {
     v.stopping = false;
     v.pkts_since_reset = 0u;
     v.last_logged_status = 0xFFFFFFFFu;
-    LOGR("[RADIO_STREAM] ev=FORMAT obj=0x%08X fmt=0x%X ch=%u rate=%u bits=%u activeStr=%u",
-         v.obj, v.tag, v.channels, v.rate, v.bits, ActiveStreamCountLocked());
     game::objlog::LogAudioVoice("FORMAT", v.obj, true, v.tag, v.channels, v.rate, v.bits, v.is3d,
                                 v.nbins, v.bin, v.bin_mb, v.max_packets, v.callback);
     return 0;
 }
 STREAM(Release, 1) {
     if (--v.refs > 0) return uint32_t(v.refs);
-    LOGR("[RADIO_STREAM] ev=RELEASE obj=0x%08X ch=%u rate=%u pkts=%zu active=%d activeStr=%u",
-         v.obj, v.channels, v.rate, v.packets.size(), v.active ? 1 : 0, ActiveStreamCountLocked());
     FlushStream(v);
     uint32_t obj = v.obj;
     g_voices.erase(obj);
@@ -149,11 +125,6 @@ STREAM(GetStatus, 2) {
     if (v.paused) status |= 0x00020000u;                          // DSSTREAMSTATUS_PAUSED
     if (v.active && v.packets.empty()) status |= 0x00040000u;     // DSSTREAMSTATUS_STARVED
     if (v.sync) status |= 0x00080000u;                            // DSSTREAMSTATUS_PAUSEDEX
-    if (v.channels == 2 && v.rate == 44100 && status != v.last_logged_status) {
-        v.last_logged_status = status;
-        LOGR("[RADIO_STREAM] ev=STATUS obj=0x%08X status=0x%08X pkts=%zu active=%d paused=%d activeStr=%u",
-             v.obj, status, v.packets.size(), v.active ? 1 : 0, v.paused ? 1 : 0, ActiveStreamCountLocked());
-    }
     W32(a[1], status);
     return 0;
 }
@@ -211,38 +182,22 @@ STREAM(Process, 3) {
     }
 
     game::objlog::RecordAudioPacketEvent(0);
-    const uint32_t pkt_idx = ++v.pkts_since_reset;
-    const uint32_t pcm_hash = (pkt_idx <= 2u) ? HashPcmPrefix(pk.buf) : 0u;
-    const uint32_t pkt_data = pk.data;
-    const uint32_t pkt_size = pk.size;
+    ++v.pkts_since_reset;
     v.packets.push_back(std::move(pk));
     v.active = true;
     v.ending = false;
-    if (pkt_idx <= 2u) {
-        LOGR("[RADIO_STREAM] ev=PKT#%u obj=0x%08X ch=%u rate=%u data=0x%08X size=%u hash=0x%08X q=%zu activeStr=%u",
-             pkt_idx, v.obj, v.channels, v.rate, pkt_data, pkt_size, pcm_hash, v.packets.size(),
-             ActiveStreamCountLocked());
-    }
     return 0;
 }
 STREAM(Discontinuity, 1) {
-    LOGR("[RADIO_STREAM] ev=DISCONT obj=0x%08X ch=%u rate=%u pkts=%zu active=%d",
-         v.obj, v.channels, v.rate, v.packets.size(), v.active ? 1 : 0);
     if (!v.packets.empty()) v.ending = true;
     else if (v.active) FlushStream(v);
     return 0;
 }
 STREAM(Flush, 1) {
-    LOGR("[RADIO_STREAM] ev=FLUSH obj=0x%08X ch=%u rate=%u pkts=%zu active=%d",
-         v.obj, v.channels, v.rate, v.packets.size(), v.active ? 1 : 0);
     FlushStream(v);
     return 0;
 }
 STREAM(FlushEx, 4) {
-    const uint64_t rt = (uint64_t(a[2]) << 32) | uint64_t(a[1]);
-    LOGR("[RADIO_STREAM] ev=FLUSHEX obj=0x%08X ch=%u rate=%u rt=%llu flags=0x%X pkts=%zu active=%d",
-         v.obj, v.channels, v.rate, static_cast<unsigned long long>(rt), a[3],
-         v.packets.size(), v.active ? 1 : 0);
     if (a[3] & 0x6u) {  // DSFLUSHEX_ENVELOPE (0x2) | DSFLUSHEX_ENVELOPE2 (0x4)
         v.stopping = true;
     }
@@ -251,8 +206,6 @@ STREAM(FlushEx, 4) {
     return 0;
 }
 STREAM(Pause, 2) {
-    LOGR("[RADIO_STREAM] ev=PAUSE obj=0x%08X ch=%u rate=%u val=%u pkts=%zu active=%d",
-         v.obj, v.channels, v.rate, a[1], v.packets.size(), v.active ? 1 : 0);
     // DSSTREAMPAUSE_RESUME=0, DSSTREAMPAUSE_PAUSE=1, DSSTREAMPAUSE_PAUSEEX=2 (bitmask, e.g. 3 = both)
     v.paused = (a[1] & 1u) != 0u;
     v.sync = (a[1] & 2u) != 0u;

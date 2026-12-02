@@ -2,6 +2,7 @@
 #include "game/touch_context.h"
 
 #include "app/app.h"
+#include "common/aspect.h"
 #include "common/mouse_keyboard.h"
 #include "core/log.h"
 #include "cpu/x86_ops.h"
@@ -2048,47 +2049,19 @@ X86_FUNC(sub_000659D0) {
                     __imp__sub_000659D0(ctx, base);
                     tel.nav_prompt_capture.store(false, std::memory_order_relaxed);
 
-                    // Cluster nearby small untextured vector draws into individual button icon boxes.
-                    std::vector<game::TouchTelemetry::NavBox> clusters;
-                    constexpr float kPad = 0.025f;
-                    for (const auto& s : tel.nav_prompt_shapes) {
-                        bool merged = false;
-                        for (auto& c : clusters) {
-                            const bool ox = (s.nx0 <= c.nx1 + kPad) && (s.nx1 >= c.nx0 - kPad);
-                            const bool oy = (s.ny0 <= c.ny1 + kPad) && (s.ny1 >= c.ny0 - kPad);
-                            if (ox && oy) {
-                                c.nx0 = std::min(c.nx0, s.nx0);
-                                c.ny0 = std::min(c.ny0, s.ny0);
-                                c.nx1 = std::max(c.nx1, s.nx1);
-                                c.ny1 = std::max(c.ny1, s.ny1);
-                                if (c.btn_id < 0 && s.btn_id >= 0) c.btn_id = s.btn_id;
-                                merged = true;
-                                break;
-                            }
-                        }
-                        if (!merged) clusters.push_back(s);
-                    }
-                    // Match each untagged button icon cluster to the nearest text label on its right.
+                    // All untextured button vector shapes inside "prompt" were suppressed in d3d8.
+                    // Place each HD Xbox/PlayStation icon cleanly to the left of its visible text label.
+                    const float aspect = std::max(game::Aspect(), 1.0f);
                     std::lock_guard<std::mutex> lock(tel.nav_icons_lock);
-                    for (const auto& c : clusters) {
-                        int8_t bid = c.btn_id;
-                        if (bid < 0) {
-                            const float cx = (c.nx0 + c.nx1) * 0.5f;
-                            const float cy = (c.ny0 + c.ny1) * 0.5f;
-                            float best_dx = 0.28f;
-                            for (const auto& lb : tel.nav_prompt_labels) {
-                                const float tcy = (lb.ny0 + lb.ny1) * 0.5f;
-                                if (std::fabs(tcy - cy) > 0.10f) continue;
-                                const float dx = lb.nx0 - cx;
-                                if (dx >= -0.03f && dx < best_dx) {
-                                    best_dx = dx;
-                                    bid = lb.btn_id;
-                                }
-                            }
-                        }
-                        if (bid >= 0 && tel.nav_icons.size() < 16u) {
-                            tel.nav_icons.push_back({bid, -1, c.nx0, c.ny0, c.nx1, c.ny1});
-                        }
+                    for (const auto& lb : tel.nav_prompt_labels) {
+                        if (lb.btn_id < 0 || tel.nav_icons.size() >= 16u) continue;
+                        const float lh = lb.ny1 - lb.ny0;
+                        const float cy = (lb.ny0 + lb.ny1) * 0.5f;
+                        const float icon_h = std::clamp(lh * 1.45f, 0.055f, 0.095f);
+                        const float icon_w = icon_h / aspect;
+                        const float ix1 = lb.nx0 - icon_w * 0.18f;
+                        const float ix0 = ix1 - icon_w;
+                        tel.nav_icons.push_back({lb.btn_id, -1, ix0, cy - icon_h * 0.5f, ix1, cy + icon_h * 0.5f});
                     }
                     return;
                 } else if (!tel.nav_triggers_capture.load(std::memory_order_relaxed)) {

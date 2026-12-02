@@ -536,42 +536,11 @@ private:
     uint64_t next_id_ = 0;
     uint64_t last_present_ = 0;
 
-    // Auto frameskip targeting 30 FPS (33.33ms): triggers only when sustained rendered-frame
-    // time exceeds 35.5ms (< 28 FPS), regardless of Max FPS setting. Never skips 2 frames in a row
-    // and never triggers when running at or above 30 FPS.
+    // Frameskip is currently hidden and forced OFF.
     void UpdateAutoFrameskip() {
-        const auto now = Clock::now();
-        if (!game::Opt().frameskip) {
-            skip_frame_ = false;
-            consecutive_skips_ = 0u;
-            ema_ms_ = 1000.0f / 30.0f;
-            last_frame_tp_ = now;
-            has_frame_tp_ = true;
-            return;
-        }
-        const bool was_skipped = skip_frame_;
-        if (was_skipped) {
-            // Skipped frame finished: always render the next frame and decay EMA slightly
-            // so we stop skipping as soon as GPU pressure eases.
-            skip_frame_ = false;
-            consecutive_skips_ = 0u;
-            ema_ms_ = std::max(16.0f, ema_ms_ * 0.85f);
-            last_frame_tp_ = now;
-            has_frame_tp_ = true;
-            return;
-        }
-        if (has_frame_tp_) {
-            const float dt_ms = std::chrono::duration<float, std::milli>(now - last_frame_tp_).count();
-            if (dt_ms > 2.0f && dt_ms < 200.0f) {  // ignore loading/pause hitches
-                ema_ms_ = ema_ms_ * 0.75f + dt_ms * 0.25f;
-            }
-            if (ema_ms_ > 35.5f && consecutive_skips_ == 0u) {
-                skip_frame_ = true;
-                consecutive_skips_ = 1u;
-            }
-        }
-        last_frame_tp_ = now;
-        has_frame_tp_ = true;
+        game::Opt().frameskip = false;
+        skip_frame_ = false;
+        consecutive_skips_ = 0u;
     }
 
     bool skip_frame_ = false;

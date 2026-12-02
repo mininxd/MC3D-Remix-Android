@@ -4911,15 +4911,15 @@ bool VulkanBackend::UploadXboxFontPage(Tex& tx, const TextureDesc& d, const uint
     constexpr uint32_t kDstDim = kSrcDim * kScale;  // 512x512 HD font atlas
     constexpr size_t kDstBytes = size_t(kDstDim) * kDstDim * 4u;
 
-    if (tx.img.w != kDstDim || tx.img.h != kDstDim || tx.img.fmt != kBgra || tx.levels != 1u) {
-        Retire(tx.img);
-        if (!CreateImage(tx.img, kBgra, kDstDim, kDstDim, 1, 1, 1,
-                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_VIEW_TYPE_2D)) {
-            return false;
-        }
-        tx.fmt = kBgra;
-        tx.levels = 1u;
+    // Always retire and allocate a fresh VkImage when re-uploading (e.g. live Xbox <-> PlayStation toggle)
+    // so we never overwrite a font atlas image that may still be referenced by an in-flight command buffer.
+    Retire(tx.img);
+    if (!CreateImage(tx.img, kBgra, kDstDim, kDstDim, 1, 1, 1,
+                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_VIEW_TYPE_2D)) {
+        return false;
     }
+    tx.fmt = kBgra;
+    tx.levels = 1u;
 
     std::vector<uint8_t> hd(kDstBytes, 0u);
     auto sample_src = [&](float sx, float sy, uint8_t out_bgra[4]) {

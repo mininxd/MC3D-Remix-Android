@@ -1282,35 +1282,27 @@ bool CaptureNavTriggersBounds(const void* vertices, uint32_t count, uint32_t str
         return true;
     }
 
-    if (cap_prompt && any) {
-        if (textured) {
-            if (label_btn >= 0) {
-                bool merged = false;
-                for (auto& lb : tel.nav_prompt_labels) {
-                    if (lb.btn_id == label_btn) {
-                        lb.nx0 = std::min(lb.nx0, dx0);
-                        lb.ny0 = std::min(lb.ny0, dy0);
-                        lb.nx1 = std::max(lb.nx1, dx1);
-                        lb.ny1 = std::max(lb.ny1, dy1);
-                        merged = true;
-                        break;
-                    }
-                }
-                if (!merged && tel.nav_prompt_labels.size() < 16u) {
-                    tel.nav_prompt_labels.push_back({label_btn, dx0, dy0, dx1, dy1});
+    if (cap_prompt) {
+        if (!textured) {
+            return true;  // suppress all untextured Flash vector button icons inside "prompt"
+        }
+        if (any && label_btn >= 0) {
+            bool merged = false;
+            for (auto& lb : tel.nav_prompt_labels) {
+                if (lb.btn_id == label_btn) {
+                    lb.nx0 = std::min(lb.nx0, dx0);
+                    lb.ny0 = std::min(lb.ny0, dy0);
+                    lb.nx1 = std::max(lb.nx1, dx1);
+                    lb.ny1 = std::max(lb.ny1, dy1);
+                    merged = true;
+                    break;
                 }
             }
-            return false;  // always draw text normally
-        }
-        const float bw = dx1 - dx0;
-        const float bh = dy1 - dy0;
-        if (bw > 0.002f && bh > 0.002f && bw < 0.16f && bh < 0.18f) {
-            if (tel.nav_prompt_shapes.size() < 64u) {
-                const int8_t sbtn = tel.nav_prompt_shape_btn.load(std::memory_order_relaxed);
-                tel.nav_prompt_shapes.push_back({sbtn, dx0, dy0, dx1, dy1});
+            if (!merged && tel.nav_prompt_labels.size() < 16u) {
+                tel.nav_prompt_labels.push_back({label_btn, dx0, dy0, dx1, dy1});
             }
-            return true;  // suppress original untextured vector button icon
         }
+        return false;  // always draw text normally
     }
     return false;
 }
