@@ -7,6 +7,7 @@
 
 #include "common/options.h"
 #include "d3d/gpu_frame.h"
+#include "game/deferred_tss_guard.h"
 #include "game/guest_mem_safe.h"
 #include "game/object_logger.h"
 #include "game/render_accuracy_internal.h"
@@ -151,7 +152,10 @@ void ApplyRenderState(gpu::State& s, uint32_t rs, uint32_t val) {
         gpu::MarkStateDirty(gpu::kDirtyRsTss);
     }
     const uint32_t ea = render_accuracy::addr::kD3dRenderState + rs * 4u;
-    if (safe_mem::CanAccess(ea, 4u) && kernel::R32(ea) != val) kernel::W32(ea, val);
+    if (safe_mem::CanAccess(ea, 4u) && kernel::R32(ea) != val) {
+        render_accuracy::ScopedGuestTssGuard::NotifyWriteRs(rs);
+        kernel::W32(ea, val);
+    }
 }
 
 void ApplyTextureStageState(gpu::State& s, uint32_t stage, uint32_t slot, uint32_t val) {
@@ -161,7 +165,10 @@ void ApplyTextureStageState(gpu::State& s, uint32_t stage, uint32_t slot, uint32
         gpu::MarkStateDirty(gpu::kDirtyRsTss);
     }
     const uint32_t ea = render_accuracy::addr::kD3dDeferredTss + stage * 0x80u + slot * 4u;
-    if (safe_mem::CanAccess(ea, 4u) && kernel::R32(ea) != val) kernel::W32(ea, val);
+    if (safe_mem::CanAccess(ea, 4u) && kernel::R32(ea) != val) {
+        render_accuracy::ScopedGuestTssGuard::NotifyWriteTss();
+        kernel::W32(ea, val);
+    }
 }
 
 void LoadPixelShaderIntoState(gpu::State& s, const std::shared_ptr<gpu::PixelShader>& ps) {

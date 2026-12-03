@@ -1,5 +1,6 @@
 #pragma once
-// RAII guard preserving guest deferred D3D TSS (0x4228E0) and PS texture mode RAM across a draw.
+// Lazy copy-on-write RAII guard preserving guest deferred D3D TSS (0x4228E0) and
+// RS (PS texture modes, lighting, fog) RAM across a draw. Zero work when nothing mutates.
 
 #include <cstdint>
 #include <cstring>
@@ -14,29 +15,12 @@ namespace render_accuracy {
 
 class ScopedGuestTssGuard {
 public:
-    ScopedGuestTssGuard() {
-        if (safe_mem::CanAccess(addr::kD3dDeferredTss, kTssBytes)) {
-            std::memcpy(saved_tss_, kernel::HostPtr(addr::kD3dDeferredTss), kTssBytes);
-            has_tss_ = true;
-        }
-        const uint32_t rs_ea = addr::kD3dRenderState + gpu::kRsPsTextureModes * 4u;
-        if (safe_mem::CanAccess(rs_ea, 4u)) {
-            saved_ps_modes_ = kernel::R32(rs_ea);
-            has_ps_modes_ = true;
-        }
-        const uint32_t lit_ea = addr::kD3dRenderState + gpu::kRsLighting * 4u;
-        if (safe_mem::CanAccess(lit_ea, 4u)) {
-            saved_lighting_ = kernel::R32(lit_ea);
-            has_lighting_ = true;
-        }
-        const uint32_t fog_ea = addr::kD3dRenderState + gpu::kRsFogEnable * 4u;
-        if (safe_mem::CanAccess(fog_ea, 4u)) {
-            saved_fog_enable_ = kernel::R32(fog_ea);
-            has_fog_enable_ = true;
-        }
+    ScopedGuestTssGuard() : prev_(ActiveSlot()) {
+        ActiveSlot() = this;
     }
 
     ~ScopedGuestTssGuard() {
+        ActiveSlot() = prev_;
         if (has_tss_ && safe_mem::CanAccess(addr::kD3dDeferredTss, kTssBytes)) {
             std::memcpy(kernel::HostPtr(addr::kD3dDeferredTss), saved_tss_, kTssBytes);
         }
@@ -54,12 +38,65 @@ public:
         }
     }
 
+    static void NotifyWriteTss() {
+        if (auto* g = ActiveSlot()) g->SaveTss();
+    }
+
+    static void NotifyWriteRs(uint32_t rs) {
+        auto* g = ActiveSlot();
+        if (!g) return;
+        if (rs == gpu::kRsPsTextureModes) g->SavePsModes();
+        else if (rs == gpu::kRsLighting) g->SaveLighting();
+        else if (rs == gpu::kRsFogEnable) g->SaveFogEnable();
+    }
+
     ScopedGuestTssGuard(const ScopedGuestTssGuard&) = delete;
     ScopedGuestTssGuard& operator=(const ScopedGuestTssGuard&) = delete;
 
 private:
+    static ScopedGuestTssGuard*& ActiveSlot() {
+        static thread_local ScopedGuestTssGuard* active = nullptr;
+        return active;
+    }
+
+    void SaveTss() {
+        if (has_tss_) return;
+        if (safe_mem::CanAccess(addr::kD3dDeferredTss, kTssBytes)) {
+            std::memcpy(saved_tss_, kernel::HostPtr(addr::kD3dDeferredTss), kTssBytes);
+            has_tss_ = true;
+        }
+    }
+
+    void SavePsModes() {
+        if (has_ps_modes_) return;
+        const uint32_t rs_ea = addr::kD3dRenderState + gpu::kRsPsTextureModes * 4u;
+        if (safe_mem::CanAccess(rs_ea, 4u)) {
+            saved_ps_modes_ = kernel::R32(rs_ea);
+            has_ps_modes_ = true;
+        }
+    }
+
+    void SaveLighting() {
+        if (has_lighting_) return;
+        const uint32_t lit_ea = addr::kD3dRenderState + gpu::kRsLighting * 4u;
+        if (safe_mem::CanAccess(lit_ea, 4u)) {
+            saved_lighting_ = kernel::R32(lit_ea);
+            has_lighting_ = true;
+        }
+    }
+
+    void SaveFogEnable() {
+        if (has_fog_enable_) return;
+        const uint32_t fog_ea = addr::kD3dRenderState + gpu::kRsFogEnable * 4u;
+        if (safe_mem::CanAccess(fog_ea, 4u)) {
+            saved_fog_enable_ = kernel::R32(fog_ea);
+            has_fog_enable_ = true;
+        }
+    }
+
     static constexpr uint32_t kTssBytes = 4u * 0x80u;
-    uint8_t saved_tss_[kTssBytes]{};
+    ScopedGuestTssGuard* prev_ = nullptr;
+    uint8_t saved_tss_[kTssBytes];
     uint32_t saved_ps_modes_ = 0;
     uint32_t saved_lighting_ = 0;
     uint32_t saved_fog_enable_ = 0;

@@ -39,6 +39,7 @@ X86_EXTERN_FUNC(__imp__sub_001015E0);
 X86_EXTERN_FUNC(__imp__sub_00329060);
 X86_EXTERN_FUNC(__imp__sub_0010B320);
 X86_EXTERN_FUNC(__imp__sub_0010B370);
+X86_EXTERN_FUNC(__imp__sub_002BF920);
 X86_EXTERN_FUNC(__imp__sub_001422D0);
 X86_EXTERN_FUNC(__imp__sub_001442A0);
 X86_EXTERN_FUNC(__imp__sub_002C5C80);
@@ -592,6 +593,18 @@ void ApplyArcadeSettings() {
     }
 }
 
+void RestoreArcadeSettings() {
+    for (uint32_t ptr_va : {kRaceSettingsPtrAddr, kRaceSettingsShadowPtrAddr}) {
+        const uint32_t rs = safe_mem::Read32(ptr_va, 0u);
+        if (rs && safe_mem::CanAccess(rs + 0x18u, 8u)) {
+            const uint32_t mode = kernel::R32(rs + 0x18u);
+            if (safe_mem::Read32(kGameStateAddr, 0u) != 1u || (mode != 0x12u && mode != 0x15u)) {
+                kernel::W32(rs + 0x1Cu, 0u);
+            }
+        }
+    }
+}
+
 bool IsValidPowerupType(uint32_t type) {
     if (type >= 15u) return false;
     const uint32_t mgr = safe_mem::Read32(0x00533E38u, 0u);
@@ -757,6 +770,7 @@ bool TryHandleCheatCode(const std::string& raw) {
         else if (id == CheatId::Delivery) ApplyUnlockFlags();
     } else {
         if (id == CheatId::NoTraffic) RestoreTrafficSettings();
+        else if (id == CheatId::Arcade) RestoreArcadeSettings();
         else if (id == CheatId::Delivery) SyncUnlockAllCitiesFlags();
     }
     LOGI("[OK] cheats: %s -> %s (session-only)", GetCheatCodeName(id), on ? "ON" : "OFF");
@@ -977,8 +991,9 @@ std::string FormatCollectionRowValue(int row_id, int step) {
             return StepAtomicToggle(g_state.zero_cost, step);
         case kRowArcade: {
             const char* res = StepAtomicToggle(g_state.arcade_powerups, step);
-            if (step != 0 && g_state.arcade_powerups.load(std::memory_order_relaxed)) {
-                ApplyArcadeSettings();
+            if (step != 0) {
+                if (g_state.arcade_powerups.load(std::memory_order_relaxed)) ApplyArcadeSettings();
+                else RestoreArcadeSettings();
             }
             return res;
         }
@@ -1509,6 +1524,9 @@ X86_FUNC(sub_00029690) {
         ctx.edx = orig_edx;
         LOGI("[OK] cheats: unloaded Career powerup assets via sub_00327A20");
     }
+    if (!game::cheats::g_state.arcade_powerups.load(std::memory_order_relaxed)) {
+        game::cheats::RestoreArcadeSettings();
+    }
 }
 
 // Race file loader: __thiscall bool sub_001D4F20(a1, a2) [ret 0x08].
@@ -1570,6 +1588,27 @@ X86_FUNC(sub_0010B370) {
         return;
     }
     __imp__sub_0010B370(ctx, base);
+}
+
+// Keep Zone/Agro/Roar special ability enabled in Career Races & Career Cruise when ARCADE cheat is ON.
+// sub_002BF920 sets [mcSpecialAbility + 0x30] = -1 whenever [[0x0053F2E0] + 0x1C] == 1.
+// Signature: __thiscall void sub_002BF920(void* player_car) [ret 0x04].
+X86_FUNC(sub_002BF920) {
+    if (game::cheats::g_state.arcade_powerups.load(std::memory_order_relaxed)) {
+        const uint32_t rs = game::safe_mem::Read32(game::cheats::kRaceSettingsPtrAddr, 0u);
+        if (rs && game::safe_mem::CanAccess(rs + 0x18u, 8u)) {
+            const uint32_t mode = kernel::R32(rs + 0x18u);
+            const uint32_t powerups = kernel::R32(rs + 0x1Cu);
+            if (powerups == 1u && (game::safe_mem::Read32(game::cheats::kGameStateAddr, 0u) != 1u ||
+                                   (mode != 0x12u && mode != 0x15u))) {
+                kernel::W32(rs + 0x1Cu, 0u);
+                __imp__sub_002BF920(ctx, base);
+                kernel::W32(rs + 0x1Cu, 1u);
+                return;
+            }
+        }
+    }
+    __imp__sub_002BF920(ctx, base);
 }
 
 // Shop / Garage purchase hooks for ZEROCOST.
