@@ -2731,6 +2731,14 @@ private:
     VkFormat postfx_fmt_ = VK_FORMAT_R16G16B16A16_SFLOAT;
     bool depth_linear_ = false;
     bool r32f_linear_ = false;
+    bool signed_sfloat_checked_ = false;
+    bool signed_sfloat_ok_ = false;
+    struct SamplerMru {
+        uint64_t key = 0;
+        VkSampler sampler = VK_NULL_HANDLE;
+    };
+    SamplerMru sampler_mru_[4]{};
+    uint32_t sampler_mru_next_ = 0;
     Allocator alloc_;
     PFN_vkCmdBeginRenderingKHR begin_rendering_ = nullptr;
     PFN_vkCmdEndRenderingKHR end_rendering_ = nullptr;
@@ -4912,7 +4920,13 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
         t[kTssMaxMipLevel], t[kTssBorderColor], stages.levels[i], (user_aniso << 16) | flags,
     };
     const uint64_t skey = Hash(sk, sizeof(sk));
-    if (auto it = stage_samplers_.find(skey); it != stage_samplers_.end()) return it->second;
+    for (const auto& m : sampler_mru_) {
+        if (m.sampler && m.key == skey) return m.sampler;
+    }
+    if (auto it = stage_samplers_.find(skey); it != stage_samplers_.end()) {
+        sampler_mru_[sampler_mru_next_++ & 3u] = {skey, it->second};
+        return it->second;
+    }
 
     VkSamplerCreateInfo sd{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     uint32_t mag = t[kTssMagFilter], min = t[kTssMinFilter], mip = t[kTssMipFilter];
@@ -4969,6 +4983,7 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
     }
     VkSampler res = Sampler(sd);
     if (stage_samplers_.size() < 16384) stage_samplers_[skey] = res;
+    sampler_mru_[sampler_mru_next_++ & 3u] = {skey, res};
     return res;
 }
 
@@ -5061,12 +5076,16 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
 void VulkanBackend::UpgradeTargetSigned(Target& t) {
     constexpr VkFormat kSignedFmt = VK_FORMAT_R16G16B16A16_SFLOAT;
     if (t.depth || t.img.fmt == kSignedFmt) return;
-    VkFormatProperties fp{};
-    vkGetPhysicalDeviceFormatProperties(pd_, kSignedFmt, &fp);
-    constexpr VkFormatFeatureFlags kNeed =
-        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
-        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-    if ((fp.optimalTilingFeatures & kNeed) != kNeed) return;
+    if (!signed_sfloat_checked_) {
+        signed_sfloat_checked_ = true;
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(pd_, kSignedFmt, &fp);
+        constexpr VkFormatFeatureFlags kNeed =
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        signed_sfloat_ok_ = (fp.optimalTilingFeatures & kNeed) == kNeed;
+    }
+    if (!signed_sfloat_ok_) return;
 
     Image fresh;
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -5995,7 +6014,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                               a.strip && (a.draw_count == 4u) && batch_fill_ok &&
                               (a.buffers[0].src != nullptr) && (a.buffers[0].stride > 0u && a.buffers[0].stride <= 64u);
     const bool batch_trilist = (a.topology == Topology::Triangles) && !a.index_count && (a.buffer_count == 1u) &&
-                               !a.strip && (a.draw_count == 3u || a.draw_count == 6u || a.draw_count == 12u) &&
+                               !a.strip && a.draw_count >= 3u && a.draw_count <= 96u && (a.draw_count % 3u) == 0u &&
                                (a.buffers[0].src != nullptr) && (a.buffers[0].stride > 0u && a.buffers[0].stride <= 64u);
     const bool can_batch = batch_4strip || batch_trilist;
 
@@ -6308,7 +6327,8 @@ void VulkanBackend::ClearTarget(Target& t, const State& s, uint32_t count, const
             std::memcpy(r, rects + size_t(i) * sizeof(r), sizeof(r));
             const VkRect2D sr = ScaledRect(t, r[0], r[1], r[2], r[3]);
             add(sr);
-            if (game::Opt().debug_logging) {
+            if (game::Opt().debug_logging &&
+                (sr.offset.x > 0 || sr.offset.y > 0 || sr.extent.width < t.w || sr.extent.height < t.h)) {
                 game::objlog::BumpRenderStat(game::objlog::RenderStat::VkSubClears);
                 if (t.w != t.gw || t.h != t.gh) {
                     const uint64_t key = (uint64_t(t.w) << 40) ^ (uint64_t(r[0]) << 24) ^ (uint64_t(r[2]) << 8) ^ (flags & 0xFFu);
@@ -6405,10 +6425,18 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
     const bool clear_s = (ds != nullptr) && ((flags & kClearStencil) != 0) && ds->img.stencil;
     const bool can_coalesce_color = (rt == nullptr) || (wmask == 0xF);
     const bool sizes_match = (!rt || !ds || (rt->w == ds->w && rt->h == ds->h));
-    if (!count && !rects && can_coalesce_color && sizes_match && (clear_c || clear_z || clear_s)) {
+    if (((!count && !rects) || (count == 1u && rects)) && can_coalesce_color && sizes_match &&
+        (clear_c || clear_z || clear_s)) {
         Target* ref_t = rt ? rt : ds;
-        const auto& v = s.viewport;
-        const VkRect2D full = ScaledRect(*ref_t, int(v.x), int(v.y), int(v.x + v.w), int(v.y + v.h));
+        VkRect2D full{};
+        if (count == 1u && rects) {
+            int32_t r[4];
+            std::memcpy(r, rects, sizeof(r));
+            full = ScaledRect(*ref_t, r[0], r[1], r[2], r[3]);
+        } else {
+            const auto& v = s.viewport;
+            full = ScaledRect(*ref_t, int(v.x), int(v.y), int(v.x + v.w), int(v.y + v.h));
+        }
         if (full.offset.x == 0 && full.offset.y == 0 &&
             full.extent.width == ref_t->w && full.extent.height == ref_t->h) {
             Target* bind_rt = rt;
@@ -6439,7 +6467,10 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
             Image* d_att = (clear_z || clear_s) ? (use_msaa ? &ds->msaa : &ds->img) : nullptr;
             Image* c_res = (use_msaa && bind_rt) ? &bind_rt->img : nullptr;
             BeginRenderClear(c_att, d_att, clear_c, cc, clear_z, z, clear_s, stencil, c_res);
-            if (clear_z) OnDepthCleared(ds, 0, nullptr, s.viewport, z);
+            if (clear_z) {
+                OnDepthCleared(ds, 0, nullptr,
+                               (count == 1u && rects) ? Viewport{0, 0, ds->gw, ds->gh} : s.viewport, z);
+            }
             ++perf_clear_coalesced_;
             return;
         }

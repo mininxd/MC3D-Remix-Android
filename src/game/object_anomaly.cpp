@@ -148,9 +148,10 @@ AnomalyReport AnalyzeDrawAnomalies(const gpu::State& s, const std::array<StageTe
                 rep.flags |= kAnomFfSelectDropsTex;
                 AppendTag(rep.summary, "FF_SELARG2_DROPS_TEX");
             }
-            // Only flag zero TFACTOR RGB on opaque non-TEMP-preserved stages (alpha-blended
-            // shadows and TEMP-preserved optional night-glow stages intentionally use RGB=0).
-            if (!blend_on && !(stage0_writes_temp && st > 0u) &&
+            // Only flag zero TFACTOR RGB on opaque non-TEMP-preserved stages that actually write RGB
+            // (alpha-only mask passes with cwrite=0x1000000 and shadows/night-glow intentionally use RGB=0).
+            const bool writes_rgb = (s.simple[gpu::kMColorWriteEnable / 4u] & 0x00010101u) != 0u;
+            if (writes_rgb && !blend_on && !(stage0_writes_temp && st > 0u) &&
                 (cop == 4u || cop == 5u || cop == 6u) &&
                 (a1 == kTaTfactor || a2 == kTaTfactor) &&
                 (s.rs[gpu::kRsTextureFactor] & 0x00FFFFFFu) == 0u) {
