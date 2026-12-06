@@ -106,6 +106,53 @@ uint32_t RotModeFromTransform(VkSurfaceTransformFlagBitsKHR t) {
     }
 }
 
+bool ResolveSwapGeometry(const VkSurfaceCapabilitiesKHR& caps, VkSurfaceTransformFlagBitsKHR& pre_transform,
+                         VkExtent2D& phys_extent, uint32_t& log_w, uint32_t& log_h) {
+    pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    constexpr VkSurfaceTransformFlagsKHR kRotMask =
+        VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |
+        VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR;
+    if ((caps.currentTransform & kRotMask) != 0 && (caps.supportedTransforms & caps.currentTransform) != 0) {
+        pre_transform = caps.currentTransform;
+    } else if ((caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) == 0) {
+        pre_transform = caps.currentTransform;
+    }
+
+    int raw_w = 0, raw_h = 0;
+    if (caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width > 0 && caps.currentExtent.height > 0) {
+        raw_w = int(caps.currentExtent.width);
+        raw_h = int(caps.currentExtent.height);
+    } else {
+        host::WindowPixels(raw_w, raw_h);
+    }
+    if (raw_w <= 0 || raw_h <= 0) return false;
+
+    uint32_t rot_mode = RotModeFromTransform(pre_transform);
+    bool rotated = (rot_mode == 1u || rot_mode == 3u);
+    uint32_t w = uint32_t(raw_w);
+    uint32_t h = uint32_t(raw_h);
+    if (rotated) {
+        // Android WSI typically reports currentExtent in display/landscape coordinates (w > h), while
+        // Vulkan pre-rotated swapchain imageExtent must be in physical panel coordinates (w <= h).
+        if (w > h) std::swap(w, h);
+        const bool fits = w >= caps.minImageExtent.width && w <= caps.maxImageExtent.width &&
+                          h >= caps.minImageExtent.height && h <= caps.maxImageExtent.height;
+        if (!fits && (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0) {
+            pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+            rotated = false;
+            w = uint32_t(raw_w);
+            h = uint32_t(raw_h);
+        }
+    }
+    w = std::clamp(w, caps.minImageExtent.width, caps.maxImageExtent.width);
+    h = std::clamp(h, caps.minImageExtent.height, caps.maxImageExtent.height);
+    if (w == 0u || h == 0u) return false;
+    phys_extent = {w, h};
+    log_w = rotated ? h : w;
+    log_h = rotated ? w : h;
+    return true;
+}
+
 inline void RotateNdc(uint32_t rot, float lx, float ly, float& ox, float& oy) {
     switch (rot) {
         case 1u: ox = ly; oy = -lx; break;
@@ -3224,29 +3271,15 @@ bool VulkanBackend::CreateSwapchain() {
             chosen = f;
             break;
         }
-    // Honor Android SurfaceFlinger's currentTransform (pre-rotation) so SurfaceFlinger / HWC uses
-    // direct overlay scanout without GPU rotation blits or per-frame VK_SUBOPTIMAL_KHR stalls.
+    // Honor Android SurfaceFlinger's currentTransform (pre-rotation) with physical panel imageExtent
+    // so SurfaceFlinger / HWC uses direct overlay scanout while logical UI & game stay landscape.
     VkSurfaceTransformFlagBitsKHR pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-    const VkSurfaceTransformFlagsKHR rot_mask = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR |
-                                                VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |
-                                                VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR |
-                                                VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR;
-    if ((caps.currentTransform & rot_mask) != 0 && (caps.supportedTransforms & caps.currentTransform) != 0) {
-        pre_transform = caps.currentTransform;
-    } else if ((caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) == 0) {
-        pre_transform = caps.currentTransform;
-    }
+    VkExtent2D phys_extent{};
+    uint32_t log_w = 0u, log_h = 0u;
+    if (!ResolveSwapGeometry(caps, pre_transform, phys_extent, log_w, log_h)) return false;
     const uint32_t rot_mode = RotModeFromTransform(pre_transform);
-    const bool rotated = (rot_mode == 1u || rot_mode == 3u);
-    int w = 0, h = 0;
-    if (caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width > 0 && caps.currentExtent.height > 0) {
-        w = int(caps.currentExtent.width);
-        h = int(caps.currentExtent.height);
-    } else {
-        host::WindowPixels(w, h);
-        if (rotated && w > h) std::swap(w, h);
-    }
-    if (w <= 0 || h <= 0) return false;
+    const int w = int(phys_extent.width);
+    const int h = int(phys_extent.height);
     vsync_ = app::Get().vsync;
     uint32_t pn = 0;
     vkGetPhysicalDeviceSurfacePresentModesKHR(pd_, surface_, &pn, nullptr);
@@ -3293,8 +3326,8 @@ bool VulkanBackend::CreateSwapchain() {
     swap_extent_ = ci.imageExtent;
     swap_pre_transform_ = pre_transform;
     swap_rot_mode_ = rot_mode;
-    swap_logical_w_ = rotated ? swap_extent_.height : swap_extent_.width;
-    swap_logical_h_ = rotated ? swap_extent_.width : swap_extent_.height;
+    swap_logical_w_ = log_w;
+    swap_logical_h_ = log_h;
     host::SetWindowPixels(int(swap_logical_w_), int(swap_logical_h_));
     window_resize_epoch_ = host::WindowResizeEpoch();
     last_desired_present_ns_ = 0;
@@ -6594,12 +6627,12 @@ void VulkanBackend::CheckSwapchainSuboptimal() {
     if (!surface_) return;
     VkSurfaceCapabilitiesKHR caps{};
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd_, surface_, &caps) != VK_SUCCESS) return;
-    const bool xform_changed = (caps.currentTransform != swap_pre_transform_);
-    const bool extent_changed = (caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width > 0 &&
-                                 caps.currentExtent.height > 0 &&
-                                 (caps.currentExtent.width != swap_extent_.width ||
-                                  caps.currentExtent.height != swap_extent_.height));
-    if (xform_changed || extent_changed) {
+    VkSurfaceTransformFlagBitsKHR pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    VkExtent2D phys_extent{};
+    uint32_t log_w = 0u, log_h = 0u;
+    if (!ResolveSwapGeometry(caps, pre_transform, phys_extent, log_w, log_h)) return;
+    if (pre_transform != swap_pre_transform_ || phys_extent.width != swap_extent_.width ||
+        phys_extent.height != swap_extent_.height) {
         swap_stale_ = true;
     }
 }
@@ -6635,14 +6668,15 @@ bool VulkanBackend::AcquireImage(uint32_t& index) {
         (resize_epoch != window_resize_epoch_ || (presents_ < 60u && (presents_ % 20u) == 0u))) {
         window_resize_epoch_ = resize_epoch;
         VkSurfaceCapabilitiesKHR caps{};
-        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd_, surface_, &caps) == VK_SUCCESS &&
-            caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width > 0 && caps.currentExtent.height > 0) {
-            if (caps.currentTransform != swap_pre_transform_ || caps.currentExtent.width != swap_extent_.width ||
-                caps.currentExtent.height != swap_extent_.height) {
-                const bool rotated = (caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
-                                      caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR);
-                w = int(rotated ? caps.currentExtent.height : caps.currentExtent.width);
-                h = int(rotated ? caps.currentExtent.width : caps.currentExtent.height);
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd_, surface_, &caps) == VK_SUCCESS) {
+            VkSurfaceTransformFlagBitsKHR pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+            VkExtent2D phys_extent{};
+            uint32_t log_w = 0u, log_h = 0u;
+            if (ResolveSwapGeometry(caps, pre_transform, phys_extent, log_w, log_h) &&
+                (pre_transform != swap_pre_transform_ || phys_extent.width != swap_extent_.width ||
+                 phys_extent.height != swap_extent_.height)) {
+                w = int(log_w);
+                h = int(log_h);
                 swap_stale_ = true;
             }
         }
