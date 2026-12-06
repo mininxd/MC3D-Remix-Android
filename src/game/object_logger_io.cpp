@@ -3,6 +3,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <unordered_map>
 
 #include "core/log.h"
@@ -46,7 +47,7 @@ void EnsureOpenLocked() {
     };
     const char* chosen = nullptr;
     for (const char* path : candidates) {
-        g_fp = std::fopen(path, "w");
+        g_fp = std::fopen(path, "a");
         if (g_fp) {
             chosen = path;
             break;
@@ -57,13 +58,25 @@ void EnsureOpenLocked() {
         return;
     }
 
-    std::fprintf(g_fp, "=== MC3D-Remix Android 3D Object, Particle, Neon & Audio Accuracy Log ===\n");
-    std::fprintf(g_fp, "# Format: [SSSSS.MMM] [LEVEL ] [SECTION] key=value ...\n");
-    std::fprintf(g_fp, "# Levels: [INFO  ] asset/summary  [OK    ] clean draw  [WARN  ] minor  [ERROR ] broken draw  [DANGER] critical\n");
-    std::fprintf(g_fp, "# Sections: [LOAD_MOD] [LOAD_TEX] [PAGE_TEX] [PAGE_SHDR] [OBJ3D] [UI2D] [NEON] [PARTICLE] [RENDER_AUDIT] [AUDIO_VOICE] [AUDIO_PITCH] [AUDIO_WARN] [AUDIO_ERROR] [SUMMARY] [RENDER_SUMMARY] [AUDIO_SUMMARY]\n");
-    std::fprintf(g_fp, "# Filter examples: grep '\\[NEON' / grep '\\[PARTICLE' / grep '\\[AUDIO' / grep '\\[ERROR' / grep '\\[WARN'\n\n");
+    std::fseek(g_fp, 0, SEEK_END);
+    const long existing_bytes = std::ftell(g_fp);
+    if (existing_bytes <= 0L) {
+        std::fprintf(g_fp, "=== MC3D-Remix Android 3D Object, Particle, Neon & Audio Accuracy Log ===\n");
+        std::fprintf(g_fp, "# Format: [SSSSS.MMM] [LEVEL ] [SECTION] key=value ...\n");
+        std::fprintf(g_fp, "# Levels: [INFO  ] asset/summary  [OK    ] clean draw  [WARN  ] minor  [ERROR ] broken draw  [DANGER] critical\n");
+        std::fprintf(g_fp, "# Sections: [LOAD_MOD] [LOAD_TEX] [PAGE_TEX] [PAGE_SHDR] [OBJ3D] [UI2D] [NEON] [PARTICLE] [RENDER_AUDIT] [AUDIO_VOICE] [AUDIO_PITCH] [AUDIO_WARN] [AUDIO_ERROR] [SUMMARY] [RENDER_SUMMARY] [AUDIO_SUMMARY]\n");
+        std::fprintf(g_fp, "# Filter examples: grep '\\[NEON' / grep '\\[PARTICLE' / grep '\\[AUDIO' / grep '\\[ERROR' / grep '\\[WARN'\n\n");
+    }
+
+    const std::time_t now = std::time(nullptr);
+    std::tm tm_buf{};
+    char ts[32] = "unknown-time";
+    if (localtime_r(&now, &tm_buf)) {
+        std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_buf);
+    }
+    std::fprintf(g_fp, "\n=== SESSION START %s ===\n", ts);
     std::fflush(g_fp);
-    LOGR("[OK] object_logs: opened %s (structured INFO/OK/WARN/ERROR/DANGER format)", chosen);
+    LOGR("[OK] object_logs: opened %s (append mode, structured INFO/OK/WARN/ERROR/DANGER format)", chosen);
 }
 
 void WriteLineVLocked(logfmt::Severity lv, bool flush_now, const char* fmt, va_list ap) {

@@ -1475,6 +1475,30 @@ X86_FUNC(sub_00012EF9) {
     __imp__sub_00012EF9(ctx, base);
 }
 
+// sub_0001354A: Writes arg*3 to [[fs:[0x28]+0x44]+0x14] (Xbox KTHREAD->ApcState.Process quantum).
+// Host kernel thread blocks zero-init KTHREAD+0x44, causing a null+0x14 SIGSEGV on loading threads.
+X86_EXTERN_FUNC(__imp__sub_0001354A);
+X86_FUNC(sub_0001354A) {
+    const uint32_t kthread =
+        (ctx.fs_base != 0u && game::safe_mem::CanAccess(ctx.fs_base + 0x28u, 4u))
+            ? kernel::R32(ctx.fs_base + 0x28u)
+            : 0u;
+    const uint32_t proc =
+        (kthread != 0u && game::safe_mem::CanAccess(kthread + 0x44u, 4u))
+            ? kernel::R32(kthread + 0x44u)
+            : 0u;
+    if (proc != 0u && game::safe_mem::CanAccess(proc + 0x14u, 4u)) {
+        __imp__sub_0001354A(ctx, base);
+        return;
+    }
+    static std::atomic<bool> s_logged_skip{false};
+    if (!s_logged_skip.exchange(true, std::memory_order_relaxed)) {
+        LOGI("guest: sub_0001354A skipped null KTHREAD+0x44 (kthread=0x%08X)", kthread);
+    }
+    ctx.eax = 0;
+    ctx.esp += 8;  // stdcall ret 0x04
+}
+
 // ============================================================================
 // Native Guest Heap Allocator Subsystem
 // Intrusive segregated boundary-tag coalescing allocator (zero host malloc per
