@@ -185,19 +185,49 @@ const char* PreRotPosExpr(uint32_t rot) {
     }
 }
 
-const std::string& SwapBlitHlsl(uint32_t rot) {
+const std::string& SwapBlitHlsl(uint32_t rot, bool ssaa, bool use_gamma) {
     static std::unordered_map<uint32_t, std::string> cache;
-    if (auto it = cache.find(rot); it != cache.end()) return it->second;
-    std::string s = kBlitHlsl;
-    if (rot != 0u) {
-        const std::string old_vs = "    o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);";
-        const std::string new_vs =
-            std::string("    float2 lp = t * float2(2.0, -2.0) + float2(-1.0, 1.0);\n    o.p = ") +
-            PreRotPosExpr(rot) + ";";
-        const size_t pos = s.find(old_vs);
-        if (pos != std::string::npos) s.replace(pos, old_vs.size(), new_vs);
+    const uint32_t key = (rot & 0x3u) | (ssaa ? 0x4u : 0u) | (use_gamma ? 0x8u : 0u);
+    if (auto it = cache.find(key); it != cache.end()) return it->second;
+    if (ssaa) {
+        std::string s = kBlitHlsl;
+        if (rot != 0u) {
+            const std::string old_vs = "    o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);";
+            const std::string new_vs =
+                std::string("    float2 lp = t * float2(2.0, -2.0) + float2(-1.0, 1.0);\n    o.p = ") +
+                PreRotPosExpr(rot) + ";";
+            const size_t pos = s.find(old_vs);
+            if (pos != std::string::npos) s.replace(pos, old_vs.size(), new_vs);
+        }
+        return cache.emplace(key, std::move(s)).first->second;
     }
-    return cache.emplace(rot, std::move(s)).first->second;
+    std::string s = R"(
+cbuffer B : register(b1) { float4 uvrect; float4 opts; };
+Texture2D img : register(t0);
+Texture2D lut : register(t1);
+SamplerState ls : register(s0);
+SamplerState ps : register(s1);
+struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+O vs(uint id : SV_VertexID) {
+    O o;
+    float2 t = float2((id << 1) & 2, id & 2);
+    float2 lp = t * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    o.p = )" + std::string(PreRotPosExpr(rot)) + R"(;
+    o.uv = uvrect.xy + t * uvrect.zw;
+    return o;
+}
+float4 psmain(O i) : SV_Target {
+    float4 c = img.SampleLevel(ls, i.uv, 0);
+    c.rgb *= opts.w;
+)";
+    if (use_gamma) {
+        s += R"(    c.rgb = float3(lut.SampleLevel(ps, float2(c.r, 0.5), 0).r,
+                   lut.SampleLevel(ps, float2(c.g, 0.5), 0).g,
+                   lut.SampleLevel(ps, float2(c.b, 0.5), 0).b);
+)";
+    }
+    s += "    return float4(c.rgb, 1.0);\n}\n";
+    return cache.emplace(key, std::move(s)).first->second;
 }
 
 // Batched 2D touch overlay shaders (split for minimal VGPRs & 1-draw-call batching per run):
@@ -5045,7 +5075,8 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
 
     // Accurate Anisotropic Filtering:
     // Only apply AF to filterable mipped 2D world textures (never UI rects, RTs, cubemaps, or shadow maps).
-    // When user forces AF (2x..16x), upgrade mipmapMode to LINEAR (true trilinear AF) to eliminate road mip seams!
+    // Keep the title's mip filter at <=4x AF so Mali/mid-range TBDR GPUs don't pay a 2x trilinear penalty;
+    // force full trilinear AF at >=8x quality settings.
     const bool mipped = mip && stages.levels[i] > 1;
     const bool eligible_af = (stages.info[i].kind == kTex2D) && !stages.rt[i] &&
                              !stages.info[i].shadow && !stages.info[i].rect && filterable && mipped;
@@ -5054,7 +5085,7 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
         an = user_aniso;
         sd.minFilter = VK_FILTER_LINEAR;
         sd.magFilter = VK_FILTER_LINEAR;
-        sd.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        if (user_aniso >= 8u) sd.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
     } else if (eligible_af && user_aniso > 0 && (min == kTexfAnisotropic || mag == kTexfAnisotropic)) {
         an = std::max<uint32_t>(t[kTssMaxAnisotropy], 1);
     }
@@ -5133,8 +5164,12 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     t.depth = depth;
     t.gw = gw;
     t.gh = gh;
-    t.w = std::max(1u, uint32_t(std::lround(gw * scale_)));
-    t.h = std::max(1u, uint32_t(std::lround(gh * scale_)));
+    // Scale main-scene targets at full user Render Scale while capping smaller offscreen effect targets
+    // (360x240 bloom/glow RGBA16F, 256x256 reflection cubemaps) at 1.0x guest res so 100% scale stays fast on mobile GPUs.
+    const bool full_scene_rt = (gw >= guest_w_ && gh >= guest_h_);
+    const float target_scale = full_scene_rt ? scale_ : std::min(scale_, 1.0f);
+    t.w = std::max(1u, uint32_t(std::lround(gw * target_scale)));
+    t.h = std::max(1u, uint32_t(std::lround(gh * target_scale)));
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                               (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     if (!CreateImage(t.img, depth ? depth_fmt_ : kBgra, t.w, t.h, 1, 1, 1, usage, VK_IMAGE_VIEW_TYPE_2D)) {
@@ -6605,56 +6640,83 @@ void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count,
     if (!dst_t || !src_t || src_t == dst_t) return;
     Transition(src_t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     Transition(dst_t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    float dst_scale = float(dst_t->w) / dst_t->gw;
+    const float src_scale = float(src_t->w) / float(std::max(1u, src_t->gw));
+    const float dst_scale = float(dst_t->w) / float(std::max(1u, dst_t->gw));
     bool listed = count && src_rects;
     uint32_t n = listed ? count : 1;
-    std::vector<VkImageCopy> regions;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t l = 0, t = 0, r = std::min(src_t->w, dst_t->w), b = std::min(src_t->h, dst_t->h), dx = 0, dy = 0;
-        if (listed) {
-            GuestRect g = ReadGuestRect(src_rects, i);
-            l = ScaleUnsigned(g.left, dst_scale);
-            t = ScaleUnsigned(g.top, dst_scale);
-            r = std::min(ScaleUnsigned(g.right, dst_scale), src_t->w);
-            b = std::min(ScaleUnsigned(g.bottom, dst_scale), src_t->h);
-            dx = l;
-            dy = t;
-            if (dst_points) {
-                int32_t px, py;
-                ReadGuestPoint(dst_points, i, px, py);
-                dx = ScaleUnsigned(px, dst_scale);
-                dy = ScaleUnsigned(py, dst_scale);
+    const bool same_scale = (src_t->w == dst_t->w && src_t->h == dst_t->h &&
+                             src_t->gw == dst_t->gw && src_t->gh == dst_t->gh);
+    if (src_t->img.fmt == dst_t->img.fmt && same_scale) {
+        std::vector<VkImageCopy> regions;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t l = 0, t = 0, r = std::min(src_t->w, dst_t->w), b = std::min(src_t->h, dst_t->h), dx = 0, dy = 0;
+            if (listed) {
+                GuestRect g = ReadGuestRect(src_rects, i);
+                l = ScaleUnsigned(g.left, dst_scale);
+                t = ScaleUnsigned(g.top, dst_scale);
+                r = std::min(ScaleUnsigned(g.right, dst_scale), src_t->w);
+                b = std::min(ScaleUnsigned(g.bottom, dst_scale), src_t->h);
+                dx = l;
+                dy = t;
+                if (dst_points) {
+                    int32_t px, py;
+                    ReadGuestPoint(dst_points, i, px, py);
+                    dx = ScaleUnsigned(px, dst_scale);
+                    dy = ScaleUnsigned(py, dst_scale);
+                }
             }
+            if (r <= l || b <= t || dx >= dst_t->w || dy >= dst_t->h) continue;
+            r = std::min(r, l + dst_t->w - dx);
+            b = std::min(b, t + dst_t->h - dy);
+            regions.push_back({{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                               {int32_t(l), int32_t(t), 0},
+                               {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                               {int32_t(dx), int32_t(dy), 0},
+                               {r - l, b - t, 1}});
         }
-        if (r <= l || b <= t || dx >= dst_t->w || dy >= dst_t->h) continue;
-        r = std::min(r, l + dst_t->w - dx);
-        b = std::min(b, t + dst_t->h - dy);
-        regions.push_back({{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                           {int32_t(l), int32_t(t), 0},
-                           {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                           {int32_t(dx), int32_t(dy), 0},
-                           {r - l, b - t, 1}});
-    }
-    if (!regions.empty()) {
-        if (src_t->img.fmt == dst_t->img.fmt) {
+        if (!regions.empty()) {
             vkCmdCopyImage(Cb(), src_t->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_t->img.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(regions.size()), regions.data());
-        } else {
-            std::vector<VkImageBlit> blits;
-            blits.reserve(regions.size());
-            for (const VkImageCopy& r : regions) {
-                VkImageBlit b{};
-                b.srcSubresource = r.srcSubresource;
-                b.srcOffsets[0] = r.srcOffset;
-                b.srcOffsets[1] = {r.srcOffset.x + int32_t(r.extent.width), r.srcOffset.y + int32_t(r.extent.height), 1};
-                b.dstSubresource = r.dstSubresource;
-                b.dstOffsets[0] = r.dstOffset;
-                b.dstOffsets[1] = {r.dstOffset.x + int32_t(r.extent.width), r.dstOffset.y + int32_t(r.extent.height), 1};
-                blits.push_back(b);
+        }
+    } else {
+        std::vector<VkImageBlit> blits;
+        blits.reserve(n);
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t sl = 0, st = 0, sr = src_t->w, sb = src_t->h;
+            uint32_t dl = 0, dt = 0, dr = dst_t->w, db = dst_t->h;
+            if (listed) {
+                GuestRect g = ReadGuestRect(src_rects, i);
+                sl = ScaleUnsigned(g.left, src_scale);
+                st = ScaleUnsigned(g.top, src_scale);
+                sr = std::min(ScaleUnsigned(g.right, src_scale), src_t->w);
+                sb = std::min(ScaleUnsigned(g.bottom, src_scale), src_t->h);
+                uint32_t dw = ScaleUnsigned(std::max<int32_t>(0, g.right - g.left), dst_scale);
+                uint32_t dh = ScaleUnsigned(std::max<int32_t>(0, g.bottom - g.top), dst_scale);
+                dl = ScaleUnsigned(g.left, dst_scale);
+                dt = ScaleUnsigned(g.top, dst_scale);
+                if (dst_points) {
+                    int32_t px, py;
+                    ReadGuestPoint(dst_points, i, px, py);
+                    dl = ScaleUnsigned(px, dst_scale);
+                    dt = ScaleUnsigned(py, dst_scale);
+                }
+                dr = std::min(dl + dw, dst_t->w);
+                db = std::min(dt + dh, dst_t->h);
             }
+            if (sr <= sl || sb <= st || dr <= dl || db <= dt) continue;
+            VkImageBlit b{};
+            b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            b.srcOffsets[0] = {int32_t(sl), int32_t(st), 0};
+            b.srcOffsets[1] = {int32_t(sr), int32_t(sb), 1};
+            b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            b.dstOffsets[0] = {int32_t(dl), int32_t(dt), 0};
+            b.dstOffsets[1] = {int32_t(dr), int32_t(db), 1};
+            blits.push_back(b);
+        }
+        if (!blits.empty()) {
             vkCmdBlitImage(Cb(), src_t->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_t->img.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(blits.size()), blits.data(),
-                           VK_FILTER_NEAREST);
+                           same_scale ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
         }
     }
     dst_t->drawn = true;
@@ -6844,8 +6906,14 @@ bool VulkanBackend::AcquireImage(uint32_t& index) {
 }
 
 bool VulkanBackend::EnsurePostFxTargets(uint32_t w, uint32_t h) {
-    const uint32_t hw = std::max(1u, w / 2u);
-    const uint32_t hh = std::max(1u, h / 2u);
+    // Cap volumetric PostFX targets at <= 240p / 120p so native 100% scale keeps crisp 3D/HUD
+    // without paying 5x-10x fragment shader fillrate for blurry radial light shafts.
+    uint32_t hw = std::max(1u, w / 2u);
+    uint32_t hh = std::max(1u, h / 2u);
+    if (hh > 240u) {
+        hw = std::max(1u, uint32_t(std::lround(double(hw) * (240.0 / double(hh)))));
+        hh = 240u;
+    }
     const VkImageUsageFlags fx_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     if (!fx_half_a_ || fx_half_a_.w != hw || fx_half_a_.h != hh || fx_half_a_.fmt != postfx_fmt_) {
         Retire(fx_half_a_);
@@ -6853,9 +6921,9 @@ bool VulkanBackend::EnsurePostFxTargets(uint32_t w, uint32_t h) {
     }
     const uint32_t qw = std::max(1u, hw / 2u);
     const uint32_t qh = std::max(1u, hh / 2u);
-    if (!fx_vol_ || fx_vol_.w != qw || fx_vol_.h != qh || fx_vol_.fmt != postfx_fmt_) {
+    if (!fx_vol_ || fx_vol_.w != qw || fx_vol_.h != qh || fx_vol_.fmt != kBgra) {
         Retire(fx_vol_);
-        if (!CreateImage(fx_vol_, postfx_fmt_, qw, qh, 1, 1, 1, fx_usage, VK_IMAGE_VIEW_TYPE_2D)) return false;
+        if (!CreateImage(fx_vol_, kBgra, qw, qh, 1, 1, 1, fx_usage, VK_IMAGE_VIEW_TYPE_2D)) return false;
     }
     return true;
 }
@@ -7004,7 +7072,7 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
         const uint32_t kind = use_filter ? (crt ? 1u : (filter == 3 ? 2u : (filter ? 3u : 0u))) : 4u;
         const uint32_t mode = filter >= 4 ? (filter - 4) : 0u;
         const uint64_t fkey = uint64_t(swap_fmt_) << 16 | kind | (mode << 4) |
-                              (gamma_ ? 0x100u : 0u) | (fxaa ? 0x400u : 0u) |
+                              (gamma_ ? 0x100u : 0u) | (ssaa ? 0x200u : 0u) | (fxaa ? 0x400u : 0u) |
                               (uint64_t(swap_rot_mode_) << 12);
         if (present_pipe_ != VK_NULL_HANDLE && present_pipe_key_ == fkey) {
             pipe = present_pipe_;
@@ -7013,7 +7081,7 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
                 const std::string& fsrc = FilterHlsl(kind, mode, gamma_, fxaa, swap_rot_mode_);
                 pipe = FullScreenPipeline(fsrc.c_str(), "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, 0u);
             } else {
-                const std::string& bsrc = SwapBlitHlsl(swap_rot_mode_);
+                const std::string& bsrc = SwapBlitHlsl(swap_rot_mode_, ssaa, gamma_);
                 pipe = FullScreenPipeline(bsrc.c_str(), "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, 0u);
             }
             present_pipe_key_ = fkey;
