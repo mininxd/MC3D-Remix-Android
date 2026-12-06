@@ -128,13 +128,7 @@ constexpr uint32_t kHudAnchorArrayOffset = 0x90u;
 constexpr uint32_t kHudAnchorStride = 24u;
 constexpr uint32_t kHudChildOffsets[] = {
     0x18u,  // hudMapLocal
-    0x28u,  // hudSpeedometer
-    0x2Cu,  // tachometer
     0x30u,  // hudZoneMeter
-    0x34u,  // hudGear
-    0x3Cu,  // hudDamage
-    0x40u,  // hudSSTurbo
-    0x44u,  // hudNitro
     0x60u,  // hudPowerup
 };
 
@@ -168,25 +162,24 @@ bool IsSinglePlayerHud(uint32_t hud_va, uint32_t& out_w, uint32_t& out_h) {
 }
 
 bool IsTouchTopHudDesired() {
-    return game::Opt().touch_controls && game::Opt().auto_top_dashboard && input::TouchActive();
+    return game::Opt().touch_controls && game::Opt().radar_on_top && input::TouchActive();
 }
 
-int32_t TopAnchorY(int32_t anchor_idx, uint32_t guest_h) {
+int32_t TopRadarAnchorY(uint32_t guest_h) {
     const float scale_y = static_cast<float>(guest_h) / 480.0f;
-    // Place tachometer+speedometer cluster top-right (Y~70..242) and localMap top-left (Y=72..200)
-    // right beneath the touchscreen top button row (Y=5..67) and well above SteerStick/Gas.
-    const float base_y = (anchor_idx == 0) ? 85.0f : 65.0f;
-    return static_cast<int32_t>(std::lround(base_y * scale_y));
+    // Place localMap cluster top-left (Y=72..200) cleanly below top touch buttons (Y=5..67)
+    // and well above SteerStick. Speedometer (anchor 0) remains at its default bottom position.
+    return static_cast<int32_t>(std::lround(65.0f * scale_y));
 }
 
-void ComputeAnchorCoords(uint32_t hud_va, int32_t anchor_idx, uint32_t guest_w, uint32_t guest_h,
-                         bool touch_top, int32_t& out_x, int32_t& out_y) {
+void ComputeRadarAnchorCoords(uint32_t hud_va, uint32_t guest_w, uint32_t guest_h,
+                              bool touch_top, int32_t& out_x, int32_t& out_y) {
     const int32_t margin_x = static_cast<int32_t>(guest_w / 20u);
     const int32_t margin_y = static_cast<int32_t>(guest_h / 20u);
-    const uint32_t anchor_base = hud_va + kHudAnchorArrayOffset + static_cast<uint32_t>(anchor_idx) * kHudAnchorStride;
+    const uint32_t anchor_base = hud_va + kHudAnchorArrayOffset + 1u * kHudAnchorStride;
     out_x = EvalAnchorAxis(anchor_base, margin_x, static_cast<int32_t>(guest_w) - margin_x);
-    out_y = touch_top && (anchor_idx == 0 || anchor_idx == 1)
-                ? TopAnchorY(anchor_idx, guest_h)
+    out_y = touch_top
+                ? TopRadarAnchorY(guest_h)
                 : EvalAnchorAxis(anchor_base + 12u, margin_y, static_cast<int32_t>(guest_h) - margin_y);
 }
 
@@ -306,14 +299,14 @@ void AdjustHudIndicatorPos(uint32_t obj_va, uint32_t out_xy_va) {
 }
 
 void AdjustHudAnchorPos(uint32_t hud_va, int32_t anchor_idx, uint32_t out_x_va, uint32_t out_y_va) {
-    if (anchor_idx != 0 && anchor_idx != 1) return;
+    if (anchor_idx != 1) return;
     if (!IsTouchTopHudDesired()) return;
     uint32_t guest_w = 0u, guest_h = 0u;
     if (!IsSinglePlayerHud(hud_va, guest_w, guest_h)) return;
     if (!out_x_va || !out_y_va || !safe_mem::CanAccess(out_x_va, 4u) || !safe_mem::CanAccess(out_y_va, 4u)) {
         return;
     }
-    kernel::W32(out_y_va, static_cast<uint32_t>(TopAnchorY(anchor_idx, guest_h)));
+    kernel::W32(out_y_va, static_cast<uint32_t>(TopRadarAnchorY(guest_h)));
 }
 
 void SyncHudTouchLayout(uint32_t hud_va) {
@@ -324,14 +317,13 @@ void SyncHudTouchLayout(uint32_t hud_va) {
     static std::atomic<int> s_logged_mode{-1};
     const int mode_int = touch_top ? 1 : 0;
     if (s_logged_mode.exchange(mode_int, std::memory_order_relaxed) != mode_int) {
-        LOGR("[OK] aspect_fix: touch HUD layout=%s (%ux%u)",
+        LOGR("[OK] aspect_fix: touch radar layout=%s (%ux%u)",
              touch_top ? "TOP" : "DEFAULT", guest_w, guest_h);
     }
 
-    int32_t ax[2] = {0, 0};
-    int32_t ay[2] = {0, 0};
-    ComputeAnchorCoords(hud_va, 0, guest_w, guest_h, touch_top, ax[0], ay[0]);
-    ComputeAnchorCoords(hud_va, 1, guest_w, guest_h, touch_top, ax[1], ay[1]);
+    int32_t radar_x = 0;
+    int32_t radar_y = 0;
+    ComputeRadarAnchorCoords(hud_va, guest_w, guest_h, touch_top, radar_x, radar_y);
 
     const float scale_y = static_cast<float>(guest_h) / 480.0f;
     const float scale_x = static_cast<float>(guest_w) / 640.0f;
@@ -341,24 +333,21 @@ void SyncHudTouchLayout(uint32_t hud_va) {
         if (!w_va || !safe_mem::CanAccess(w_va, 0x28u)) continue;
         if (safe_mem::Read32(w_va + 0x18u, 0u) != hud_va) continue;
         const int32_t anchor_idx = static_cast<int32_t>(safe_mem::Read32(w_va + 0x1Cu, 0xFFFFFFFFu));
-        if (anchor_idx != 0 && anchor_idx != 1) continue;
+        if (anchor_idx != 1) continue;
 
         const int32_t pos_x = static_cast<int32_t>(safe_mem::Read32(w_va + 0x20u, 0u));
         const int32_t pos_y = static_cast<int32_t>(safe_mem::Read32(w_va + 0x24u, 0u));
-        int32_t target_x = ax[anchor_idx] + pos_x;
-        int32_t target_y = ay[anchor_idx] + pos_y;
+        int32_t target_x = radar_x + pos_x;
+        int32_t target_y = radar_y + pos_y;
 
         if (touch_top) {
             if (child_off == 0x30u) {
                 // hudZoneMeter (43x221, orig PosY=-185): place beside top-left localMap without clipping.
-                target_x = ax[1] + static_cast<int32_t>(std::lround(42.0f * scale_x));
-                target_y = ay[1] + static_cast<int32_t>(std::lround(7.0f * scale_y));
-            } else if (child_off == 0x40u) {
-                // hudSSTurbo (44x235, orig PosY=-176): align top with tachometer below top-right buttons.
-                target_y = ay[0] - static_cast<int32_t>(std::lround(15.0f * scale_y));
+                target_x = radar_x + static_cast<int32_t>(std::lround(42.0f * scale_x));
+                target_y = radar_y + static_cast<int32_t>(std::lround(7.0f * scale_y));
             } else if (child_off == 0x60u) {
                 // hudPowerup (45x45, orig PosY=-28): tuck right beneath top-left localMap.
-                target_y = ay[1] + static_cast<int32_t>(std::lround(139.0f * scale_y));
+                target_y = radar_y + static_cast<int32_t>(std::lround(139.0f * scale_y));
             }
         }
 
@@ -366,7 +355,7 @@ void SyncHudTouchLayout(uint32_t hud_va) {
             const int32_t cur_y = static_cast<int32_t>(safe_mem::Read32(w_va + 0x14u, 0u));
             const int32_t half_h = static_cast<int32_t>(guest_h / 2u);
             // Only re-seed X when switching between top and bottom modes so horizontal slide animation works.
-            const bool wrong_band = touch_top ? (cur_y > half_h || cur_y < ay[1]) : (cur_y < half_h);
+            const bool wrong_band = touch_top ? (cur_y > half_h || cur_y < radar_y) : (cur_y < half_h);
             if (wrong_band) {
                 kernel::W32(w_va + 0x10u, static_cast<uint32_t>(target_x));
             }
@@ -376,8 +365,8 @@ void SyncHudTouchLayout(uint32_t hud_va) {
             if (safe_mem::CanAccess(w_va, 0x5Cu)) {
                 const int32_t act_pos_x = static_cast<int32_t>(safe_mem::Read32(w_va + 0x54u, 0u));
                 const int32_t act_pos_y = static_cast<int32_t>(safe_mem::Read32(w_va + 0x58u, 0u));
-                const int32_t target_act_x = ax[1] + act_pos_x;
-                const int32_t target_act_y = touch_top ? target_y : (ay[1] + act_pos_y);
+                const int32_t target_act_x = radar_x + act_pos_x;
+                const int32_t target_act_y = touch_top ? target_y : (radar_y + act_pos_y);
                 kernel::W32(w_va + 0x4Cu, static_cast<uint32_t>(target_act_x));
                 kernel::W32(w_va + 0x50u, static_cast<uint32_t>(target_act_y));
             }

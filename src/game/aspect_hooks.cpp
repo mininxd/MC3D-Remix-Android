@@ -132,7 +132,7 @@ extern "C" void sub_000D0E70(X86Context& ctx, uint8_t* base) {
     game::aspect_fix::AdjustHudIndicatorPos(obj_va, out_xy_va);
 }
 
-// 10. hudHud::GetAnchorPos -> move speedometer (0) & localMap (1) anchors to top in touch mode.
+// 10. hudHud::GetAnchorPos -> move localMap (1) anchor to top when Radar on Top is active.
 extern "C" void __imp__sub_000B7080(X86Context& ctx, uint8_t* base);
 extern "C" void sub_000B7080(X86Context& ctx, uint8_t* base) {
     const uint32_t hud_va = ctx.ecx;

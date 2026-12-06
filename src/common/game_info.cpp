@@ -30,7 +30,7 @@ void Load(const void* table) {
     const toml::table& t = *static_cast<const toml::table*>(table);
     Options& o = Opt();
     o.touch_controls = t["touch_controls"].value_or(o.touch_controls);
-    o.auto_top_dashboard = t["auto_top_dashboard"].value_or(o.auto_top_dashboard);
+    o.radar_on_top = t["radar_on_top"].value_or(o.radar_on_top);
     o.auto_burnout = t["auto_burnout"].value_or(o.auto_burnout);
     o.auto_weight_transfer = t["auto_weight_transfer"].value_or(o.auto_weight_transfer);
     o.mouse_sensitivity = float(t["mouse_sensitivity"].value_or(double(o.mouse_sensitivity)));
@@ -55,7 +55,7 @@ void Save(void* table) {
     toml::table& t = *static_cast<toml::table*>(table);
     const Options& o = Opt();
     t.insert("touch_controls", o.touch_controls);
-    t.insert("auto_top_dashboard", o.auto_top_dashboard);
+    t.insert("radar_on_top", o.radar_on_top);
     t.insert("auto_burnout", o.auto_burnout);
     t.insert("auto_weight_transfer", o.auto_weight_transfer);
     t.insert("mouse_sensitivity", double(o.mouse_sensitivity));
