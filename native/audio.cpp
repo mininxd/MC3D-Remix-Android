@@ -6,6 +6,9 @@
 #include <cmath>
 #include <mutex>
 #include <vector>
+#if defined(__ANDROID__) || defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 #include "audio/output.h"
 #include "core/log.h"
@@ -26,10 +29,11 @@ struct Pump {
     std::function<void(float*, uint32_t)> render;
     std::vector<float> mix = std::vector<float>(kBlock * kChannels);
     std::vector<float> out;  // stereo frames rendered, not yet handed to SDL
+    size_t out_pos = 0;
 };
 
-// Smooth soft-knee limiter so multi-voice gameplay mixes (radio + engine + SFX + reverb)
-// never hard-clip or distort on Android AAudio float output.
+// Fast C1-continuous soft-knee limiter (no libm tanh overhead) so multi-voice gameplay mixes
+// (radio + engine + SFX + reverb) never hard-clip or distort on Android AAudio float output.
 float SoftLimit(float x, uint32_t& clipped, uint32_t& nans) {
     if (!std::isfinite(x)) {
         ++nans;
@@ -40,7 +44,8 @@ float SoftLimit(float x, uint32_t& clipped, uint32_t& nans) {
     const float ax = std::fabs(x);
     if (ax <= kKnee) return x;
     if (ax > 1.0f) ++clipped;
-    const float shaped = kKnee + kHead * std::tanh((ax - kKnee) / kHead);
+    const float u = (ax - kKnee) / kHead;
+    const float shaped = kKnee + kHead * (u / (1.0f + u));
     return std::copysign(std::min(shaped, 0.995f), x);
 }
 
@@ -66,16 +71,31 @@ void Fold(const float* in, uint32_t frames, bool mono, std::vector<float>& out) 
 }
 
 void SDLCALL Feed(void* user, SDL_AudioStream* stream, int additional, int) {
+#if defined(__ANDROID__) || defined(__linux__)
+    static std::once_flag s_prio_once;
+    std::call_once(s_prio_once, [] { ::setpriority(PRIO_PROCESS, 0, -16); });
+#endif
     auto& p = *static_cast<Pump*>(user);
     constexpr int kFrameBytes = 2 * sizeof(float);
-    size_t want = size_t(std::max(additional, 0) / kFrameBytes) * 2;
-    while (p.out.size() < want) {
+    const size_t want = size_t(std::max(additional, 0) / kFrameBytes) * 2;
+    if (!want) return;
+    if (p.out_pos == p.out.size()) {
+        p.out.clear();
+        p.out_pos = 0;
+    } else if (p.out_pos > 4096) {
+        p.out.erase(p.out.begin(), p.out.begin() + std::ptrdiff_t(p.out_pos));
+        p.out_pos = 0;
+    }
+    while (p.out.size() - p.out_pos < want) {
         p.render(p.mix.data(), kBlock);
         Fold(p.mix.data(), kBlock, g_mode == kOutputMono, p.out);
     }
-    if (!want) return;
-    SDL_PutAudioStreamData(stream, p.out.data(), int(want * sizeof(float)));
-    p.out.erase(p.out.begin(), p.out.begin() + std::ptrdiff_t(want));
+    SDL_PutAudioStreamData(stream, p.out.data() + p.out_pos, int(want * sizeof(float)));
+    p.out_pos += want;
+    if (p.out_pos == p.out.size()) {
+        p.out.clear();
+        p.out_pos = 0;
+    }
 }
 
 }  // namespace
@@ -100,8 +120,11 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
         LOGE("audio: SDL audio unavailable, no sound: %s", SDL_GetError());
         return;
     }
+    // Request 10ms audio callbacks matching kBlock (480 frames) to avoid Android AAudio/OpenSLES
+    // multi-frame buffering delay.
+    SDL_SetHint("SDL_AUDIO_DEVICE_SAMPLE_FRAMES", "480");
     SDL_AudioSpec spec{SDL_AUDIO_F32, 2, int(kRate)};
-    auto* pump = new Pump{std::move(render)};
+    auto* pump = new Pump{std::move(render), {}, {}, 0};
     g_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, Feed, pump);
     if (!g_stream) {
         LOGE("audio: no output device, no sound: %s", SDL_GetError());

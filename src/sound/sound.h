@@ -8,6 +8,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "audio/output.h"
@@ -142,6 +143,7 @@ inline std::recursive_mutex g_lock;
 inline std::mutex g_reverb_lock;
 inline std::mutex g_callback_lock;
 inline std::vector<VoiceSlot> g_voices;
+inline std::unordered_map<uint32_t, size_t> g_voice_index;
 inline float g_listener[3] = {};
 inline float g_front[3] = {0, 0, 1};
 inline float g_top[3] = {0, 1, 0};
@@ -183,10 +185,9 @@ inline void Deactivate(Voice& v) {
 }
 
 inline Voice* Find(uint32_t obj) {
-    for (auto& slot : g_voices) {
-        if (slot.obj == obj) return slot.voice.get();
-    }
-    return nullptr;
+    auto it = g_voice_index.find(obj);
+    if (it == g_voice_index.end()) return nullptr;
+    return g_voices[it->second].voice.get();
 }
 
 inline Voice& AddVoice(uint32_t obj) {
@@ -194,18 +195,21 @@ inline Voice& AddVoice(uint32_t obj) {
     auto v = std::make_unique<Voice>();
     v->obj = obj;
     Voice& ref = *v;
+    g_voice_index[obj] = g_voices.size();
     g_voices.push_back({obj, std::move(v)});
     return ref;
 }
 
 inline void RemoveVoice(uint32_t obj) {
-    for (size_t i = 0; i < g_voices.size(); ++i) {
-        if (g_voices[i].obj == obj) {
-            if (i + 1 < g_voices.size()) g_voices[i] = std::move(g_voices.back());
-            g_voices.pop_back();
-            return;
-        }
+    auto it = g_voice_index.find(obj);
+    if (it == g_voice_index.end()) return;
+    const size_t i = it->second;
+    g_voice_index.erase(it);
+    if (i + 1 < g_voices.size()) {
+        g_voices[i] = std::move(g_voices.back());
+        g_voice_index[g_voices[i].obj] = i;
     }
+    g_voices.pop_back();
 }
 
 inline float F32(uint32_t v) {

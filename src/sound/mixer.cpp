@@ -230,6 +230,12 @@ void PlaceBin(uint32_t bin, float x, float g[kOuts]) {
     g[to] = std::max(g[to], x);
 }
 
+inline float FastDb(int32_t hundredths) {
+    if (hundredths <= -10000) return 0.0f;
+    if (hundredths == 0) return 1.0f;
+    return Db(hundredths);
+}
+
 // Gain of each row on host left and right and into the reverb.
 // Rows are the voice's channels, or the two ears and the voice itself for a mono 3D voice. A hardware voice
 // holds two channels and owns a run of slots, which alternate between them.
@@ -241,25 +247,34 @@ Gains Levels(const Voice& v, const Place& at) {
     uint32_t per = std::max<uint32_t>(n / voices, 2);
     uint32_t step = v.channels == 1 ? 1 : 2;
     bool speakers = false;
-    // muted speaker bins do not count: such a voice is heard through its effect send
+    bool has_speaker_bins = false;
+    // Track both whether speaker bins exist at all and whether any directional speaker bin is unmuted.
+    // A voice whose directional speaker bins (FL/FR/C/BL/BR or speaker-copy 19..24) are all muted
+    // to -10000 must stay muted rather than falling back and blasting LFE (bin 3) or I3DL2 (bin 10)
+    // straight onto FrontLeft/FrontRight.
     for (uint32_t s = 0; s < n; s++) {
         uint32_t b = bin[s];
         bool speaker = (b < 10 && b != 3) || (SpeakerCopy(b) && b != kSpeakerCopy + 3);
+        has_speaker_bins |= speaker || b == 3 || b == kSpeakerCopy + 3;
         speakers |= speaker && v.bin_mb[b] > -10000;
     }
     Gains g;
+    if (v.volume <= 0.0f || v.headroom <= 0.0f) return g;
+    const float base_gain = v.volume * v.headroom;
     for (uint32_t c = 0; c < v.channels && c < 2; c++) {
         for (uint32_t s = c; s < per && s < n; s += step) {
             uint32_t b = bin[s];
-            float x = Db(v.bin_mb[b]) * v.volume * v.headroom * BinScale(at, b);
+            const int32_t mb = v.bin_mb[b];
+            if (mb <= -10000) continue;
+            float x = FastDb(mb) * base_gain * BinScale(at, b);
             uint32_t r = RowOf(at, v, c, b);
             if (kSends >> b & 1) {
                 g.send[r] += std::ldexp(x, -g_bin_headroom[b]);
                 continue;
             }
-            if (speakers && b > 9 && !SpeakerCopy(b)) continue;  // other effect sends
+            if (b > 9 && !SpeakerCopy(b)) continue;  // I3DL2 / unimplemented DSP send bins never leak dry
             float* row = g.out[r];
-            if (speakers) {
+            if (speakers || has_speaker_bins) {
                 PlaceBin(b, x, row);
                 continue;
             }
@@ -395,8 +410,43 @@ Region RegionOf(const Voice& v) {
     return at;
 }
 
+// Advance a silent stream block without decoding samples while still retiring completed packets.
+void SkipStreamBlock(Voice& v, uint32_t frames, double step) {
+    v.pos += step * double(frames);
+    uint32_t f = uint32_t(v.pos);
+    while (!v.packets.empty() && f >= FramesOf(v, v.packets.front().size)) {
+        Packet pk = std::move(v.packets.front());
+        v.packets.pop_front();
+        pk.used = pk.size;
+        game::objlog::RecordAudioPacketEvent(1);
+        Complete(v, pk, 0);
+        v.pos -= FramesOf(v, pk.size);
+        v.block = -1;
+        v.spare_block = -1;
+        f = uint32_t(v.pos);
+    }
+    if (v.packets.empty()) {
+        if (v.active && !v.ending && v.pos > 0) {
+            game::objlog::RecordAudioPacketEvent(3);
+        }
+        v.pos = 0;
+        if (v.ending || v.active) Deactivate(v);
+    }
+}
+
+// Fast cached frame fetch for pre-resolved buffer memory (avoids per-sample HostPtr lookups).
+struct BufferCursor {
+    const uint8_t* ptr = nullptr;
+    int64_t key_base = 0;
+    uint32_t avail = 0;
+    uint32_t last_f = 0xFFFFFFFFu;
+    uint32_t last_next = 0xFFFFFFFFu;
+    float s_f[2] = {};
+    float s_next[2] = {};
+};
+
 // The buffer's two channels at its position, looping or stopping at the end of its region; false once stopped.
-bool BufferFrame(Voice& v, const Region& region, float s[2]) {
+bool BufferFrameFast(Voice& v, const Region& region, BufferCursor& cur, float s[2]) {
     uint32_t f = uint32_t(v.pos);
     uint32_t start = region.start;
     uint32_t end = region.end;
@@ -409,19 +459,41 @@ bool BufferFrame(Voice& v, const Region& region, float s[2]) {
         v.pos = start + std::fmod(v.pos - start, double(end - start));
         f = uint32_t(v.pos);
     }
-    if (!v.data) return false;
-    uint32_t base = v.data + v.play_start;
-    uint32_t avail = (v.bytes > v.play_start) ? (v.bytes - v.play_start) : 0u;
-    // the frame after the last is the loop start, or the last again
+    if (!cur.ptr) return false;
     uint32_t next = f;
     if (f + 1 < end) next = f + 1;
     else if (v.looping) next = start;
-    float t = float(v.pos - f);
-    int channels = std::min<int>(v.channels, 2);
-    for (int c = 0; c < channels; c++) {
-        float now = Sample(v, base, avail, f, c);
-        s[c] = now + (Sample(v, base, avail, next, c) - now) * t;
+
+    const float t = float(v.pos - f);
+    const int channels = std::min<int>(v.channels, 2);
+    if (f != cur.last_f) {
+        if (f == cur.last_next) {
+            cur.s_f[0] = cur.s_next[0];
+            cur.s_f[1] = cur.s_next[1];
+        } else {
+            for (int c = 0; c < channels; c++) {
+                cur.s_f[c] = SampleBytes(v, cur.ptr, cur.avail, cur.key_base, f, c);
+            }
+        }
+        cur.last_f = f;
     }
+    if (t == 0.0f) {
+        s[0] = cur.s_f[0];
+        s[1] = (channels == 1) ? s[0] : cur.s_f[1];
+        return true;
+    }
+    if (next != cur.last_next) {
+        if (next == f) {
+            cur.s_next[0] = cur.s_f[0];
+            cur.s_next[1] = cur.s_f[1];
+        } else {
+            for (int c = 0; c < channels; c++) {
+                cur.s_next[c] = SampleBytes(v, cur.ptr, cur.avail, cur.key_base, next, c);
+            }
+        }
+        cur.last_next = next;
+    }
+    for (int c = 0; c < channels; c++) s[c] = cur.s_f[c] + (cur.s_next[c] - cur.s_f[c]) * t;
     if (channels == 1) s[1] = s[0];  // a mono voice reads its one channel as both
     return true;
 }
@@ -438,6 +510,26 @@ void MixVoice(Voice& v, float* out, float* send, uint32_t frames) {
     Lanes lanes = AudibleLanes(v.gain, dg);
     Region region = RegionOf(v);
     double step = double(v.freq ? v.freq : v.rate) / audio::kRate;
+    if (lanes.outs == 0 && lanes.sends == 0) {
+        if (v.stream) {
+            SkipStreamBlock(v, frames, step);
+        } else {
+            v.pos += step * double(frames);
+            const uint32_t start = region.start;
+            const uint32_t end = region.end;
+            if (uint32_t(v.pos) >= end) {
+                if (!v.looping || end <= start) {
+                    v.playing = false;
+                    v.pos = 0;
+                } else {
+                    v.pos = start + std::fmod(v.pos - start, double(end - start));
+                }
+            }
+        }
+        v.gain = g;
+        v.itd = itd;
+        return;
+    }
     // Drop stale ADPCM block caches for guest-RAM buffers that the title may rewrite in place;
     // stream packets hold immutable host byte snapshots (StreamFrame/Flush/SetFormat reset on packet change).
     if (!v.stream || v.packets.empty() || v.packets.front().buf.empty()) {
@@ -445,9 +537,16 @@ void MixVoice(Voice& v, float* out, float* send, uint32_t frames) {
         v.spare_block = -1;
         v.block_decoded_now = false;
     }
+    BufferCursor cur;
+    if (!v.stream && v.data) {
+        const uint32_t base = v.data + v.play_start;
+        cur.ptr = static_cast<const uint8_t*>(HostPtr(base));
+        cur.key_base = int64_t(base) << 16;
+        cur.avail = (v.bytes > v.play_start) ? (v.bytes - v.play_start) : 0u;
+    }
     for (uint32_t i = 0; i < frames; i++) {
         float s[kRows];
-        bool more = v.stream ? StreamFrame(v, s) : BufferFrame(v, region, s);
+        bool more = v.stream ? StreamFrame(v, s) : BufferFrameFast(v, region, cur, s);
         if (!more) break;
         s[kDry] = s[0];
         if (ears) {
@@ -543,7 +642,7 @@ void ReadFormat(Voice& v, uint32_t wfx) {
     if (!wfx) return;
     v.tag = R16(wfx);
     v.channels = std::max<uint16_t>(R16(wfx + kWfxChannels), 1);
-    v.rate = R32(wfx + kWfxRate);
+    v.rate = std::max<uint32_t>(R32(wfx + kWfxRate), 100u);
     v.align = std::max<uint16_t>(R16(wfx + kWfxBlockAlign), 1);
     v.bits = R16(wfx + kWfxBits);
     if (v.tag != kFormatPcm && v.tag != kFormatXboxAdpcm) {
