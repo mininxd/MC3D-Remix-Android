@@ -12,6 +12,7 @@ inline constexpr const char* kLanguages[] = {"int", "fra", "deu", "ita", "esp"};
 struct Options {
     bool touch_controls = true;   // mobile touch controls (auto-hides when physical gamepad is active)
     bool auto_burnout = true;     // auto-hold Handbrake with Gas during pre-race countdown for burnout launch
+    bool auto_weight_transfer = true; // auto-hold Weight Transfer when steering/wheeling/tucking on motorcycles
     uint32_t ai_difficulty = 1;   // 0 Easy (relaxed), 1 Normal (base game), 2 Hard (1.15x)
     uint32_t button_style = 0;    // 0 Xbox (default), 1 PlayStation
     uint32_t tutorial_seen = 0;   // bitmask of completed first-time touch spotlights (1=Turbo, 2=Special)

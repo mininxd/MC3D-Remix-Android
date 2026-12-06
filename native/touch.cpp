@@ -805,6 +805,7 @@ constexpr uint32_t kTutBitFlash = 1u << 2;
 constexpr uint32_t kTutBitLaunch = 1u << 3;
 constexpr uint32_t kTutBitGarage = 1u << 4;
 constexpr uint32_t kTutBitCityMap = 1u << 6;
+constexpr uint32_t kTutBitBikeSteer = 1u << 7;
 TutKind g_tut_active = TutKind::None;
 TutKind g_tut_visual = TutKind::None;
 TutKind g_tut_fire_kind = TutKind::None;
@@ -812,6 +813,9 @@ float g_tut_dim = 0.0f;
 float g_garage_hint_alpha = 0.0f;
 float g_city_hint_alpha = 0.0f;
 uint64_t g_city_hint_start_ms = 0;
+float g_bike_hint_alpha = 0.0f;
+uint64_t g_bike_hint_start_ms = 0;
+uint64_t g_bike_hint_combo_ms = 0;
 uint64_t g_tut_last_ms = 0;
 uint64_t g_tut_started_ms = 0;
 uint64_t g_tut_cooldown_until = 0;
@@ -1174,7 +1178,8 @@ bool ButtonShown(size_t i) {
             return ctx == game::UiContext::Gameplay;
         case When::PlayCar:
             return ctx == game::UiContext::Gameplay &&
-                   !game::Telemetry().is_bike.load(std::memory_order_relaxed);
+                   (!game::Telemetry().is_bike.load(std::memory_order_relaxed) ||
+                    !game::Opt().auto_weight_transfer);
         case When::PlaySteerBtn:
             return ctx == game::UiContext::Gameplay && !analog;
         case When::PlayStick:
@@ -2670,6 +2675,44 @@ void UpdateTutorialLocked(uint64_t now) {
         g_city_hint_alpha = std::max(0.0f, g_city_hint_alpha - float(dt_ms) / 220.0f);
     }
 
+    // Non-blocking first-time Bike Lean Steering hint (~100 km/h) when Auto Weight Transfer is OFF
+    const bool is_bike = tel.is_bike.load(std::memory_order_relaxed);
+    const bool bike_ok = touch_ok && !game::Opt().auto_weight_transfer && is_bike &&
+                         !(seen & kTutBitBikeSteer) && !g_layout[kIdxWeightTransfer].hidden;
+    const float speed_kmh = tel.speed_kmh.load(std::memory_order_relaxed);
+    if (bike_ok) {
+        if (g_bike_hint_start_ms == 0 && speed_kmh >= 95.0f) {
+            g_bike_hint_start_ms = now;
+            g_bike_hint_combo_ms = 0;
+            LOGI("[OK] touch: starting first-time Bike Lean Steering hint (%.0f km/h)", double(speed_kmh));
+        } else if (g_bike_hint_start_ms != 0 && speed_kmh < 25.0f && g_bike_hint_combo_ms == 0) {
+            g_bike_hint_start_ms = 0;
+        }
+        if (g_bike_hint_start_ms != 0) {
+            const bool steering_now = EffectiveAnalogMode()
+                                          ? (std::fabs(g_stick_raw_x) >= 0.15f)
+                                          : (g_pressed[kIdxSteerLeft] || g_pressed[kIdxSteerRight]);
+            if (g_pressed[kIdxWeightTransfer] && steering_now) {
+                g_bike_hint_combo_ms += dt_ms;
+            }
+            if (g_bike_hint_combo_ms >= 350u || now > g_bike_hint_start_ms + 9000u) {
+                game::Opt().tutorial_seen |= kTutBitBikeSteer;
+                g_tut_save_pending.store(true, std::memory_order_relaxed);
+                g_bike_hint_alpha = std::max(0.0f, g_bike_hint_alpha - float(dt_ms) / 240.0f);
+            } else {
+                g_bike_hint_alpha = std::min(1.0f, g_bike_hint_alpha + float(dt_ms) / 260.0f);
+            }
+        } else {
+            g_bike_hint_alpha = std::max(0.0f, g_bike_hint_alpha - float(dt_ms) / 220.0f);
+        }
+    } else {
+        if (!is_bike || game::Opt().auto_weight_transfer || (seen & kTutBitBikeSteer)) {
+            g_bike_hint_start_ms = 0;
+            g_bike_hint_combo_ms = 0;
+        }
+        g_bike_hint_alpha = std::max(0.0f, g_bike_hint_alpha - float(dt_ms) / 220.0f);
+    }
+
     const float e = g_tut_dim * g_tut_dim * (3.0f - 2.0f * g_tut_dim);
     const bool slow_mo = (ctx == game::UiContext::Gameplay && !g_editing && TutUsesSlowMo(g_tut_visual));
     const float target_scale = slow_mo ? (1.0f - 0.90f * e) : 1.0f;
@@ -2931,8 +2974,9 @@ void Apply(int port, input::Pad& pad) {
         used = true;
     }
 
-    // Motorcycles ALWAYS combine Weight Transfer when turning left/right (Arrow OR Analog) or wheelie/tucking!
-    if (is_bike && (steer != 0 || std::fabs(steer_f) >= 0.03f || (analog && std::fabs(g_stick_y) >= 0.08f))) {
+    // Motorcycles auto-combine Weight Transfer when turning/wheelie/tucking if Auto Weight Transfer is ON.
+    if (is_bike && game::Opt().auto_weight_transfer &&
+        (steer != 0 || std::fabs(steer_f) >= 0.03f || (analog && std::fabs(g_stick_y) >= 0.08f))) {
         ApplyRemappedAction(pad, game::GameAction::WeightTransfer, 0, kAnalogB);
     }
 
@@ -3555,6 +3599,50 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
         EmitTextCentered(out, px, py, th_txt, 0.45f, 0.95f, 1.00f, 0.98f * a, ctxt);
     }
 
+    // 4e. First-time Bike Lean Steering non-blocking glow (~100 km/h when Auto Weight Transfer is OFF)
+    if (!editing && g_bike_hint_alpha > 0.005f && ctx == game::UiContext::Gameplay &&
+        game::Telemetry().is_bike.load(std::memory_order_relaxed) && !game::Opt().auto_weight_transfer) {
+        const float a = g_bike_hint_alpha * g_bike_hint_alpha * (3.0f - 2.0f * g_bike_hint_alpha);
+        const bool analog = EffectiveAnalogMode();
+        const auto flash_idx = [&](size_t idx, float r, float g, float b) {
+            if (!ButtonShown(idx)) return;
+            float bx0, by0, bx1, by1;
+            ButtonRect(idx, bx0, by0, bx1, by1);
+            const float bcx = (bx0 + bx1) * 0.5f;
+            const float bcy = (by0 + by1) * 0.5f;
+            const float brad = std::max(bx1 - bx0, by1 - by0) * 0.5f;
+            EmitButtonFlashEffect(out, bcx, bcy, brad, h, now, r, g, b, a);
+        };
+        flash_idx(kIdxWeightTransfer, 1.00f, 0.78f, 0.22f);
+        if (analog) {
+            flash_idx(kIdxSteerStick, 0.28f, 0.92f, 1.00f);
+        } else {
+            flash_idx(kIdxSteerLeft, 0.28f, 0.92f, 1.00f);
+            flash_idx(kIdxSteerRight, 0.28f, 0.92f, 1.00f);
+        }
+
+        const float s = UiScale(w, h);
+        const char* title = "BIKE LEAN STEERING";
+        const char* sub = analog ? "Hold Weight Transfer + Move Stick" : "Hold Weight Transfer + Steer Arrows";
+        const float title_h = std::clamp(13.0f * s, 16.0f, h * 0.030f);
+        const float sub_h = std::clamp(11.0f * s, 14.0f, h * 0.025f);
+        const float pad_x = 14.0f * s;
+        const float pad_y = 9.0f * s;
+        const float gap_y = 4.0f * s;
+        const float card_w = std::max(MeasureTextWidth(title_h, title), MeasureTextWidth(sub_h, sub)) + pad_x * 2.0f;
+        const float card_h = title_h + sub_h + gap_y + pad_y * 2.0f;
+        const float card_cx = w * 0.50f;
+        const float card_cy = std::max(h * 0.16f, 62.0f * s + card_h * 0.5f);
+        EmitPanel(out, card_cx - card_w * 0.5f, card_cy - card_h * 0.5f,
+                  card_cx + card_w * 0.5f, card_cy + card_h * 0.5f,
+                  0.055f, 0.075f, 0.115f, 0.92f * a, 12.0f * s,
+                  std::max(1.5f, 1.6f * s), 0.28f, 0.92f, 1.00f, 0.92f * a);
+        EmitTextCentered(out, card_cx, card_cy - (sub_h + gap_y) * 0.5f, title_h,
+                         1.00f, 0.84f, 0.34f, 0.98f * a, title);
+        EmitTextCentered(out, card_cx, card_cy + (title_h + gap_y) * 0.5f, sub_h,
+                         0.85f, 0.96f, 1.00f, 0.96f * a, sub);
+    }
+
     // 5. Exact NFSU2 RacingControlsView Floating Draggable Layout Editor Card (563x96dp, 44x80dp Hamburger Box)
     if (editing) {
         const EditorCard c = ComputeEditorCard();
@@ -3856,6 +3944,9 @@ void ResetHints() {
     g_garage_hint_alpha = 0.0f;
     g_city_hint_alpha = 0.0f;
     g_city_hint_start_ms = 0;
+    g_bike_hint_alpha = 0.0f;
+    g_bike_hint_start_ms = 0;
+    g_bike_hint_combo_ms = 0;
     g_tut_cooldown_until = 0;
     g_tut_fire_pulse_until = 0;
     game::Telemetry().tutorial_time_scale.store(1.0f, std::memory_order_relaxed);

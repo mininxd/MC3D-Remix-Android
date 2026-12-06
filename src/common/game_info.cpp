@@ -31,6 +31,7 @@ void Load(const void* table) {
     Options& o = Opt();
     o.touch_controls = t["touch_controls"].value_or(o.touch_controls);
     o.auto_burnout = t["auto_burnout"].value_or(o.auto_burnout);
+    o.auto_weight_transfer = t["auto_weight_transfer"].value_or(o.auto_weight_transfer);
     o.mouse_sensitivity = float(t["mouse_sensitivity"].value_or(double(o.mouse_sensitivity)));
     o.touch_sensitivity = float(t["touch_sensitivity"].value_or(double(o.touch_sensitivity)));
     o.left_sensitivity = float(t["left_stick_sensitivity"].value_or(double(o.left_sensitivity)));
@@ -54,6 +55,7 @@ void Save(void* table) {
     const Options& o = Opt();
     t.insert("touch_controls", o.touch_controls);
     t.insert("auto_burnout", o.auto_burnout);
+    t.insert("auto_weight_transfer", o.auto_weight_transfer);
     t.insert("mouse_sensitivity", double(o.mouse_sensitivity));
     t.insert("touch_sensitivity", double(o.touch_sensitivity));
     t.insert("left_stick_sensitivity", double(o.left_sensitivity));
