@@ -62,6 +62,8 @@ struct TouchTelemetry {
     std::atomic<bool> in_game_pause{false};  // true on the in-race/cruise pause menu (touch orbits the paused camera)
     std::atomic<uint64_t> fmv_frame_ms{0};   // steady clock ms of last active Bink FMV frame
     std::atomic<bool> fmv_unskippable{true}; // true during unskippable boot Rockstar/Legal movie
+    std::atomic<uint32_t> up_ring_va{0};   // transient DrawVerticesUP ring guest base
+    std::atomic<uint32_t> up_ring_bytes{0}; // transient DrawVerticesUP ring byte span
     std::array<RemapSlot, static_cast<size_t>(GameAction::Count)> bindings{};
 
     // Native direct-touch Garage polar camera orbit/zoom deltas (bypasses Right-Stick analog simulation)

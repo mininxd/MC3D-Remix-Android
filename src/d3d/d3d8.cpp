@@ -1248,6 +1248,9 @@ uint32_t UpVertices(const void* src, uint32_t bytes) {
         g_up_header = mem::AllocSystem(kHeaderBytes);
         std::memset(HostPtr(g_up_header), 0, kHeaderBytes);
         W32(g_up_header + kResCommon, 1);  // a vertex buffer, one reference
+        auto& tel = game::Telemetry();
+        tel.up_ring_va.store(g_up_ring, std::memory_order_release);
+        tel.up_ring_bytes.store(kUpRing, std::memory_order_release);
     }
     bytes = std::min(bytes, kUpHalf);
     uint32_t room = (bytes + 63) & ~63u;

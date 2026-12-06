@@ -72,6 +72,12 @@ private:
         if (has_tss_) return;
         if (safe_mem::CanAccess(addr::kD3dDeferredTss, kTssBytes)) {
             std::memcpy(saved_tss_, kernel::HostPtr(addr::kD3dDeferredTss), kTssBytes);
+            for (uint8_t i = 0; i < tss_slot_count_; ++i) {
+                const uint32_t off = tss_slots_[i].ea - addr::kD3dDeferredTss;
+                if (off + 4u <= kTssBytes) {
+                    std::memcpy(saved_tss_ + off, &tss_slots_[i].val, 4u);
+                }
+            }
             has_tss_ = true;
             tss_slot_count_ = 0u;
         }

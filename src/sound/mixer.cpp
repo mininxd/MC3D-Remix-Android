@@ -615,12 +615,12 @@ void Start() {
     // gameplay frames (16-33ms) never race guest XACT/radio callbacks while loading-screen stalls
     // recover quickly without stream underruns.
     StartHostThread("dsound", [](X86Context& ctx) {
-        constexpr int64_t kStalePumpMs = 36;
+        constexpr int64_t kStalePumpMs = 28;
         for (;;) {
             std::vector<Done> done;
             {
                 std::unique_lock<std::recursive_mutex> lock(g_lock);
-                g_done_cv.wait_for(lock, std::chrono::milliseconds(8));
+                g_done_cv.wait_for(lock, std::chrono::milliseconds(5));
                 const int64_t last_pump = g_pumped.load(std::memory_order_relaxed);
                 if (last_pump != 0 && (NowMs() - last_pump) < kStalePumpMs) continue;
                 if (g_done.empty()) continue;

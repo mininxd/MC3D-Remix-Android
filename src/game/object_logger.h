@@ -45,6 +45,7 @@ enum class RenderStat : uint32_t {
 };
 void BumpRenderStat(RenderStat stat, uint64_t delta = 1u);
 void LogRenderAudit(bool is_error, const char* tag, uint64_t dedup_key, const char* fmt, ...);
+void LogRenderAuditInfo(const char* tag, uint64_t dedup_key, const char* fmt, ...);
 
 // Audio telemetry hooks (called from src/sound/*, src/game/game.cpp, native/audio.cpp).
 void LogAudioVoice(const char* event, uint32_t obj_va, bool is_stream, uint16_t tag, uint16_t channels,

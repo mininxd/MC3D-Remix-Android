@@ -2006,6 +2006,13 @@ struct DrawScreenBounds {
     float min_nz = 0.0f;
 };
 
+inline bool IsTransientUpVa(uint32_t guest_va) {
+    const auto& tel = game::Telemetry();
+    const uint32_t va = tel.up_ring_va.load(std::memory_order_acquire);
+    const uint32_t sz = tel.up_ring_bytes.load(std::memory_order_relaxed);
+    return sz != 0u && guest_va >= va && (guest_va - va) < sz;
+}
+
 // Evaluates conservative frustum culling and projects screen-space bounds in a single pass.
 // Uses O(1) cached 3D AABBs in static_bufs_ for raw static guest vertex buffers (>= 16 verts).
 bool EvaluateDrawBoundsAndFrustumCull(const Assembled& a, const ProjScreen& proj, uint64_t frame_now,
@@ -2063,43 +2070,45 @@ bool EvaluateDrawBoundsAndFrustumCull(const Assembled& a, const ProjScreen& proj
         const uintptr_t base = reinterpret_cast<uintptr_t>(kernel::g_base);
         if (p_addr >= base && (p_addr - base) < 0x100000000ull) {
             const uint32_t guest_va = uint32_t(p_addr - base);
-            const uint64_t key = (uint64_t(guest_va) << 32) | uint64_t(vb.bytes);
-            auto it = static_bufs.find(key);
-            if (it != static_bufs.end() || static_bufs.size() < max_static_entries) {
-                StaticBuf& sb = (it != static_bufs.end()) ? it->second : static_bufs[key];
-                const uint64_t ep = DirtyEpoch(guest_va);
-                if (!sb.has_aabb || sb.epoch != ep || sb.bytes != vb.bytes || sb.aabb_stride != vb.stride ||
-                    sb.aabb_offset != e.offset || sb.aabb_vcount != a.vertex_count) {
-                    float mn[3] = {1e30f, 1e30f, 1e30f};
-                    float mx[3] = {-1e30f, -1e30f, -1e30f};
-                    for (uint32_t v = 0; v < a.vertex_count; ++v) {
-                        float pt[3];
-                        ReadDrawPos(a, v, pt);
-                        for (int k = 0; k < 3; ++k) {
-                            if (pt[k] < mn[k]) mn[k] = pt[k];
-                            if (pt[k] > mx[k]) mx[k] = pt[k];
+            if (!IsTransientUpVa(guest_va)) {
+                const uint64_t key = (uint64_t(guest_va) << 32) | uint64_t(vb.bytes);
+                auto it = static_bufs.find(key);
+                if (it != static_bufs.end() || static_bufs.size() < max_static_entries) {
+                    StaticBuf& sb = (it != static_bufs.end()) ? it->second : static_bufs[key];
+                    const uint64_t ep = DirtyEpoch(guest_va);
+                    if (!sb.has_aabb || sb.epoch != ep || sb.bytes != vb.bytes || sb.aabb_stride != vb.stride ||
+                        sb.aabb_offset != e.offset || sb.aabb_vcount != a.vertex_count) {
+                        float mn[3] = {1e30f, 1e30f, 1e30f};
+                        float mx[3] = {-1e30f, -1e30f, -1e30f};
+                        for (uint32_t v = 0; v < a.vertex_count; ++v) {
+                            float pt[3];
+                            ReadDrawPos(a, v, pt);
+                            for (int k = 0; k < 3; ++k) {
+                                if (pt[k] < mn[k]) mn[k] = pt[k];
+                                if (pt[k] > mx[k]) mx[k] = pt[k];
+                            }
                         }
+                        if (!std::isfinite(mn[0]) || !std::isfinite(mx[0])) return false;
+                        std::memcpy(sb.min_p, mn, sizeof(mn));
+                        std::memcpy(sb.max_p, mx, sizeof(mx));
+                        sb.epoch = ep;
+                        sb.bytes = vb.bytes;
+                        sb.aabb_stride = vb.stride;
+                        sb.aabb_offset = e.offset;
+                        sb.aabb_vcount = a.vertex_count;
+                        sb.has_aabb = true;
                     }
-                    if (!std::isfinite(mn[0]) || !std::isfinite(mx[0])) return false;
-                    std::memcpy(sb.min_p, mn, sizeof(mn));
-                    std::memcpy(sb.max_p, mx, sizeof(mx));
-                    sb.epoch = ep;
-                    sb.bytes = vb.bytes;
-                    sb.aabb_stride = vb.stride;
-                    sb.aabb_offset = e.offset;
-                    sb.aabb_vcount = a.vertex_count;
-                    sb.has_aabb = true;
+                    sb.last_frame = frame_now;
+                    begin_bounds();
+                    uint32_t all_out = 0x3Fu;
+                    for (int i = 0; i < 8; ++i) {
+                        const float px = (i & 1) ? sb.max_p[0] : sb.min_p[0];
+                        const float py = (i & 2) ? sb.max_p[1] : sb.min_p[1];
+                        const float pz = (i & 4) ? sb.max_p[2] : sb.min_p[2];
+                        project_sample(px, py, pz, all_out);
+                    }
+                    return all_out != 0u;
                 }
-                sb.last_frame = frame_now;
-                begin_bounds();
-                uint32_t all_out = 0x3Fu;
-                for (int i = 0; i < 8; ++i) {
-                    const float px = (i & 1) ? sb.max_p[0] : sb.min_p[0];
-                    const float py = (i & 2) ? sb.max_p[1] : sb.min_p[1];
-                    const float pz = (i & 4) ? sb.max_p[2] : sb.min_p[2];
-                    project_sample(px, py, pz, all_out);
-                }
-                return all_out != 0u;
             }
         }
     }
@@ -2147,36 +2156,38 @@ bool CachedUnitTexcoords(const Assembled& a, uint64_t frame_now,
             const uintptr_t base = reinterpret_cast<uintptr_t>(kernel::g_base);
             if (p_addr >= base && (p_addr - base) < 0x100000000ull) {
                 const uint32_t guest_va = uint32_t(p_addr - base);
-                const uint64_t key = (uint64_t(guest_va) << 32) | uint64_t(vb0.bytes);
-                auto it = static_bufs.find(key);
-                if (it != static_bufs.end() || static_bufs.size() < max_static_entries) {
-                    StaticBuf& sb = (it != static_bufs.end()) ? it->second : static_bufs[key];
-                    const uint64_t ep = DirtyEpoch(guest_va);
-                    if (sb.has_unit_uv && sb.epoch == ep && sb.bytes == vb0.bytes &&
-                        sb.unit_uv_stride == vb0.stride && sb.unit_uv_vcount == a.vertex_count &&
-                        sb.unit_uv_layout == layout) {
+                if (!IsTransientUpVa(guest_va)) {
+                    const uint64_t key = (uint64_t(guest_va) << 32) | uint64_t(vb0.bytes);
+                    auto it = static_bufs.find(key);
+                    if (it != static_bufs.end() || static_bufs.size() < max_static_entries) {
+                        StaticBuf& sb = (it != static_bufs.end()) ? it->second : static_bufs[key];
+                        const uint64_t ep = DirtyEpoch(guest_va);
+                        if (sb.has_unit_uv && sb.epoch == ep && sb.bytes == vb0.bytes &&
+                            sb.unit_uv_stride == vb0.stride && sb.unit_uv_vcount == a.vertex_count &&
+                            sb.unit_uv_layout == layout) {
+                            sb.last_frame = frame_now;
+                            return sb.unit_uv;
+                        }
+                        const bool uv_unit = UnitTexcoords(a);
+                        if (!sb.promoted && (sb.bytes != vb0.bytes || sb.epoch != ep)) {
+                            sb.has_aabb = false;
+                            sb.has_unit_uv = false;
+                            sb.stable_frames = 0;
+                            sb.queued = false;
+                            sb.fast_sig = 0;
+                            sb.bytes = vb0.bytes;
+                            sb.epoch = ep;
+                        }
+                        if (sb.bytes == vb0.bytes && sb.epoch == ep) {
+                            sb.unit_uv = uv_unit;
+                            sb.unit_uv_stride = vb0.stride;
+                            sb.unit_uv_vcount = a.vertex_count;
+                            sb.unit_uv_layout = layout;
+                            sb.has_unit_uv = true;
+                        }
                         sb.last_frame = frame_now;
-                        return sb.unit_uv;
+                        return uv_unit;
                     }
-                    const bool uv_unit = UnitTexcoords(a);
-                    if (!sb.promoted && (sb.bytes != vb0.bytes || sb.epoch != ep)) {
-                        sb.has_aabb = false;
-                        sb.has_unit_uv = false;
-                        sb.stable_frames = 0;
-                        sb.queued = false;
-                        sb.fast_sig = 0;
-                        sb.bytes = vb0.bytes;
-                        sb.epoch = ep;
-                    }
-                    if (sb.bytes == vb0.bytes && sb.epoch == ep) {
-                        sb.unit_uv = uv_unit;
-                        sb.unit_uv_stride = vb0.stride;
-                        sb.unit_uv_vcount = a.vertex_count;
-                        sb.unit_uv_layout = layout;
-                        sb.has_unit_uv = true;
-                    }
-                    sb.last_frame = frame_now;
-                    return uv_unit;
                 }
             }
         }
@@ -3812,7 +3823,8 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
         const uintptr_t base = reinterpret_cast<uintptr_t>(kernel::g_base);
         if (p >= base && (p - base) < 0x100000000ull) {
             const uint32_t guest_va = uint32_t(p - base);
-            const uint64_t key = (uint64_t(guest_va) << 32) | uint64_t(bytes);
+            if (!IsTransientUpVa(guest_va)) {
+                const uint64_t key = (uint64_t(guest_va) << 32) | uint64_t(bytes);
             const uint64_t ep = DirtyEpoch(guest_va);
             bool have_sig = false;
             uint64_t sig = 0;
@@ -3913,6 +3925,7 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
                 CurrentFrame().buf_cache[key] = {a, ep, cur_sig};
             }
             return a;
+            }
         }
     }
     Alloc a = Upload(alloc_bytes, align);
@@ -6191,9 +6204,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (audit_log && clamp_all) {
         game::objlog::BumpRenderStat(game::objlog::RenderStat::VkClampUnitUv);
         if (!a.vertices.empty()) {
-            game::objlog::LogRenderAudit(false, "VK_CLAMP_INLINE", s.vs_handle,
-                                         "pre=%u verts=%u rt0=%u", a.pretransformed ? 1u : 0u,
-                                         a.vertex_count, stages.rt[0] ? 1u : 0u);
+            game::objlog::LogRenderAuditInfo("VK_CLAMP_INLINE", s.vs_handle,
+                                             "pre=%u verts=%u rt0=%u", a.pretransformed ? 1u : 0u,
+                                             a.vertex_count, stages.rt[0] ? 1u : 0u);
         }
     }
     VkSampler samplers[4];
@@ -6201,9 +6214,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         const bool clamp = clamp_all || (a.pretransformed && stages.rt[i]);
         if (audit_log && s.textures[size_t(i)] && a.pretransformed && stages.rt[i]) {
             game::objlog::BumpRenderStat(game::objlog::RenderStat::VkClampPreRt);
-            game::objlog::LogRenderAudit(false, "VK_CLAMP_PRE_RT",
-                                         (uint64_t(i) << 32) | (s.ps ? s.ps->handle : 0u),
-                                         "st=%d gw=%u ps=0x%X", i, stages.gw[i], s.ps ? s.ps->handle : 0u);
+            game::objlog::LogRenderAuditInfo("VK_CLAMP_PRE_RT",
+                                             (uint64_t(i) << 32) | (s.ps ? s.ps->handle : 0u),
+                                             "st=%d gw=%u ps=0x%X", i, stages.gw[i], s.ps ? s.ps->handle : 0u);
         }
         samplers[i] = s.textures[size_t(i)] ? StageSampler(s, i, stages, clamp, fixed) : point_;
     }
@@ -6427,8 +6440,8 @@ void VulkanBackend::ClearTarget(Target& t, const State& s, uint32_t count, const
                 game::objlog::BumpRenderStat(game::objlog::RenderStat::VkSubClears);
                 if (t.w != t.gw || t.h != t.gh) {
                     const uint64_t key = (uint64_t(t.w) << 40) ^ (uint64_t(r[0]) << 24) ^ (uint64_t(r[2]) << 8) ^ (flags & 0xFFu);
-                    game::objlog::LogRenderAudit(
-                        false, "VK_SUB_CLEAR", key,
+                    game::objlog::LogRenderAuditInfo(
+                        "VK_SUB_CLEAR", key,
                         "tgt=%ux%u->%ux%u guest=(%d,%d,%d,%d) sc=(%d,%d,%u,%u) fl=0x%X col=0x%08X",
                         t.gw, t.gh, t.w, t.h, r[0], r[1], r[2], r[3],
                         sr.offset.x, sr.offset.y, sr.extent.width, sr.extent.height, flags, color);

@@ -528,28 +528,44 @@ void BumpRenderStat(RenderStat stat, uint64_t delta) {
     }
 }
 
-void LogRenderAudit(bool is_error, const char* tag, uint64_t dedup_key, const char* fmt, ...) {
-    if (!game::Opt().debug_logging) return;
-    Init();
+namespace {
 
+void WriteRenderAuditV(logfmt::Severity sev, bool flush_now, uint64_t sig_salt,
+                       const char* tag, uint64_t dedup_key, const char* fmt, va_list ap) {
     const char* safe_tag = (tag && tag[0]) ? tag : "AUDIT";
-    uint64_t sig = Mix64(dedup_key, is_error ? 1ull : 0ull);
+    uint64_t sig = Mix64(dedup_key, sig_salt);
     for (const char* p = safe_tag; *p; ++p) sig = Mix64(sig, static_cast<uint8_t>(*p));
 
     char detail_buf[512];
     detail_buf[0] = '\0';
     if (fmt && fmt[0]) {
-        va_list ap;
-        va_start(ap, fmt);
         std::vsnprintf(detail_buf, sizeof(detail_buf), fmt, ap);
-        va_end(ap);
     }
 
     std::lock_guard<std::mutex> lk(detail::IoMutex());
     if (!detail::InsertBoundedLocked(g_logged_render_audits, sig, kMaxLoggedRenderAudits)) return;
-    detail::WriteLineLocked(
-        is_error ? logfmt::Severity::Error : logfmt::Severity::Warn, is_error,
-        "[RENDER_AUDIT] tag=%s %s", safe_tag, detail_buf);
+    detail::WriteLineLocked(sev, flush_now, "[RENDER_AUDIT] tag=%s %s", safe_tag, detail_buf);
+}
+
+}  // namespace
+
+void LogRenderAudit(bool is_error, const char* tag, uint64_t dedup_key, const char* fmt, ...) {
+    if (!game::Opt().debug_logging) return;
+    Init();
+    va_list ap;
+    va_start(ap, fmt);
+    WriteRenderAuditV(is_error ? logfmt::Severity::Error : logfmt::Severity::Warn,
+                      is_error, is_error ? 1ull : 0ull, tag, dedup_key, fmt, ap);
+    va_end(ap);
+}
+
+void LogRenderAuditInfo(const char* tag, uint64_t dedup_key, const char* fmt, ...) {
+    if (!game::Opt().debug_logging) return;
+    Init();
+    va_list ap;
+    va_start(ap, fmt);
+    WriteRenderAuditV(logfmt::Severity::Info, false, 2ull, tag, dedup_key, fmt, ap);
+    va_end(ap);
 }
 
 void OnSwapSummary() {
@@ -636,7 +652,7 @@ void OnSwapSummary() {
     const float rev_pk = g_audio_reverb_peak_milli.exchange(0u, std::memory_order_relaxed) / 1000.0f;
     const logfmt::Severity audio_lv =
         (nans > 0u) ? logfmt::Severity::Error :
-        (d_underruns > 0u) ? logfmt::Severity::Warn : logfmt::Severity::Info;
+        (d_underruns >= 3u) ? logfmt::Severity::Warn : logfmt::Severity::Info;
     detail::WriteLineLocked(
         audio_lv, true,
         "[AUDIO_SUMMARY] swap=%llu active=(str=%u,buf=%u) created=(str=%llu,buf=%llu) "
