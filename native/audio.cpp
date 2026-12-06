@@ -26,6 +26,7 @@ std::atomic<bool> g_paused{false};
 SDL_AudioStream* g_stream = nullptr;
 
 struct Pump {
+    explicit Pump(std::function<void(float*, uint32_t)> fn) : render(std::move(fn)) {}
     std::function<void(float*, uint32_t)> render;
     std::vector<float> mix = std::vector<float>(kBlock * kChannels);
     std::vector<float> out;  // stereo frames rendered, not yet handed to SDL
@@ -124,7 +125,7 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
     // multi-frame buffering delay.
     SDL_SetHint("SDL_AUDIO_DEVICE_SAMPLE_FRAMES", "480");
     SDL_AudioSpec spec{SDL_AUDIO_F32, 2, int(kRate)};
-    auto* pump = new Pump{std::move(render), {}, {}, 0};
+    auto* pump = new Pump(std::move(render));
     g_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, Feed, pump);
     if (!g_stream) {
         LOGE("audio: no output device, no sound: %s", SDL_GetError());

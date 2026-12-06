@@ -564,6 +564,7 @@ void MixVoice(Voice& v, float* out, float* send, uint32_t frames) {
 
 // the device soft-limits and clips once, after the fold to stereo sums the speakers
 void Render(float* out, uint32_t frames) {
+    if (!out || frames == 0) return;
     std::memset(out, 0, frames * kOuts * sizeof(float));
     static std::vector<float> send;  // the output thread alone renders
     send.assign(frames, 0.0f);
