@@ -23,6 +23,11 @@ public:
         ActiveSlot() = prev_;
         if (has_tss_ && safe_mem::CanAccess(addr::kD3dDeferredTss, kTssBytes)) {
             std::memcpy(kernel::HostPtr(addr::kD3dDeferredTss), saved_tss_, kTssBytes);
+        } else if (tss_slot_count_ > 0u) {
+            for (uint32_t i = tss_slot_count_; i > 0u; --i) {
+                const TssSlot& sl = tss_slots_[i - 1u];
+                kernel::W32(sl.ea, sl.val);
+            }
         }
         if (has_ps_modes_) {
             const uint32_t rs_ea = addr::kD3dRenderState + gpu::kRsPsTextureModes * 4u;
@@ -40,6 +45,10 @@ public:
 
     static void NotifyWriteTss() {
         if (auto* g = ActiveSlot()) g->SaveTss();
+    }
+
+    static void NotifyWriteTssSlot(uint32_t ea, uint32_t old_val) {
+        if (auto* g = ActiveSlot()) g->SaveTssSlot(ea, old_val);
     }
 
     static void NotifyWriteRs(uint32_t rs) {
@@ -64,7 +73,20 @@ private:
         if (safe_mem::CanAccess(addr::kD3dDeferredTss, kTssBytes)) {
             std::memcpy(saved_tss_, kernel::HostPtr(addr::kD3dDeferredTss), kTssBytes);
             has_tss_ = true;
+            tss_slot_count_ = 0u;
         }
+    }
+
+    void SaveTssSlot(uint32_t ea, uint32_t old_val) {
+        if (has_tss_) return;
+        for (uint8_t i = 0; i < tss_slot_count_; ++i) {
+            if (tss_slots_[i].ea == ea) return;
+        }
+        if (tss_slot_count_ < kMaxSparseTssSlots) {
+            tss_slots_[tss_slot_count_++] = {ea, old_val};
+            return;
+        }
+        SaveTss();
     }
 
     void SavePsModes() {
@@ -94,12 +116,19 @@ private:
         }
     }
 
+    struct TssSlot {
+        uint32_t ea;
+        uint32_t val;
+    };
     static constexpr uint32_t kTssBytes = 4u * 0x80u;
+    static constexpr uint8_t kMaxSparseTssSlots = 16u;
     ScopedGuestTssGuard* prev_ = nullptr;
+    TssSlot tss_slots_[kMaxSparseTssSlots]{};
     uint8_t saved_tss_[kTssBytes];
     uint32_t saved_ps_modes_ = 0;
     uint32_t saved_lighting_ = 0;
     uint32_t saved_fog_enable_ = 0;
+    uint8_t tss_slot_count_ = 0;
     bool has_tss_ = false;
     bool has_ps_modes_ = false;
     bool has_lighting_ = false;

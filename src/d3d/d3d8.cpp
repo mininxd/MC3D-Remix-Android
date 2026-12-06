@@ -204,21 +204,18 @@ uint32_t NewSurface(uint32_t w, uint32_t h, uint32_t fmt, uint32_t bpp) {
 void SyncDeferred() {
     // deferred states live in the title's memory, the inline SetRenderState and SetTextureStageState write them
     bool changed = false;
-    for (uint32_t i = gpu::kRsDeferredFirst; i < gpu::kRsComplexFirst; i++) {
-        uint32_t v = R32(kRenderState + i * 4);
-        if (g_state.rs[i] != v) {
-            g_state.rs[i] = v;
-            changed = true;
-        }
+    constexpr uint32_t kRsCount = gpu::kRsComplexFirst - gpu::kRsDeferredFirst;
+    const void* rs_src = HostPtr(kRenderState + gpu::kRsDeferredFirst * 4u);
+    if (std::memcmp(&g_state.rs[gpu::kRsDeferredFirst], rs_src, kRsCount * sizeof(uint32_t)) != 0) {
+        std::memcpy(&g_state.rs[gpu::kRsDeferredFirst], rs_src, kRsCount * sizeof(uint32_t));
+        changed = true;
     }
+    constexpr size_t kTssCopyBytes = size_t(gpu::kTssBumpEnvMat00) * sizeof(uint32_t);
     for (int s = 0; s < 4; s++) {
-        uint32_t stage = kTextureState + s * kStageStates * 4;
-        for (uint32_t i = 0; i < gpu::kTssBumpEnvMat00; i++) {
-            uint32_t v = R32(stage + i * 4);
-            if (g_state.tss[s][i] != v) {
-                g_state.tss[s][i] = v;
-                changed = true;
-            }
+        const void* tss_src = HostPtr(kTextureState + s * kStageStates * 4u);
+        if (std::memcmp(g_state.tss[s].data(), tss_src, kTssCopyBytes) != 0) {
+            std::memcpy(g_state.tss[s].data(), tss_src, kTssCopyBytes);
+            changed = true;
         }
     }
     if (changed) gpu::MarkStateDirty(gpu::kDirtyRsTss);

@@ -74,8 +74,18 @@ void Change(uint32_t to, bool up, clock::time_point now) {
     Restart(now + kSettle);
 }
 
-constexpr uint32_t kDynamicMinPercent = 30;
-constexpr uint32_t kDynamicMaxPercent = 90;
+constexpr uint32_t kDynamicMinPercent = 20;
+constexpr uint32_t kDynamicMaxPercent = 125;
+
+uint32_t MinPercent(const game::Options& o) {
+    const uint32_t lo = o.dynamic_min_percent ? o.dynamic_min_percent : 25u;
+    return std::clamp(lo, kDynamicMinPercent, kDynamicMaxPercent);
+}
+
+uint32_t MaxPercent(const game::Options& o, uint32_t lo) {
+    const uint32_t hi = o.dynamic_max_percent ? o.dynamic_max_percent : 90u;
+    return std::clamp(hi, lo, 200u);
+}
 
 uint32_t TargetFps() {
     const uint32_t cap = app::Get().fps_cap;
@@ -87,10 +97,12 @@ uint32_t TargetFps() {
 
 uint32_t Percent() {
     const game::Options& o = game::Opt();
-    uint32_t base = std::clamp(app::Get().render_percent, 30u, 125u);
+    uint32_t base = std::clamp(app::Get().render_percent, kDynamicMinPercent, kDynamicMaxPercent);
     if (!o.dynamic_resolution) return base;
+    const uint32_t lo = MinPercent(o);
+    const uint32_t hi = MaxPercent(o, lo);
     uint32_t p = g_percent;
-    return std::clamp(p ? p : base, kDynamicMinPercent, kDynamicMaxPercent);
+    return std::clamp(p ? p : base, lo, hi);
 }
 
 void Frame() {
@@ -130,7 +142,7 @@ void Frame() {
     Restart(now);
     float target = float(TargetFps());
     const FpsBand band = BandForTarget(target);
-    uint32_t lo = kDynamicMinPercent, hi = kDynamicMaxPercent;
+    const uint32_t lo = MinPercent(o), hi = MaxPercent(o, lo);
     if (fps < band.drop_fps) {
         if (p <= lo) {
             g_low_streak = 0;

@@ -110,9 +110,12 @@ void WriteTss(gpu::State& s, uint32_t st, uint32_t slot, uint32_t val) {
     }
     if (slot < 32) {
         const uint32_t ea = addr::kD3dDeferredTss + st * 0x80u + slot * 4u;
-        if (CanAccessGuest(ea, 4u) && kernel::R32(ea) != val) {
-            ScopedGuestTssGuard::NotifyWriteTss();
-            kernel::W32(ea, val);
+        if (CanAccessGuest(ea, 4u)) {
+            const uint32_t cur = kernel::R32(ea);
+            if (cur != val) {
+                ScopedGuestTssGuard::NotifyWriteTssSlot(ea, cur);
+                kernel::W32(ea, val);
+            }
         }
     }
 }
@@ -124,9 +127,12 @@ void WriteRs(gpu::State& s, uint32_t rs, uint32_t val) {
             gpu::MarkStateDirty(gpu::kDirtyRsTss);
         }
         const uint32_t ea = addr::kD3dRenderState + rs * 4u;
-        if (CanAccessGuest(ea, 4u) && kernel::R32(ea) != val) {
-            ScopedGuestTssGuard::NotifyWriteRs(rs);
-            kernel::W32(ea, val);
+        if (CanAccessGuest(ea, 4u)) {
+            const uint32_t cur = kernel::R32(ea);
+            if (cur != val) {
+                ScopedGuestTssGuard::NotifyWriteRs(rs);
+                kernel::W32(ea, val);
+            }
         }
     }
 }

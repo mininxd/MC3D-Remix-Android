@@ -7,6 +7,10 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1111,9 +1115,14 @@ struct StaticBuf {
     bool promoted = false;
     bool queued = false;
     bool has_aabb = false;
+    bool has_unit_uv = false;
+    bool unit_uv = false;
     uint32_t aabb_stride = 0;
     uint32_t aabb_offset = 0;
     uint32_t aabb_vcount = 0;
+    uint32_t unit_uv_stride = 0;
+    uint32_t unit_uv_vcount = 0;
+    uint64_t unit_uv_layout = 0;
     float min_p[3] = {};
     float max_p[3] = {};
 };
@@ -2108,6 +2117,73 @@ bool EvaluateDrawBoundsAndFrustumCull(const Assembled& a, const ProjScreen& proj
     return false;
 }
 
+bool CachedUnitTexcoords(const Assembled& a, uint64_t frame_now,
+                         std::unordered_map<uint64_t, StaticBuf>& static_bufs,
+                         size_t max_static_entries) {
+    if (!a.vertex_count || a.vertex_count > 4096u) return false;
+    if (a.vertices.empty() && kernel::g_base && a.buffer_count > 0u) {
+        uint64_t layout = 0u;
+        bool all_raw_vb0 = true;
+        for (int r = 1; r < 16; ++r) {
+            if (!((a.regs >> r) & 1u)) continue;
+            const VertexElement& e = a.elements[size_t(r)];
+            if (e.format != DXGI_FORMAT_R32G32_FLOAT && e.format != DXGI_FORMAT_R32G32B32_FLOAT &&
+                e.format != DXGI_FORMAT_R32G32B32A32_FLOAT) {
+                continue;
+            }
+            if (e.buffer != 0u) {
+                all_raw_vb0 = false;
+                break;
+            }
+            layout ^= (uint64_t(r) | (uint64_t(e.format) << 4) | (uint64_t(e.offset) << 12)) * 0x9E3779B97F4A7C15ull;
+            layout = (layout << 7) | (layout >> 57);
+        }
+        if (!all_raw_vb0) return UnitTexcoords(a);
+        if (layout == 0u) return false;
+        const VertexBuffer& vb0 = a.buffers[0];
+        if (vb0.src && vb0.src != a.gathered[0].data() && vb0.stride &&
+            uint64_t(a.vertex_count) * vb0.stride <= vb0.bytes) {
+            const uintptr_t p_addr = reinterpret_cast<uintptr_t>(vb0.src);
+            const uintptr_t base = reinterpret_cast<uintptr_t>(kernel::g_base);
+            if (p_addr >= base && (p_addr - base) < 0x100000000ull) {
+                const uint32_t guest_va = uint32_t(p_addr - base);
+                const uint64_t key = (uint64_t(guest_va) << 32) | uint64_t(vb0.bytes);
+                auto it = static_bufs.find(key);
+                if (it != static_bufs.end() || static_bufs.size() < max_static_entries) {
+                    StaticBuf& sb = (it != static_bufs.end()) ? it->second : static_bufs[key];
+                    const uint64_t ep = DirtyEpoch(guest_va);
+                    if (sb.has_unit_uv && sb.epoch == ep && sb.bytes == vb0.bytes &&
+                        sb.unit_uv_stride == vb0.stride && sb.unit_uv_vcount == a.vertex_count &&
+                        sb.unit_uv_layout == layout) {
+                        sb.last_frame = frame_now;
+                        return sb.unit_uv;
+                    }
+                    const bool uv_unit = UnitTexcoords(a);
+                    if (!sb.promoted && (sb.bytes != vb0.bytes || sb.epoch != ep)) {
+                        sb.has_aabb = false;
+                        sb.has_unit_uv = false;
+                        sb.stable_frames = 0;
+                        sb.queued = false;
+                        sb.fast_sig = 0;
+                        sb.bytes = vb0.bytes;
+                        sb.epoch = ep;
+                    }
+                    if (sb.bytes == vb0.bytes && sb.epoch == ep) {
+                        sb.unit_uv = uv_unit;
+                        sb.unit_uv_stride = vb0.stride;
+                        sb.unit_uv_vcount = a.vertex_count;
+                        sb.unit_uv_layout = layout;
+                        sb.has_unit_uv = true;
+                    }
+                    sb.last_frame = frame_now;
+                    return uv_unit;
+                }
+            }
+        }
+    }
+    return UnitTexcoords(a);
+}
+
 // Conservative draw-level CPU backface & degenerate culling for small/medium 3D draws.
 bool AreAllTrianglesBackfacing(const Assembled& a, const ProjScreen& proj, uint32_t cull_mode) {
     constexpr uint32_t kCullCw = 0x900;
@@ -2119,14 +2195,31 @@ bool AreAllTrianglesBackfacing(const Assembled& a, const ProjScreen& proj, uint3
     if (tri_count == 0u || tri_count > 96u) return false;
 
     float sx[192], sy[192];
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const float32x4_t col0 = {proj.x[0], proj.y[0], proj.z[0], proj.w[0]};
+    const float32x4_t col1 = {proj.x[1], proj.y[1], proj.z[1], proj.w[1]};
+    const float32x4_t col2 = {proj.x[2], proj.y[2], proj.z[2], proj.w[2]};
+    const float32x4_t col3 = {proj.x[3], proj.y[3], proj.z[3], proj.w[3]};
+#endif
     for (uint32_t v = 0; v < a.vertex_count; ++v) {
         float p[3];
         ReadDrawPos(a, v, p);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        float32x4_t clip = vmlaq_n_f32(col3, col0, p[0]);
+        clip = vmlaq_n_f32(clip, col1, p[1]);
+        clip = vmlaq_n_f32(clip, col2, p[2]);
+        const float cw = vgetq_lane_f32(clip, 3);
+        if (cw <= 1e-6f) return false;
+        const float inv_w = 1.0f / cw;
+        sx[v] = vgetq_lane_f32(clip, 0) * inv_w;
+        sy[v] = vgetq_lane_f32(clip, 1) * inv_w;
+#else
         const float cw = p[0] * proj.w[0] + p[1] * proj.w[1] + p[2] * proj.w[2] + proj.w[3];
         if (cw <= 1e-6f) return false;
         const float inv_w = 1.0f / cw;
         sx[v] = (p[0] * proj.x[0] + p[1] * proj.x[1] + p[2] * proj.x[2] + proj.x[3]) * inv_w;
         sy[v] = (p[0] * proj.y[0] + p[1] * proj.y[1] + p[2] * proj.y[2] + proj.y[3]) * inv_w;
+#endif
     }
 
     // Backface winding in framebuffer space (+x right, +y down): area2 > 0 is CW, area2 < 0 is CCW.
@@ -3735,7 +3828,7 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
             // Cap total tracked keys so transient dynamic buffers never bloat static_bufs_, and NEVER split
             // an active render pass on mobile TBDR GPUs: promotions are gently paced outside render passes in FlushPendingPromotes().
             ++frame_buf_lookups_;
-            const size_t max_promotes_frame = (last_raw_frame_ms_ > 20.0f) ? 2u : 8u;
+            const size_t max_promotes_frame = (last_raw_frame_ms_ > 28.0f) ? 6u : 16u;
             StaticBuf* sb_ptr = nullptr;
             for (const auto& m : sbuf_mru_) {
                 if (m.ptr && m.key == key) {
@@ -3779,6 +3872,7 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
                     sb.queued = false;
                     sb.stable_frames = 0;
                     sb.has_aabb = false;
+                    sb.has_unit_uv = false;
                 }
                 if (!sb.promoted) {
                     const uint64_t cur_sig = get_sig();
@@ -3791,6 +3885,7 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
                         sb.stable_frames = 0;
                         sb.queued = false;
                         sb.has_aabb = false;
+                        sb.has_unit_uv = false;
                     }
                     sb.last_frame = presents_ + 1;
                     if (sb.stable_frames >= 4u && !sb.queued && bytes <= (8u << 20) &&
@@ -6090,7 +6185,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             after.has_last_dc = true;
         }
     }
-    const bool clamp_all = AnyStageWraps(s) && UnitTexcoords(a);
+    const bool clamp_all = AnyStageWraps(s) && CachedUnitTexcoords(a, presents_ + 1, static_bufs_, max_static_buf_entries_);
     const bool fixed = !a.pretransformed && !((s.vs_handle & 1) && s.vs && !s.vs->program.empty());
     const bool audit_log = game::Opt().debug_logging;
     if (audit_log && clamp_all) {
@@ -7251,7 +7346,7 @@ void VulkanBackend::FlushPendingPromotes() {
     // never suffer mid-frame render-pass splits when city/map geometry streams in.
     // Relaxed pacing: cap staging bytes per frame (512 KiB, or 128 KiB after a heavy frame) so
     // collecting city geometry never causes frame-time spikes while still filling VRAM smoothly.
-    const VkDeviceSize max_promote_bytes = (last_raw_frame_ms_ > 20.0f) ? (128ull << 10) : (512ull << 10);
+    const VkDeviceSize max_promote_bytes = (last_raw_frame_ms_ > 28.0f) ? (512ull << 10) : (1024ull << 10);
     VkDeviceSize promoted_this_frame = 0;
     std::vector<VkBufferMemoryBarrier> barriers;
     barriers.reserve(pending_promotes_.size());

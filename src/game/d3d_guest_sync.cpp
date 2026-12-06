@@ -165,9 +165,12 @@ void ApplyTextureStageState(gpu::State& s, uint32_t stage, uint32_t slot, uint32
         gpu::MarkStateDirty(gpu::kDirtyRsTss);
     }
     const uint32_t ea = render_accuracy::addr::kD3dDeferredTss + stage * 0x80u + slot * 4u;
-    if (safe_mem::CanAccess(ea, 4u) && kernel::R32(ea) != val) {
-        render_accuracy::ScopedGuestTssGuard::NotifyWriteTss();
-        kernel::W32(ea, val);
+    if (safe_mem::CanAccess(ea, 4u)) {
+        const uint32_t cur = kernel::R32(ea);
+        if (cur != val) {
+            render_accuracy::ScopedGuestTssGuard::NotifyWriteTssSlot(ea, cur);
+            kernel::W32(ea, val);
+        }
     }
 }
 
