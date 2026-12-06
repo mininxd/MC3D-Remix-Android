@@ -1852,21 +1852,45 @@ void FingerMove(SDL_FingerID id, float x, float y) {
             f.last_x = x;
             f.last_y = y;
 
+            const size_t hit = HitButton(x, y);
+            const bool can_slide_hit =
+                (hit < kButtonCount && !IsNoSlideButton(hit) && hit != kIdxSteerStick);
+
             if (!f.from_gas && f.button == kIdxGas) {
                 f.from_gas = true;
             }
-            if (f.from_gas && !g_editing && CurrentUiContext() == game::UiContext::Gameplay && ButtonShown(kIdxGas)) {
+            if (f.from_gas && !g_editing && CurrentUiContext() == game::UiContext::Gameplay &&
+                ButtonShown(kIdxGas)) {
                 const AutoGasTarget ag = ComputeAutoGasTarget();
-                const float margin_x = std::max(ag.r * 2.4f, (ag.gx1 - ag.gx0) * 0.65f);
-                const bool in_corridor = (x >= ag.gx0 - margin_x) && (x <= ag.gx1 + margin_x);
-                const bool above_gas = in_corridor && (y < ag.gy0 + (ag.gy1 - ag.gy0) * 0.20f);
+                const float dx_ag = x - ag.cx;
+                const float dy_ag = y - ag.cy;
+                const bool in_ag_circle = (dx_ag * dx_ag + dy_ag * dy_ag) <= (ag.r * 1.35f) * (ag.r * 1.35f);
+                const bool hit_other_btn = can_slide_hit && hit != kIdxGas &&
+                                           !(hit == kIdxBurnout && in_ag_circle);
+                if (hit_other_btn) {
+                    // Lock Auto-Gas immediately if the finger dragged through Auto-Gas on its way to another button.
+                    if (f.gas_armed) {
+                        g_auto_gas = true;
+                    }
+                    f.from_gas = false;
+                    f.gas_drag_up = false;
+                    f.gas_armed = false;
+                    f.gas_arm_ms = 0;
+                    f.button = hit;
+                    f.down_ms = now;
+                    continue;
+                }
+
+                const float corridor_hw = std::max(ag.r * 1.65f, (ag.gx1 - ag.gx0) * 0.36f);
+                const bool in_corridor = (std::fabs(x - ag.cx) <= corridor_hw);
+                const bool above_gas = in_corridor && (y < ag.gy0 + (ag.gy1 - ag.gy0) * 0.10f);
                 if (above_gas) {
                     f.button = kIdxGas;
                     f.gas_drag_up = true;
                     const bool armed = (y <= ag.cy + ag.r * 1.35f);
                     if (armed && !f.gas_armed) {
                         f.gas_arm_ms = now;
-                    } else if (!armed) {
+                    } else if (!armed && !g_auto_gas) {
                         f.gas_arm_ms = 0;
                     }
                     f.gas_armed = armed;
@@ -1875,12 +1899,15 @@ void FingerMove(SDL_FingerID id, float x, float y) {
                     }
                     continue;
                 }
+                if (f.gas_armed && hit != kIdxGas) {
+                    g_auto_gas = true;
+                    f.from_gas = false;
+                }
                 f.gas_drag_up = false;
                 f.gas_armed = false;
                 f.gas_arm_ms = 0;
             }
             // NFSU2-style free slide-across touching: glide seamlessly into or between any buttons!
-            const size_t hit = HitButton(x, y);
             if (hit < kButtonCount && IsNoSlideButton(hit) && f.button != hit) {
                 // Guard: never accidentally slide-trigger Pause, Mode Swap, or Layout Settings
                 f.button = kButtonCount;

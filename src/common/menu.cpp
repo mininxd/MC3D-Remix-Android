@@ -164,7 +164,7 @@ enum RowId { kRenderResolution, kMaxFps, kVsync, kFpsCounter, kAniso, kReloadBlu
              kCheckUpdates, kTouchSensitivity, kLeftDeadzone, kRightDeadzone, kLeftSensitivity, kRightSensitivity,
              kScreenFilter, kGyroInvertX, kGyroInvertY, kTouchSkin, kCredit, kBloom,
              kAntiAliasing, kMotionBlur, kReflections, kVolumetric, kTouchStick, kDynamicRes, kDynamicTarget, kDynamicMin,
-             kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kAutoBurnout, kAutoWeightTransfer, kDisplayLogs, kResetHints, kDifficulty,
+             kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kAutoTopDashboard, kAutoBurnout, kAutoWeightTransfer, kDisplayLogs, kResetHints, kDifficulty,
              kButtonStyle, kFrameskip };
 
 using rows::Kind;
@@ -200,6 +200,7 @@ constexpr Row kGameOptionsRows[] = {
 constexpr Row kTouchRowsNoHints[] = {
     {Kind::Value, kTouchStick, "Steering Mode"},
     {Kind::Value, kTouchOpacity, "Controls Opacity"},
+    {Kind::Value, kAutoTopDashboard, "Auto Top Dashboard"},
     {Kind::Value, kAutoBurnout, "Auto Burnout"},
     {Kind::Value, kAutoWeightTransfer, "Auto Weight Transfer"},
     {Kind::Action, kTouchEdit, "Edit Control Layout"},
@@ -208,6 +209,7 @@ constexpr Row kTouchRowsNoHints[] = {
 constexpr Row kTouchRowsWithHints[] = {
     {Kind::Value, kTouchStick, "Steering Mode"},
     {Kind::Value, kTouchOpacity, "Controls Opacity"},
+    {Kind::Value, kAutoTopDashboard, "Auto Top Dashboard"},
     {Kind::Value, kAutoBurnout, "Auto Burnout"},
     {Kind::Value, kAutoWeightTransfer, "Auto Weight Transfer"},
     {Kind::Action, kResetHints, "Reset hint"},
@@ -296,6 +298,7 @@ bool* ToggleFlag(Settings& s, int id) {
         case kHoldAim: return &o.hold_aim;
         case kDynamicRes: return &o.dynamic_resolution;
         case kFrameskip: return &o.frameskip;
+        case kAutoTopDashboard: return &o.auto_top_dashboard;
         case kAutoBurnout: return &o.auto_burnout;
         case kAutoWeightTransfer: return &o.auto_weight_transfer;
         default: return nullptr;

@@ -168,7 +168,7 @@ bool IsSinglePlayerHud(uint32_t hud_va, uint32_t& out_w, uint32_t& out_h) {
 }
 
 bool IsTouchTopHudDesired() {
-    return game::Opt().touch_controls && input::TouchActive();
+    return game::Opt().touch_controls && game::Opt().auto_top_dashboard && input::TouchActive();
 }
 
 int32_t TopAnchorY(int32_t anchor_idx, uint32_t guest_h) {
