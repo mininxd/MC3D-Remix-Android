@@ -131,3 +131,21 @@ extern "C" void sub_000D0E70(X86Context& ctx, uint8_t* base) {
     __imp__sub_000D0E70(ctx, base);
     game::aspect_fix::AdjustHudIndicatorPos(obj_va, out_xy_va);
 }
+
+// 10. hudHud::GetAnchorPos -> move speedometer (0) & localMap (1) anchors to top in touch mode.
+extern "C" void __imp__sub_000B7080(X86Context& ctx, uint8_t* base);
+extern "C" void sub_000B7080(X86Context& ctx, uint8_t* base) {
+    const uint32_t hud_va = ctx.ecx;
+    const int32_t anchor_idx = static_cast<int32_t>(game::safe_mem::Read32(ctx.esp + 0x04u, 0u));
+    const uint32_t out_x_va = game::safe_mem::Read32(ctx.esp + 0x08u, 0u);
+    const uint32_t out_y_va = game::safe_mem::Read32(ctx.esp + 0x0Cu, 0u);
+    __imp__sub_000B7080(ctx, base);
+    game::aspect_fix::AdjustHudAnchorPos(hud_va, anchor_idx, out_x_va, out_y_va);
+}
+
+// 11. hudHud::Draw -> keep HUD widget screen coordinates synced live with touch/controller state.
+extern "C" void __imp__sub_000B6D00(X86Context& ctx, uint8_t* base);
+extern "C" void sub_000B6D00(X86Context& ctx, uint8_t* base) {
+    game::aspect_fix::SyncHudTouchLayout(ctx.ecx);
+    __imp__sub_000B6D00(ctx, base);
+}
