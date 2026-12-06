@@ -25,6 +25,7 @@
 #include "gpu/backend.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
+#include "surface_sync.h"
 
 namespace gpu {
 
@@ -559,6 +560,7 @@ private:
         pthread_setname_np(pthread_self(), "render");
         // Keep the async Vulkan render thread scheduled on big/prime CPU cores for steady 60fps pacing
         setpriority(PRIO_PROCESS, 0, -4);
+        surface_sync::RegisterRenderThread();
         for (;;) {
             Batch* b;
             {

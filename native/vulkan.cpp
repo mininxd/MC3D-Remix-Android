@@ -30,6 +30,7 @@
 
 #include "app/app.h"
 #include "common/aspect.h"
+#include "common/menu.h"
 #include "common/options.h"
 #include "core/log.h"
 #include "d3d/gpu_frame.h"
@@ -42,6 +43,7 @@
 #include "host.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
+#include "surface_sync.h"
 #include "vk_shader.h"
 
 namespace gpu {
@@ -94,6 +96,58 @@ float4 psmain(O i) : SV_Target {
     return float4(c.rgb, opts.y > 0 ? c.a : 1);
 }
 )";
+
+uint32_t RotModeFromTransform(VkSurfaceTransformFlagBitsKHR t) {
+    switch (t) {
+        case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR: return 1u;
+        case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR: return 2u;
+        case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR: return 3u;
+        default: return 0u;
+    }
+}
+
+inline void RotateNdc(uint32_t rot, float lx, float ly, float& ox, float& oy) {
+    switch (rot) {
+        case 1u: ox = ly; oy = -lx; break;
+        case 2u: ox = -lx; oy = -ly; break;
+        case 3u: ox = -ly; oy = lx; break;
+        default: ox = lx; oy = ly; break;
+    }
+}
+
+void RotateSwapRect(uint32_t rot, float lw, float lh, float lx, float ly, float w, float h,
+                    float& px, float& py, float& pw, float& ph) {
+    switch (rot) {
+        case 1u: px = lh - (ly + h); py = lx; pw = h; ph = w; break;
+        case 2u: px = lw - (lx + w); py = lh - (ly + h); pw = w; ph = h; break;
+        case 3u: px = ly; py = lw - (lx + w); pw = h; ph = w; break;
+        default: px = lx; py = ly; pw = w; ph = h; break;
+    }
+}
+
+const char* PreRotPosExpr(uint32_t rot) {
+    switch (rot) {
+        case 1u: return "float4(lp.y, -lp.x, 0.0, 1.0)";
+        case 2u: return "float4(-lp.x, -lp.y, 0.0, 1.0)";
+        case 3u: return "float4(-lp.y, lp.x, 0.0, 1.0)";
+        default: return "float4(lp.x, lp.y, 0.0, 1.0)";
+    }
+}
+
+const std::string& SwapBlitHlsl(uint32_t rot) {
+    static std::unordered_map<uint32_t, std::string> cache;
+    if (auto it = cache.find(rot); it != cache.end()) return it->second;
+    std::string s = kBlitHlsl;
+    if (rot != 0u) {
+        const std::string old_vs = "    o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);";
+        const std::string new_vs =
+            std::string("    float2 lp = t * float2(2.0, -2.0) + float2(-1.0, 1.0);\n    o.p = ") +
+            PreRotPosExpr(rot) + ";";
+        const size_t pos = s.find(old_vs);
+        if (pos != std::string::npos) s.replace(pos, old_vs.size(), new_vs);
+    }
+    return cache.emplace(rot, std::move(s)).first->second;
+}
 
 // Batched 2D touch overlay shaders (split for minimal VGPRs & 1-draw-call batching per run):
 // 1. Ultra-lightweight textured quad shader (SVG button skins & Roboto glyphs)
@@ -200,10 +254,10 @@ struct OverlayRun {
 // Eliminates unused FXAA/filter branches (cutting VGPR pressure on mobile GPUs), moves gamma LUT
 // evaluation to a single pass per pixel instead of per neighborhood tap, and replaces trig/fmod Noise,
 // CRT scanlines, and aperture grille modulo with pure ALU arithmetic.
-const std::string& FilterHlsl(uint32_t kind, uint32_t mode, bool use_gamma, bool use_fxaa) {
+const std::string& FilterHlsl(uint32_t kind, uint32_t mode, bool use_gamma, bool use_fxaa, uint32_t rot = 0u) {
     static std::unordered_map<uint32_t, std::string> cache;
     const uint32_t key = (kind & 0x3u) | ((mode & 0x7u) << 2) | (use_gamma ? 0x20u : 0u) |
-                         (use_fxaa ? 0x80u : 0u);
+                         (use_fxaa ? 0x80u : 0u) | ((rot & 0x3u) << 9);
     if (auto it = cache.find(key); it != cache.end()) return it->second;
 
     std::string s = R"(
@@ -216,7 +270,8 @@ struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
 O vs(uint id : SV_VertexID) {
     O o;
     float2 t = float2((id << 1) & 2, id & 2);
-    o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
+    float2 lp = t * float2(2, -2) + float2(-1, 1);
+    o.p = )" + std::string(PreRotPosExpr(rot)) + R"(;
     o.uv = uvrect.xy + t * uvrect.zw;
     return o;
 }
@@ -278,7 +333,7 @@ float4 psmain(O i) : SV_Target {
     float gap2 = d * d * (3.0 - 2.0 * d);
     float scan = 1.0 - crt.y * gap2;
     scan = lerp(scan, 1.0, saturate(Luma(c)) * 0.4);
-    float gx = frac(floor(i.p.x) * 0.33333334 + 0.05);
+    float gx = frac(floor()" + std::string((rot & 1u) ? "i.p.y" : "i.p.x") + R"() * 0.33333334 + 0.05);
     float3 grille = 1.0 - crt.w * float3(gx >= 0.34, gx < 0.34 || gx >= 0.67, gx < 0.67);
     return float4(saturate(c * scan * grille * Corners(uv, look.x) * look.y), 1.0);
 }
@@ -331,7 +386,7 @@ float4 psmain(O i) : SV_Target {
     float3 c = Frame(i.uv);
     float l = pow(max(Luma(c), 1e-6), 0.7) * 1.5;
     l += (Noise(i.p.xy + frac(src.z) * 131.0) - 0.5) * 0.12;
-    l *= 1.0 - 0.12 * step(0.5, frac(i.p.y * 0.5));
+    l *= 1.0 - 0.12 * step(0.5, frac()" + std::string((rot & 1u) ? "i.p.x" : "i.p.y") + R"( * 0.5));
     return float4(saturate(float3(0.25, 1.0, 0.35) * l * Corners(i.uv, 0.6)), 1.0);
 }
 )";
@@ -2436,6 +2491,7 @@ private:
         };
         VkCommandPool pool = VK_NULL_HANDLE;
         VkCommandBuffer cb = VK_NULL_HANDLE;
+        VkCommandBuffer present_cb = VK_NULL_HANDLE;
         Buffer upload;
         VkDeviceSize used = 0;
         Alloc dummy_vc{};
@@ -2462,6 +2518,7 @@ private:
         uint32_t set_mru_next = 0;
         std::unordered_map<VkImageView, std::vector<uint64_t>> view_keys;
         VkSemaphore acquire = VK_NULL_HANDLE;
+        VkSemaphore scene_done = VK_NULL_HANDLE;
     };
     struct Late {
         Buffer rb[kFrames];
@@ -2473,7 +2530,7 @@ private:
     };
 
     Frame& CurrentFrame() { return frames_[frame_ % kFrames]; }
-    VkCommandBuffer Cb() { return CurrentFrame().cb; }
+    VkCommandBuffer Cb() { return active_cb_ ? active_cb_ : CurrentFrame().cb; }
 
     // Init, in order
     void InitCacheBudgets();
@@ -2513,6 +2570,8 @@ private:
     // command recording
     void Begin();
     void Submit(bool wait, bool present);
+    void SubmitSceneCb(Frame& f);
+    void SubmitPresentCb(Frame& f, bool present);
     void WaitValue(uint64_t v);
     uint64_t Completed();
     VkFence SubmitFence(uint64_t value);
@@ -2589,6 +2648,9 @@ private:
                      float z, uint32_t stencil);
 
     // present
+    void UpdateWindowFrameRate();
+    void CheckSwapchainSuboptimal();
+    void PollDisplayTiming();
     bool AcquireImage(uint32_t& index);
     void DrawFrame(Target* t, uint32_t index);
     void PrepareUi(float w, float h);
@@ -2627,8 +2689,11 @@ private:
     PFN_vkCmdEndRenderingKHR end_rendering_ = nullptr;
     PFN_vkWaitSemaphoresKHR wait_semaphores_ = nullptr;
     PFN_vkGetSemaphoreCounterValueKHR counter_value_ = nullptr;
+    PFN_vkGetRefreshCycleDurationGOOGLE get_refresh_cycle_ = nullptr;
+    PFN_vkGetPastPresentationTimingGOOGLE get_past_timing_ = nullptr;
     bool dynamic_ = true;  // dynamic rendering; Vulkan 1.1 drivers (older Adrenos) only have render passes
     bool timeline_ok_ = true;  // without it a fence per submit stands in for the timeline's values
+    bool display_timing_ok_ = false;
     struct Pending {
         uint64_t value;
         VkFence fence;
@@ -2648,6 +2713,14 @@ private:
     VkSwapchainKHR swap_ = VK_NULL_HANDLE;
     VkFormat swap_fmt_ = VK_FORMAT_B8G8R8A8_UNORM;
     VkExtent2D swap_extent_{};
+    VkSurfaceTransformFlagBitsKHR swap_pre_transform_ = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    uint32_t swap_rot_mode_ = 0u;
+    uint32_t swap_logical_w_ = 0u, swap_logical_h_ = 0u;
+    uint32_t window_resize_epoch_ = 0u;
+    void* current_anw_ = nullptr;
+    uint64_t display_refresh_ns_ = 0;
+    int64_t last_desired_present_ns_ = 0;
+    uint32_t present_id_ = 0;
     std::vector<VkImage> swap_images_;
     std::vector<VkImageView> swap_views_;
     std::vector<VkSemaphore> swap_done_;
@@ -2656,6 +2729,7 @@ private:
     bool surface_lost_ = false;  // the driver said the window is gone: the surface is made again too
     uint32_t surface_failures_ = 0;  // presents in a row without a surface, for the log
     uint32_t present_index_ = 0;  // the image the frame's submit signals the present of
+    VkCommandBuffer active_cb_ = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
@@ -2935,7 +3009,8 @@ bool VulkanBackend::CreateSurface() {
     // Android has not handed the window back yet (resuming, or a surface change): wait for it without asking SDL,
     // which only fails, and log the outage once, not every present
     SDL_PropertiesID props = SDL_GetWindowProperties(host::Window());
-    if (!SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr)) {
+    void* anw = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+    if (!anw) {
         if (surface_failures_++ == 0) LOGI("vulkan: waiting for Android's window");
         return false;
     }
@@ -2948,6 +3023,8 @@ bool VulkanBackend::CreateSurface() {
     surface_failures_ = 0;
     surface_epoch_ = epoch;
     surface_lost_ = false;
+    current_anw_ = anw;
+    UpdateWindowFrameRate();
     return true;
 }
 
@@ -3004,6 +3081,8 @@ bool VulkanBackend::PickDevice() {
                 want(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
                 want(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
             }
+            display_timing_ok_ = HasExtension(ext, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+            if (display_timing_ok_) dev_exts_.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
             dynamic_ = dynamic;
             // the 1.1 drivers' timeline extension lost the device on the first submit (Mali-G76): fences there
             timeline_ok_ = api >= VK_API_VERSION_1_2;
@@ -3069,6 +3148,13 @@ bool VulkanBackend::CreateDevice() {
     if ((dynamic_ && (!begin_rendering_ || !end_rendering_)) || (timeline_ok_ && (!wait_semaphores_ || !counter_value_))) {
         LOGE("vulkan: device functions missing");
         return false;
+    }
+    if (display_timing_ok_) {
+        get_refresh_cycle_ = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
+            vkGetDeviceProcAddr(dev_, "vkGetRefreshCycleDurationGOOGLE"));
+        get_past_timing_ = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
+            vkGetDeviceProcAddr(dev_, "vkGetPastPresentationTimingGOOGLE"));
+        if (!get_refresh_cycle_ || !get_past_timing_) display_timing_ok_ = false;
     }
     // the depth buffer: 24 bit with stencil as on the console where the GPU has it
     auto usable = [&](VkFormat f) {
@@ -3138,23 +3224,27 @@ bool VulkanBackend::CreateSwapchain() {
             chosen = f;
             break;
         }
-    // Prefer the real native surface extent (normalized to landscape when IDENTITY preTransform is used)
-    // so Android SurfaceFlinger never stretches a stale pre-immersive window size into ovals.
-    const VkSurfaceTransformFlagBitsKHR pre_transform =
-        (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
-            ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
-            : caps.currentTransform;
+    // Honor Android SurfaceFlinger's currentTransform (pre-rotation) so SurfaceFlinger / HWC uses
+    // direct overlay scanout without GPU rotation blits or per-frame VK_SUBOPTIMAL_KHR stalls.
+    VkSurfaceTransformFlagBitsKHR pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    const VkSurfaceTransformFlagsKHR rot_mask = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR |
+                                                VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |
+                                                VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR |
+                                                VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR;
+    if ((caps.currentTransform & rot_mask) != 0 && (caps.supportedTransforms & caps.currentTransform) != 0) {
+        pre_transform = caps.currentTransform;
+    } else if ((caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) == 0) {
+        pre_transform = caps.currentTransform;
+    }
+    const uint32_t rot_mode = RotModeFromTransform(pre_transform);
+    const bool rotated = (rot_mode == 1u || rot_mode == 3u);
     int w = 0, h = 0;
     if (caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width > 0 && caps.currentExtent.height > 0) {
         w = int(caps.currentExtent.width);
         h = int(caps.currentExtent.height);
-        const bool rotated = (caps.currentTransform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |
-                                                       VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)) != 0;
-        if (pre_transform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR && rotated && w < h) {
-            std::swap(w, h);
-        }
     } else {
         host::WindowPixels(w, h);
+        if (rotated && w > h) std::swap(w, h);
     }
     if (w <= 0 || h <= 0) return false;
     vsync_ = app::Get().vsync;
@@ -3201,7 +3291,22 @@ bool VulkanBackend::CreateSwapchain() {
     swap_ = fresh;
     swap_fmt_ = chosen.format;
     swap_extent_ = ci.imageExtent;
-    host::SetWindowPixels(int(swap_extent_.width), int(swap_extent_.height));
+    swap_pre_transform_ = pre_transform;
+    swap_rot_mode_ = rot_mode;
+    swap_logical_w_ = rotated ? swap_extent_.height : swap_extent_.width;
+    swap_logical_h_ = rotated ? swap_extent_.width : swap_extent_.height;
+    host::SetWindowPixels(int(swap_logical_w_), int(swap_logical_h_));
+    window_resize_epoch_ = host::WindowResizeEpoch();
+    last_desired_present_ns_ = 0;
+    display_refresh_ns_ = 0;
+    if (display_timing_ok_ && get_refresh_cycle_) {
+        VkRefreshCycleDurationGOOGLE rcd{};
+        if (get_refresh_cycle_(dev_, swap_, &rcd) == VK_SUCCESS && rcd.refreshDuration > 0) {
+            display_refresh_ns_ = rcd.refreshDuration;
+            surface_sync::ReportPresentTiming(0, display_refresh_ns_);
+        }
+    }
+    UpdateWindowFrameRate();
     uint32_t count = 0;
     vkGetSwapchainImagesKHR(dev_, swap_, &count, nullptr);
     swap_images_.resize(count);
@@ -3221,7 +3326,9 @@ bool VulkanBackend::CreateSwapchain() {
         swap_done_.push_back(s);
     }
     swap_stale_ = false;
-    LOGI("vulkan: swap chain %ux%u, %u images, %s", w, h, count, vsync_ ? "vsync" : "no vsync");
+    LOGI("vulkan: swap chain %ux%u (logical %ux%u, rot=%u), %u images, %s%s", w, h, swap_logical_w_,
+         swap_logical_h_, swap_rot_mode_, count, vsync_ ? "vsync" : "no vsync",
+         display_timing_ok_ ? ", display_timing" : "");
     return true;
 }
 
@@ -3384,8 +3491,11 @@ bool VulkanBackend::CreateFrames() {
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         ai.commandPool = f.pool;
         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        ai.commandBufferCount = 1;
-        VK_CHECK(vkAllocateCommandBuffers(dev_, &ai, &f.cb));
+        ai.commandBufferCount = 2;
+        VkCommandBuffer cbs[2]{};
+        VK_CHECK(vkAllocateCommandBuffers(dev_, &ai, cbs));
+        f.cb = cbs[0];
+        f.present_cb = cbs[1];
         if (!CreateBuffer(f.upload, kUploadSize,
                           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -3393,6 +3503,7 @@ bool VulkanBackend::CreateFrames() {
             return false;
         VkSemaphoreCreateInfo bi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         VK_CHECK(vkCreateSemaphore(dev_, &bi, nullptr, &f.acquire));
+        VK_CHECK(vkCreateSemaphore(dev_, &bi, nullptr, &f.scene_done));
     }
     return true;
 }
@@ -3874,6 +3985,61 @@ void VulkanBackend::Submit(bool wait, bool present) {
         vkResetCommandPool(dev_, f.pool, 0);
         Begin();
     }
+}
+
+void VulkanBackend::SubmitSceneCb(Frame& f) {
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &f.cb;
+    si.signalSemaphoreCount = 1;
+    si.pSignalSemaphores = &f.scene_done;
+    VkResult r = vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
+    if (r != VK_SUCCESS) {
+        LOGE("vulkan: scene submit failed (%d)", int(r));
+    }
+}
+
+void VulkanBackend::SubmitPresentCb(Frame& f, bool present) {
+    const uint64_t signal = ++value_;
+    VkSemaphore waits[2] = {f.scene_done, f.acquire};
+    VkPipelineStageFlags wait_stages[2] = {
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT};
+    uint64_t wait_vals[2] = {0, 0};
+
+    VkSemaphore signals[2] = {timeline_, VK_NULL_HANDLE};
+    uint64_t sig_vals[2] = {signal, 0};
+    const uint32_t first = timeline_ok_ ? 0u : 1u;
+    if (present) signals[1] = swap_done_[present_index_];
+
+    VkTimelineSemaphoreSubmitInfoKHR ti{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO_KHR};
+    ti.waitSemaphoreValueCount = present ? 2u : 1u;
+    ti.pWaitSemaphoreValues = wait_vals;
+    ti.signalSemaphoreValueCount = present ? 2u : 1u;
+    ti.pSignalSemaphoreValues = sig_vals;
+
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, timeline_ok_ ? &ti : nullptr};
+    si.waitSemaphoreCount = present ? 2u : 1u;
+    si.pWaitSemaphores = waits;
+    si.pWaitDstStageMask = wait_stages;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &f.present_cb;
+    si.signalSemaphoreCount = (present ? 2u : 1u) - first;
+    si.pSignalSemaphores = signals + first;
+
+    VkResult r;
+    if (timeline_ok_) {
+        r = vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
+    } else {
+        std::lock_guard lock(fence_lock_);
+        r = vkQueueSubmit(queue_, 1, &si, SubmitFence(signal));
+    }
+    if (r != VK_SUCCESS) {
+        LOGE("vulkan: present submit %llu%s failed (%d)", (unsigned long long)signal, present ? " (present)" : "",
+             int(r));
+    }
+    f.value = signal;
 }
 
 void VulkanBackend::Transition(Image& im, VkImageLayout to) {
@@ -6407,6 +6573,49 @@ void VulkanBackend::RecordLate(uint32_t data) {
 
 // the swap chain made again when Android gave a new window, the size or vsync changed; the surface too when the
 // window is new, lost, or could not be made last time. false: nothing to show on, the frame is dropped
+void VulkanBackend::UpdateWindowFrameRate() {
+    if (!current_anw_) return;
+    const uint32_t cap = app::Get().fps_cap;
+    const float display_hz = host::DisplayRefreshHz();
+    float want_hz = 60.0f;
+    bool fixed = true;
+    if (cap == app::kFpsCapRefresh) {
+        want_hz = (display_hz > 1.0f) ? display_hz : 60.0f;
+    } else if (cap > 0u) {
+        want_hz = float(cap);
+    } else {
+        want_hz = (display_hz >= 60.0f) ? display_hz : 120.0f;
+        fixed = false;
+    }
+    surface_sync::NotifyWindow(current_anw_, want_hz, fixed);
+}
+
+void VulkanBackend::CheckSwapchainSuboptimal() {
+    if (!surface_) return;
+    VkSurfaceCapabilitiesKHR caps{};
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd_, surface_, &caps) != VK_SUCCESS) return;
+    const bool xform_changed = (caps.currentTransform != swap_pre_transform_);
+    const bool extent_changed = (caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width > 0 &&
+                                 caps.currentExtent.height > 0 &&
+                                 (caps.currentExtent.width != swap_extent_.width ||
+                                  caps.currentExtent.height != swap_extent_.height));
+    if (xform_changed || extent_changed) {
+        swap_stale_ = true;
+    }
+}
+
+void VulkanBackend::PollDisplayTiming() {
+    if (!display_timing_ok_ || !get_past_timing_ || !swap_) return;
+    uint32_t count = 0;
+    if (get_past_timing_(dev_, swap_, &count, nullptr) != VK_SUCCESS || count == 0u) return;
+    std::array<VkPastPresentationTimingGOOGLE, 16> timings{};
+    uint32_t n = std::min<uint32_t>(count, uint32_t(timings.size()));
+    if (get_past_timing_(dev_, swap_, &n, timings.data()) == VK_SUCCESS && n > 0u) {
+        const VkPastPresentationTimingGOOGLE& latest = timings[n - 1u];
+        surface_sync::ReportPresentTiming(latest.actualPresentTime, display_refresh_ns_);
+    }
+}
+
 bool VulkanBackend::AcquireImage(uint32_t& index) {
     if (!host::Foreground()) return false;
     if (!surface_ || surface_lost_ || host::SurfaceEpoch() != surface_epoch_) {
@@ -6414,29 +6623,31 @@ bool VulkanBackend::AcquireImage(uint32_t& index) {
         DestroySwapchain();
         if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
         surface_ = VK_NULL_HANDLE;
+        current_anw_ = nullptr;
+        swap_logical_w_ = swap_logical_h_ = 0u;
         if (!CreateSurface()) return false;
         swap_stale_ = true;
     }
     int w, h;
     host::WindowPixels(w, h);
-    if (swap_ && !swap_stale_ && (presents_ % 15u) == 0u) {
+    const uint32_t resize_epoch = host::WindowResizeEpoch();
+    if (swap_ && !swap_stale_ &&
+        (resize_epoch != window_resize_epoch_ || (presents_ < 60u && (presents_ % 20u) == 0u))) {
+        window_resize_epoch_ = resize_epoch;
         VkSurfaceCapabilitiesKHR caps{};
         if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd_, surface_, &caps) == VK_SUCCESS &&
             caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width > 0 && caps.currentExtent.height > 0) {
-            int sw = int(caps.currentExtent.width);
-            int sh = int(caps.currentExtent.height);
-            const bool rotated = (caps.currentTransform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |
-                                                           VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)) != 0;
-            const bool want_id = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0;
-            if (want_id && rotated && sw < sh) std::swap(sw, sh);
-            if (uint32_t(sw) != swap_extent_.width || uint32_t(sh) != swap_extent_.height) {
-                w = sw;
-                h = sh;
+            if (caps.currentTransform != swap_pre_transform_ || caps.currentExtent.width != swap_extent_.width ||
+                caps.currentExtent.height != swap_extent_.height) {
+                const bool rotated = (caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
+                                      caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR);
+                w = int(rotated ? caps.currentExtent.height : caps.currentExtent.width);
+                h = int(rotated ? caps.currentExtent.width : caps.currentExtent.height);
                 swap_stale_ = true;
             }
         }
     }
-    if (!swap_ || swap_stale_ || uint32_t(w) != swap_extent_.width || uint32_t(h) != swap_extent_.height ||
+    if (!swap_ || swap_stale_ || uint32_t(w) != swap_logical_w_ || uint32_t(h) != swap_logical_h_ ||
         app::Get().vsync != vsync_) {
         if (!CreateSwapchain()) return false;
     }
@@ -6444,9 +6655,11 @@ bool VulkanBackend::AcquireImage(uint32_t& index) {
     constexpr uint64_t kAcquireTimeout = 500'000'000;
     for (int tries = 0; tries < 2; tries++) {
         VkResult r = vkAcquireNextImageKHR(dev_, swap_, kAcquireTimeout, CurrentFrame().acquire, VK_NULL_HANDLE, &index);
-        // suboptimal is left alone: Android says so every frame on a turned screen, where only the compositor's
-        // rotation differs, and making the chain again each frame freed images the GPU was still drawing (Mali)
-        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) return true;
+        if (r == VK_SUCCESS) return true;
+        if (r == VK_SUBOPTIMAL_KHR) {
+            CheckSwapchainSuboptimal();
+            return true;
+        }
         if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;
         if (r == VK_ERROR_SURFACE_LOST_KHR) {
             surface_lost_ = true;
@@ -6566,13 +6779,9 @@ void VulkanBackend::ApplyScenePostFx() {
 }
 
 void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
-    if (t && t == scene_rt_ && !scene_postfx_done_ && scene_3d_draws_ >= 8u &&
-        game::Opt().volumetric > 0u) {
-        ApplyScenePostFx();
-    }
-    EndRender();
     // Build & upload batched 2D touch overlay vertex buffers BEFORE swapchain barrier & render pass!
-    PrepareUi(float(swap_extent_.width), float(swap_extent_.height));
+    const float w = float(swap_logical_w_), h = float(swap_logical_h_);
+    PrepareUi(w, h);
     VkCommandBuffer cb = Cb();
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -6585,7 +6794,6 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
                          0, 0, nullptr, 0, nullptr, 1, &b);
     // the frame letterboxed to the game's aspect over black
     float aspect = game::Aspect();
-    float w = float(swap_extent_.width), h = float(swap_extent_.height);
     float vw = std::min(w, h * aspect), vh = vw / aspect;
     uint32_t filter = std::min(game::Opt().screen_filter, 8u);
     uint32_t crt = filter <= 2 ? filter : 0;
@@ -6623,15 +6831,17 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
         const uint32_t kind = use_filter ? (crt ? 1u : (filter == 3 ? 2u : (filter ? 3u : 0u))) : 4u;
         const uint32_t mode = filter >= 4 ? (filter - 4) : 0u;
         const uint64_t fkey = uint64_t(swap_fmt_) << 16 | kind | (mode << 4) |
-                              (gamma_ ? 0x100u : 0u) | (fxaa ? 0x400u : 0u);
+                              (gamma_ ? 0x100u : 0u) | (fxaa ? 0x400u : 0u) |
+                              (uint64_t(swap_rot_mode_) << 12);
         if (present_pipe_ != VK_NULL_HANDLE && present_pipe_key_ == fkey) {
             pipe = present_pipe_;
         } else {
             if (use_filter) {
-                const std::string& fsrc = FilterHlsl(kind, mode, gamma_, fxaa);
+                const std::string& fsrc = FilterHlsl(kind, mode, gamma_, fxaa, swap_rot_mode_);
                 pipe = FullScreenPipeline(fsrc.c_str(), "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, 0u);
             } else {
-                pipe = FullScreenPipeline(kBlitHlsl, "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, 0u);
+                const std::string& bsrc = SwapBlitHlsl(swap_rot_mode_);
+                pipe = FullScreenPipeline(bsrc.c_str(), "psmain", swap_fmt_, VK_FORMAT_UNDEFINED, 0u);
             }
             present_pipe_key_ = fkey;
             present_pipe_ = pipe;
@@ -6670,10 +6880,12 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
         vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
     }
     if (pipe) {
+        float px = 0.0f, py = 0.0f, pw = vw, ph = vh;
+        RotateSwapRect(swap_rot_mode_, w, h, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, px, py, pw, ph);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         BindSet(set, cbuf.off, cbuf.off);
-        SetViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
-        SetScissor(0, 0, int32_t(w), int32_t(h));
+        SetViewport(px, py, pw, ph);
+        SetScissor(0, 0, int32_t(swap_extent_.width), int32_t(swap_extent_.height));
         vkCmdDraw(cb, 3, 1, 0, 0);
     }
     RenderUi();
@@ -6724,12 +6936,17 @@ void VulkanBackend::PrepareUi(float w, float h) {
                 const float nx1 = qx1 * inv_w - 1.0f;
                 const float ny0 = 1.0f - qy0 * inv_h;
                 const float ny1 = 1.0f - qy1 * inv_h;
-                verts.push_back({nx0, ny0, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f});
-                verts.push_back({nx1, ny0, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f});
-                verts.push_back({nx0, ny1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f});
-                verts.push_back({nx1, ny0, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f});
-                verts.push_back({nx1, ny1, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f});
-                verts.push_back({nx0, ny1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f});
+                auto emit = [&](float lx, float ly, float u, float v) {
+                    float rx = 0.0f, ry = 0.0f;
+                    RotateNdc(swap_rot_mode_, lx, ly, rx, ry);
+                    verts.push_back({rx, ry, u, v, 1.0f, 1.0f, 1.0f, 1.0f});
+                };
+                emit(nx0, ny0, 0.0f, 0.0f);
+                emit(nx1, ny0, 1.0f, 0.0f);
+                emit(nx0, ny1, 0.0f, 1.0f);
+                emit(nx1, ny0, 1.0f, 0.0f);
+                emit(nx1, ny1, 1.0f, 1.0f);
+                emit(nx0, ny1, 0.0f, 1.0f);
                 nav_icon_draws_.push_back({bid, first});
             };
             for (const auto& ic : icons) {
@@ -6773,16 +6990,21 @@ void VulkanBackend::PrepareUi(float w, float h) {
         const float nx1 = q.x1 * inv_w - 1.0f;
         const float ny0 = 1.0f - q.y0 * inv_h;
         const float ny1 = 1.0f - q.y1 * inv_h;
+        float x00 = 0, y00 = 0, x10 = 0, y10 = 0, x01 = 0, y01 = 0, x11 = 0, y11 = 0;
+        RotateNdc(swap_rot_mode_, nx0, ny0, x00, y00);
+        RotateNdc(swap_rot_mode_, nx1, ny0, x10, y10);
+        RotateNdc(swap_rot_mode_, nx0, ny1, x01, y01);
+        RotateNdc(swap_rot_mode_, nx1, ny1, x11, y11);
         const bool is_sdf = (q.mode != 0u);
 
         if (!is_sdf) {
             const uint32_t first = uint32_t(ui_tex_verts_.size());
-            ui_tex_verts_.push_back({nx0, ny0, q.u0, q.v0, q.r, q.g, q.b, q.a});
-            ui_tex_verts_.push_back({nx1, ny0, q.u1, q.v0, q.r, q.g, q.b, q.a});
-            ui_tex_verts_.push_back({nx0, ny1, q.u0, q.v1, q.r, q.g, q.b, q.a});
-            ui_tex_verts_.push_back({nx1, ny0, q.u1, q.v0, q.r, q.g, q.b, q.a});
-            ui_tex_verts_.push_back({nx1, ny1, q.u1, q.v1, q.r, q.g, q.b, q.a});
-            ui_tex_verts_.push_back({nx0, ny1, q.u0, q.v1, q.r, q.g, q.b, q.a});
+            ui_tex_verts_.push_back({x00, y00, q.u0, q.v0, q.r, q.g, q.b, q.a});
+            ui_tex_verts_.push_back({x10, y10, q.u1, q.v0, q.r, q.g, q.b, q.a});
+            ui_tex_verts_.push_back({x01, y01, q.u0, q.v1, q.r, q.g, q.b, q.a});
+            ui_tex_verts_.push_back({x10, y10, q.u1, q.v0, q.r, q.g, q.b, q.a});
+            ui_tex_verts_.push_back({x11, y11, q.u1, q.v1, q.r, q.g, q.b, q.a});
+            ui_tex_verts_.push_back({x01, y01, q.u0, q.v1, q.r, q.g, q.b, q.a});
             if (!ui_runs_.empty() && !ui_runs_.back().sdf) {
                 ui_runs_.back().count += 6u;
             } else {
@@ -6791,12 +7013,12 @@ void VulkanBackend::PrepareUi(float w, float h) {
         } else {
             const uint32_t first = uint32_t(ui_sdf_verts_.size());
             const float fm = float(q.mode);
-            ui_sdf_verts_.push_back({nx0, ny0, 0.0f, 0.0f, q.r, q.g, q.b, q.a, qw, qh, q.radius_px, q.border_px, q.br, q.bg, q.bb, q.ba, fm});
-            ui_sdf_verts_.push_back({nx1, ny0, 1.0f, 0.0f, q.r, q.g, q.b, q.a, qw, qh, q.radius_px, q.border_px, q.br, q.bg, q.bb, q.ba, fm});
-            ui_sdf_verts_.push_back({nx0, ny1, 0.0f, 1.0f, q.r, q.g, q.b, q.a, qw, qh, q.radius_px, q.border_px, q.br, q.bg, q.bb, q.ba, fm});
-            ui_sdf_verts_.push_back({nx1, ny0, 1.0f, 0.0f, q.r, q.g, q.b, q.a, qw, qh, q.radius_px, q.border_px, q.br, q.bg, q.bb, q.ba, fm});
-            ui_sdf_verts_.push_back({nx1, ny1, 1.0f, 1.0f, q.r, q.g, q.b, q.a, qw, qh, q.radius_px, q.border_px, q.br, q.bg, q.bb, q.ba, fm});
-            ui_sdf_verts_.push_back({nx0, ny1, 0.0f, 1.0f, q.r, q.g, q.b, q.a, qw, qh, q.radius_px, q.border_px, q.br, q.bg, q.bb, q.ba, fm});
+            ui_sdf_verts_.push_back({x00, y00, 0.0f, 0.0f, q.r, q.g, q.b, q.a, qw, qh, q.radius_px, q.border_px, q.br, q.bg, q.bb, q.ba, fm});
+            ui_sdf_verts_.push_back({x10, y10, 1.0f, 0.0f, q.r, q.g, q.b, q.a, qw, qh, q.radius_px, q.border_px, q.br, q.bg, q.bb, q.ba, fm});
+            ui_sdf_verts_.push_back({x01, y01, 0.0f, 1.0f, q.r, q.g, q.b, q.a, qw, qh, q.radius_px, q.border_px, q.br, q.bg, q.bb, q.ba, fm});
+            ui_sdf_verts_.push_back({x10, y10, 1.0f, 0.0f, q.r, q.g, q.b, q.a, qw, qh, q.radius_px, q.border_px, q.br, q.bg, q.bb, q.ba, fm});
+            ui_sdf_verts_.push_back({x11, y11, 1.0f, 1.0f, q.r, q.g, q.b, q.a, qw, qh, q.radius_px, q.border_px, q.br, q.bg, q.bb, q.ba, fm});
+            ui_sdf_verts_.push_back({x01, y01, 0.0f, 1.0f, q.r, q.g, q.b, q.a, qw, qh, q.radius_px, q.border_px, q.br, q.bg, q.bb, q.ba, fm});
             if (!ui_runs_.empty() && ui_runs_.back().sdf) {
                 ui_runs_.back().count += 6u;
             } else {
@@ -6808,7 +7030,7 @@ void VulkanBackend::PrepareUi(float w, float h) {
     const VkDeviceSize tex_bytes = ui_tex_verts_.size() * sizeof(OverlayTexVert);
     const VkDeviceSize sdf_bytes = ui_sdf_verts_.size() * sizeof(OverlaySdfVert);
     const VkDeviceSize need_ui = tex_bytes + sdf_bytes + kUboRange + 1024;
-    if (need_ui < kUploadSize / 4 && CurrentFrame().used + need_ui > kUploadSize) {
+    if (!active_cb_ && need_ui < kUploadSize / 4 && CurrentFrame().used + need_ui > kUploadSize) {
         Submit(true, false);
     }
     if (tex_bytes > 0) {
@@ -7254,33 +7476,85 @@ void VulkanBackend::RequestLowMemoryTrim() {
 }
 
 void VulkanBackend::Present(const Surface& front) {
+    UpdateWindowFrameRate();
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();
     if (!skin_tried_) UploadSkin();
-    uint32_t index = 0;
-    bool shown = AcquireImage(index);
-    if (shown) {
-        present_index_ = index;
-        DrawFrame(t, index);
+    if (t && t == scene_rt_ && !scene_postfx_done_ && scene_3d_draws_ >= 8u &&
+        game::Opt().volumetric > 0u) {
+        ApplyScenePostFx();
+    }
+    EndRender();
+    // Leave 512 KiB in f.upload before sealing f.cb so DrawFrame's UI & blit constants never overflow.
+    if (CurrentFrame().used > kUploadSize - (512u << 10)) {
+        Submit(true, false);
+    }
+    if (t) {
+        Transition(t->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        Transition(lut_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
     scene_rt_ = scene_ds_ = nullptr;
     scene_3d_draws_ = 0;
     scene_postfx_done_ = false;
     hiz_.Invalidate();
     hiz_ds_data_ = 0;
-    Submit(false, shown);
+
+    Frame& cur = CurrentFrame();
+    vkEndCommandBuffer(cur.cb);
+    SubmitSceneCb(cur);
+
+    PollDisplayTiming();
+    uint32_t index = 0;
+    const bool shown = AcquireImage(index);
+
+    VkCommandBufferBeginInfo pbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    pbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cur.present_cb, &pbi);
+    active_cb_ = cur.present_cb;
+    cmd_pipe_ = VK_NULL_HANDLE;
+    cmd_set_ = VK_NULL_HANDLE;
+    cmd_vb_count_ = 0;
+    cmd_ib_ = VK_NULL_HANDLE;
+    has_vp_ = has_sc_ = has_blend_ = has_stencil_ = false;
+    if (shown) {
+        present_index_ = index;
+        DrawFrame(t, index);
+    }
+    active_cb_ = VK_NULL_HANDLE;
+    vkEndCommandBuffer(cur.present_cb);
+    SubmitPresentCb(cur, shown);
+
     present_value_[presents_ % (kFrames + 1)].store(value_);
     if (shown) {
+        VkPresentTimeGOOGLE pt{};
+        VkPresentTimesInfoGOOGLE pti{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1;
         pi.pWaitSemaphores = &swap_done_[index];
         pi.swapchainCount = 1;
         pi.pSwapchains = &swap_;
         pi.pImageIndices = &index;
+        if (display_timing_ok_) {
+            pt.presentID = ++present_id_;
+            const uint32_t cap = app::Get().fps_cap;
+            if (!vsync_ && cap > 0u) {
+                uint32_t eff_cap = cap;
+                if (cap == app::kFpsCapRefresh) {
+                    const uint32_t hz = uint32_t(std::lround(host::DisplayRefreshHz()));
+                    eff_cap = (hz > 33u) ? (hz - 3u) : 60u;
+                }
+                pt.desiredPresentTime = surface_sync::NextAlignedPresentNs(
+                    surface_sync::MonoNowNs(), 1000000000ull / std::max(eff_cap, 30u), last_desired_present_ns_);
+            }
+            pti.swapchainCount = 1;
+            pti.pTimes = &pt;
+            pi.pNext = &pti;
+        }
         VkResult r = vkQueuePresentKHR(queue_, &pi);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) swap_stale_ = true;
-        if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
+        else if (r == VK_SUBOPTIMAL_KHR) CheckSwapchainSuboptimal();
+        else if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
     }
     presents_++;
     presents_seen_.store(presents_);

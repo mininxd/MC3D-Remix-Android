@@ -2,13 +2,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <iterator>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -23,6 +21,7 @@
 #include "common/translations.h"
 #include "game/cheats_hook.h"
 #include "game/touch_context.h"
+#include "surface_sync.h"
 
 // native/gyro.cpp: aiming by turning the phone
 namespace gyro {
@@ -612,28 +611,11 @@ void RestoreDefaults(int page) {
 
 // the window's display's refresh rate, 0 when unreadable
 uint32_t RefreshRate() {
+    const float measured = surface_sync::MeasuredRefreshHz();
+    if (measured > 1.0f) return uint32_t(std::lround(measured));
     SDL_Window* w = static_cast<SDL_Window*>(Window());
     const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(w ? SDL_GetDisplayForWindow(w) : SDL_GetPrimaryDisplay());
     return m && m->refresh_rate > 1 ? uint32_t(std::lround(m->refresh_rate)) : 0;
-}
-
-// as app::Pace, at this cap
-void PaceAt(uint32_t cap) {
-    using clock = std::chrono::steady_clock;
-    static clock::time_point next = clock::now();
-    auto now = clock::now();
-    if (!cap) {
-        next = now;
-        return;
-    }
-    auto period = std::chrono::nanoseconds(1000000000ull / cap);
-    next += period;
-    if (next < now - period) next = now;
-    constexpr auto kSpinWindow = std::chrono::microseconds(250);
-    if (now + kSpinWindow < next) {
-        std::this_thread::sleep_until(next - kSpinWindow);
-    }
-    while (clock::now() < next) std::this_thread::yield();
 }
 
 }  // namespace
@@ -646,7 +628,7 @@ void PaceFrame() {
     // a few under, so a variable refresh display stays in its range and vsync never waits a whole refresh
     constexpr uint32_t kRefreshMargin = 3;
     uint32_t rate = RefreshRate();
-    PaceAt(rate > kRefreshMargin ? rate - kRefreshMargin : 0);
+    surface_sync::PaceTarget(rate > kRefreshMargin ? rate - kRefreshMargin : 0);
 }
 
 const rows::Row* rows::Page(int page, size_t* count) {

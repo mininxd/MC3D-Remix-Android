@@ -17,6 +17,10 @@ SDL_Window* Window();
 bool Foreground();
 // counts the native windows Android gave the app: the renderer makes its surface again when this changes
 uint32_t SurfaceEpoch();
+// counts SDL window resize / pixel size changes so swapchain polling avoids periodic Binder IPC
+uint32_t WindowResizeEpoch();
+// active display refresh rate in Hz (prefers live Choreographer/display timing when available)
+float DisplayRefreshHz();
 // the game thread, before a present: returns once the app is in front again
 void WaitForeground();
 // the window's size in pixels

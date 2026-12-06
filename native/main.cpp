@@ -33,6 +33,7 @@
 #include "host.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
+#include "surface_sync.h"
 
 namespace {
 
@@ -41,6 +42,7 @@ std::atomic<int> g_win_w{0};
 std::atomic<int> g_win_h{0};
 std::atomic<bool> g_foreground{true};
 std::atomic<uint32_t> g_surface_epoch{0};
+std::atomic<uint32_t> g_resize_epoch{0};
 std::mutex g_foreground_lock;
 std::condition_variable g_foreground_cv;
 
@@ -67,6 +69,7 @@ void SetForeground(bool on) {
         if (on && !g_foreground) g_surface_epoch++;
         g_foreground = on;
     }
+    surface_sync::OnForeground(on);
     g_foreground_cv.notify_all();
     LOGI("app: %s", on ? "in front" : "in the background");
 }
@@ -85,6 +88,8 @@ app::Mode ScreenMode() {
 }
 
 float RefreshRate() {
+    const float measured = surface_sync::MeasuredRefreshHz();
+    if (measured > 1.0f) return measured;
     SDL_DisplayID d = g_window ? SDL_GetDisplayForWindow(g_window) : SDL_GetPrimaryDisplay();
     const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(d);
     return m && m->refresh_rate > 1 ? m->refresh_rate : 60.0f;
@@ -97,6 +102,8 @@ namespace host {
 SDL_Window* Window() { return g_window; }
 bool Foreground() { return g_foreground; }
 uint32_t SurfaceEpoch() { return g_surface_epoch; }
+uint32_t WindowResizeEpoch() { return g_resize_epoch.load(std::memory_order_acquire); }
+float DisplayRefreshHz() { return RefreshRate(); }
 
 void WaitForeground() {
     std::unique_lock lock(g_foreground_lock);
@@ -108,6 +115,7 @@ void RefreshWindowPixels() {
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(g_window, &w, &h);
     if (w > 0 && h > 0) {
+        if (w < h) std::swap(w, h);
         g_win_w.store(w, std::memory_order_relaxed);
         g_win_h.store(h, std::memory_order_relaxed);
     }
@@ -712,22 +720,7 @@ std::recursive_mutex& UiLock() {
 }
 
 void Pace() {
-    using clock = std::chrono::steady_clock;
-    static clock::time_point next = clock::now();
-    uint32_t cap = Get().fps_cap;
-    auto now = clock::now();
-    if (!cap) {
-        next = now;
-        return;
-    }
-    auto period = std::chrono::nanoseconds(1000000000ull / cap);
-    next += period;
-    if (next < now - period) next = now;
-    constexpr auto kSpinWindow = std::chrono::microseconds(250);
-    if (now + kSpinWindow < next) {
-        std::this_thread::sleep_until(next - kSpinWindow);
-    }
-    while (clock::now() < next) std::this_thread::yield();
+    surface_sync::PaceTarget(Get().fps_cap);
 }
 
 }  // namespace app
@@ -749,10 +742,12 @@ void Dispatch(const SDL_Event& e) {
         case SDL_EVENT_DID_ENTER_FOREGROUND:
             SetForeground(true);
             host::RefreshWindowPixels();
+            g_resize_epoch.fetch_add(1u, std::memory_order_release);
             break;
         case SDL_EVENT_WINDOW_RESIZED:
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             host::RefreshWindowPixels();
+            g_resize_epoch.fetch_add(1u, std::memory_order_release);
             break;
         case SDL_EVENT_LOW_MEMORY:
             LOGW("app: Android is low on memory");

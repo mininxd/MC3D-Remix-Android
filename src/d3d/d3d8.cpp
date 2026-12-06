@@ -18,6 +18,7 @@
 #include "gpu/backend.h"
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
+#include "surface_sync.h"
 #include "xdk/d3d8.h"
 #include "xdk/hle.h"
 #include "xdk/layout.h"
@@ -658,6 +659,7 @@ void RotateBuffers() {
 }  // namespace
 
 HLE_STDCALL(D3DDevice_Swap, 1) {
+    surface_sync::RegisterGameThread();
     game::WaitWhileUnfocused();
     app::SplashFirstFrame();
     // handed over from the previous instance: the window opens on the second frame, the first picture with
@@ -690,7 +692,12 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
         }
     }
     if (do_wait) gpu::WaitGpuFrame(wait_frame);
+    const uint32_t adpf_fps = (app::Get().fps_cap >= 30u && app::Get().fps_cap != app::kFpsCapRefresh)
+                                  ? app::Get().fps_cap
+                                  : std::max(game::Opt().dynamic_target_fps, 60u);
+    surface_sync::EndWorkFrame(adpf_fps);
     app::PaceFrame();
+    surface_sync::BeginWorkFrame();
     game::objlog::BumpRenderStat(game::objlog::RenderStat::D3dSwapNoLock);
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     RotateBuffers();
