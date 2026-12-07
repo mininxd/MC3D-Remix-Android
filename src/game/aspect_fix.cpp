@@ -22,6 +22,7 @@
 #include "kernel/kernel.h"
 
 extern "C" void sub_000B9210(X86Context& ctx, uint8_t* base);
+extern "C" void sub_002D4520(X86Context& ctx, uint8_t* base);
 
 namespace game {
 namespace aspect_fix {
@@ -39,8 +40,16 @@ thread_local int tl_minimap_clear_depth = 0;
 thread_local int tl_city_map_draw_depth = 0;
 thread_local int tl_ref_par_depth    = 0;
 
+struct LocalAspectState {
+    bool active = false;
+    float pivot_x = 0.0f;
+    float sx = 1.0f;
+};
+thread_local LocalAspectState tl_local_aspect{};
+
 std::atomic<float> g_last_logged_aspect{0.0f};
 std::atomic<bool>  g_logged_ui_ortho{false};
+std::atomic<float> g_speedo_pivot_x{0.0f};
 
 struct AspectMetrics {
     uint32_t guest_w = 0;
@@ -86,17 +95,25 @@ AspectMetrics ComputeMetrics() {
 
     if (host_a > ui_ref + kAspectEps) {
         m.ultrawide_3d = true;
-        // Preserve true 16:9 / 4:3 aspect ratio for 2D HUD & GUI (un-stretched circular radar
-        // and speedometer) while 3D world keeps edge-to-edge HOR+ and full-screen fades/FMV bypass.
-        m.ui_sx = ui_aspect_rules::AdjustScaleX(ui_ref / host_a, true);
+        // Keep full-width 20:9 / 21:9 UI & menus; only Radar and Speedometer apply local 1:1 ratio.
+        m.ui_sx = ui_aspect_rules::AdjustScaleX(1.0f, false);
         m.ui_x_pad = static_cast<float>(m.guest_w) * (1.0f - m.ui_sx) * 0.5f;
         m.ultrawide_ui = m.ui_sx < 0.999f;
     }
     return m;
 }
 
+float WidgetAspectScaleX(const AspectMetrics& m) {
+    if (!m.ultrawide_3d || m.host_aspect <= 0.01f) return 1.0f;
+    return std::clamp(m.ui_ref_aspect / m.host_aspect, 0.5f, 1.0f);
+}
+
 int32_t MapXInt(int32_t x, const AspectMetrics& m) {
     return static_cast<int32_t>(std::lround(m.ui_x_pad + static_cast<float>(x) * m.ui_sx));
+}
+
+int32_t MapLocalXInt(int32_t x, float pivot_x, float sx) {
+    return static_cast<int32_t>(std::lround(pivot_x + (static_cast<float>(x) - pivot_x) * sx));
 }
 
 int16_t ClampI16(int32_t v) {
@@ -267,7 +284,8 @@ void AdjustSetWindowArgs(X86Context& ctx) {
     SyncPixelAspect();
     if (tl_minimap_vp_depth <= 0) return;
     const AspectMetrics m = ComputeMetrics();
-    if (!m.ultrawide_ui) return;
+    const bool use_local = tl_local_aspect.active && tl_local_aspect.sx < 0.999f;
+    if (!m.ultrawide_ui && !use_local) return;
 
     // sub_002D4F10(__thiscall ret 0x18): [esp+4]=x, [esp+8]=y, [esp+12]=w, [esp+16]=h
     if (!safe_mem::CanAccess(ctx.esp + 0x04u, 16u)) return;
@@ -275,8 +293,12 @@ void AdjustSetWindowArgs(X86Context& ctx) {
     const int32_t orig_w = static_cast<int32_t>(kernel::R32(ctx.esp + 0x0Cu));
     if (orig_w <= 0) return;
 
-    const int32_t new_x0 = MapXInt(orig_x, m);
-    const int32_t new_x1 = MapXInt(orig_x + orig_w, m);
+    const int32_t new_x0 = use_local
+        ? MapLocalXInt(orig_x, tl_local_aspect.pivot_x, tl_local_aspect.sx)
+        : MapXInt(orig_x, m);
+    const int32_t new_x1 = use_local
+        ? MapLocalXInt(orig_x + orig_w, tl_local_aspect.pivot_x, tl_local_aspect.sx)
+        : MapXInt(orig_x + orig_w, m);
     const int32_t new_w  = std::max<int32_t>(1, new_x1 - new_x0);
     kernel::W32(ctx.esp + 0x04u, static_cast<uint32_t>(new_x0));
     kernel::W32(ctx.esp + 0x0Cu, static_cast<uint32_t>(new_w));
@@ -357,6 +379,7 @@ void SyncHudTouchLayout(X86Context& ctx, uint8_t* base, uint32_t hud_va) {
     const int32_t speedo_anchor_x =
         EvalAnchorAxis(anchor0_base, margin_x, static_cast<int32_t>(guest_w) - margin_x) -
         (shift_speedo ? TouchSpeedoShiftX(guest_w) : 0);
+    g_speedo_pivot_x.store(static_cast<float>(speedo_anchor_x), std::memory_order_relaxed);
 
     const float scale_y = static_cast<float>(guest_h) / 480.0f;
     const float scale_x = static_cast<float>(guest_w) / 640.0f;
@@ -412,14 +435,19 @@ void SyncHudTouchLayout(X86Context& ctx, uint8_t* base, uint32_t hud_va) {
             if (cur_y != target_y) kernel::W32(w_va + 0x14u, static_cast<uint32_t>(target_y));
 
             // hudMapLocal caches its D3D sub-viewport in [w_va + 0x48] during Init() via sub_000B9210.
-            // Re-run sub_000B9210 live whenever the widget moves, mode toggles, or viewport rect drifts.
+            // Re-run sub_000B9210 live whenever the widget moves, mode toggles, or viewport rect/width drifts.
             if (child_off == 0x18u && base != nullptr && safe_mem::CanAccess(w_va + 0x40u, 0x0Cu)) {
                 const uint32_t vp = safe_mem::Read32(w_va + 0x48u, 0u);
-                if (vp != 0u && safe_mem::CanAccess(vp + 0x160u, 16u)) {
+                const int32_t map_sz = static_cast<int32_t>(safe_mem::Read32(w_va + 0x40u, 0u));
+                if (vp != 0u && map_sz > 0 && safe_mem::CanAccess(vp + 0x160u, 16u)) {
                     const int32_t vp_x = static_cast<int32_t>(safe_mem::Read32(vp + 0x160u, 0u));
                     const int32_t vp_y = static_cast<int32_t>(safe_mem::Read32(vp + 0x164u, 0u));
+                    const int32_t vp_w = static_cast<int32_t>(safe_mem::Read32(vp + 0x168u, 0u));
+                    const float wsx = WidgetAspectScaleX(m);
                     const int32_t want_vp_x = m.ultrawide_ui ? MapXInt(target_x, m) : target_x;
-                    if (moved || mode_changed || vp_y != target_y || std::abs(vp_x - want_vp_x) > 1) {
+                    const int32_t want_vp_w = std::max<int32_t>(1, static_cast<int32_t>(std::lround(static_cast<float>(map_sz) * wsx)));
+                    if (moved || mode_changed || vp_y != target_y ||
+                        std::abs(vp_x - want_vp_x) > 1 || std::abs(vp_w - want_vp_w) > 1) {
                         X86Context saved = ctx;
                         ctx.ecx = w_va;
                         X86_PUSH32(0u);
@@ -463,20 +491,25 @@ void HandleQuadBlit(X86Context& ctx, uint8_t* base, GuestFunc orig) {
     const uint32_t saved_x1 = kernel::R32(arg_base + 8u);
     const uint32_t saved_y1 = kernel::R32(arg_base + 12u);
 
-    if (tl_fs_bypass_depth <= 0 && m.ultrawide_ui) {
+    const bool use_local = tl_local_aspect.active && tl_local_aspect.sx < 0.999f;
+    if (tl_fs_bypass_depth <= 0 && (m.ultrawide_ui || use_local)) {
         const int32_t sx0 = static_cast<int32_t>(saved_x0);
         const int32_t sy0 = static_cast<int32_t>(saved_y0);
         const int32_t sx1 = static_cast<int32_t>(saved_x1);
         const int32_t sy1 = static_cast<int32_t>(saved_y1);
 
         // Preserve full-screen fades and menu backdrop covers edge-to-edge.
-        if (ui_aspect_rules::ShouldKeepFullScreenQuad(sx0, sy0, sx1, sy1, m.guest_w, m.guest_h)) {
+        if (!use_local && ui_aspect_rules::ShouldKeepFullScreenQuad(sx0, sy0, sx1, sy1, m.guest_w, m.guest_h)) {
             orig(ctx, base);
             return;
         }
 
-        const int32_t nx0 = MapXInt(sx0, m);
-        const int32_t nx1 = MapXInt(sx1, m);
+        const int32_t nx0 = use_local
+            ? MapLocalXInt(sx0, tl_local_aspect.pivot_x, tl_local_aspect.sx)
+            : MapXInt(sx0, m);
+        const int32_t nx1 = use_local
+            ? MapLocalXInt(sx1, tl_local_aspect.pivot_x, tl_local_aspect.sx)
+            : MapXInt(sx1, m);
         kernel::W32(arg_base + 0u, static_cast<uint32_t>(nx0));
         kernel::W32(arg_base + 8u, static_cast<uint32_t>(nx1));
 
@@ -492,7 +525,8 @@ void HandleQuadBlit(X86Context& ctx, uint8_t* base, GuestFunc orig) {
 
 void HandleFontBlit(X86Context& ctx, uint8_t* base, GuestFunc orig) {
     const AspectMetrics m = ComputeMetrics();
-    if (!m.ultrawide_ui || !IsMainBackbuffer() || !safe_mem::CanAccess(ctx.esp + 0x04u, 16u)) {
+    const bool use_local = tl_local_aspect.active && tl_local_aspect.sx < 0.999f;
+    if ((!m.ultrawide_ui && !use_local) || !IsMainBackbuffer() || !safe_mem::CanAccess(ctx.esp + 0x04u, 16u)) {
         orig(ctx, base);
         return;
     }
@@ -508,8 +542,12 @@ void HandleFontBlit(X86Context& ctx, uint8_t* base, GuestFunc orig) {
         return;
     }
 
+    const float sx = use_local ? tl_local_aspect.sx : m.ui_sx;
     const float orig_pos_x = ReadGuestF32(pos_va, 0.0f);
-    WriteGuestF32(pos_va, m.ui_x_pad + orig_pos_x * m.ui_sx);
+    const float new_pos_x = use_local
+        ? (tl_local_aspect.pivot_x + (orig_pos_x - tl_local_aspect.pivot_x) * sx)
+        : (m.ui_x_pad + orig_pos_x * sx);
+    WriteGuestF32(pos_va, new_pos_x);
 
     int16_t* guest_quads = reinterpret_cast<int16_t*>(kernel::HostPtr(quads_va));
     constexpr uint32_t kStackGlyphs = 256u;
@@ -525,8 +563,8 @@ void HandleFontBlit(X86Context& ctx, uint8_t* base, GuestFunc orig) {
     for (uint32_t i = 0; i < count; ++i) {
         const int32_t dx = saved[i * 4u + 0u];
         const int32_t dw = saved[i * 4u + 2u];
-        const int32_t nx0 = static_cast<int32_t>(std::lround(static_cast<float>(dx) * m.ui_sx));
-        const int32_t nx1 = static_cast<int32_t>(std::lround(static_cast<float>(dx + dw) * m.ui_sx));
+        const int32_t nx0 = static_cast<int32_t>(std::lround(static_cast<float>(dx) * sx));
+        const int32_t nx1 = static_cast<int32_t>(std::lround(static_cast<float>(dx + dw) * sx));
         guest_quads[i * 4u + 0u] = ClampI16(nx0);
         guest_quads[i * 4u + 2u] = ClampI16(nx1 - nx0);
     }
@@ -541,13 +579,20 @@ bool MapClearRectsIfMinimap(uint32_t count, const uint8_t* rects, uint32_t* out_
     if (tl_minimap_clear_depth <= 0 || !rects || !out_rects || count == 0u || count > max_rects) return false;
     if (!IsMainBackbuffer()) return false;
     const AspectMetrics m = ComputeMetrics();
-    if (!m.ultrawide_ui || m.guest_w == 0u) return false;
+    const bool use_local = tl_local_aspect.active && tl_local_aspect.sx < 0.999f;
+    if ((!m.ultrawide_ui && !use_local) || m.guest_w == 0u) return false;
 
     for (uint32_t i = 0u; i < count; ++i) {
         int32_t r[4];
         std::memcpy(r, rects + static_cast<size_t>(i) * sizeof(r), sizeof(r));
-        const int32_t l = std::max<int32_t>(0, MapXInt(r[0], m) - 1);
-        const int32_t ri = std::min<int32_t>(static_cast<int32_t>(m.guest_w), MapXInt(r[2], m) + 1);
+        const int32_t ml = use_local
+            ? MapLocalXInt(r[0], tl_local_aspect.pivot_x, tl_local_aspect.sx)
+            : MapXInt(r[0], m);
+        const int32_t mr = use_local
+            ? MapLocalXInt(r[2], tl_local_aspect.pivot_x, tl_local_aspect.sx)
+            : MapXInt(r[2], m);
+        const int32_t l = std::max<int32_t>(0, ml - 1);
+        const int32_t ri = std::min<int32_t>(static_cast<int32_t>(m.guest_w), mr + 1);
         r[0] = l;
         r[2] = std::max<int32_t>(l, ri);
         std::memcpy(out_rects + static_cast<size_t>(i) * 4u, r, sizeof(r));
@@ -565,11 +610,108 @@ ScopedFullScreenBypass::~ScopedFullScreenBypass() { --tl_fs_bypass_depth; }
 ScopedUiOrtho::ScopedUiOrtho() { ++tl_ui_ortho_depth; }
 ScopedUiOrtho::~ScopedUiOrtho() { --tl_ui_ortho_depth; }
 
-ScopedMinimapSubViewport::ScopedMinimapSubViewport() { ++tl_minimap_vp_depth; }
-ScopedMinimapSubViewport::~ScopedMinimapSubViewport() { --tl_minimap_vp_depth; }
+ScopedMinimapSubViewport::ScopedMinimapSubViewport(uint32_t radar_widget_va) {
+    ++tl_minimap_vp_depth;
+    prev_active_ = tl_local_aspect.active;
+    prev_pivot_x_ = tl_local_aspect.pivot_x;
+    prev_sx_ = tl_local_aspect.sx;
+    if (radar_widget_va != 0u && safe_mem::CanAccess(radar_widget_va + 0x10u, 8u)) {
+        const AspectMetrics m = ComputeMetrics();
+        const float sx = WidgetAspectScaleX(m);
+        if (sx < 0.999f) {
+            tl_local_aspect.active = true;
+            tl_local_aspect.pivot_x = static_cast<float>(static_cast<int32_t>(safe_mem::Read32(radar_widget_va + 0x10u, 0u)));
+            tl_local_aspect.sx = sx;
+        }
+    }
+}
+ScopedMinimapSubViewport::~ScopedMinimapSubViewport() {
+    tl_local_aspect.active = prev_active_;
+    tl_local_aspect.pivot_x = prev_pivot_x_;
+    tl_local_aspect.sx = prev_sx_;
+    --tl_minimap_vp_depth;
+}
 
-ScopedMinimapClear::ScopedMinimapClear() { ++tl_minimap_clear_depth; }
-ScopedMinimapClear::~ScopedMinimapClear() { --tl_minimap_clear_depth; }
+ScopedMinimapClear::ScopedMinimapClear(uint32_t radar_widget_va) {
+    ++tl_minimap_clear_depth;
+    prev_active_ = tl_local_aspect.active;
+    prev_pivot_x_ = tl_local_aspect.pivot_x;
+    prev_sx_ = tl_local_aspect.sx;
+    if (radar_widget_va != 0u && safe_mem::CanAccess(radar_widget_va + 0x10u, 8u)) {
+        const AspectMetrics m = ComputeMetrics();
+        const float sx = WidgetAspectScaleX(m);
+        if (sx < 0.999f) {
+            tl_local_aspect.active = true;
+            tl_local_aspect.pivot_x = static_cast<float>(static_cast<int32_t>(safe_mem::Read32(radar_widget_va + 0x10u, 0u)));
+            tl_local_aspect.sx = sx;
+        }
+    }
+}
+ScopedMinimapClear::~ScopedMinimapClear() {
+    tl_local_aspect.active = prev_active_;
+    tl_local_aspect.pivot_x = prev_pivot_x_;
+    tl_local_aspect.sx = prev_sx_;
+    --tl_minimap_clear_depth;
+}
+
+ScopedSpeedoAspect::ScopedSpeedoAspect(X86Context& ctx, uint8_t* base, uint32_t widget_va, bool has_ortho_vp)
+    : ctx_(&ctx), base_(base) {
+    prev_active_ = tl_local_aspect.active;
+    prev_pivot_x_ = tl_local_aspect.pivot_x;
+    prev_sx_ = tl_local_aspect.sx;
+
+    const AspectMetrics m = ComputeMetrics();
+    const float sx = WidgetAspectScaleX(m);
+    if (sx >= 0.999f || m.guest_w == 0u || !widget_va || !safe_mem::CanAccess(widget_va + 0x10u, 0x28u)) {
+        return;
+    }
+
+    float pivot_x = g_speedo_pivot_x.load(std::memory_order_relaxed);
+    if (pivot_x <= 0.0f) {
+        pivot_x = static_cast<float>(static_cast<int32_t>(safe_mem::Read32(widget_va + 0x10u, 0u)));
+    }
+    tl_local_aspect.active = true;
+    tl_local_aspect.pivot_x = pivot_x;
+    tl_local_aspect.sx = sx;
+
+    if (has_ortho_vp) {
+        const uint32_t vp = safe_mem::Read32(widget_va + 0x34u, 0u);
+        if (vp != 0u && safe_mem::CanAccess(vp, 0x170u) && (safe_mem::Read32(vp + 0x12Cu, 0u) & 1u) != 0u) {
+            const uint32_t vw = safe_mem::Read32(vp + 0x168u, 0u);
+            if (vw == m.guest_w) {
+                saved_m00_ = ReadGuestF32(vp + 0x04u, 0.0f);
+                saved_m30_ = ReadGuestF32(vp + 0x34u, 0.0f);
+                const float gw = static_cast<float>(m.guest_w);
+                const float new_m00 = (2.0f * sx) / gw;
+                const float new_m30 = (2.0f * pivot_x * (1.0f - sx)) / gw - 1.0f;
+                WriteGuestF32(vp + 0x04u, new_m00);
+                WriteGuestF32(vp + 0x34u, new_m30);
+                kernel::W32(vp + 0x124u, safe_mem::Read32(vp + 0x124u, 0u) | 2u);
+                patched_vp_ = vp;
+            }
+        }
+    }
+}
+
+ScopedSpeedoAspect::~ScopedSpeedoAspect() {
+    if (patched_vp_ != 0u) {
+        WriteGuestF32(patched_vp_ + 0x04u, saved_m00_);
+        WriteGuestF32(patched_vp_ + 0x34u, saved_m30_);
+        kernel::W32(patched_vp_ + 0x124u, safe_mem::Read32(patched_vp_ + 0x124u, 0u) | 2u);
+        if (ctx_ != nullptr && base_ != nullptr && safe_mem::Read32(0x00558BB4u, 0u) == patched_vp_) {
+            X86Context& ctx = *ctx_;
+            uint8_t* base = base_;
+            X86Context saved = ctx;
+            ctx.ecx = patched_vp_;
+            X86_PUSH32(0u);
+            sub_002D4520(ctx, base);
+            ctx = saved;
+        }
+    }
+    tl_local_aspect.active = prev_active_;
+    tl_local_aspect.pivot_x = prev_pivot_x_;
+    tl_local_aspect.sx = prev_sx_;
+}
 
 ScopedCityMapDraw::ScopedCityMapDraw() { ++tl_city_map_draw_depth; }
 ScopedCityMapDraw::~ScopedCityMapDraw() { --tl_city_map_draw_depth; }

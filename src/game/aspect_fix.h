@@ -56,18 +56,43 @@ public:
 
 class ScopedMinimapSubViewport {
 public:
-    ScopedMinimapSubViewport();
+    explicit ScopedMinimapSubViewport(uint32_t radar_widget_va = 0u);
     ~ScopedMinimapSubViewport();
     ScopedMinimapSubViewport(const ScopedMinimapSubViewport&) = delete;
     ScopedMinimapSubViewport& operator=(const ScopedMinimapSubViewport&) = delete;
+private:
+    bool prev_active_ = false;
+    float prev_pivot_x_ = 0.0f;
+    float prev_sx_ = 1.0f;
 };
 
 class ScopedMinimapClear {
 public:
-    ScopedMinimapClear();
+    explicit ScopedMinimapClear(uint32_t radar_widget_va = 0u);
     ~ScopedMinimapClear();
     ScopedMinimapClear(const ScopedMinimapClear&) = delete;
     ScopedMinimapClear& operator=(const ScopedMinimapClear&) = delete;
+private:
+    bool prev_active_ = false;
+    float prev_pivot_x_ = 0.0f;
+    float prev_sx_ = 1.0f;
+};
+
+class ScopedSpeedoAspect {
+public:
+    ScopedSpeedoAspect(X86Context& ctx, uint8_t* base, uint32_t widget_va, bool has_ortho_vp);
+    ~ScopedSpeedoAspect();
+    ScopedSpeedoAspect(const ScopedSpeedoAspect&) = delete;
+    ScopedSpeedoAspect& operator=(const ScopedSpeedoAspect&) = delete;
+private:
+    X86Context* ctx_ = nullptr;
+    uint8_t* base_ = nullptr;
+    bool prev_active_ = false;
+    float prev_pivot_x_ = 0.0f;
+    float prev_sx_ = 1.0f;
+    uint32_t patched_vp_ = 0u;
+    float saved_m00_ = 0.0f;
+    float saved_m30_ = 0.0f;
 };
 
 class ScopedCityMapDraw {

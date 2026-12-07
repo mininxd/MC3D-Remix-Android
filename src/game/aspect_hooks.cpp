@@ -56,30 +56,30 @@ extern "C" void sub_00363950(X86Context& ctx, uint8_t* base) {
     __imp__sub_00363950(ctx, base);
 }
 
-// 6. Minimap / radar screen sub-viewports -> align sub-viewport rect with un-stretched HUD.
+// 6. Minimap / radar screen sub-viewports -> keep local radar 1:1 circular; city map stays full-width.
 extern "C" void __imp__sub_000B9210(X86Context& ctx, uint8_t* base);
 extern "C" void sub_000B9210(X86Context& ctx, uint8_t* base) {
-    game::aspect_fix::ScopedMinimapSubViewport guard;
+    game::aspect_fix::ScopedMinimapSubViewport guard(ctx.ecx);
     __imp__sub_000B9210(ctx, base);
 }
 
 extern "C" void __imp__sub_000BA210(X86Context& ctx, uint8_t* base);
 extern "C" void sub_000BA210(X86Context& ctx, uint8_t* base) {
-    game::aspect_fix::ScopedMinimapSubViewport guard;
+    game::aspect_fix::ScopedMinimapSubViewport guard(0u);
     __imp__sub_000BA210(ctx, base);
 }
 
-// 6b. Minimap / radar renderers -> map alpha-only D3DDevice_Clear rect to ultrawide minimap bounds.
+// 6b. Minimap / radar renderers -> map alpha-only D3DDevice_Clear rect to 1:1 circular local radar bounds.
 extern "C" void __imp__sub_000C3660(X86Context& ctx, uint8_t* base);
 extern "C" void sub_000C3660(X86Context& ctx, uint8_t* base) {
-    game::aspect_fix::ScopedMinimapClear guard;
+    game::aspect_fix::ScopedMinimapClear guard(ctx.ecx);
     game::aspect_fix::ScopedCityMapDraw map_guard;
     __imp__sub_000C3660(ctx, base);
 }
 
 extern "C" void __imp__sub_000C3E70(X86Context& ctx, uint8_t* base);
 extern "C" void sub_000C3E70(X86Context& ctx, uint8_t* base) {
-    game::aspect_fix::ScopedMinimapClear guard;
+    game::aspect_fix::ScopedMinimapClear guard(0u);
     game::aspect_fix::ScopedCityMapDraw map_guard;
     __imp__sub_000C3E70(ctx, base);
 }
@@ -154,4 +154,42 @@ extern "C" void __imp__sub_000B6D00(X86Context& ctx, uint8_t* base);
 extern "C" void sub_000B6D00(X86Context& ctx, uint8_t* base) {
     game::aspect_fix::SyncHudTouchLayout(ctx, base, ctx.ecx);
     __imp__sub_000B6D00(ctx, base);
+}
+
+// 12. Speedometer cluster widgets -> apply local 1:1 circular aspect scale around anchor 0 only
+//     (leaves all other HUD elements and Flash menus full-width 20:9).
+extern "C" void __imp__sub_000DA500(X86Context& ctx, uint8_t* base);
+extern "C" void sub_000DA500(X86Context& ctx, uint8_t* base) {
+    game::aspect_fix::ScopedSpeedoAspect guard(ctx, base, ctx.ecx, true);
+    __imp__sub_000DA500(ctx, base);
+}
+
+extern "C" void __imp__sub_000D5BF0(X86Context& ctx, uint8_t* base);
+extern "C" void sub_000D5BF0(X86Context& ctx, uint8_t* base) {
+    game::aspect_fix::ScopedSpeedoAspect guard(ctx, base, ctx.ecx, true);
+    __imp__sub_000D5BF0(ctx, base);
+}
+
+extern "C" void __imp__sub_000D3C20(X86Context& ctx, uint8_t* base);
+extern "C" void sub_000D3C20(X86Context& ctx, uint8_t* base) {
+    game::aspect_fix::ScopedSpeedoAspect guard(ctx, base, ctx.ecx, true);
+    __imp__sub_000D3C20(ctx, base);
+}
+
+extern "C" void __imp__sub_000D61D0(X86Context& ctx, uint8_t* base);
+extern "C" void sub_000D61D0(X86Context& ctx, uint8_t* base) {
+    game::aspect_fix::ScopedSpeedoAspect guard(ctx, base, ctx.ecx, false);
+    __imp__sub_000D61D0(ctx, base);
+}
+
+extern "C" void __imp__sub_000D4A50(X86Context& ctx, uint8_t* base);
+extern "C" void sub_000D4A50(X86Context& ctx, uint8_t* base) {
+    game::aspect_fix::ScopedSpeedoAspect guard(ctx, base, ctx.ecx, false);
+    __imp__sub_000D4A50(ctx, base);
+}
+
+extern "C" void __imp__sub_000D4440(X86Context& ctx, uint8_t* base);
+extern "C" void sub_000D4440(X86Context& ctx, uint8_t* base) {
+    game::aspect_fix::ScopedSpeedoAspect guard(ctx, base, ctx.ecx, false);
+    __imp__sub_000D4440(ctx, base);
 }
