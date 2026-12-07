@@ -332,13 +332,13 @@ bool StepDisplayRow(int id, int step, Settings& s, char (&text)[64]) {
     game::Options& o = game::Opt();
     switch (id) {
         case kRenderResolution: {
-            // 20 to 125 in steps of 5 (default 75); adjusting switches Dynamic Resolution off cleanly
+            // 30 to 125 in steps of 5 (default 75); adjusting switches Dynamic Resolution off cleanly
             if (step) {
                 if (o.dynamic_resolution) o.dynamic_resolution = false;
-                s.render_percent = uint32_t(StepRange(int(s.render_percent), 20, 125, 5, step));
+                s.render_percent = uint32_t(StepRange(int(s.render_percent), 30, 125, 5, step));
             }
             const uint32_t shown = o.dynamic_resolution ? dynres::Percent()
-                                                        : std::clamp(s.render_percent, 20u, 125u);
+                                                        : std::clamp(s.render_percent, 30u, 125u);
             std::snprintf(text, sizeof(text), "%u", shown);
             return true;
         }
