@@ -746,8 +746,8 @@ Layout ComputeDefaultLayout(float, float) {
     L[kIdxDeleteSave]     = {0.7450f, 0.8250f, 0.0920f, false};
     L[kIdxCityLeft]       = {0.0850f, 0.1450f, 0.0920f, false};
     L[kIdxCityRight]      = {0.1900f, 0.1450f, 0.0920f, false};
-    L[kIdxBrightMinus]    = {0.7000f, 0.8250f, 0.0820f, false};
-    L[kIdxBrightPlus]     = {0.7850f, 0.8250f, 0.0820f, false};
+    L[kIdxBrightMinus]    = {0.3500f, 0.6250f, 0.0657f, false};
+    L[kIdxBrightPlus]     = {0.3500f, 0.8250f, 0.0657f, false};
     return L;
 }
 
