@@ -558,6 +558,8 @@ enum class SvgIcon : uint8_t {
     Trash,
     CityLeft,
     CityRight,
+    BrightMinus,
+    BrightPlus,
     Count,
 };
 
@@ -599,6 +601,8 @@ constexpr SvgSpec kSvgSpecs[kSvgIconCount] = {
     {"trash",           192, 192},
     {"city-left",       192, 192},
     {"city-right",      192, 192},
+    {"bright-minus",    192, 192},
+    {"bright-plus",     192, 192},
 };
 
 enum Skin : uint32_t { kOutline = 0, kSkins = 1 };
@@ -616,6 +620,7 @@ enum class When : uint8_t {
     MenusAndGarage,
     SaveDelete,
     CityMap,
+    GarageColor,
 };
 
 struct Button {
@@ -660,8 +665,10 @@ constexpr Button kButtons[] = {
     {"ok",          "OK",              SvgIcon::Ok,             kAnalogA,      game::GameAction::Count,          When::MenusAndGarage, 2.375f,         true,  false},
     {"back",        "Back",            SvgIcon::Back,           kAnalogB,      game::GameAction::Count,          When::MenusAndGarage, 2.375f,         true,  false},
     {"delete_save", "Delete Save",     SvgIcon::Trash,          kAnalogY,      game::GameAction::Count,          When::SaveDelete,     1.0f,           false, false},
-    {"city_left",   "Prev City",       SvgIcon::CityLeft,       kAnalogLT,     game::GameAction::Count,          When::CityMap,        1.0f,           false, false},
-    {"city_right",  "Next City",       SvgIcon::CityRight,      kAnalogRT,     game::GameAction::Count,          When::CityMap,        1.0f,           false, false},
+    {"city_left",    "Prev City",      SvgIcon::CityLeft,       kAnalogLT,     game::GameAction::Count,          When::CityMap,        1.0f,           false, false},
+    {"city_right",   "Next City",      SvgIcon::CityRight,      kAnalogRT,     game::GameAction::Count,          When::CityMap,        1.0f,           false, false},
+    {"bright_minus", "Brightness -",   SvgIcon::BrightMinus,    kAnalogLT,     game::GameAction::Count,          When::GarageColor,    1.0f,           false, false},
+    {"bright_plus",  "Brightness +",   SvgIcon::BrightPlus,     kAnalogRT,     game::GameAction::Count,          When::GarageColor,    1.0f,           false, false},
 };
 
 constexpr size_t kButtonCount = std::size(kButtons);
@@ -691,6 +698,8 @@ constexpr size_t kIdxBack = 22;
 constexpr size_t kIdxDeleteSave = 23;
 constexpr size_t kIdxCityLeft = 24;
 constexpr size_t kIdxCityRight = 25;
+constexpr size_t kIdxBrightMinus = 26;
+constexpr size_t kIdxBrightPlus = 27;
 
 // Screen-percentage placement:
 //   x, y in [0..1] screen shares
@@ -737,6 +746,8 @@ Layout ComputeDefaultLayout(float, float) {
     L[kIdxDeleteSave]     = {0.7450f, 0.8250f, 0.0920f, false};
     L[kIdxCityLeft]       = {0.0850f, 0.1450f, 0.0920f, false};
     L[kIdxCityRight]      = {0.1900f, 0.1450f, 0.0920f, false};
+    L[kIdxBrightMinus]    = {0.7000f, 0.8250f, 0.0820f, false};
+    L[kIdxBrightPlus]     = {0.7850f, 0.8250f, 0.0820f, false};
     return L;
 }
 
@@ -1174,6 +1185,9 @@ bool ButtonShown(size_t i) {
         case When::CityMap:
             return ctx == game::UiContext::MainMenu &&
                    game::Telemetry().in_city_map.load(std::memory_order_relaxed);
+        case When::GarageColor:
+            return ctx == game::UiContext::Garage &&
+                   game::Telemetry().in_garage_custom_color.load(std::memory_order_relaxed);
         case When::Play:
             return ctx == game::UiContext::Gameplay;
         case When::PlayCar:
@@ -1399,6 +1413,9 @@ void Resize(size_t i, float r) {
         } else if (i == kIdxCityLeft || i == kIdxCityRight) {
             g_layout[kIdxCityLeft].r = clamped;
             g_layout[kIdxCityRight].r = clamped;
+        } else if (i == kIdxBrightMinus || i == kIdxBrightPlus) {
+            g_layout[kIdxBrightMinus].r = clamped;
+            g_layout[kIdxBrightPlus].r = clamped;
         }
     }
 }

@@ -1637,6 +1637,17 @@ X86_FUNC(sub_001442A0) {
     const bool has_delta = game::ConsumeGarageTouchOrbit(dyaw, dpitch, dzoom);
     const bool touching = game::Telemetry().garage_orbit_touching.load(std::memory_order_relaxed);
 
+    if (garage != 0u && game::safe_mem::CanAccess(garage + 0x9FEu, 1u)) {
+        const bool garage_ui = game::safe_mem::Read8(garage + 0x775u, 0u) != 0u &&
+                               game::safe_mem::Read8(garage + 0x708u, 0u) == 0u &&
+                               game::safe_mem::Read8(garage + 0x9FDu, 0u) == 0u;
+        const bool custom_color = garage_ui &&
+                                  (game::safe_mem::Read8(garage + 0x774u, 5u) != 5u) &&
+                                  ((game::safe_mem::Read8(0x0050F134u, 0u) != 0u) ||
+                                   (game::safe_mem::Read8(0x0050F133u, 0u) != 0u));
+        game::Telemetry().in_garage_custom_color.store(custom_color, std::memory_order_relaxed);
+    }
+
     if (garage && (touching || has_delta)) {
         // Keep MC3D's idle showcase timer [0x004B23F0] reset while touch orbiting
         if (game::safe_mem::CanAccess(0x004B23F0u, 4u)) {
