@@ -30,7 +30,7 @@ void AdjustOrthoArgs(X86Context& ctx);
 void AdjustSetWindowArgs(X86Context& ctx);
 void AdjustHudIndicatorPos(uint32_t obj_va, uint32_t out_xy_va);
 void AdjustHudAnchorPos(uint32_t hud_va, int32_t anchor_idx, uint32_t out_x_va, uint32_t out_y_va);
-void SyncHudTouchLayout(uint32_t hud_va);
+void SyncHudTouchLayout(X86Context& ctx, uint8_t* base, uint32_t hud_va);
 void HandleQuadBlit(X86Context& ctx, uint8_t* base, GuestFunc orig);
 void HandleFontBlit(X86Context& ctx, uint8_t* base, GuestFunc orig);
 // Maps D3DRECT left/right X coords when inside ScopedMinimapClear on the main backbuffer.

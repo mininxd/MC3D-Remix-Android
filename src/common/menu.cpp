@@ -200,7 +200,7 @@ constexpr Row kGameOptionsRows[] = {
 constexpr Row kTouchRowsNoHints[] = {
     {Kind::Value, kTouchStick, "Steering Mode"},
     {Kind::Value, kTouchOpacity, "Controls Opacity"},
-    {Kind::Value, kRadarOnTop, "Radar on Top"},
+    {Kind::Value, kRadarOnTop, "Modified HUD"},
     {Kind::Value, kAutoBurnout, "Auto Burnout"},
     {Kind::Value, kAutoWeightTransfer, "Auto Weight Transfer"},
     {Kind::Action, kTouchEdit, "Edit Control Layout"},
@@ -209,7 +209,7 @@ constexpr Row kTouchRowsNoHints[] = {
 constexpr Row kTouchRowsWithHints[] = {
     {Kind::Value, kTouchStick, "Steering Mode"},
     {Kind::Value, kTouchOpacity, "Controls Opacity"},
-    {Kind::Value, kRadarOnTop, "Radar on Top"},
+    {Kind::Value, kRadarOnTop, "Modified HUD"},
     {Kind::Value, kAutoBurnout, "Auto Burnout"},
     {Kind::Value, kAutoWeightTransfer, "Auto Weight Transfer"},
     {Kind::Action, kResetHints, "Reset hint"},

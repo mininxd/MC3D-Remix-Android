@@ -143,15 +143,15 @@ extern "C" void sub_000B7080(X86Context& ctx, uint8_t* base) {
     game::aspect_fix::AdjustHudAnchorPos(hud_va, anchor_idx, out_x_va, out_y_va);
 }
 
-// 11. hudHud::Update + hudHud::Draw -> keep HUD widget screen coordinates synced live with touch/controller state.
-extern "C" void __imp__sub_000B6C4C(X86Context& ctx, uint8_t* base);
-extern "C" void sub_000B6C4C(X86Context& ctx, uint8_t* base) {
-    game::aspect_fix::SyncHudTouchLayout(ctx.esi);
-    __imp__sub_000B6C4C(ctx, base);
+// 11. hudHud::Update + hudHud::Draw -> keep HUD widget screen coordinates & radar viewport synced live.
+extern "C" void __imp__sub_000B6C20(X86Context& ctx, uint8_t* base);
+extern "C" void sub_000B6C20(X86Context& ctx, uint8_t* base) {
+    game::aspect_fix::SyncHudTouchLayout(ctx, base, ctx.ecx);
+    __imp__sub_000B6C20(ctx, base);
 }
 
 extern "C" void __imp__sub_000B6D00(X86Context& ctx, uint8_t* base);
 extern "C" void sub_000B6D00(X86Context& ctx, uint8_t* base) {
-    game::aspect_fix::SyncHudTouchLayout(ctx.ecx);
+    game::aspect_fix::SyncHudTouchLayout(ctx, base, ctx.ecx);
     __imp__sub_000B6D00(ctx, base);
 }

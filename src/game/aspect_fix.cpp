@@ -21,6 +21,8 @@
 #include "image_symbols.h"
 #include "kernel/kernel.h"
 
+extern "C" void sub_000B9210(X86Context& ctx, uint8_t* base);
+
 namespace game {
 namespace aspect_fix {
 
@@ -84,9 +86,9 @@ AspectMetrics ComputeMetrics() {
 
     if (host_a > ui_ref + kAspectEps) {
         m.ultrawide_3d = true;
-        // Fill full width on modern 20:9 / 21:9 displays so the UI window & menus match
-        // screen width instead of narrowing into a centered 16:9 column, while 3D keeps HOR+.
-        m.ui_sx = ui_aspect_rules::AdjustScaleX(1.0f, false);
+        // Preserve true 16:9 / 4:3 aspect ratio for 2D HUD & GUI (un-stretched circular radar
+        // and speedometer) while 3D world keeps edge-to-edge HOR+ and full-screen fades/FMV bypass.
+        m.ui_sx = ui_aspect_rules::AdjustScaleX(ui_ref / host_a, true);
         m.ui_x_pad = static_cast<float>(m.guest_w) * (1.0f - m.ui_sx) * 0.5f;
         m.ultrawide_ui = m.ui_sx < 0.999f;
     }
@@ -174,7 +176,7 @@ bool IsTouchTopHudDesired() {
 }
 
 bool IsTouchSpeedoShiftDesired() {
-    return game::Opt().touch_controls && input::TouchActive();
+    return IsTouchTopHudDesired();
 }
 
 int32_t TouchSpeedoShiftX(uint32_t guest_w) {
@@ -330,10 +332,11 @@ void AdjustHudAnchorPos(uint32_t hud_va, int32_t anchor_idx, uint32_t out_x_va, 
     }
 }
 
-void SyncHudTouchLayout(uint32_t hud_va) {
+void SyncHudTouchLayout(X86Context& ctx, uint8_t* base, uint32_t hud_va) {
     uint32_t guest_w = 0u, guest_h = 0u;
     if (!IsSinglePlayerHud(hud_va, guest_w, guest_h)) return;
 
+    const AspectMetrics m = ComputeMetrics();
     const bool touch_top = IsTouchTopHudDesired();
     const bool shift_speedo = IsTouchSpeedoShiftDesired();
     static std::atomic<int> s_logged_mode{-1};
@@ -341,8 +344,8 @@ void SyncHudTouchLayout(uint32_t hud_va) {
     const int prev_mode = s_logged_mode.exchange(mode_int, std::memory_order_relaxed);
     const bool mode_changed = (prev_mode != mode_int);
     if (mode_changed) {
-        LOGR("[OK] aspect_fix: touch radar layout=%s (%ux%u)",
-             touch_top ? "TOP" : "DEFAULT", guest_w, guest_h);
+        LOGR("[OK] aspect_fix: Modified HUD=%s (%ux%u uiScaleX=%.4f)",
+             touch_top ? "ON" : "OFF", guest_w, guest_h, m.ui_sx);
     }
 
     int32_t radar_x = 0;
@@ -404,8 +407,27 @@ void SyncHudTouchLayout(uint32_t hud_va) {
         } else {
             const int32_t cur_x = static_cast<int32_t>(safe_mem::Read32(w_va + 0x10u, 0u));
             const int32_t cur_y = static_cast<int32_t>(safe_mem::Read32(w_va + 0x14u, 0u));
+            const bool moved = (cur_x != target_x) || (cur_y != target_y);
             if (cur_x != target_x) kernel::W32(w_va + 0x10u, static_cast<uint32_t>(target_x));
             if (cur_y != target_y) kernel::W32(w_va + 0x14u, static_cast<uint32_t>(target_y));
+
+            // hudMapLocal caches its D3D sub-viewport in [w_va + 0x48] during Init() via sub_000B9210.
+            // Re-run sub_000B9210 live whenever the widget moves, mode toggles, or viewport rect drifts.
+            if (child_off == 0x18u && base != nullptr && safe_mem::CanAccess(w_va + 0x40u, 0x0Cu)) {
+                const uint32_t vp = safe_mem::Read32(w_va + 0x48u, 0u);
+                if (vp != 0u && safe_mem::CanAccess(vp + 0x160u, 16u)) {
+                    const int32_t vp_x = static_cast<int32_t>(safe_mem::Read32(vp + 0x160u, 0u));
+                    const int32_t vp_y = static_cast<int32_t>(safe_mem::Read32(vp + 0x164u, 0u));
+                    const int32_t want_vp_x = m.ultrawide_ui ? MapXInt(target_x, m) : target_x;
+                    if (moved || mode_changed || vp_y != target_y || std::abs(vp_x - want_vp_x) > 1) {
+                        X86Context saved = ctx;
+                        ctx.ecx = w_va;
+                        X86_PUSH32(0u);
+                        sub_000B9210(ctx, base);
+                        ctx = saved;
+                    }
+                }
+            }
         }
     }
 

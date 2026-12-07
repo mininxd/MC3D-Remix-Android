@@ -42,6 +42,7 @@ X86_EXTERN_FUNC(__imp__sub_0010B370);
 X86_EXTERN_FUNC(__imp__sub_002BF920);
 X86_EXTERN_FUNC(__imp__sub_001422D0);
 X86_EXTERN_FUNC(__imp__sub_001442A0);
+X86_EXTERN_FUNC(__imp__sub_00144B70);
 X86_EXTERN_FUNC(__imp__sub_002C5C80);
 X86_EXTERN_FUNC(__imp__sub_00144C90);
 X86_EXTERN_FUNC(__imp__sub_001474A0);
@@ -1136,6 +1137,9 @@ void UpdateTouchTelemetry() {
     tel.in_save_screen.store(in_save_screen, std::memory_order_relaxed);
     tel.in_city_map.store(in_city_map, std::memory_order_relaxed);
     tel.in_game_pause.store(pause_cam_allowed, std::memory_order_relaxed);
+    if (ctx != UiContext::Garage) {
+        tel.in_garage_custom_color.store(false, std::memory_order_relaxed);
+    }
 
     bool has_nos = false;
     bool turbo_ready = false;
@@ -1628,6 +1632,48 @@ X86_FUNC(sub_00144C90) {
 X86_FUNC(sub_001474A0) { game::cheats::RunWithZeroCost(ctx, base, __imp__sub_001474A0); }
 X86_FUNC(sub_0014E300) { game::cheats::RunWithZeroCost(ctx, base, __imp__sub_0014E300); }
 
+// Track active Garage custom-color brightness/opacity slider (L2/R2) every frame in mcGarage::UpdateCamera.
+// Verified from sub_0014D950 & sub_001519D0:
+//  - Entering "custom" (id 0x44) increments depth d = [garage + 0x448] so parent name is [garage + d*40 + 0x1A0]
+//    ("custom") and parent menu ID is [garage + d*4 + 0x1AC] (0x44).
+//  - L2/R2 controls color1A/color2A/colorA specifically for Vinyls (0x3B/0x3C), ColorShift (0x32),
+//    Window Tint (0x0F), Rim Color (0x37), Exhaust (0x39), Decals Chrome (0x3E), Trim (0x3F), 0x31, 0x77.
+X86_FUNC(sub_00144B70) {
+    const uint32_t garage = ctx.ecx;
+    bool custom_color_slider = false;
+    if (garage != 0u && game::safe_mem::CanAccess(garage + 0x1A0u, 0x860u)) {
+        const bool garage_ui = game::safe_mem::Read8(garage + 0x708u, 1u) == 0u &&
+                               game::safe_mem::Read8(garage + 0x9FDu, 1u) == 0u &&
+                               game::safe_mem::Read8(garage + 0x774u, 5u) != 5u;
+        if (garage_ui) {
+            const int32_t d = static_cast<int32_t>(game::safe_mem::Read32(garage + 0x448u, 0u));
+            if (d > 0 && d < 10) {
+                const uint32_t parent_id = game::safe_mem::Read32(garage + static_cast<uint32_t>(d) * 4u + 0x1ACu, 0u);
+                const std::string parent_name =
+                    game::safe_mem::ReadSanitizedCString(garage + static_cast<uint32_t>(d) * 40u + 0x1A0u, 32u);
+                const bool in_custom = (parent_id == 0x44u) || (parent_name == "custom");
+                if (in_custom) {
+                    const uint32_t id0 = game::safe_mem::Read32(garage + 0x1B0u, 0u);
+                    const uint32_t id1 = game::safe_mem::Read32(garage + 0x1B4u, 0u);
+                    const uint32_t gp_id = (d >= 2)
+                        ? game::safe_mem::Read32(garage + static_cast<uint32_t>(d) * 4u + 0x1A8u, 0u)
+                        : 0u;
+                    const bool has_l2r2_slider =
+                        (gp_id == 0x3Bu || gp_id == 0x3Cu || gp_id == 0x32u) ||
+                        (id1 == 0x3Bu || id1 == 0x3Cu || id1 == 0x31u || id1 == 0x37u || id1 == 0x3Eu) ||
+                        (id0 == 0x0Fu || id0 == 0x39u || id0 == 0x3Fu || id0 == 0x77u);
+                    custom_color_slider = has_l2r2_slider;
+                }
+            }
+        }
+    }
+    const bool prev = game::Telemetry().in_garage_custom_color.exchange(custom_color_slider, std::memory_order_relaxed);
+    if (prev != custom_color_slider) {
+        LOGI("[OK] garage: color brightness/opacity +/- %s", custom_color_slider ? "SHOWN" : "HIDDEN");
+    }
+    __imp__sub_00144B70(ctx, base);
+}
+
 // Native direct-touch Garage Polar Camera orbit & pinch-zoom hook on mcGarage::UpdateCameraOrbit()
 // (__thiscall void sub_001442A0() [ret]). Directly updates [cam + 0xA0] (yaw), [cam + 0xA4] (pitch),
 // and [garage + 0x92C] (FOV zoom) right before cam->Update(), bypassing Right-Stick analog simulation.
@@ -1636,17 +1682,6 @@ X86_FUNC(sub_001442A0) {
     float dyaw = 0.0f, dpitch = 0.0f, dzoom = 0.0f;
     const bool has_delta = game::ConsumeGarageTouchOrbit(dyaw, dpitch, dzoom);
     const bool touching = game::Telemetry().garage_orbit_touching.load(std::memory_order_relaxed);
-
-    if (garage != 0u && game::safe_mem::CanAccess(garage + 0x9FEu, 1u)) {
-        const bool garage_ui = game::safe_mem::Read8(garage + 0x775u, 0u) != 0u &&
-                               game::safe_mem::Read8(garage + 0x708u, 0u) == 0u &&
-                               game::safe_mem::Read8(garage + 0x9FDu, 0u) == 0u;
-        const bool custom_color = garage_ui &&
-                                  (game::safe_mem::Read8(garage + 0x774u, 5u) != 5u) &&
-                                  ((game::safe_mem::Read8(0x0050F134u, 0u) != 0u) ||
-                                   (game::safe_mem::Read8(0x0050F133u, 0u) != 0u));
-        game::Telemetry().in_garage_custom_color.store(custom_color, std::memory_order_relaxed);
-    }
 
     if (garage && (touching || has_delta)) {
         // Keep MC3D's idle showcase timer [0x004B23F0] reset while touch orbiting

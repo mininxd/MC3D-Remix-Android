@@ -14,6 +14,7 @@
 #include "d3d/gpu_frame.h"
 #include "game/aspect_fix.h"
 #include "game/object_logger.h"
+#include "game/rt_tracker.h"
 #include "game/touch_context.h"
 #include "gpu/backend.h"
 #include "gpu/texture.h"
@@ -594,6 +595,7 @@ HLE_STDCALL(D3DDevice_SetRenderTarget, 2) {
     Release(ctx, old_zs);
     g_state.rt = SurfaceOf(rt);
     g_state.zs = SurfaceOf(zs);
+    game::rt_tracker::RecordActiveTargets(g_state);
     // SetRenderTarget resets the viewport to the whole target
     uint32_t w;
     uint32_t h;
@@ -717,7 +719,9 @@ HLE_STDCALL(D3DDevice_Clear, 6) {
 
 HLE_STDCALL(D3DDevice_CopyRects, 5) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
-    if (g_backend) g_backend->Copy(SurfaceOf(a[0]), SurfaceOf(a[3]), a[2], a[1], a[4]);
+    const gpu::Surface dst = SurfaceOf(a[3]);
+    if (dst.data) game::rt_tracker::RecordTargetData(mem::VirtualFromPhysical(dst.data));
+    if (g_backend) g_backend->Copy(SurfaceOf(a[0]), dst, a[2], a[1], a[4]);
     return 0;
 }
 

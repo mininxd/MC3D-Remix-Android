@@ -376,7 +376,7 @@ bool StreamFrame(Voice& v, float s[2]) {
         f = uint32_t(v.pos);
     }
     if (v.packets.empty()) {
-        if (v.active && !v.ending && v.pos > 0) {
+        if (v.active && !v.ending && v.pos > 0 && v.pkts_since_reset >= 2u) {
             game::objlog::RecordAudioPacketEvent(3);
         }
         v.pos = 0;
@@ -426,7 +426,7 @@ void SkipStreamBlock(Voice& v, uint32_t frames, double step) {
         f = uint32_t(v.pos);
     }
     if (v.packets.empty()) {
-        if (v.active && !v.ending && v.pos > 0) {
+        if (v.active && !v.ending && v.pos > 0 && v.pkts_since_reset >= 2u) {
             game::objlog::RecordAudioPacketEvent(3);
         }
         v.pos = 0;
@@ -615,7 +615,7 @@ void Start() {
     // gameplay frames (16-33ms) never race guest XACT/radio callbacks while loading-screen stalls
     // recover quickly without stream underruns.
     StartHostThread("dsound", [](X86Context& ctx) {
-        constexpr int64_t kStalePumpMs = 28;
+        constexpr int64_t kStalePumpMs = 18;
         for (;;) {
             std::vector<Done> done;
             {

@@ -23,7 +23,7 @@ thread_local uint32_t tl_last_zs = 0u;
 }  // namespace
 
 void RecordTargetData(uint32_t data_va) {
-    if (!data_va) return;
+    if (!data_va || !game::Opt().debug_logging) return;
     std::lock_guard<std::mutex> lk(g_rt_mu);
     if (g_known_targets.size() >= kMaxTrackedTargets) return;
     if (g_known_targets.insert(data_va).second) {
