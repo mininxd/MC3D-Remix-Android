@@ -209,7 +209,7 @@ void Init() {
         const logfmt::Severity vk_lv = IsBgra8VertexSupported() ? logfmt::Severity::Info : logfmt::Severity::Danger;
         std::lock_guard<std::mutex> lk(detail::IoMutex());
         detail::EnsureOpenLocked();
-        detail::WriteLineLocked(vk_lv, true, "%s", vk_line.c_str());
+        detail::WriteUniqueLineLocked(vk_lv, true, "%s", vk_line.c_str());
         LOGR("[%s] %s", IsBgra8VertexSupported() ? "INFO" : "DANGER", vk_line.c_str());
     });
 }
@@ -240,14 +240,14 @@ void LogModelLoad(const char* kind, const char* name, uint32_t obj_va, uint32_t 
         if (detail::InsertBoundedLocked(g_logged_loads, sig, kMaxLoggedLoads)) {
             if (d3dtex) {
                 const gpu::FormatInfo& fi = gpu::Format(desc.format);
-                detail::WriteLineLocked(logfmt::Severity::Info, true,
-                                        "[LOAD_TEX] name=\"%s\" gfx=0x%08X d3d=0x%08X %s %ux%u data=0x%08X",
-                                        safe_name, obj_va, d3dtex, fi.name ? fi.name : "UNK",
-                                        desc.width, desc.height, desc.data);
+                detail::WriteUniqueLineLocked(logfmt::Severity::Info, true,
+                                              "[LOAD_TEX] name=\"%s\" gfx=0x%08X d3d=0x%08X %s %ux%u data=0x%08X",
+                                              safe_name, obj_va, d3dtex, fi.name ? fi.name : "UNK",
+                                              desc.width, desc.height, desc.data);
             } else {
-                detail::WriteLineLocked(logfmt::Severity::Info, true,
-                                        "[LOAD_TEX] name=\"%s\" gfx=0x%08X aux=0x%08X",
-                                        safe_name, obj_va, aux);
+                detail::WriteUniqueLineLocked(logfmt::Severity::Info, true,
+                                              "[LOAD_TEX] name=\"%s\" gfx=0x%08X aux=0x%08X",
+                                              safe_name, obj_va, aux);
             }
         }
         return;
@@ -255,9 +255,9 @@ void LogModelLoad(const char* kind, const char* name, uint32_t obj_va, uint32_t 
 
     detail::RegisterModelLocked(obj_va, safe_name);
     if (detail::InsertBoundedLocked(g_logged_loads, sig, kMaxLoggedLoads)) {
-        detail::WriteLineLocked(logfmt::Severity::Info, true,
-                                "[LOAD_%s] name=\"%s\" obj=0x%08X aux=0x%08X",
-                                kind ? kind : "MOD", safe_name, obj_va, aux);
+        detail::WriteUniqueLineLocked(logfmt::Severity::Info, true,
+                                      "[LOAD_%s] name=\"%s\" obj=0x%08X aux=0x%08X",
+                                      kind ? kind : "MOD", safe_name, obj_va, aux);
     }
 }
 
@@ -267,8 +267,8 @@ void LogResourcePageIn(const char* kind, uint32_t rsc_va, uint32_t arr_va, uint3
     std::lock_guard<std::mutex> lk(detail::IoMutex());
     const uint64_t sig = Mix64(Mix64(rsc_va, arr_va), count);
     if (!detail::InsertBoundedLocked(g_logged_loads, sig, kMaxLoggedLoads)) return;
-    detail::WriteLineLocked(logfmt::Severity::Info, true, "[%s] rsc=0x%08X arr=0x%08X count=%u",
-                            kind ? kind : "PAGE", rsc_va, arr_va, count);
+    detail::WriteUniqueLineLocked(logfmt::Severity::Info, true, "[%s] rsc=0x%08X arr=0x%08X count=%u",
+                                  kind ? kind : "PAGE", rsc_va, arr_va, count);
 
     if (std::strcmp(kind, "PAGE_TEX") == 0 && arr_va && count > 0) {
         const uint32_t lim = std::min<uint32_t>(count, 64u);
@@ -360,19 +360,6 @@ void LogDrawState(const gpu::State& s) {
     constexpr uint32_t kMaxDetailLogLines = 1536u;
     constexpr uint32_t kMaxEffectLogLines = 384u;
     constexpr uint32_t kMaxAnomalyLogLines = 256u;
-    if (is_new_effect) {
-        if (++s_effect_lines >= kMaxEffectLogLines) {
-            s_effect_budget_full.store(true, std::memory_order_relaxed);
-        }
-    } else if (!under_cap && anom.flags != kAnomNone) {
-        if (++s_anom_lines >= kMaxAnomalyLogLines) {
-            s_anom_budget_full.store(true, std::memory_order_relaxed);
-        }
-    } else {
-        if (++s_normal_lines >= kMaxDetailLogLines) {
-            s_normal_budget_full.store(true, std::memory_order_relaxed);
-        }
-    }
 
     const char* section = SectionTagForDraw(anom.is_3d, eff_name);
     const std::string model_name = detail::LookupModelLocked(obj_va, s.streams[0].vb, s.index_buffer);
@@ -381,8 +368,9 @@ void LogDrawState(const gpu::State& s) {
     const bool flush_now = is_new_effect ||
                            (s_normal_lines <= 64u && (sev == logfmt::Severity::Error || sev == logfmt::Severity::Danger));
 
+    bool wrote_new = false;
     if (s.ps) {
-        detail::WriteLineLocked(
+        wrote_new = detail::WriteUniqueLineLocked(
             sev, flush_now,
             "[%s] tag=%s obj=0x%08X%s%s vs=0x%08X(%s,r=0x%X) vb0=0x%08X(s=%u) ib=0x%08X "
             "ps=0x%08X(modes=0x%05X,mask=0x%X)%s%s ANOMALY=[%s]",
@@ -393,7 +381,7 @@ void LogDrawState(const gpu::State& s) {
             s.ps->handle, s.rs[gpu::kRsPsTextureModes], ps_mask,
             blend_eff.c_str(), tex_desc.c_str(), anom.summary.c_str());
     } else {
-        detail::WriteLineLocked(
+        wrote_new = detail::WriteUniqueLineLocked(
             sev, flush_now,
             "[%s] tag=%s obj=0x%08X%s%s vs=0x%08X(%s,r=0x%X) vb0=0x%08X(s=%u) ib=0x%08X "
             "FF cop=(%u,%u,%u,%u) a1=(%u,%u,%u) a2=(%u,%u,%u) aop=(%u,%u,%u) res=(%u,%u) tfa=0x%08X lit=%u(%u)%s%s ANOMALY=[%s]",
@@ -410,6 +398,22 @@ void LogDrawState(const gpu::State& s) {
             s.rs[gpu::kRsTextureFactor],
             s.rs[gpu::kRsLighting] & 1u, s.light_enable,
             blend_eff.c_str(), tex_desc.c_str(), anom.summary.c_str());
+    }
+
+    if (wrote_new) {
+        if (is_new_effect) {
+            if (++s_effect_lines >= kMaxEffectLogLines) {
+                s_effect_budget_full.store(true, std::memory_order_relaxed);
+            }
+        } else if (!under_cap && anom.flags != kAnomNone) {
+            if (++s_anom_lines >= kMaxAnomalyLogLines) {
+                s_anom_budget_full.store(true, std::memory_order_relaxed);
+            }
+        } else {
+            if (++s_normal_lines >= kMaxDetailLogLines) {
+                s_normal_budget_full.store(true, std::memory_order_relaxed);
+            }
+        }
     }
 }
 
@@ -453,7 +457,7 @@ void LogAudioVoice(const char* event, uint32_t obj_va, bool is_stream, uint16_t 
 
     const bool bad_fmt = (tag != 1u && tag != 0x69u);
     const logfmt::Severity lv = bad_fmt ? logfmt::Severity::Error : logfmt::Severity::Info;
-    detail::WriteLineLocked(
+    detail::WriteUniqueLineLocked(
         lv, bad_fmt || is_stream,
         "[AUDIO_VOICE] ev=%s kind=%s obj=0x%08X fmt=%s(0x%X) ch=%u rate=%u bits=%u 3d=%u maxPkt=%u cb=0x%08X bins=[%s]",
         event ? event : "EVT", is_stream ? "STREAM" : "BUF", obj_va,
@@ -464,26 +468,30 @@ void LogAudioVoice(const char* event, uint32_t obj_va, bool is_stream, uint16_t 
 void LogAudioPitch(uint32_t obj_va, bool is_stream, uint32_t base_rate, int32_t raw_pitch, uint32_t freq_hz) {
     if (!game::Opt().debug_logging) return;
     Init();
-    const uint32_t n = g_audio_pitch_logs.fetch_add(1u, std::memory_order_relaxed);
-    if (n >= 24u) return;
+    if (g_audio_pitch_logs.load(std::memory_order_relaxed) >= 24u) return;
     std::lock_guard<std::mutex> lk(detail::IoMutex());
-    detail::WriteLineLocked(
-        logfmt::Severity::Info, false,
-        "[AUDIO_PITCH] kind=%s obj=0x%08X baseRate=%u rawPitch=%d -> freqHz=%u",
-        is_stream ? "STREAM" : "BUF", obj_va, base_rate, raw_pitch, freq_hz);
+    if (g_audio_pitch_logs.load(std::memory_order_relaxed) >= 24u) return;
+    if (detail::WriteUniqueLineLocked(
+            logfmt::Severity::Info, false,
+            "[AUDIO_PITCH] kind=%s obj=0x%08X baseRate=%u rawPitch=%d -> freqHz=%u",
+            is_stream ? "STREAM" : "BUF", obj_va, base_rate, raw_pitch, freq_hz)) {
+        g_audio_pitch_logs.fetch_add(1u, std::memory_order_relaxed);
+    }
 }
 
 void LogAudioIssue(bool is_error, const char* tag, uint32_t obj_va, const char* detail_msg) {
     if (!game::Opt().debug_logging) return;
     Init();
-    const uint32_t n = g_audio_issue_logs.fetch_add(1u, std::memory_order_relaxed);
-    if (n >= 64u) return;
+    if (g_audio_issue_logs.load(std::memory_order_relaxed) >= 64u) return;
     std::lock_guard<std::mutex> lk(detail::IoMutex());
-    detail::WriteLineLocked(
-        is_error ? logfmt::Severity::Error : logfmt::Severity::Warn, true,
-        "[%s] tag=%s obj=0x%08X %s",
-        is_error ? "AUDIO_ERROR" : "AUDIO_WARN",
-        tag ? tag : "AUDIO", obj_va, detail_msg ? detail_msg : "");
+    if (g_audio_issue_logs.load(std::memory_order_relaxed) >= 64u) return;
+    if (detail::WriteUniqueLineLocked(
+            is_error ? logfmt::Severity::Error : logfmt::Severity::Warn, true,
+            "[%s] tag=%s obj=0x%08X %s",
+            is_error ? "AUDIO_ERROR" : "AUDIO_WARN",
+            tag ? tag : "AUDIO", obj_va, detail_msg ? detail_msg : "")) {
+        g_audio_issue_logs.fetch_add(1u, std::memory_order_relaxed);
+    }
 }
 
 void RecordAudioPacketEvent(int kind) {
@@ -544,7 +552,7 @@ void WriteRenderAuditV(logfmt::Severity sev, bool flush_now, uint64_t sig_salt,
 
     std::lock_guard<std::mutex> lk(detail::IoMutex());
     if (!detail::InsertBoundedLocked(g_logged_render_audits, sig, kMaxLoggedRenderAudits)) return;
-    detail::WriteLineLocked(sev, flush_now, "[RENDER_AUDIT] tag=%s %s", safe_tag, detail_buf);
+    detail::WriteUniqueLineLocked(sev, flush_now, "[RENDER_AUDIT] tag=%s %s", safe_tag, detail_buf);
 }
 
 }  // namespace

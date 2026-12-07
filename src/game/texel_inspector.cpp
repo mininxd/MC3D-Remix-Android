@@ -115,6 +115,7 @@ TexSampleClass ClassifyTexelPayload(const gpu::TextureDesc& d, const gpu::Format
     bool all_rgb_zero = is_argb32 || (d.format == 0x3Au || d.format == 0x3Fu);
     bool all_white_alpha_mask = (is_a8 || is_argb32 || is_dxt_alpha);
     bool any_alpha_non_ff = false;
+    bool any_non_opaque = false;
     bool all_equal = true;
     uint32_t first_dwords[4] = {};
     bool have_first = false;
@@ -139,6 +140,8 @@ TexSampleClass ClassifyTexelPayload(const gpu::TextureDesc& d, const gpu::Format
             block_transparent = IsUncompressedDwordTransparent(d.format, cur[0]);
         }
         if (!block_transparent) all_transparent = false;
+
+        if (is_argb32 && (cur[0] >> 24u) != 0xFFu) any_non_opaque = true;
 
         if (all_white_alpha_mask) {
             if (is_a8) {
@@ -174,7 +177,13 @@ TexSampleClass ClassifyTexelPayload(const gpu::TextureDesc& d, const gpu::Format
     if (!any_accessible) return TexSampleClass::OutOfRam;
     if (all_transparent) return TexSampleClass::TransparentZero;
     if (all_zero) return TexSampleClass::ZeroBlack;
-    if (all_rgb_zero) return TexSampleClass::AlphaZeroBlack;
+    // Black-RGB A8R8G8B8 textures with varying alpha (drop shadows, vignettes, radial masks)
+    // are valid alpha-mask artwork, matching ClassifyP8WithPalette above.
+    if (all_rgb_zero) {
+        return (is_argb32 && any_non_opaque && !all_equal)
+            ? TexSampleClass::Varied
+            : TexSampleClass::AlphaZeroBlack;
+    }
     if (all_ff) return TexSampleClass::SolidWhite;
     if (all_white_alpha_mask && any_alpha_non_ff) return TexSampleClass::WhiteRgbAlphaMask;
     if (all_equal) return TexSampleClass::SolidConst;

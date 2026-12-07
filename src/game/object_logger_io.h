@@ -15,6 +15,9 @@ namespace detail {
 std::mutex& IoMutex();
 void EnsureOpenLocked();
 void WriteLineLocked(logfmt::Severity lv, bool flush_now, const char* fmt, ...);
+// Writes only if this canonical detection has not already been collected in object_logs.txt
+// (in this session or any previous session). Returns true if a new line was written.
+bool WriteUniqueLineLocked(logfmt::Severity lv, bool flush_now, const char* fmt, ...);
 void WriteFormatted(logfmt::Severity lv, bool flush_now, const char* fmt, ...);
 
 void RegisterModelLocked(uint32_t obj_va, const char* name);

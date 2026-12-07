@@ -36,6 +36,9 @@ void HandleFontBlit(X86Context& ctx, uint8_t* base, GuestFunc orig);
 // Maps D3DRECT left/right X coords when inside ScopedMinimapClear on the main backbuffer.
 // Returns true and writes mapped int32_t[4]*count rects into out_rects if remapping applied.
 bool MapClearRectsIfMinimap(uint32_t count, const uint8_t* rects, uint32_t* out_rects, uint32_t max_rects);
+// Remaps immediate-mode 2D quad X coords in sub_002D5E40 when hudMapLocal temporarily binds
+// the global fullscreen UI viewport (prevents right-edge vertical rectangle reflection bleed).
+void AdjustMinimapImmediateQuad();
 
 // RAII thread-local scope guards for classifying draw & viewport contexts.
 class ScopedFullScreenBypass {

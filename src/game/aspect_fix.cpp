@@ -600,6 +600,46 @@ bool MapClearRectsIfMinimap(uint32_t count, const uint8_t* rects, uint32_t* out_
     return true;
 }
 
+void AdjustMinimapImmediateQuad() {
+    if (tl_minimap_clear_depth <= 0 || !tl_local_aspect.active || tl_local_aspect.sx >= 0.999f) return;
+    if (!IsMainBackbuffer()) return;
+
+    // Only adjust immediate quads drawn after sub_002D6CC0(1) switched to the global 2D UI viewport.
+    // Draws inside hudMapLocal's own sub-viewport ([esi + 0x48]) are already narrowed to 1:1.
+    const uint32_t cur_vp = safe_mem::Read32(0x00558BB4u, 0u);
+    const uint32_t ui_vp = safe_mem::Read32(addr::kGlobalUiViewport, 0u);
+    if (cur_vp == 0u || cur_vp != ui_vp) return;
+
+    const uint32_t fvf = safe_mem::Read32(0x00559A90u, 0u);
+    uint32_t stride = 0u;
+    uint32_t end_va = 0u;
+    if (fvf == 0x142u) {
+        stride = 24u;
+        end_va = safe_mem::Read32(0x00559A6Cu, 0u);
+    } else if (fvf == 0x152u) {
+        stride = 36u;
+        end_va = safe_mem::Read32(0x00559A98u, 0u);
+    } else {
+        return;
+    }
+
+    const uint32_t hdr_va = safe_mem::Read32(0x00559A7Cu, 0u);
+    if (hdr_va == 0u || end_va <= hdr_va + 4u) return;
+    const uint32_t bytes = end_va - (hdr_va + 4u);
+    if ((bytes % stride) != 0u) return;
+    const uint32_t count = bytes / stride;
+    if (count == 0u || count > 64u) return;
+
+    const uint32_t start = hdr_va + 4u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t va = start + i * stride;
+        if (!safe_mem::CanAccess(va, 4u)) break;
+        const float orig_x = ReadGuestF32(va, 0.0f);
+        const float new_x = tl_local_aspect.pivot_x + (orig_x - tl_local_aspect.pivot_x) * tl_local_aspect.sx;
+        WriteGuestF32(va, new_x);
+    }
+}
+
 // ============================================================================
 // RAII Scope Guards
 // ============================================================================

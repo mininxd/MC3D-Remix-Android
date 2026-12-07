@@ -39,6 +39,7 @@ extern "C" void sub_002D5E40(X86Context& ctx, uint8_t* base) {
     game::objlog::ScopedVertexProbe vprobe;
     if (dbg) game::objlog::ProbeImmediatePushColors();
     game::objlog::SetDrawHint("sub_002D5E40", 0u);
+    game::aspect_fix::AdjustMinimapImmediateQuad();
     game::render_accuracy::ApplyRenderAccuracy();
     __imp__sub_002D5E40(ctx, base);
     game::objlog::ClearDrawHint();

@@ -667,8 +667,8 @@ constexpr Button kButtons[] = {
     {"delete_save", "Delete Save",     SvgIcon::Trash,          kAnalogY,      game::GameAction::Count,          When::SaveDelete,     1.0f,           false, false},
     {"city_left",    "Prev City",      SvgIcon::CityLeft,       kAnalogLT,     game::GameAction::Count,          When::CityMap,        1.0f,           false, false},
     {"city_right",   "Next City",      SvgIcon::CityRight,      kAnalogRT,     game::GameAction::Count,          When::CityMap,        1.0f,           false, false},
-    {"bright_minus", "Brightness -",   SvgIcon::BrightMinus,    kAnalogLT,     game::GameAction::Count,          When::GarageColor,    1.0f,           false, false},
-    {"bright_plus",  "Brightness +",   SvgIcon::BrightPlus,     kAnalogRT,     game::GameAction::Count,          When::GarageColor,    1.0f,           false, false},
+    {"bright_minus", "Brightness -",   SvgIcon::BrightMinus,    kAnalogWhite,  game::GameAction::Count,          When::GarageColor,    1.0f,           false, false},
+    {"bright_plus",  "Brightness +",   SvgIcon::BrightPlus,     kAnalogBlack,  game::GameAction::Count,          When::GarageColor,    1.0f,           false, false},
 };
 
 constexpr size_t kButtonCount = std::size(kButtons);
