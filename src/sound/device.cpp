@@ -81,7 +81,7 @@ static void AuditExports() {
 }
 
 HLE_STDCALL(DirectSoundCreate, 3) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<SoundMutex> lock(g_lock);
     Start();
     if (!g_ds) {
         AuditExports();
@@ -107,13 +107,13 @@ HLE_STDCALL(IDirectSound_GetSpeakerConfig, 2) {
 }
 HLE_STDCALL(IDirectSound_SetEffectData, 6) { return 0; }
 HLE_STDCALL(IDirectSound_EnableHeadphones, 2) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<SoundMutex> lock(g_lock);
     g_headphones = a[1] != 0;
     return 0;
 }
 // (this, mix bin, headroom)
 HLE_STDCALL(IDirectSound_SetMixBinHeadroom, 3) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<SoundMutex> lock(g_lock);
     if (a[1] < 32) g_bin_headroom[a[1]] = a[2] & 7;
     return 0;
 }
@@ -138,12 +138,12 @@ HLE_STDCALL(IDirectSound_SetI3DL2Listener, 3) {
     return 0;
 }
 HLE_STDCALL(IDirectSound_SetPosition, 5) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<SoundMutex> lock(g_lock);
     for (int i = 0; i < 3; i++) g_listener[i] = F32(a[1 + i]);
     return 0;
 }
 HLE_STDCALL(IDirectSound_SetOrientation, 8) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<SoundMutex> lock(g_lock);
     for (int i = 0; i < 3; i++) {
         g_front[i] = F32(a[1 + i]);
         g_top[i] = F32(a[4 + i]);
@@ -155,7 +155,7 @@ HLE_STDCALL(DirectSoundDoWork, 0) {
     game::objlog::RecordAudioPumpEvent(false);
     std::vector<Done> done;
     {
-        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        std::lock_guard<SoundMutex> lock(g_lock);
         done.assign(g_done.begin(), g_done.end());
         g_done.clear();
     }
@@ -164,7 +164,7 @@ HLE_STDCALL(DirectSoundDoWork, 0) {
 }
 // starts together every voice played or unpaused with the synch playback flag
 HLE_STDCALL(IDirectSound_SynchPlayback, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<SoundMutex> lock(g_lock);
     for (auto& slot : g_voices) slot.voice->sync = false;
     return 0;
 }

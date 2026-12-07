@@ -34,5 +34,8 @@ constexpr uint32_t kOutputMono = 3;
 void SetOutputMode(uint32_t mode);
 // any thread: paused, the output stops and the mixer is not run, so every voice and stream keeps its place
 void SetPaused(bool paused);
+// SDL main thread: recover output stream on route/device changes, resume, or silent Android AAudio stalls
+void OnDeviceEvent(uint32_t event_type);
+void Tick();
 
 }  // namespace audio

@@ -26,7 +26,7 @@ constexpr uint32_t kStreamDescMixBins = 20;
 HLE_STDCALL(DirectSoundCreateStream, 2) {
     XDK_REQUIRE("dsound", XDK_KEY(CDirectSoundStream_Vtable), XDK_KEY(CDirectSoundStream_Vtable2),
                 XDK_DATA(DSound_StreamVtable), XDK_DATA(DSound_StreamVtable2));
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<SoundMutex> lock(g_lock);
     Start();
     uint32_t desc = a[0];
     uint32_t obj = mem::AllocSystem(0x80);
@@ -56,7 +56,7 @@ HLE_STDCALL(DirectSoundCreateStream, 2) {
         uint32_t r;                                             \
         std::vector<Done> flushed;                              \
         {                                                       \
-            std::lock_guard<std::recursive_mutex> lock(g_lock); \
+            std::lock_guard<SoundMutex> lock(g_lock); \
             Voice* v = Find(a[0]);                              \
             r = v ? str_##name(*v, a) : kErrorFail;             \
             flushed.swap(t_flushed);                            \
@@ -158,7 +158,7 @@ HLE_STDCALL(CDirectSoundStream_Process, 3) {
     uint32_t r = 0;
     std::vector<Done> flushed;
     {
-        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        std::lock_guard<SoundMutex> lock(g_lock);
         Voice* vp = Find(a[0]);
         if (!vp) {
             r = kErrorFail;

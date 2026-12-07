@@ -25,6 +25,7 @@
 #include <toml++/toml.hpp>
 
 #include "app/app.h"
+#include "audio/output.h"
 #include "build_info.h"
 #include "common/options.h"
 #include "core/input.h"
@@ -743,6 +744,12 @@ void Dispatch(const SDL_Event& e) {
             SetForeground(true);
             host::RefreshWindowPixels();
             g_resize_epoch.fetch_add(1u, std::memory_order_release);
+            audio::OnDeviceEvent(e.type);
+            break;
+        case SDL_EVENT_AUDIO_DEVICE_ADDED:
+        case SDL_EVENT_AUDIO_DEVICE_REMOVED:
+        case SDL_EVENT_AUDIO_DEVICE_FORMAT_CHANGED:
+            audio::OnDeviceEvent(e.type);
             break;
         case SDL_EVENT_WINDOW_RESIZED:
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -825,6 +832,7 @@ int main(int, char**) {
         const uint64_t now_ms = SDL_GetTicks();
         if (now_ms >= next_pump_ms) {
             touch::Pump();
+            audio::Tick();
             next_pump_ms = now_ms + 100u;
         }
     }

@@ -572,16 +572,18 @@ void Render(float* out, uint32_t frames) {
     uint32_t active_buffers = 0;
     float rev_peak = 0.0f;
     {
-        std::lock_guard<std::recursive_mutex> lock(g_lock);
-        for (auto& slot : g_voices) {
-            Voice& v = *slot.voice;
-            if (v.paused || v.sync || (!v.stream && !v.playing)) continue;
-            if (v.stream) {
-                if (!v.packets.empty()) ++active_streams;
-            } else {
-                ++active_buffers;
+        std::unique_lock<SoundMutex> lock(g_lock, std::defer_lock);
+        if (lock.try_lock_for(std::chrono::milliseconds(2))) {
+            for (auto& slot : g_voices) {
+                Voice& v = *slot.voice;
+                if (v.paused || v.sync || (!v.stream && !v.playing)) continue;
+                if (v.stream) {
+                    if (!v.packets.empty()) ++active_streams;
+                } else {
+                    ++active_buffers;
+                }
+                MixVoice(v, out, send.data(), frames);
             }
-            MixVoice(v, out, send.data(), frames);
         }
     }
     // Run 14-delay-line I3DL2 reverb DSP outside sound::g_lock so game-thread DirectSound calls never stall.
@@ -619,7 +621,7 @@ void Start() {
         for (;;) {
             std::vector<Done> done;
             {
-                std::unique_lock<std::recursive_mutex> lock(g_lock);
+                std::unique_lock<SoundMutex> lock(g_lock);
                 g_done_cv.wait_for(lock, std::chrono::milliseconds(5));
                 const int64_t last_pump = g_pumped.load(std::memory_order_relaxed);
                 if (last_pump != 0 && (NowMs() - last_pump) < kStalePumpMs) continue;

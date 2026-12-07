@@ -139,7 +139,8 @@ struct VoiceSlot {
     std::unique_ptr<Voice> voice;
 };
 
-inline std::recursive_mutex g_lock;
+using SoundMutex = std::recursive_timed_mutex;
+inline SoundMutex g_lock;
 inline std::mutex g_reverb_lock;
 inline std::mutex g_callback_lock;
 inline std::vector<VoiceSlot> g_voices;

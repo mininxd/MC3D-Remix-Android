@@ -12,7 +12,7 @@ constexpr uint32_t kBufferDescFormat = 12;
 constexpr uint32_t kBufferDescMixBins = 16;
 
 static uint32_t NewBuffer(uint32_t desc, uint32_t out) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<SoundMutex> lock(g_lock);
     Start();
     uint32_t obj = mem::AllocSystem(0x40);
     std::memset(HostPtr(obj), 0, 0x40);
@@ -40,7 +40,7 @@ HLE_STDCALL(IDirectSound_CreateSoundBuffer, 4) { return NewBuffer(a[1], a[2]); }
 #define BUFFER(name, nargs)                                 \
     static uint32_t buf_##name(Voice& v, const Args& a);    \
     HLE_STDCALL(IDirectSoundBuffer_##name, nargs) {         \
-        std::lock_guard<std::recursive_mutex> lock(g_lock); \
+        std::lock_guard<SoundMutex> lock(g_lock); \
         Voice* v = Find(a[0]);                              \
         return v ? buf_##name(*v, a) : kErrorFail;          \
     }                                                       \
