@@ -1,5 +1,8 @@
-// mixer output through an SDL audio stream (AAudio underneath): the 5.1 mix folded to the stereo pair Android plays
-#include <SDL3/SDL.h>
+// Low-latency Android audio output via Google Oboe (AAudio Exclusive/LowLatency with OpenSL ES fallback).
+// Folds the 5.1 Xbox mixer output to stereo/mono with zero-allocation real-time callbacks,
+// LatencyTuner dynamic buffer sizing, and automatic disconnect/route-change recovery.
+#include <SDL3/SDL_events.h>
+#include <oboe/Oboe.h>
 
 #include <algorithm>
 #include <atomic>
@@ -9,9 +12,6 @@
 #include <memory>
 #include <mutex>
 #include <vector>
-#if defined(__ANDROID__) || defined(__linux__)
-#include <sys/resource.h>
-#endif
 
 #include "audio/output.h"
 #include "core/log.h"
@@ -22,7 +22,7 @@ namespace audio {
 namespace {
 
 constexpr float kCentreFold = 0.707f;
-constexpr uint32_t kBlock = kRate / 200;  // 5ms (240 frames) for low-latency Android bursts
+constexpr uint32_t kBlock = kRate / 200;  // 5ms (240 frames) sub-blocks for tight mixer lock granularity
 constexpr int64_t kStallThresholdMs = 1200;
 constexpr int64_t kReopenCooldownMs = 1500;
 
@@ -42,22 +42,10 @@ std::atomic<int64_t> g_last_reopen_ms{0};
 
 std::mutex g_stream_mu;
 std::function<void(float*, uint32_t)> g_render;
-SDL_AudioStream* g_stream = nullptr;
-
-struct Pump {
-    Pump(std::function<void(float*, uint32_t)> fn, bool s16) : render(std::move(fn)), use_s16(s16) {}
-    std::function<void(float*, uint32_t)> render;
-    bool use_s16 = false;
-    std::vector<float> mix = std::vector<float>(kBlock * kChannels);
-    std::vector<float> out_f32;
-    std::vector<int16_t> out_s16;
-};
-
-std::unique_ptr<Pump> g_pump;
 
 // Fast C1-continuous soft-knee limiter (no libm tanh overhead) so multi-voice gameplay mixes
-// (radio + engine + SFX + reverb) never hard-clip or distort on Android AAudio output.
-float SoftLimit(float x, uint32_t& clipped, uint32_t& nans) {
+// (radio + engine + SFX + reverb) never hard-clip or distort on Android output.
+inline float SoftLimit(float x, uint32_t& clipped, uint32_t& nans) {
     if (!std::isfinite(x)) {
         ++nans;
         return 0.0f;
@@ -72,124 +60,188 @@ float SoftLimit(float x, uint32_t& clipped, uint32_t& nans) {
     return std::copysign(std::min(shaped, 0.995f), x);
 }
 
-// L = FL + kCentreFold C + BL and R = FR + kCentreFold C + BR without the sub; mono hears the average of the two
-void FoldChunk(const float* in, uint32_t frames, bool mono, bool use_s16,
-               std::vector<float>& out_f32, std::vector<int16_t>& out_s16) {
+// Folds 5.1 mix directly into Oboe's output buffer with zero heap allocations.
+void FoldDirect(const float* in, uint32_t frames, bool mono, bool use_s16, void* dst, uint32_t frame_offset) {
     float peak_l = 0.0f;
     float peak_r = 0.0f;
     uint32_t clipped = 0u;
     uint32_t nans = 0u;
     constexpr float kFoldHeadroom = 0.45f;
-    for (uint32_t i = 0; i < frames; i++) {
-        const float* f = in + size_t(i) * kChannels;
-        float c = f[Centre] * kCentreFold;
-        float l = (f[FrontLeft] + c + f[BackLeft]) * kFoldHeadroom;
-        float r = (f[FrontRight] + c + f[BackRight]) * kFoldHeadroom;
-        if (mono) l = r = (l + r) * 0.5f;
-        if (std::isfinite(l)) peak_l = std::max(peak_l, std::fabs(l));
-        if (std::isfinite(r)) peak_r = std::max(peak_r, std::fabs(r));
-        const float sl = SoftLimit(l, clipped, nans);
-        const float sr = SoftLimit(r, clipped, nans);
-        if (use_s16) {
-            out_s16.push_back(static_cast<int16_t>(std::lround(std::clamp(sl, -1.0f, 1.0f) * 32767.0f)));
-            out_s16.push_back(static_cast<int16_t>(std::lround(std::clamp(sr, -1.0f, 1.0f) * 32767.0f)));
-        } else {
-            out_f32.push_back(sl);
-            out_f32.push_back(sr);
+
+    if (use_s16) {
+        auto* out = static_cast<int16_t*>(dst) + static_cast<size_t>(frame_offset) * 2u;
+        for (uint32_t i = 0; i < frames; ++i) {
+            const float* f = in + static_cast<size_t>(i) * kChannels;
+            const float c = f[Centre] * kCentreFold;
+            float l = (f[FrontLeft] + c + f[BackLeft]) * kFoldHeadroom;
+            float r = (f[FrontRight] + c + f[BackRight]) * kFoldHeadroom;
+            if (mono) l = r = (l + r) * 0.5f;
+            if (std::isfinite(l)) peak_l = std::max(peak_l, std::fabs(l));
+            if (std::isfinite(r)) peak_r = std::max(peak_r, std::fabs(r));
+            const float sl = SoftLimit(l, clipped, nans);
+            const float sr = SoftLimit(r, clipped, nans);
+            out[i * 2u + 0u] = static_cast<int16_t>(std::lround(std::clamp(sl, -1.0f, 1.0f) * 32767.0f));
+            out[i * 2u + 1u] = static_cast<int16_t>(std::lround(std::clamp(sr, -1.0f, 1.0f) * 32767.0f));
+        }
+    } else {
+        auto* out = static_cast<float*>(dst) + static_cast<size_t>(frame_offset) * 2u;
+        for (uint32_t i = 0; i < frames; ++i) {
+            const float* f = in + static_cast<size_t>(i) * kChannels;
+            const float c = f[Centre] * kCentreFold;
+            float l = (f[FrontLeft] + c + f[BackLeft]) * kFoldHeadroom;
+            float r = (f[FrontRight] + c + f[BackRight]) * kFoldHeadroom;
+            if (mono) l = r = (l + r) * 0.5f;
+            if (std::isfinite(l)) peak_l = std::max(peak_l, std::fabs(l));
+            if (std::isfinite(r)) peak_r = std::max(peak_r, std::fabs(r));
+            out[i * 2u + 0u] = SoftLimit(l, clipped, nans);
+            out[i * 2u + 1u] = SoftLimit(r, clipped, nans);
         }
     }
     game::objlog::RecordAudioOutputStats(peak_l, peak_r, clipped, nans);
 }
 
-void SDLCALL Feed(void* user, SDL_AudioStream* stream, int additional, int) {
-#if defined(__ANDROID__) || defined(__linux__)
-    static thread_local bool s_prio_set = false;
-    if (!s_prio_set) {
-        ::setpriority(PRIO_PROCESS, 0, -16);
-        s_prio_set = true;
-    }
-#endif
-    g_last_feed_ms.store(NowMs(), std::memory_order_relaxed);
-    auto& p = *static_cast<Pump*>(user);
-    const int frame_bytes = p.use_s16 ? int(2 * sizeof(int16_t)) : int(2 * sizeof(float));
-    if (additional <= 0) return;
-    const uint32_t want_frames = static_cast<uint32_t>(additional / frame_bytes);
-    if (want_frames == 0u) return;
+class OboeCallback final : public oboe::AudioStreamCallback {
+public:
+    OboeCallback(std::function<void(float*, uint32_t)> fn, bool s16)
+        : render_(std::move(fn)), use_s16_(s16), mix_(static_cast<size_t>(kBlock) * kChannels, 0.0f) {}
 
-    // Render exact requested frames directly in <=kBlock (5ms) sub-blocks with zero staging lag.
-    if (p.use_s16) {
-        p.out_s16.clear();
-        p.out_s16.reserve(size_t(want_frames) * 2u);
-    } else {
-        p.out_f32.clear();
-        p.out_f32.reserve(size_t(want_frames) * 2u);
+    void AttachTuner(oboe::AudioStream& stream) {
+        tuner_ = std::make_unique<oboe::LatencyTuner>(stream);
     }
 
-    const bool mono = (g_mode.load(std::memory_order_relaxed) == kOutputMono);
-    uint32_t left = want_frames;
-    while (left > 0u) {
-        const uint32_t chunk = std::min(left, kBlock);
-        p.render(p.mix.data(), chunk);
-        FoldChunk(p.mix.data(), chunk, mono, p.use_s16, p.out_f32, p.out_s16);
-        left -= chunk;
+    oboe::DataCallbackResult onAudioReady(oboe::AudioStream*, void* audioData, int32_t numFrames) override {
+        g_last_feed_ms.store(NowMs(), std::memory_order_relaxed);
+        if (numFrames <= 0 || !audioData) return oboe::DataCallbackResult::Continue;
+
+        if (tuner_) tuner_->tune();
+
+        const bool mono = (g_mode.load(std::memory_order_relaxed) == kOutputMono);
+        uint32_t done = 0u;
+        const uint32_t total = static_cast<uint32_t>(numFrames);
+        while (done < total) {
+            const uint32_t chunk = std::min<uint32_t>(total - done, kBlock);
+            render_(mix_.data(), chunk);
+            FoldDirect(mix_.data(), chunk, mono, use_s16_, audioData, done);
+            done += chunk;
+        }
+        return oboe::DataCallbackResult::Continue;
     }
 
-    if (p.use_s16) {
-        SDL_PutAudioStreamData(stream, p.out_s16.data(), int(p.out_s16.size() * sizeof(int16_t)));
-    } else {
-        SDL_PutAudioStreamData(stream, p.out_f32.data(), int(p.out_f32.size() * sizeof(float)));
+    void onErrorBeforeClose(oboe::AudioStream*, oboe::Result error) override {
+        g_stream_open.store(false, std::memory_order_release);
+        LOGW("audio(oboe): stream error before close: %s", oboe::convertToText(error));
     }
+
+    void onErrorAfterClose(oboe::AudioStream*, oboe::Result error) override {
+        g_stream_open.store(false, std::memory_order_release);
+        LOGW("audio(oboe): stream closed (%s), scheduling reopen", oboe::convertToText(error));
+        g_reopen_requested.store(true, std::memory_order_release);
+    }
+
+private:
+    std::function<void(float*, uint32_t)> render_;
+    bool use_s16_ = false;
+    std::vector<float> mix_;
+    std::unique_ptr<oboe::LatencyTuner> tuner_;
+};
+
+std::shared_ptr<oboe::AudioStream> g_stream;
+std::unique_ptr<OboeCallback> g_callback;
+
+void CloseStreamLocked() {
+    g_stream_open.store(false, std::memory_order_release);
+    if (g_stream) {
+        g_stream->stop();
+        g_stream->close();
+        g_stream.reset();
+    }
+    // Destroy callback only AFTER g_stream->close() guarantees the audio thread has exited.
+    g_callback.reset();
+}
+
+bool TryOpenOboe(bool use_s16, oboe::SharingMode sharing,
+                 std::shared_ptr<oboe::AudioStream>& out_stream,
+                 std::unique_ptr<OboeCallback>& out_cb,
+                 oboe::Result& out_err) {
+    auto cb = std::make_unique<OboeCallback>(g_render, use_s16);
+    oboe::AudioStreamBuilder builder;
+    builder.setDirection(oboe::Direction::Output)
+        ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+        ->setSharingMode(sharing)
+        ->setUsage(oboe::Usage::Game)
+        ->setContentType(oboe::ContentType::Music)
+        ->setFormat(use_s16 ? oboe::AudioFormat::I16 : oboe::AudioFormat::Float)
+        ->setChannelCount(oboe::ChannelCount::Stereo)
+        ->setSampleRate(static_cast<int32_t>(kRate))
+        ->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::Medium)
+        ->setDataCallback(cb.get())
+        ->setErrorCallback(cb.get());
+
+    std::shared_ptr<oboe::AudioStream> stream;
+    out_err = builder.openStream(stream);
+    if (out_err != oboe::Result::OK || !stream) return false;
+    out_stream = std::move(stream);
+    out_cb = std::move(cb);
+    return true;
 }
 
 bool OpenStreamLocked(const char* reason) {
     if (!g_render) return false;
-    if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-        LOGE("audio: SDL audio unavailable (%s): %s", reason, SDL_GetError());
-        return false;
-    }
+    CloseStreamLocked();
 
-    // Destroy old SDL stream BEFORE replacing g_pump so no callback can touch a freed Pump.
-    g_stream_open.store(false, std::memory_order_release);
-    if (g_stream) {
-        SDL_DestroyAudioStream(g_stream);
-        g_stream = nullptr;
-    }
-    g_pump.reset();
-
-    // Request 5ms callbacks matching kBlock (240 frames) for lower Android AAudio latency.
-    SDL_SetHint("SDL_AUDIO_DEVICE_SAMPLE_FRAMES", "240");
-
+    std::shared_ptr<oboe::AudioStream> stream;
+    std::unique_ptr<OboeCallback> cb;
+    oboe::Result err = oboe::Result::ErrorInternal;
     bool use_s16 = false;
-    SDL_AudioSpec spec{SDL_AUDIO_F32, 2, int(kRate)};
-    auto pump = std::make_unique<Pump>(g_render, false);
-    SDL_AudioStream* s = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, Feed, pump.get());
-    if (!s) {
-        LOGW("audio: F32 stream open failed (%s: %s), retrying S16", reason, SDL_GetError());
-        use_s16 = true;
-        spec.format = SDL_AUDIO_S16;
-        pump = std::make_unique<Pump>(g_render, true);
-        s = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, Feed, pump.get());
-    }
-    if (!s) {
-        LOGE("audio: no output device (%s): %s", reason, SDL_GetError());
-        return false;
+
+    // 1. Preferred: Float32 + Exclusive LowLatency (hardware MMAP fast-path)
+    if (!TryOpenOboe(false, oboe::SharingMode::Exclusive, stream, cb, err)) {
+        // 2. Fallback: Float32 + Shared LowLatency (Bluetooth / shared mixer)
+        if (!TryOpenOboe(false, oboe::SharingMode::Shared, stream, cb, err)) {
+            // 3. Fallback: Int16 + Shared LowLatency (legacy/quirky HAL)
+            use_s16 = true;
+            if (!TryOpenOboe(true, oboe::SharingMode::Shared, stream, cb, err)) {
+                LOGE("audio(oboe): failed to open output stream (%s): %s", reason, oboe::convertToText(err));
+                return false;
+            }
+        }
     }
 
-    g_stream = s;
-    g_pump = std::move(pump);
+    // Start at 2 hardware bursts (~4-8ms) and let Oboe's LatencyTuner adapt upward only on real xruns.
+    const int32_t burst = stream->getFramesPerBurst();
+    if (burst > 0) {
+        stream->setBufferSizeInFrames(burst * 2);
+    }
+    cb->AttachTuner(*stream);
+
+    g_stream = std::move(stream);
+    g_callback = std::move(cb);
     g_stream_open.store(true, std::memory_order_release);
+
     const int64_t now = NowMs();
     g_last_feed_ms.store(now, std::memory_order_relaxed);
     g_last_reopen_ms.store(now, std::memory_order_relaxed);
-    LOGI("audio: %s %s output through %s (%s)",
+
+    const auto lat = g_stream->calculateLatencyMillis();
+    const double lat_ms = lat ? lat.value() : -1.0;
+    LOGI("audio(oboe): %s %s api=%s sharing=%s perf=%s rate=%d burst=%d buf=%d/%d lat=%.1fms (%s)",
          IsSurround() ? "5.1 folded to stereo" : "stereo",
-         use_s16 ? "S16" : "F32",
-         SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "unknown",
+         use_s16 ? "I16" : "F32",
+         oboe::convertToText(g_stream->getAudioApi()),
+         oboe::convertToText(g_stream->getSharingMode()),
+         oboe::convertToText(g_stream->getPerformanceMode()),
+         g_stream->getSampleRate(),
+         burst,
+         g_stream->getBufferSizeInFrames(),
+         g_stream->getBufferCapacityInFrames(),
+         lat_ms,
          reason);
+
     if (!g_paused.load(std::memory_order_relaxed)) {
         g_unpaused_ms.store(now, std::memory_order_relaxed);
-        if (!SDL_ResumeAudioStreamDevice(g_stream)) {
-            LOGW("audio: SDL_ResumeAudioStreamDevice failed (%s): %s", reason, SDL_GetError());
+        const oboe::Result sr = g_stream->requestStart();
+        if (sr != oboe::Result::OK) {
+            LOGW("audio(oboe): requestStart failed (%s): %s", reason, oboe::convertToText(sr));
         }
     }
     return true;
@@ -203,17 +255,17 @@ bool IsSurround() { return g_mode == kOutputSurround; }
 bool IsMono() { return g_mode == kOutputMono; }
 
 void SetOutputMode(uint32_t mode) {
-    if (g_mode.exchange(mode) != mode) LOGI("audio: output %u", mode);
+    if (g_mode.exchange(mode) != mode) LOGI("audio(oboe): output %u", mode);
 }
 
 void SetPaused(bool paused) {
     std::lock_guard<std::mutex> lock(g_stream_mu);
     const bool prev = g_paused.exchange(paused, std::memory_order_acq_rel);
-    if (prev == paused && (paused || g_stream != nullptr)) return;
+    if (prev == paused && (paused || (g_stream && g_stream_open.load(std::memory_order_acquire)))) return;
     if (paused) {
         if (g_stream) {
-            SDL_PauseAudioStreamDevice(g_stream);
-            SDL_ClearAudioStream(g_stream);
+            g_stream->requestPause();
+            g_stream->requestFlush();
         }
         return;
     }
@@ -221,13 +273,17 @@ void SetPaused(bool paused) {
     g_unpaused_ms.store(now, std::memory_order_relaxed);
     g_last_feed_ms.store(now, std::memory_order_relaxed);
     if (!g_started.load(std::memory_order_acquire)) return;
-    if (!g_stream || SDL_GetAudioStreamDevice(g_stream) == 0) {
+
+    const bool disconnected = !g_stream || !g_stream_open.load(std::memory_order_acquire) ||
+                              g_stream->getState() == oboe::StreamState::Disconnected ||
+                              g_stream->getState() == oboe::StreamState::Closed;
+    if (disconnected) {
         OpenStreamLocked("resume_reopen");
         return;
     }
-    SDL_ClearAudioStream(g_stream);
-    if (!SDL_ResumeAudioStreamDevice(g_stream)) {
-        LOGW("audio: resume failed (%s), reopening stream", SDL_GetError());
+    const oboe::Result sr = g_stream->requestStart();
+    if (sr != oboe::Result::OK) {
+        LOGW("audio(oboe): resume failed (%s), reopening stream", oboe::convertToText(sr));
         OpenStreamLocked("resume_failed");
     }
 }
@@ -262,9 +318,9 @@ void Tick() {
 
     std::lock_guard<std::mutex> lock(g_stream_mu);
     if (g_paused.load(std::memory_order_acquire)) return;
-    const char* reason = requested ? "device_change" : (g_stream == nullptr ? "null_stream" : "watchdog_stall");
+    const char* reason = requested ? "device_change" : (!g_stream ? "null_stream" : "watchdog_stall");
     if (stalled) {
-        LOGW("audio: output stalled (%lldms without callback), reopening stream",
+        LOGW("audio(oboe): output stalled (%lldms without callback), reopening stream",
              static_cast<long long>(now - last_feed));
     }
     OpenStreamLocked(reason);
