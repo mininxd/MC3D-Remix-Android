@@ -483,7 +483,7 @@ X86_FUNC(sub_003C2090) {
     uint32_t base_rate = 0u;
     uint32_t freq_hz = 0u;
     {
-        std::lock_guard<std::recursive_mutex> lock(sound::g_lock);
+        std::lock_guard<sound::SoundMutex> lock(sound::g_lock);
         sound::Voice* v = sound::Find(obj);
         if (v) {
             base_rate = v->rate;
@@ -533,7 +533,7 @@ X86_FUNC(sub_003C2299) {
     uint32_t base_rate = 0u;
     uint32_t freq_hz = 0u;
     {
-        std::lock_guard<std::recursive_mutex> lock(sound::g_lock);
+        std::lock_guard<sound::SoundMutex> lock(sound::g_lock);
         sound::Voice* v = sound::Find(obj);
         if (v) {
             base_rate = v->rate;
@@ -579,7 +579,7 @@ X86_FUNC(sub_003C22DE) {
 X86_FUNC(sub_003C1FAB) {
     uint32_t obj = X86_MEM32(ctx.esp + 4);
     int32_t vol = static_cast<int32_t>(X86_MEM32(ctx.esp + 8));
-    std::lock_guard<std::recursive_mutex> lock(sound::g_lock);
+    std::lock_guard<sound::SoundMutex> lock(sound::g_lock);
     sound::Voice* v = sound::Find(obj);
     if (v) {
         v->volume = sound::Db(vol);
