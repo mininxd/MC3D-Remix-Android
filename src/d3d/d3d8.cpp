@@ -886,7 +886,7 @@ HLE_STDCALL(D3DDevice_SetTransform, 2) {
     gpu::MarkStateDirty(t < 2 ? gpu::kDirtyTransformVP
                         : (t < 6 ? gpu::kDirtyTransformTex : gpu::kDirtyTransformW));
     if (t < 2 && game::Opt().online_mode &&
-        g_state.viewport.width >= 320u && g_state.viewport.height >= 200u) {
+        g_state.viewport.w >= 320u && g_state.viewport.h >= 200u) {
         const float* p = g_state.transforms[3].data();
         if (std::fabs(p[15]) < 0.01f && std::fabs(p[11]) > 0.5f &&
             std::fabs(p[0]) > 0.1f && std::fabs(p[5]) > 0.1f) {
