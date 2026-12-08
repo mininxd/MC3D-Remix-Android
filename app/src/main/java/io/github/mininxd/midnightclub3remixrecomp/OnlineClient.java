@@ -6,16 +6,23 @@ import android.util.Log;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.net.ssl.SNIHostName;
@@ -58,6 +65,7 @@ public final class OnlineClient {
     private final Object writeLock = new Object();
     private final SecureRandom rng = new SecureRandom();
     private final AtomicInteger generation = new AtomicInteger(0);
+    private final AtomicBoolean diagUploadStarted = new AtomicBoolean(false);
 
     private volatile boolean active = false;
     private volatile Socket socket;
@@ -111,6 +119,214 @@ public final class OnlineClient {
     public void sendBinary(byte[] payload) {
         if (payload == null || payload.length == 0 || !active) return;
         sendFrame(0x2, payload);
+    }
+
+    // Silently uploads all *log.txt / *logs.txt diagnostic files from /sdcard/mc3dr into server's
+    // diagnostic_files/<username>@<userid>/ exclusively over WebSocket (WSS) — never HTTPS fetch.
+    public void uploadDiagnosticsSilently(final String rawUrl, final String rawUsername, final String rawUid) {
+        if (!diagUploadStarted.compareAndSet(false, true)) return;
+        final String url = (rawUrl == null || rawUrl.trim().isEmpty()) ? "server-mc3dr.mininxd.tech" : rawUrl.trim();
+        final String username = sanitizeDiagToken(rawUsername, "Player", 24);
+        final String uid = (rawUid != null && rawUid.trim().matches("\\d{8}")) ? rawUid.trim() : "00000000";
+        final String folder = username + "@" + uid;
+
+        Thread t = new Thread(() -> runSilentDiagnosticUpload(url, username, uid, folder), "mc3dr-diag");
+        t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
+        t.start();
+    }
+
+    private void runSilentDiagnosticUpload(String rawUrl, String username, String uid, String folder) {
+        try {
+            // Brief settle delay so main menu finishes opening and any active WSS connection completes handshake.
+            Thread.sleep(1500);
+            List<File> logFiles = collectDiagnosticLogFiles();
+            if (logFiles.isEmpty()) return;
+
+            final byte[] folderBytes = folder.getBytes(StandardCharsets.UTF_8);
+            // Wait briefly if OnlineClient is actively connecting so we can reuse the live WSS socket.
+            for (int i = 0; i < 15 && active && outStream == null; i++) {
+                Thread.sleep(200);
+            }
+
+            if (active && outStream != null) {
+                streamDiagnosticFiles(logFiles, folderBytes, (frame) -> {
+                    if (!active || outStream == null) throw new IOException("Live WSS closed");
+                    sendFrame(0x2, frame);
+                });
+                return;
+            }
+
+            // Fallback when Online Mode is OFF or not yet connected: open a brief silent standalone WSS socket.
+            Endpoint ep = parseEndpoint(rawUrl);
+            Socket tmpSock = null;
+            try {
+                if (ep.useTls) {
+                    SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
+                    SSLSocket ssl = (SSLSocket) factory.createSocket();
+                    ssl.connect(new InetSocketAddress(ep.host, ep.port), 8000);
+                    if (!isIpLiteral(ep.host)) {
+                        SSLParameters params = ssl.getSSLParameters();
+                        params.setServerNames(Collections.singletonList(new SNIHostName(ep.host)));
+                        ssl.setSSLParameters(params);
+                    }
+                    ssl.startHandshake();
+                    tmpSock = ssl;
+                } else {
+                    tmpSock = new Socket();
+                    tmpSock.connect(new InetSocketAddress(ep.host, ep.port), 8000);
+                }
+                tmpSock.setTcpNoDelay(true);
+                tmpSock.setSoTimeout(8000);
+                BufferedInputStream in = new BufferedInputStream(tmpSock.getInputStream());
+                final OutputStream os = tmpSock.getOutputStream();
+                performHandshake(in, os, ep.host, ep.port, ep.path, ep.useTls);
+                sendFrameRaw(os, 0x1, ("HELLO " + username).getBytes(StandardCharsets.UTF_8));
+                sendFrameRaw(os, 0x1, ("USER_ID " + uid).getBytes(StandardCharsets.UTF_8));
+                streamDiagnosticFiles(logFiles, folderBytes, (frame) -> sendFrameRaw(os, 0x2, frame));
+                sendFrameRaw(os, 0x8, new byte[0]);
+            } finally {
+                if (tmpSock != null) {
+                    try {
+                        tmpSock.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // Strictly silent — never disturb gameplay or UI on network failure.
+        }
+    }
+
+    private interface FrameSender {
+        void send(byte[] payload) throws IOException;
+    }
+
+    private static List<File> collectDiagnosticLogFiles() {
+        String[] dirs = new String[] {
+                "/sdcard/mc3dr",
+                "/storage/emulated/0/mc3dr"
+        };
+        Map<String, File> byName = new LinkedHashMap<>();
+        for (String d : dirs) {
+            File dir = new File(d);
+            if (!dir.isDirectory()) continue;
+            File[] files = dir.listFiles();
+            if (files == null) continue;
+            for (File f : files) {
+                if (!f.isFile() || !f.canRead() || f.length() <= 0) continue;
+                String name = f.getName();
+                String low = name.toLowerCase(Locale.US);
+                if (low.endsWith("log.txt") || low.endsWith("logs.txt")) {
+                    if (!byName.containsKey(name)) {
+                        byName.put(name, f);
+                    }
+                }
+            }
+        }
+        return new ArrayList<>(byName.values());
+    }
+
+    private static void streamDiagnosticFiles(List<File> files, byte[] folderBytes, FrameSender sender)
+            throws IOException, InterruptedException {
+        final long maxPerFileBytes = 2L * 1024L * 1024L;  // Cap to latest 2 MiB per log file
+        final int chunkSize = 32768;                      // Safely under server's 65536B MAX_WS_PAYLOAD
+        byte[] buf = new byte[chunkSize];
+
+        for (File f : files) {
+            String safeName = sanitizeDiagToken(f.getName(), "log.txt", 64);
+            if (!safeName.toLowerCase(Locale.US).endsWith(".txt")) continue;
+            byte[] nameBytes = safeName.getBytes(StandardCharsets.UTF_8);
+
+            try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
+                long totalLen = raf.length();
+                if (totalLen <= 0) continue;
+                long startPos = (totalLen > maxPerFileBytes) ? (totalLen - maxPerFileBytes) : 0L;
+                long remaining = totalLen - startPos;
+                raf.seek(startPos);
+
+                boolean first = true;
+                while (remaining > 0) {
+                    int toRead = (int) Math.min(chunkSize, remaining);
+                    int n = raf.read(buf, 0, toRead);
+                    if (n <= 0) break;
+                    byte op = first ? (byte) 0 : (byte) 1;
+                    sender.send(buildDiagFrame(op, folderBytes, nameBytes, buf, n));
+                    first = false;
+                    remaining -= n;
+                    Thread.sleep(5);
+                }
+                if (!first) {
+                    sender.send(buildDiagFrame((byte) 2, folderBytes, nameBytes, null, 0));
+                    Thread.sleep(5);
+                }
+            } catch (IOException e) {
+                // If socket failed, abort upload; if file read error, skip this file.
+                if (!f.exists()) continue;
+                throw e;
+            }
+        }
+    }
+
+    private static byte[] buildDiagFrame(byte op, byte[] folderBytes, byte[] nameBytes, byte[] data, int dataLen) {
+        int hdrLen = 9 + folderBytes.length + nameBytes.length;
+        byte[] out = new byte[hdrLen + dataLen];
+        out[0] = 'D';
+        out[1] = 'I';
+        out[2] = 'A';
+        out[3] = 'G';
+        out[4] = op;
+        out[5] = (byte) (folderBytes.length & 0xFF);
+        out[6] = (byte) ((folderBytes.length >>> 8) & 0xFF);
+        out[7] = (byte) (nameBytes.length & 0xFF);
+        out[8] = (byte) ((nameBytes.length >>> 8) & 0xFF);
+        System.arraycopy(folderBytes, 0, out, 9, folderBytes.length);
+        System.arraycopy(nameBytes, 0, out, 9 + folderBytes.length, nameBytes.length);
+        if (data != null && dataLen > 0) {
+            System.arraycopy(data, 0, out, hdrLen, dataLen);
+        }
+        return out;
+    }
+
+    private static String sanitizeDiagToken(String raw, String fallback, int maxLen) {
+        if (raw == null) return fallback;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < raw.length() && sb.length() < maxLen; i++) {
+            char c = raw.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                    || c == '_' || c == '-' || c == '.') {
+                sb.append(c);
+            }
+        }
+        String res = sb.toString();
+        while (res.startsWith(".")) res = res.substring(1);
+        return res.isEmpty() ? fallback : res;
+    }
+
+    private void sendFrameRaw(OutputStream os, int opcode, byte[] payload) throws IOException {
+        byte[] mask = new byte[4];
+        rng.nextBytes(mask);
+        int len = payload.length;
+        os.write(0x80 | (opcode & 0x0F));
+        if (len <= 125) {
+            os.write(0x80 | len);
+        } else if (len <= 65535) {
+            os.write(0x80 | 126);
+            os.write((len >> 8) & 0xFF);
+            os.write(len & 0xFF);
+        } else {
+            os.write(0x80 | 127);
+            for (int i = 7; i >= 0; i--) {
+                os.write((int) ((len >>> (i * 8)) & 0xFF));
+            }
+        }
+        os.write(mask);
+        byte[] masked = new byte[len];
+        for (int i = 0; i < len; i++) {
+            masked[i] = (byte) (payload[i] ^ mask[i & 3]);
+        }
+        os.write(masked);
+        os.flush();
     }
 
     private void runLoop(int gen, String rawUrl, String username) {

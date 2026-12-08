@@ -16,6 +16,7 @@ server/target/
 # Logs & temp files
 *.log
 *.tmp
+diagnostic_files/
 
 # Keystores (allow release.jks)
 *.keystore

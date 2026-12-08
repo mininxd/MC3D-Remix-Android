@@ -324,6 +324,10 @@ public class MC3DActivity extends SDLActivity {
         onlineClient.sendBinary(data);
     }
 
+    public void onlineUploadDiagnostics(final String url, final String username, final String uid) {
+        onlineClient.uploadDiagnosticsSilently(url, username, uid);
+    }
+
     @Override
     protected void onDestroy() {
         onlineClient.disconnect();

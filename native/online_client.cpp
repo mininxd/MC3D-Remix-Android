@@ -15,6 +15,7 @@
 #include <random>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <jni.h>
@@ -183,6 +184,9 @@ std::unordered_map<uint32_t, std::string> g_peer_user_ids;
 std::unordered_map<uint32_t, VehicleAppearance> g_peer_vehicles;
 std::unordered_map<uint32_t, int> g_peer_bot_modes;
 std::unordered_map<uint32_t, uint64_t> g_bot_tx_last_ms;
+std::unordered_set<uint32_t> g_sticky_peers;
+uint64_t g_last_sticky_swap_ms = 0;
+std::atomic<bool> g_diag_upload_requested{false};
 VehicleAppearance g_local_vehicle{};
 bool g_local_vehicle_sent_in_room = false;
 std::atomic<bool> g_bot_authority{false};
@@ -422,6 +426,7 @@ void SyncConfig(bool enabled, const std::string& server_url, const std::string& 
             g_peer_vehicles.clear();
             g_peer_bot_modes.clear();
             g_bot_tx_last_ms.clear();
+            g_sticky_peers.clear();
             g_local_vehicle_sent_in_room = false;
             g_bot_authority.store(false, std::memory_order_relaxed);
         }
@@ -439,6 +444,7 @@ void SyncConfig(bool enabled, const std::string& server_url, const std::string& 
         g_peer_vehicles.clear();
         g_peer_bot_modes.clear();
         g_bot_tx_last_ms.clear();
+        g_sticky_peers.clear();
         g_local_vehicle_sent_in_room = false;
         g_bot_authority.store(false, std::memory_order_relaxed);
     } else if (need_disconnect) {
@@ -455,6 +461,7 @@ void SyncConfig(bool enabled, const std::string& server_url, const std::string& 
             g_peer_vehicles.clear();
             g_peer_bot_modes.clear();
             g_bot_tx_last_ms.clear();
+            g_sticky_peers.clear();
             g_local_vehicle_sent_in_room = false;
             g_bot_authority.store(false, std::memory_order_relaxed);
         }
@@ -762,6 +769,7 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
             g_peer_vehicles.clear();
             g_peer_bot_modes.clear();
             g_bot_tx_last_ms.clear();
+            g_sticky_peers.clear();
             g_local_vehicle_sent_in_room = false;
             g_bot_authority.store(false, std::memory_order_relaxed);
             do_leave = true;
@@ -796,20 +804,45 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
     }
 }
 
+void NotifyMainMenuEntered(const std::string& server_url, const std::string& username) {
+    if (g_diag_upload_requested.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    const std::string url = server_url.empty() ? "server-mc3dr.mininxd.tech" : server_url;
+    const std::string user = username.empty() ? "Player" : username;
+    const std::string uid = EnsureLocalUserId();
+    WithActivity("onlineUploadDiagnostics", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                 [&](JNIEnv* env, jobject a, jmethodID m) {
+                     jstring jurl = env->NewStringUTF(url.c_str());
+                     jstring juser = env->NewStringUTF(user.c_str());
+                     jstring juid = env->NewStringUTF(uid.c_str());
+                     env->CallVoidMethod(a, m, jurl, juser, juid);
+                     env->DeleteLocalRef(jurl);
+                     env->DeleteLocalRef(juser);
+                     env->DeleteLocalRef(juid);
+                 });
+}
+
 void CollectRemoteVehicles(std::vector<RemoteVehicleState>& out) {
     out.clear();
     if (!g_online_enabled.load(std::memory_order_relaxed) || !IsConnected()) return;
     const uint64_t now_ms = SteadyNowMs();
     const uint32_t max_peers = std::clamp<uint32_t>(g_player_render_limit.load(std::memory_order_relaxed), 2u, 32u);
+    const bool bot_auth = g_bot_authority.load(std::memory_order_relaxed);
 
     struct RankedPeer {
         float dist_sq = 0.0f;
+        bool is_human = false;
+        bool is_sticky = false;
         RemoteVehicleState st;
     };
     std::vector<RankedPeer> ranked;
     {
         std::lock_guard<std::mutex> lock(g_cruise_mu);
-        if (!g_in_cruise_room || g_peers.empty()) return;
+        if (!g_in_cruise_room || g_peers.empty()) {
+            g_sticky_peers.clear();
+            return;
+        }
         ranked.reserve(g_peers.size());
         for (const auto& [pid, peer] : g_peers) {
             if (peer.city_id == g_joined_city_id && now_ms <= peer.last_rx_ms + kPeerStaleTimeoutMs) {
@@ -858,17 +891,59 @@ void CollectRemoteVehicles(std::vector<RemoteVehicleState>& out) {
                     const float dz = pz - g_local_z;
                     dist_sq = dx * dx + dy * dy + dz * dz;
                 }
-                ranked.push_back(RankedPeer{dist_sq, std::move(st)});
+                const bool is_human = (st.bot_mode < 0);
+                const bool is_sticky = (g_sticky_peers.find(pid) != g_sticky_peers.end());
+                ranked.push_back(RankedPeer{dist_sq, is_human, is_sticky, std::move(st)});
             }
         }
-    }
 
-    if (ranked.size() > max_peers) {
-        std::sort(ranked.begin(), ranked.end(), [](const RankedPeer& a, const RankedPeer& b) {
-            if (a.dist_sq != b.dist_sq) return a.dist_sq < b.dist_sq;
-            return a.st.player_id < b.st.player_id;
-        });
-        ranked.resize(max_peers);
+        if (ranked.size() > max_peers) {
+            // Sticky anti-thrash selection:
+            // 1. Real human players always take priority over AI bots.
+            // 2. Currently-sticky peers stay pinned so cars, radar arrows, and playernames NEVER flicker 15x/sec!
+            // 3. For host-authority bots, never evict a pinned bot for another bot while it remains active;
+            //    for non-host peers, require strong distance hysteresis (>220m closer & >300m away) and >=3s cooldown.
+            const bool allow_swap = (now_ms >= g_last_sticky_swap_ms + 3000ull);
+            std::sort(ranked.begin(), ranked.end(), [&](const RankedPeer& a, const RankedPeer& b) {
+                if (a.is_human != b.is_human) return a.is_human > b.is_human;
+                if (a.is_sticky != b.is_sticky) {
+                    if (bot_auth && !a.is_human && !b.is_human) {
+                        return a.is_sticky > b.is_sticky;
+                    }
+                    if (!allow_swap) {
+                        return a.is_sticky > b.is_sticky;
+                    }
+                    const RankedPeer& st = a.is_sticky ? a : b;
+                    const RankedPeer& nw = a.is_sticky ? b : a;
+                    const float d_st = std::sqrt(std::max(st.dist_sq, 0.0f));
+                    const float d_nw = std::sqrt(std::max(nw.dist_sq, 0.0f));
+                    const bool evict = (d_st > 300.0f && d_nw + 220.0f < d_st);
+                    return a.is_sticky ? !evict : evict;
+                }
+                if (a.dist_sq != b.dist_sq) return a.dist_sq < b.dist_sq;
+                return a.st.player_id < b.st.player_id;
+            });
+            ranked.resize(max_peers);
+
+            bool changed = false;
+            std::unordered_set<uint32_t> next_sticky;
+            next_sticky.reserve(ranked.size());
+            for (const auto& rp : ranked) {
+                if (g_sticky_peers.find(rp.st.player_id) == g_sticky_peers.end()) {
+                    changed = true;
+                }
+                next_sticky.insert(rp.st.player_id);
+            }
+            if (changed) {
+                g_last_sticky_swap_ms = now_ms;
+            }
+            g_sticky_peers = std::move(next_sticky);
+        } else {
+            g_sticky_peers.clear();
+            for (const auto& rp : ranked) {
+                g_sticky_peers.insert(rp.st.player_id);
+            }
+        }
     }
 
     out.reserve(ranked.size());
@@ -1088,6 +1163,7 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineStatu
         online::g_peer_vehicles.clear();
         online::g_peer_bot_modes.clear();
         online::g_bot_tx_last_ms.clear();
+        online::g_sticky_peers.clear();
         online::g_local_vehicle_sent_in_room = false;
         online::g_bot_authority.store(false, std::memory_order_relaxed);
     }

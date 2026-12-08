@@ -117,6 +117,7 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
                 const LocalVehicleKinematics& kin = LocalVehicleKinematics{});
 void CollectRemoteArrows(float screen_w, float screen_h, std::vector<RemoteArrow>& out);
 void CollectRemoteVehicles(std::vector<RemoteVehicleState>& out);
+void NotifyMainMenuEntered(const std::string& server_url, const std::string& username);
 
 bool IsConnected();
 State CurrentState();
