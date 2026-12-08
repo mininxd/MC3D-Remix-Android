@@ -25,6 +25,7 @@ namespace online {
 namespace {
 
 constexpr uint8_t kPacketMagic[4] = {'M', 'C', '3', 'D'};
+constexpr uint8_t kBotPacketMagic[4] = {'B', 'O', 'T', 'S'};
 constexpr size_t kVehiclePacketBytes = 64u;         // 4 magic + 4 pid + 4 city + 48 mat34 + 4 speed
 constexpr uint64_t kPeerStaleTimeoutMs = 5000ull;
 constexpr uint64_t kSendIntervalMs = 50ull;         // 20 Hz Career Cruise state sync
@@ -164,6 +165,9 @@ float g_local_x = 0.0f, g_local_y = 0.0f, g_local_z = 0.0f, g_local_yaw = 0.0f;
 bool g_local_valid = false;
 std::unordered_map<uint32_t, RemotePeer> g_peers;
 std::unordered_map<uint32_t, std::string> g_peer_names;
+std::unordered_map<uint32_t, int> g_peer_bot_modes;
+std::unordered_map<uint32_t, uint64_t> g_bot_tx_last_ms;
+std::atomic<bool> g_bot_authority{false};
 
 std::mutex g_cam_mu;
 float g_view[16]{};
@@ -288,6 +292,9 @@ void SyncConfig(bool enabled, const std::string& server_url, const std::string& 
             g_joined_room_tag.clear();
             g_peers.clear();
             g_peer_names.clear();
+            g_peer_bot_modes.clear();
+            g_bot_tx_last_ms.clear();
+            g_bot_authority.store(false, std::memory_order_relaxed);
         }
         std::lock_guard<std::mutex> lock(g_mu);
         CallConnectLocked();
@@ -299,6 +306,9 @@ void SyncConfig(bool enabled, const std::string& server_url, const std::string& 
         g_joined_room_tag.clear();
         g_peers.clear();
         g_peer_names.clear();
+        g_peer_bot_modes.clear();
+        g_bot_tx_last_ms.clear();
+        g_bot_authority.store(false, std::memory_order_relaxed);
     } else if (need_disconnect) {
         LogNet("INFO", "CONFIG", "Online Mode DISABLED | disconnecting cleanly");
         g_online_enabled.store(false, std::memory_order_release);
@@ -309,6 +319,9 @@ void SyncConfig(bool enabled, const std::string& server_url, const std::string& 
             g_joined_room_tag.clear();
             g_peers.clear();
             g_peer_names.clear();
+            g_peer_bot_modes.clear();
+            g_bot_tx_last_ms.clear();
+            g_bot_authority.store(false, std::memory_order_relaxed);
         }
         CallDisconnect();
     }
@@ -407,6 +420,33 @@ void SetPeerRenderState(uint32_t player_id, bool has_pos, float wx, float wy, fl
     }
 }
 
+bool IsBotAuthority() {
+    return g_bot_authority.load(std::memory_order_relaxed);
+}
+
+void SendBotState(uint32_t bot_pid, uint32_t city_id, const float mat34[12], float speed_mps) {
+    if (bot_pid == 0u || !mat34 || !g_online_enabled.load(std::memory_order_relaxed) || !IsConnected()) {
+        return;
+    }
+    const uint64_t now_ms = SteadyNowMs();
+    {
+        std::lock_guard<std::mutex> lock(g_cruise_mu);
+        uint64_t& last_ms = g_bot_tx_last_ms[bot_pid];
+        if (now_ms < last_ms + kSendIntervalMs) return;
+        last_ms = now_ms;
+    }
+    uint8_t pkt[kVehiclePacketBytes]{};
+    std::memcpy(pkt, kBotPacketMagic, 4);
+    WriteU32LE(pkt + 4, bot_pid);
+    WriteU32LE(pkt + 8, city_id);
+    for (int i = 0; i < 12; ++i) {
+        if (!std::isfinite(mat34[i])) return;
+        WriteF32LE(pkt + 12 + i * 4, mat34[i]);
+    }
+    WriteF32LE(pkt + 60, std::isfinite(speed_mps) ? speed_mps : 0.0f);
+    SendBinary(pkt, kVehiclePacketBytes);
+}
+
 void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
                 const float mat34[12], float yaw, float speed_mps) {
     if (!g_online_enabled.load(std::memory_order_relaxed)) return;
@@ -461,6 +501,9 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
                 g_joined_room_tag.clear();
                 g_peers.clear();
                 g_peer_names.clear();
+                g_peer_bot_modes.clear();
+                g_bot_tx_last_ms.clear();
+                g_bot_authority.store(false, std::memory_order_relaxed);
             }
             return;
         }
@@ -472,6 +515,9 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
                 g_joined_room_tag = cur_room;
                 g_peers.clear();
                 g_peer_names.clear();
+                g_peer_bot_modes.clear();
+                g_bot_tx_last_ms.clear();
+                g_bot_authority.store(false, std::memory_order_relaxed);
                 do_join = true;
                 join_city_name = CityNameForId(city_id);
             }
@@ -505,6 +551,9 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
             g_joined_room_tag.clear();
             g_peers.clear();
             g_peer_names.clear();
+            g_peer_bot_modes.clear();
+            g_bot_tx_last_ms.clear();
+            g_bot_authority.store(false, std::memory_order_relaxed);
             do_leave = true;
         }
     }
@@ -553,6 +602,14 @@ void CollectRemoteVehicles(std::vector<RemoteVehicleState>& out) {
                 st.nickname = nit->second;
             } else {
                 st.nickname = "Player " + std::to_string(pid);
+            }
+            auto bit = g_peer_bot_modes.find(pid);
+            if (bit != g_peer_bot_modes.end()) {
+                st.bot_mode = bit->second;
+            } else if (st.nickname.rfind("AI_", 0) == 0) {
+                st.bot_mode = (std::fabs(peer.speed_mps) > 0.5f) ? 1 : 0;
+            } else {
+                st.bot_mode = -1;
             }
             out.push_back(std::move(st));
         }
@@ -741,6 +798,9 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineStatu
         online::g_joined_room_tag.clear();
         online::g_peers.clear();
         online::g_peer_names.clear();
+        online::g_peer_bot_modes.clear();
+        online::g_bot_tx_last_ms.clear();
+        online::g_bot_authority.store(false, std::memory_order_relaxed);
     }
 
     online::LogNet("STATE", "STATUS", "state=%d text='%s' player_id=%d online_count=%d",
@@ -796,6 +856,17 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
             online::g_online_count.store(total, std::memory_order_relaxed);
             online::g_status_changed.store(true, std::memory_order_release);
         }
+    } else if (msg.rfind("BOT_AUTH ", 0) == 0) {
+        const int auth = std::atoi(msg.c_str() + 9);
+        online::g_bot_authority.store(auth != 0, std::memory_order_relaxed);
+        online::LogNet("INFO", "BOT", "Bot physics authority = %s", auth ? "HOST" : "GUEST");
+    } else if (msg.rfind("BOT_MODE ", 0) == 0) {
+        unsigned bpid = 0;
+        int mode = 0;
+        if (std::sscanf(msg.c_str() + 9, "%u %d", &bpid, &mode) == 2 && bpid != 0u) {
+            std::lock_guard<std::mutex> lock(online::g_cruise_mu);
+            online::g_peer_bot_modes[static_cast<uint32_t>(bpid)] = (mode != 0) ? 1 : 0;
+        }
     } else if (msg.rfind("PEER ", 0) == 0 || msg.rfind("PLAYER_JOINED ", 0) == 0) {
         const size_t prefix_len = (msg[0] == 'P' && msg[1] == 'E') ? 5u : 14u;
         const char* p = msg.c_str() + prefix_len;
@@ -817,6 +888,8 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
         if (left_id != 0u) {
             std::lock_guard<std::mutex> lock(online::g_cruise_mu);
             online::g_peer_names.erase(left_id);
+            online::g_peer_bot_modes.erase(left_id);
+            online::g_bot_tx_last_ms.erase(left_id);
             if (online::g_peers.erase(left_id) > 0u) {
                 online::LogNet("INFO", "CRUISE", "Removed remote peer #%u on PLAYER_LEFT", left_id);
             }

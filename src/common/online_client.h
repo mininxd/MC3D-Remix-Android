@@ -37,6 +37,7 @@ struct RemoteVehicleState {
     float mat34[12]{};  // AGE Matrix34: a[3], b[3], c[3], d[3] (pos = d)
     float speed_mps = 0.0f;
     std::string nickname;
+    int bot_mode = -1;  // -1 = real player, 0 = stationary bot (--bot), 1 = autobot (--autobot)
 };
 
 void SyncConfig(bool enabled, const std::string& server_url, const std::string& username,
@@ -52,6 +53,8 @@ void LogNet(const char* level, const char* subsys, const char* fmt, ...);
 void SetCameraMatrices(const float view[16], const float proj[16]);
 bool GetCameraEye(float out[3]);
 void SetPeerRenderState(uint32_t player_id, bool has_pos, float wx, float wy, float wz, bool occluded);
+bool IsBotAuthority();
+void SendBotState(uint32_t bot_pid, uint32_t city_id, const float mat34[12], float speed_mps);
 void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
                 const float mat34[12], float yaw, float speed_mps);
 void CollectRemoteArrows(float screen_w, float screen_h, std::vector<RemoteArrow>& out);

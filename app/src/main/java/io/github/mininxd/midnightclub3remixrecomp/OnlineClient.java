@@ -452,6 +452,11 @@ public final class OnlineClient {
             tls = false;
             defaultPort = 7777;
             s = s.substring(5);
+        } else if (low.startsWith("udp://")) {
+            explicitScheme = true;
+            tls = false;
+            defaultPort = 7777;
+            s = s.substring(6);
         } else if (low.startsWith("http://")) {
             explicitScheme = true;
             tls = false;
@@ -486,22 +491,17 @@ public final class OnlineClient {
         if (explicitScheme) {
             if (port <= 0) port = defaultPort;
         } else {
-            boolean local = isLocalOrLanHost(host);
+            boolean rawIpOrLocalhost = isIpLiteral(host) || "localhost".equalsIgnoreCase(host);
             if (port == 443) {
                 tls = true;
-            } else if (port <= 0) {
-                if (local) {
-                    tls = false;
-                    port = 7777;
-                } else {
-                    // Bare public domain (e.g., play.example.com or *.trycloudflare.com) -> auto-detect wss://
-                    tls = true;
-                    port = 443;
-                }
-            } else {
-                // Explicit non-443 port (e.g., localhost:7777 or domain.com:8443): try ws://, auto-fallback wss:// on public hosts
+            } else if (rawIpOrLocalhost) {
+                // Raw IP addresses and localhost stay plain ws:// unless https:// or wss:// is explicitly given
                 tls = false;
-                autoFallbackTls = !local;
+                if (port <= 0) port = 7777;
+            } else {
+                // Any domain name automatically uses wss:// (TLS/HTTPS tunnel) without typing https:// or wss://
+                tls = true;
+                if (port <= 0) port = 443;
             }
         }
 
