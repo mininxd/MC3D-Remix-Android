@@ -33,8 +33,15 @@ X86_EXTERN_FUNC(sub_002AA2A0);
 X86_EXTERN_FUNC(sub_001A5530);
 X86_EXTERN_FUNC(sub_002B74B0);
 X86_EXTERN_FUNC(sub_00073340);
+X86_EXTERN_FUNC(sub_000398B0);
+X86_EXTERN_FUNC(sub_002B8D00);
+X86_EXTERN_FUNC(sub_0006CC90);
+X86_EXTERN_FUNC(sub_0001ED00);
+X86_EXTERN_FUNC(sub_001E4EC0);
+X86_EXTERN_FUNC(sub_0021E160);
 
 X86_EXTERN_FUNC(__imp__sub_000197C0);
+X86_EXTERN_FUNC(__imp__sub_0001F400);
 X86_EXTERN_FUNC(__imp__sub_0006CC90);
 X86_EXTERN_FUNC(__imp__sub_00080C10);
 X86_EXTERN_FUNC(__imp__sub_00080D10);
@@ -2099,15 +2106,14 @@ void DrawOnlineArrowsOnMap(X86Context& ctx, uint8_t* base, uint32_t hud_map_va) 
 
     const uint32_t outline_scale_bits = FloatToBits(icon_scale * 1.28f);
     const uint32_t fill_scale_bits = FloatToBits(icon_scale);
-    const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
     const uint64_t now_ms = SteadyNowMs();
 
     for (const auto& peer : s_peers) {
         float mat[12]{};
         bool got_live_mat = false;
-        // While viewing fullscreen NavSystem map (in_city_map), simulation ticks are paused so always
-        // read live 20 Hz peer.mat34 directly; during active driving, follow the smoothed/physics car.
-        if (!in_city_map) {
+        // Prefer the freshly-updated live/native-AI car matrix whenever simulation is ticking (including
+        // while paused or viewing fullscreen NavSystem map in Online Mode), falling back to network mat34.
+        {
             std::lock_guard<std::mutex> lock(g_remote_cars_mu);
             auto it = g_peer_cars.find(peer.player_id);
             if (it != g_peer_cars.end() && it->second.initialized &&
@@ -2171,11 +2177,12 @@ void TickOnlineCruise() {
     }
 
     const bool in_career = (safe_mem::Read32(kGameStateAddr, 0u) == 2u);
-    const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
-    const bool in_game_pause = game::Telemetry().in_game_pause.load(std::memory_order_relaxed);
-    const auto ui_ctx = static_cast<game::UiContext>(game::Telemetry().ui_context.load(std::memory_order_relaxed));
-    // Stay live in Career Cruise BOTH during active driving AND while viewing the NavSystem fullscreen map!
-    const bool in_cruise_or_map = ((ui_ctx == game::UiContext::Gameplay && !in_game_pause) || in_city_map);
+    const uint32_t state_mgr = safe_mem::Read32(0x00557ED0u, 0u);
+    const uint32_t app_state = state_mgr ? safe_mem::Read32(state_mgr + 0x04u, 0u) : 0u;
+    const bool in_save_screen = game::Telemetry().in_save_screen.load(std::memory_order_relaxed);
+    // In Online Mode, stay live in Career Cruise during driving, Pause Menu, AND NavSystem fullscreen map
+    // (never send LEAVE or freeze bots just because the player opened Pause or Map!).
+    const bool in_cruise_or_map = (app_state == 0x02u || app_state == 0x03u) && !in_save_screen;
 
     const uint32_t race_timer = safe_mem::Read32(0x00557EECu, 0u);
     const uint32_t race_state = race_timer ? safe_mem::Read32(race_timer + 0x04u, 0u) : 0u;
@@ -2223,6 +2230,88 @@ void TickOnlineCruise() {
     }
 }
 
+// Keep the open world, traffic, physics, and online bots ticking live even while paused or viewing
+// NavSystem map — ONLY when Online Mode is active during Career Cruise!
+void StepLiveWorldWhilePausedOnline(X86Context& ctx, uint8_t* base, uint32_t mc_game_va) {
+    if (!BetaFeaturesActive() || !game::Opt().online_mode) return;
+    if (!g_online_cruise_active.load(std::memory_order_relaxed)) return;
+    if (game::Telemetry().in_save_screen.load(std::memory_order_relaxed)) return;
+
+    const uint32_t state_mgr = safe_mem::Read32(0x00557ED0u, 0u);
+    if (!state_mgr || !safe_mem::CanAccess(state_mgr, 0x10u)) return;
+    const uint32_t app_state = safe_mem::Read32(state_mgr + 0x04u, 0u);
+    const bool sim_paused = (safe_mem::Read8(state_mgr + 0x09u, 0u) != 0u);
+    if (!sim_paused || (app_state != 0x02u && app_state != 0x03u)) return;
+
+    const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+    const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
+    if (scratch_va < 0x10000u || !safe_mem::CanAccess(scratch_va - 256u, 384u)) {
+        return;
+    }
+
+    // Ensure TIME.Seconds (0x004B2D48) is valid positive delta time while paused
+    const uint32_t orig_dt_bits = safe_mem::Read32(0x004B2D48u, 0u);
+    float dt_val = 0.0f;
+    std::memcpy(&dt_val, &orig_dt_bits, sizeof(float));
+    bool patched_dt = false;
+    if (!std::isfinite(dt_val) || dt_val <= 1e-5f || dt_val > 0.1f) {
+        WriteGuestFloat(0x004B2D48u, 1.0f / 60.0f);
+        patched_dt = true;
+    }
+
+    // 1. Animated world props / timers
+    ctx.esp = scratch_va;
+    X86_PUSH32(0u);
+    sub_000398B0(ctx, base);
+
+    // 2. Physics world simulator (gravity, colliders, collisions)
+    const uint32_t ph_sim = safe_mem::Read32(0x005587E0u, 0u);
+    if (ph_sim != 0u && safe_mem::CanAccess(ph_sim, 4u)) {
+        ctx.esp = scratch_va;
+        ctx.ecx = ph_sim;
+        X86_PUSH32(0u);
+        sub_002B8D00(ctx, base);
+    }
+
+    // 3. Ambient traffic + online bots & remote players (goes through our sub_0006CC90 hook!)
+    const uint32_t ai_mgr = safe_mem::Read32(0x0050152Cu, 0u);
+    const uint32_t amb_mgr = ai_mgr ? safe_mem::Read32(ai_mgr + 0x08u, 0u) : 0u;
+    if (amb_mgr != 0u && safe_mem::CanAccess(amb_mgr, 4u)) {
+        ctx.esp = scratch_va;
+        ctx.ecx = amb_mgr;
+        X86_PUSH32(0u);
+        sub_0006CC90(ctx, base);
+    }
+
+    // 4. City / sky / world update
+    if (mc_game_va != 0u && safe_mem::CanAccess(mc_game_va, 4u)) {
+        ctx.esp = scratch_va;
+        ctx.ecx = mc_game_va;
+        X86_PUSH32(0u);
+        sub_0001ED00(ctx, base);
+    }
+
+    // 5. Particles / exhaust / effects
+    ctx.esp = scratch_va;
+    X86_PUSH32(0u);
+    sub_001E4EC0(ctx, base);
+
+    // 6. Weather / dynamic lighting
+    const uint32_t weather_mgr = safe_mem::Read32(0x00536704u, 0u);
+    if (weather_mgr != 0u && safe_mem::CanAccess(weather_mgr, 4u)) {
+        ctx.esp = scratch_va;
+        ctx.ecx = weather_mgr;
+        X86_PUSH32(0u);
+        sub_0021E160(ctx, base);
+    }
+
+    if (patched_dt && safe_mem::CanAccess(0x004B2D48u, 4u)) {
+        kernel::W32(0x004B2D48u, orig_dt_bits);
+    }
+
+    saved.Restore(ctx);
+}
+
 void OnFrameTick() {
     UpdateTouchTelemetry();
     ResetCheatsOnSaveSwitch();
@@ -2257,6 +2346,14 @@ void NotifyFmvFrame() {
 }
 
 }  // namespace game
+
+// Main game frame update hook (__thiscall void sub_0001F400() [ret 0]):
+// When Online Mode is ON in Career Cruise, keep world simulation, traffic, and bots alive even while paused!
+X86_FUNC(sub_0001F400) {
+    const uint32_t mc_game_va = ctx.ecx;
+    __imp__sub_0001F400(ctx, base);
+    game::cheats::StepLiveWorldWhilePausedOnline(ctx, base, mc_game_va);
+}
 
 // Ambient traffic manager update hook (__thiscall void sub_0006CC90() [ret 0]):
 // Drives bound ambient cars with live online player/bot transforms, solid collision, ground snap, and occlusion rays.

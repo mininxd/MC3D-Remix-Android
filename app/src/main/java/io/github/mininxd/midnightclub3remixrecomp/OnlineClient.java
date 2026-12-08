@@ -129,10 +129,15 @@ public final class OnlineClient {
                 }
             } catch (Exception e) {
                 String errMsg = e.getClass().getSimpleName() + ": " + e.getMessage();
+                if (e instanceof javax.net.ssl.SSLHandshakeException && countDots(ep.host) >= 3) {
+                    logNet("ERROR", "TLS_HINT", "Host '" + ep.host
+                            + "' is a multi-level subdomain; Cloudflare free Universal SSL only covers 1-level subdomains (e.g. mc3dr.mininxd.tech)");
+                }
                 logNet("ERROR", "SOCKET", "attempt=#" + attempt + " failed (" + rawUrl + ") -> " + errMsg);
                 Log.w(TAG, "Connection error (" + rawUrl + "): " + errMsg);
                 if (active && generation.get() == gen) {
-                    notifyStatus(STATE_ERROR, "Disconnected", 0, 0);
+                    String statusLabel = (e instanceof javax.net.ssl.SSLHandshakeException) ? "SSL Error" : "Disconnected";
+                    notifyStatus(STATE_ERROR, statusLabel, 0, 0);
                 }
             } finally {
                 closeSocketQuietly();
@@ -506,6 +511,16 @@ public final class OnlineClient {
         }
 
         return new Endpoint(tls, autoFallbackTls, host, port, path);
+    }
+
+    private static int countDots(String s) {
+        int n = 0;
+        if (s != null) {
+            for (int i = 0; i < s.length(); i++) {
+                if (s.charAt(i) == '.') n++;
+            }
+        }
+        return n;
     }
 
     private static boolean isIpLiteral(String host) {
