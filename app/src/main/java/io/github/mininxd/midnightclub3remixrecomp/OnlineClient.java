@@ -64,7 +64,19 @@ public final class OnlineClient {
     private volatile OutputStream outStream;
     private volatile int playerId = 0;
     private volatile int onlineCount = 0;
+    private volatile String userId = "";
     private Thread worker;
+
+    public void setUserId(final String rawUid) {
+        if (rawUid == null) {
+            userId = "";
+            return;
+        }
+        final String trimmed = rawUid.trim();
+        if (trimmed.length() == 8 && trimmed.matches("\\d{8}")) {
+            userId = trimmed;
+        }
+    }
 
     public void connect(final String rawUrl, final String rawUsername) {
         final int gen = generation.incrementAndGet();
@@ -203,6 +215,10 @@ public final class OnlineClient {
 
         notifyStatus(STATE_CONNECTED, tls ? "Connected (WSS)" : "Connected (WS)", 0, 1);
         sendText("HELLO " + username);
+        final String uid = this.userId;
+        if (uid != null && uid.length() == 8) {
+            sendText("USER_ID " + uid);
+        }
 
         long lastPingMs = System.currentTimeMillis();
         while (active && generation.get() == gen) {

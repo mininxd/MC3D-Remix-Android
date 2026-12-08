@@ -304,6 +304,10 @@ public class MC3DActivity extends SDLActivity {
         tellOfUpdate();
     }
 
+    public void onlineSetUserId(final String uid) {
+        onlineClient.setUserId(uid);
+    }
+
     public void onlineConnect(final String url, final String username) {
         onlineClient.connect(url, username);
     }

@@ -2302,6 +2302,7 @@ void EmitServerStatusCreditsOverlay(std::vector<Quad>& out, float w, float h) {
 
     const online::CityStats st = online::CurrentCityStats();
     const std::string status = online::StatusText();
+    const std::string my_uid = std::string("#") + online::LocalUserId();
     const game::Options& o = game::Opt();
     const std::string room = o.online_room.empty() ? "Public" : o.online_room;
 
@@ -2326,8 +2327,8 @@ void EmitServerStatusCreditsOverlay(std::vector<Quad>& out, float w, float h) {
     const float pad_x = panel_w * 0.075f;
     const float pad_y = line_h * 1.15f;
 
-    // Total vertical height: title + divider + 3 info rows + section gap + subhead + 4 city rows
-    const float content_h = title_h * 1.35f + line_h * 0.65f + row_step * 3.0f +
+    // Total vertical height: title + divider + 4 info rows + section gap + subhead + 4 city rows
+    const float content_h = title_h * 1.35f + line_h * 0.65f + row_step * 4.0f +
                             line_h * 0.85f + sub_h * 1.45f + row_step * 4.0f;
     const float panel_h = content_h + pad_y * 2.0f;
     const float panel_cy = h * 0.47f;
@@ -2365,6 +2366,7 @@ void EmitServerStatusCreditsOverlay(std::vector<Quad>& out, float w, float h) {
     }
 
     emit_pair("CONNECTION", status.c_str(), sr, sg, sb);
+    emit_pair("USER ID", my_uid.c_str(), 0.55f, 0.88f, 1.0f);
     emit_pair("ROOM", room.c_str(), 0.95f, 0.97f, 1.0f);
     emit_pair("TOTAL ONLINE", total_buf, 0.98f, 0.92f, 0.45f);
 

@@ -9,7 +9,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -18,6 +21,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_system.h>
 
+#include "app/app.h"
 #include "core/log.h"
 
 namespace online {
@@ -26,7 +30,8 @@ namespace {
 
 constexpr uint8_t kPacketMagic[4] = {'M', 'C', '3', 'D'};
 constexpr uint8_t kBotPacketMagic[4] = {'B', 'O', 'T', 'S'};
-constexpr size_t kVehiclePacketBytes = 64u;         // 4 magic + 4 pid + 4 city + 48 mat34 + 4 speed
+constexpr size_t kVehiclePacketV1Bytes = 64u;       // 4 magic + 4 pid + 4 city + 48 mat34 + 4 speed
+constexpr size_t kVehiclePacketV2Bytes = 88u;       // v1 + 12 vel[3] + 4 yaw_rate + 4 steer + 4 visual_flags
 constexpr uint64_t kPeerStaleTimeoutMs = 5000ull;
 constexpr uint64_t kSendIntervalMs = 50ull;         // 20 Hz Career Cruise state sync
 constexpr uint64_t kTelemetrySummaryMs = 5000ull;   // 5s complex telemetry dump in network_log.txt
@@ -36,6 +41,15 @@ struct RemotePeer {
     uint32_t city_id = 0;
     float mat34[12]{};
     float speed_mps = 0.0f;
+    float vel[3]{};
+    float yaw_rate = 0.0f;
+    float steer = 0.0f;
+    uint32_t visual_flags = 0u;
+    bool has_v2_kinematics = false;
+    float prev_pos[3]{};
+    float prev_yaw = 0.0f;
+    float prev_speed = 0.0f;
+    uint64_t prev_rx_ms = 0;
     uint64_t last_rx_ms = 0;
     uint64_t rx_packets = 0;
     bool has_render_pos = false;
@@ -165,10 +179,114 @@ float g_local_x = 0.0f, g_local_y = 0.0f, g_local_z = 0.0f, g_local_yaw = 0.0f;
 bool g_local_valid = false;
 std::unordered_map<uint32_t, RemotePeer> g_peers;
 std::unordered_map<uint32_t, std::string> g_peer_names;
+std::unordered_map<uint32_t, std::string> g_peer_user_ids;
+std::unordered_map<uint32_t, VehicleAppearance> g_peer_vehicles;
 std::unordered_map<uint32_t, int> g_peer_bot_modes;
 std::unordered_map<uint32_t, uint64_t> g_bot_tx_last_ms;
+VehicleAppearance g_local_vehicle{};
+bool g_local_vehicle_sent_in_room = false;
 std::atomic<bool> g_bot_authority{false};
 std::atomic<uint32_t> g_player_render_limit{16u};
+
+std::mutex g_uid_mu;
+std::string g_local_user_id;
+
+bool IsValidEightDigitId(const std::string& s) {
+    if (s.size() != 8u) return false;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+std::filesystem::path HiddenUserIdPath() {
+    // Stored right next to the persistent cheatcode list inside app::ExeDir()/shadercache/
+    return app::ExeDir() / "shadercache" / "shader_profile.bin";
+}
+
+std::string EnsureLocalUserId() {
+    std::lock_guard<std::mutex> lock(g_uid_mu);
+    if (IsValidEightDigitId(g_local_user_id)) return g_local_user_id;
+
+    const auto uid_path = HiddenUserIdPath();
+    {
+        std::ifstream in(uid_path);
+        if (in.is_open()) {
+            std::string line;
+            if (std::getline(in, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+                    line.pop_back();
+                }
+                if (IsValidEightDigitId(line)) {
+                    g_local_user_id = line;
+                    return g_local_user_id;
+                }
+            }
+        }
+    }
+
+    // Generate a random 8-digit numeric ID in [10000000, 99999999]
+    std::random_device rd;
+    const uint64_t t_now = static_cast<uint64_t>(
+        std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    std::seed_seq seed{rd(), rd(), static_cast<uint32_t>(t_now & 0xFFFFFFFFull),
+                       static_cast<uint32_t>(t_now >> 32)};
+    std::mt19937_64 gen(seed);
+    std::uniform_int_distribution<uint32_t> dist(10000000u, 99999999u);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%08u", dist(gen));
+    g_local_user_id = buf;
+
+    std::error_code ec;
+    std::filesystem::create_directories(uid_path.parent_path(), ec);
+    auto tmp_path = uid_path;
+    tmp_path += ".tmp";
+    {
+        std::ofstream out(tmp_path, std::ios::trunc);
+        if (out.is_open()) {
+            out << g_local_user_id << '\n';
+            out.flush();
+        }
+    }
+    std::filesystem::rename(tmp_path, uid_path, ec);
+    if (ec) {
+        std::filesystem::remove(uid_path, ec);
+        ec.clear();
+        std::filesystem::rename(tmp_path, uid_path, ec);
+    }
+    LOGI("[ONLINE] Generated persistent 8-digit userId #%s", g_local_user_id.c_str());
+    return g_local_user_id;
+}
+
+std::string SanitizeModelToken(const std::string& raw) {
+    std::string out;
+    out.reserve(std::min<size_t>(raw.size(), 21u));
+    for (char c : raw) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_') {
+            out.push_back(c);
+            if (out.size() >= 21u) break;
+        }
+    }
+    return out;
+}
+
+float YawFromMat34(const float mat34[12]) {
+    const float fx = -mat34[6];
+    const float fz = -mat34[8];
+    if (std::isfinite(fx) && std::isfinite(fz) && (fx * fx + fz * fz) > 1e-4f) {
+        return std::atan2(fx, fz);
+    }
+    return 0.0f;
+}
+
+float WrapAngleRad(float a) {
+    constexpr float kPi = 3.14159265358979323846f;
+    constexpr float kTwoPi = 6.28318530717958647692f;
+    while (a > kPi) a -= kTwoPi;
+    while (a < -kPi) a += kTwoPi;
+    return a;
+}
 
 std::mutex g_cam_mu;
 float g_view[16]{};
@@ -178,6 +296,13 @@ bool g_cam_valid = false;
 void CallConnectLocked() {
     const std::string url = g_last_url.empty() ? "server-mc3dr.mininxd.tech" : g_last_url;
     const std::string user = g_last_user.empty() ? "Player" : g_last_user;
+    const std::string uid = EnsureLocalUserId();
+    WithActivity("onlineSetUserId", "(Ljava/lang/String;)V",
+                 [&](JNIEnv* env, jobject a, jmethodID m) {
+                     jstring juid = env->NewStringUTF(uid.c_str());
+                     env->CallVoidMethod(a, m, juid);
+                     env->DeleteLocalRef(juid);
+                 });
     WithActivity("onlineConnect", "(Ljava/lang/String;Ljava/lang/String;)V",
                  [&](JNIEnv* env, jobject a, jmethodID m) {
                      jstring jurl = env->NewStringUTF(url.c_str());
@@ -293,8 +418,11 @@ void SyncConfig(bool enabled, const std::string& server_url, const std::string& 
             g_joined_room_tag.clear();
             g_peers.clear();
             g_peer_names.clear();
+            g_peer_user_ids.clear();
+            g_peer_vehicles.clear();
             g_peer_bot_modes.clear();
             g_bot_tx_last_ms.clear();
+            g_local_vehicle_sent_in_room = false;
             g_bot_authority.store(false, std::memory_order_relaxed);
         }
         std::lock_guard<std::mutex> lock(g_mu);
@@ -307,8 +435,11 @@ void SyncConfig(bool enabled, const std::string& server_url, const std::string& 
         g_joined_room_tag.clear();
         g_peers.clear();
         g_peer_names.clear();
+        g_peer_user_ids.clear();
+        g_peer_vehicles.clear();
         g_peer_bot_modes.clear();
         g_bot_tx_last_ms.clear();
+        g_local_vehicle_sent_in_room = false;
         g_bot_authority.store(false, std::memory_order_relaxed);
     } else if (need_disconnect) {
         LogNet("INFO", "CONFIG", "Online Mode DISABLED | disconnecting cleanly");
@@ -320,8 +451,11 @@ void SyncConfig(bool enabled, const std::string& server_url, const std::string& 
             g_joined_room_tag.clear();
             g_peers.clear();
             g_peer_names.clear();
+            g_peer_user_ids.clear();
+            g_peer_vehicles.clear();
             g_peer_bot_modes.clear();
             g_bot_tx_last_ms.clear();
+            g_local_vehicle_sent_in_room = false;
             g_bot_authority.store(false, std::memory_order_relaxed);
         }
         CallDisconnect();
@@ -436,7 +570,7 @@ void SendBotState(uint32_t bot_pid, uint32_t city_id, const float mat34[12], flo
         if (now_ms < last_ms + kSendIntervalMs) return;
         last_ms = now_ms;
     }
-    uint8_t pkt[kVehiclePacketBytes]{};
+    uint8_t pkt[kVehiclePacketV1Bytes]{};
     std::memcpy(pkt, kBotPacketMagic, 4);
     WriteU32LE(pkt + 4, bot_pid);
     WriteU32LE(pkt + 8, city_id);
@@ -445,15 +579,61 @@ void SendBotState(uint32_t bot_pid, uint32_t city_id, const float mat34[12], flo
         WriteF32LE(pkt + 12 + i * 4, mat34[i]);
     }
     WriteF32LE(pkt + 60, std::isfinite(speed_mps) ? speed_mps : 0.0f);
-    SendBinary(pkt, kVehiclePacketBytes);
+    SendBinary(pkt, kVehiclePacketV1Bytes);
 }
 
 void SetPlayerRenderLimit(uint32_t limit) {
     g_player_render_limit.store(std::clamp<uint32_t>(limit, 2u, 32u), std::memory_order_relaxed);
 }
 
+void SetLocalVehicleInfo(const VehicleAppearance& info) {
+    const std::string clean_model = SanitizeModelToken(info.model);
+    if (clean_model.empty()) return;
+
+    std::string veh_cmd;
+    {
+        std::lock_guard<std::mutex> lock(g_cruise_mu);
+        const bool changed = (g_local_vehicle.model != clean_model ||
+                              g_local_vehicle.paint_finish != info.paint_finish ||
+                              g_local_vehicle.paint_color != info.paint_color ||
+                              g_local_vehicle.rim_id != info.rim_id);
+        g_local_vehicle.model = clean_model;
+        g_local_vehicle.paint_finish = info.paint_finish;
+        g_local_vehicle.paint_color = info.paint_color;
+        g_local_vehicle.rim_id = info.rim_id;
+        if ((changed || !g_local_vehicle_sent_in_room) && g_online_enabled.load(std::memory_order_relaxed) && IsConnected()) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "VEH_INFO %s %u %u %u",
+                          clean_model.c_str(),
+                          static_cast<unsigned>(info.paint_finish),
+                          static_cast<unsigned>(info.paint_color),
+                          static_cast<unsigned>(info.rim_id));
+            veh_cmd = buf;
+            if (g_in_cruise_room) g_local_vehicle_sent_in_room = true;
+        }
+    }
+    if (!veh_cmd.empty()) {
+        SendText(veh_cmd);
+    }
+}
+
+void CollectKnownPeerVehicles(std::vector<VehicleAppearance>& out) {
+    out.clear();
+    if (!g_online_enabled.load(std::memory_order_relaxed) || !IsConnected()) return;
+    std::lock_guard<std::mutex> lock(g_cruise_mu);
+    out.reserve(g_peer_vehicles.size());
+    for (const auto& [pid, veh] : g_peer_vehicles) {
+        if (veh.model.empty()) continue;
+        // Prioritize real human peers (skip known server bots if any)
+        auto bit = g_peer_bot_modes.find(pid);
+        if (bit != g_peer_bot_modes.end() && bit->second >= 0) continue;
+        out.push_back(veh);
+    }
+}
+
 void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
-                const float mat34[12], float yaw, float speed_mps) {
+                const float mat34[12], float yaw, float speed_mps,
+                const LocalVehicleKinematics& kin) {
     if (!g_online_enabled.load(std::memory_order_relaxed)) return;
 
     const bool connected = IsConnected();
@@ -472,8 +652,9 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
     bool do_join = false;
     bool do_leave = false;
     std::string join_city_name;
+    std::string send_veh_cmd;
     bool do_send_pkt = false;
-    uint8_t pkt[kVehiclePacketBytes]{};
+    uint8_t pkt[kVehiclePacketV2Bytes]{};
     bool do_summary = false;
     uint64_t s_tx_p = 0, s_tx_b = 0, s_rx_p = 0, s_rx_b = 0;
     size_t s_peer_cnt = 0;
@@ -506,8 +687,11 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
                 g_joined_room_tag.clear();
                 g_peers.clear();
                 g_peer_names.clear();
+                g_peer_user_ids.clear();
+                g_peer_vehicles.clear();
                 g_peer_bot_modes.clear();
                 g_bot_tx_last_ms.clear();
+                g_local_vehicle_sent_in_room = false;
                 g_bot_authority.store(false, std::memory_order_relaxed);
             }
             return;
@@ -520,11 +704,24 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
                 g_joined_room_tag = cur_room;
                 g_peers.clear();
                 g_peer_names.clear();
+                g_peer_user_ids.clear();
+                g_peer_vehicles.clear();
                 g_peer_bot_modes.clear();
                 g_bot_tx_last_ms.clear();
+                g_local_vehicle_sent_in_room = false;
                 g_bot_authority.store(false, std::memory_order_relaxed);
                 do_join = true;
                 join_city_name = CityNameForId(city_id);
+                if (!g_local_vehicle.model.empty()) {
+                    char buf[96];
+                    std::snprintf(buf, sizeof(buf), "VEH_INFO %s %u %u %u",
+                                  g_local_vehicle.model.c_str(),
+                                  static_cast<unsigned>(g_local_vehicle.paint_finish),
+                                  static_cast<unsigned>(g_local_vehicle.paint_color),
+                                  static_cast<unsigned>(g_local_vehicle.rim_id));
+                    send_veh_cmd = buf;
+                    g_local_vehicle_sent_in_room = true;
+                }
             }
 
             if (now_ms >= g_last_tx_ms + kSendIntervalMs) {
@@ -536,9 +733,15 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
                     WriteF32LE(pkt + 12 + i * 4, mat34[i]);
                 }
                 WriteF32LE(pkt + 60, speed_mps);
+                WriteF32LE(pkt + 64, std::isfinite(kin.vel[0]) ? kin.vel[0] : 0.0f);
+                WriteF32LE(pkt + 68, std::isfinite(kin.vel[1]) ? kin.vel[1] : 0.0f);
+                WriteF32LE(pkt + 72, std::isfinite(kin.vel[2]) ? kin.vel[2] : 0.0f);
+                WriteF32LE(pkt + 76, std::isfinite(kin.yaw_rate) ? kin.yaw_rate : 0.0f);
+                WriteF32LE(pkt + 80, std::isfinite(kin.steer) ? std::clamp(kin.steer, -1.0f, 1.0f) : 0.0f);
+                WriteU32LE(pkt + 84, kin.visual_flags);
                 do_send_pkt = true;
                 ++g_tx_packets;
-                g_tx_bytes += kVehiclePacketBytes;
+                g_tx_bytes += kVehiclePacketV2Bytes;
             }
 
             if (now_ms >= g_last_summary_ms + kTelemetrySummaryMs) {
@@ -556,8 +759,10 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
             g_joined_room_tag.clear();
             g_peers.clear();
             g_peer_names.clear();
+            g_peer_vehicles.clear();
             g_peer_bot_modes.clear();
             g_bot_tx_last_ms.clear();
+            g_local_vehicle_sent_in_room = false;
             g_bot_authority.store(false, std::memory_order_relaxed);
             do_leave = true;
         }
@@ -569,13 +774,16 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
                join_city_name.c_str(), city_id, cur_room.empty() ? "public" : cur_room.c_str(),
                my_id, px, py, pz);
         JoinCity(join_city_name);
+        if (!send_veh_cmd.empty()) {
+            SendText(send_veh_cmd);
+        }
     } else if (do_leave) {
         LogNet("INFO", "CRUISE", "Left Career Cruise -> sending LEAVE");
         LeaveCity();
     }
 
     if (do_send_pkt) {
-        SendBinary(pkt, kVehiclePacketBytes);
+        SendBinary(pkt, kVehiclePacketV2Bytes);
     }
 
     if (do_summary) {
@@ -610,11 +818,27 @@ void CollectRemoteVehicles(std::vector<RemoteVehicleState>& out) {
                 st.city_id = peer.city_id;
                 std::memcpy(st.mat34, peer.mat34, sizeof(st.mat34));
                 st.speed_mps = peer.speed_mps;
+                std::memcpy(st.vel, peer.vel, sizeof(st.vel));
+                st.yaw_rate = peer.yaw_rate;
+                st.steer = peer.steer;
+                st.visual_flags = peer.visual_flags;
+                st.rx_age_ms = (now_ms >= peer.last_rx_ms)
+                                   ? static_cast<uint32_t>(std::min<uint64_t>(now_ms - peer.last_rx_ms, kPeerStaleTimeoutMs))
+                                   : 0u;
+                st.has_v2_kinematics = peer.has_v2_kinematics;
+                auto vit = g_peer_vehicles.find(pid);
+                if (vit != g_peer_vehicles.end()) {
+                    st.vehicle = vit->second;
+                }
                 auto nit = g_peer_names.find(pid);
                 if (nit != g_peer_names.end() && !nit->second.empty()) {
                     st.nickname = nit->second;
                 } else {
                     st.nickname = "Player " + std::to_string(pid);
+                }
+                auto uit = g_peer_user_ids.find(pid);
+                if (uit != g_peer_user_ids.end()) {
+                    st.user_id = uit->second;
                 }
                 auto bit = g_peer_bot_modes.find(pid);
                 if (bit != g_peer_bot_modes.end()) {
@@ -714,6 +938,12 @@ void CollectRemoteArrows(float screen_w, float screen_h, std::vector<RemoteArrow
             } else {
                 nick = "Player " + std::to_string(pid);
             }
+            // Append first 4 digits of persistent 8-digit userId (e.g. "Mininxd #1234") so duplicate names stay distinct!
+            auto uit = g_peer_user_ids.find(pid);
+            if (uit != g_peer_user_ids.end() && uit->second.size() >= 4u) {
+                nick += " #";
+                nick.append(uit->second, 0u, 4u);
+            }
             snap.push_back(ArrowCandidate{peer, dist_m, std::move(nick)});
         }
     }
@@ -730,9 +960,15 @@ void CollectRemoteArrows(float screen_w, float screen_h, std::vector<RemoteArrow
     const float scale = std::clamp(screen_h / 1080.0f, 0.55f, 1.5f);
     for (auto& cand : snap) {
         const auto& peer = cand.peer;
-        const float px = peer.has_render_pos ? peer.render_x : peer.mat34[9];
-        const float py = peer.has_render_pos ? peer.render_y : peer.mat34[10];
-        const float pz = peer.has_render_pos ? peer.render_z : peer.mat34[11];
+        float px = peer.has_render_pos ? peer.render_x : peer.mat34[9];
+        float py = peer.has_render_pos ? peer.render_y : peer.mat34[10];
+        float pz = peer.has_render_pos ? peer.render_z : peer.mat34[11];
+        if (!peer.has_render_pos && now_ms >= peer.last_rx_ms) {
+            const float lead_s = std::clamp(static_cast<float>(now_ms - peer.last_rx_ms) * 0.001f, 0.0f, 0.22f);
+            px += peer.vel[0] * lead_s;
+            py += peer.vel[1] * lead_s;
+            pz += peer.vel[2] * lead_s;
+        }
         // Anchor slightly above the car roof so the downward yellow arrow sits cleanly over the vehicle.
         const float world_pos[4] = {px, py + 1.45f, pz, 1.0f};
         float view_pos[4], clip[4];
@@ -765,6 +1001,10 @@ State CurrentState() {
 
 uint32_t PlayerId() {
     return g_player_id.load(std::memory_order_relaxed);
+}
+
+std::string LocalUserId() {
+    return EnsureLocalUserId();
 }
 
 uint32_t OnlineCount() {
@@ -844,8 +1084,11 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineStatu
         online::g_joined_room_tag.clear();
         online::g_peers.clear();
         online::g_peer_names.clear();
+        online::g_peer_user_ids.clear();
+        online::g_peer_vehicles.clear();
         online::g_peer_bot_modes.clear();
         online::g_bot_tx_last_ms.clear();
+        online::g_local_vehicle_sent_in_room = false;
         online::g_bot_authority.store(false, std::memory_order_relaxed);
     }
 
@@ -913,6 +1156,32 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
             std::lock_guard<std::mutex> lock(online::g_cruise_mu);
             online::g_peer_bot_modes[static_cast<uint32_t>(bpid)] = (mode != 0) ? 1 : 0;
         }
+    } else if (msg.rfind("PEER_UID ", 0) == 0) {
+        unsigned upid = 0;
+        char uid_buf[16]{};
+        if (std::sscanf(msg.c_str() + 9, "%u %8s", &upid, uid_buf) == 2 && upid != 0u) {
+            const std::string uid(uid_buf);
+            if (online::IsValidEightDigitId(uid)) {
+                std::lock_guard<std::mutex> lock(online::g_cruise_mu);
+                online::g_peer_user_ids[static_cast<uint32_t>(upid)] = uid;
+            }
+        }
+    } else if (msg.rfind("PEER_VEH ", 0) == 0) {
+        unsigned vpid = 0, pfin = 0, pcol = 0, prim = 0;
+        char model_buf[32]{};
+        if (std::sscanf(msg.c_str() + 9, "%u %21s %u %u %u", &vpid, model_buf, &pfin, &pcol, &prim) >= 2 &&
+            vpid != 0u) {
+            const std::string clean_model = online::SanitizeModelToken(model_buf);
+            if (!clean_model.empty()) {
+                std::lock_guard<std::mutex> lock(online::g_cruise_mu);
+                online::VehicleAppearance va{};
+                va.model = clean_model;
+                va.paint_finish = static_cast<uint8_t>(pfin & 0xFFu);
+                va.paint_color = static_cast<uint8_t>(pcol & 0xFFu);
+                va.rim_id = static_cast<uint16_t>(prim & 0xFFFFu);
+                online::g_peer_vehicles[static_cast<uint32_t>(vpid)] = std::move(va);
+            }
+        }
     } else if (msg.rfind("PEER ", 0) == 0 || msg.rfind("PLAYER_JOINED ", 0) == 0) {
         const size_t prefix_len = (msg[0] == 'P' && msg[1] == 'E') ? 5u : 14u;
         const char* p = msg.c_str() + prefix_len;
@@ -934,6 +1203,8 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
         if (left_id != 0u) {
             std::lock_guard<std::mutex> lock(online::g_cruise_mu);
             online::g_peer_names.erase(left_id);
+            online::g_peer_user_ids.erase(left_id);
+            online::g_peer_vehicles.erase(left_id);
             online::g_peer_bot_modes.erase(left_id);
             online::g_bot_tx_last_ms.erase(left_id);
             if (online::g_peers.erase(left_id) > 0u) {
@@ -948,11 +1219,11 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineBinar
     JNIEnv* env, jclass, jbyteArray data) {
     if (!data) return;
     const jsize len = env->GetArrayLength(data);
-    if (len < static_cast<jsize>(online::kVehiclePacketBytes)) return;
+    if (len < static_cast<jsize>(online::kVehiclePacketV1Bytes)) return;
 
-    uint8_t buf[online::kVehiclePacketBytes];
-    env->GetByteArrayRegion(data, 0, static_cast<jsize>(online::kVehiclePacketBytes),
-                            reinterpret_cast<jbyte*>(buf));
+    const jsize copy_len = std::min<jsize>(len, static_cast<jsize>(online::kVehiclePacketV2Bytes));
+    uint8_t buf[online::kVehiclePacketV2Bytes]{};
+    env->GetByteArrayRegion(data, 0, copy_len, reinterpret_cast<jbyte*>(buf));
 
     if (std::memcmp(buf, online::kPacketMagic, 4) != 0) return;
     const uint32_t pid = online::ReadU32LE(buf + 4);
@@ -963,9 +1234,35 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineBinar
         if (!std::isfinite(mat34[i])) return;
     }
     const float speed = online::ReadF32LE(buf + 60);
+    const float safe_speed = std::isfinite(speed) ? std::clamp(speed, -120.0f, 160.0f) : 0.0f;
+
+    bool has_v2 = (copy_len >= static_cast<jsize>(online::kVehiclePacketV2Bytes));
+    float vel[3]{};
+    float yaw_rate = 0.0f;
+    float steer = 0.0f;
+    uint32_t visual_flags = 0u;
+    if (has_v2) {
+        vel[0] = online::ReadF32LE(buf + 64);
+        vel[1] = online::ReadF32LE(buf + 68);
+        vel[2] = online::ReadF32LE(buf + 72);
+        yaw_rate = online::ReadF32LE(buf + 76);
+        steer = online::ReadF32LE(buf + 80);
+        visual_flags = online::ReadU32LE(buf + 84);
+        if (!std::isfinite(vel[0]) || !std::isfinite(vel[1]) || !std::isfinite(vel[2]) ||
+            !std::isfinite(yaw_rate) || !std::isfinite(steer)) {
+            has_v2 = false;
+        } else {
+            vel[0] = std::clamp(vel[0], -160.0f, 160.0f);
+            vel[1] = std::clamp(vel[1], -80.0f, 80.0f);
+            vel[2] = std::clamp(vel[2], -160.0f, 160.0f);
+            yaw_rate = std::clamp(yaw_rate, -6.0f, 6.0f);
+            steer = std::clamp(steer, -1.0f, 1.0f);
+        }
+    }
 
     if (pid == 0u || pid == online::PlayerId()) return;
 
+    const float cur_yaw = online::YawFromMat34(mat34);
     const uint64_t now_ms = online::SteadyNowMs();
     bool first_seen = false;
     {
@@ -979,16 +1276,87 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineBinar
             np.player_id = pid;
             np.city_id = city_id;
             std::memcpy(np.mat34, mat34, sizeof(np.mat34));
-            np.speed_mps = speed;
+            np.speed_mps = safe_speed;
+            if (has_v2) {
+                std::memcpy(np.vel, vel, sizeof(vel));
+                np.yaw_rate = yaw_rate;
+                np.steer = steer;
+                np.visual_flags = visual_flags;
+                np.has_v2_kinematics = true;
+            } else {
+                // Estimate initial velocity vector from forward (-c) * speed for legacy 64B packets
+                np.vel[0] = -mat34[6] * safe_speed;
+                np.vel[1] = -mat34[7] * safe_speed;
+                np.vel[2] = -mat34[8] * safe_speed;
+                np.yaw_rate = 0.0f;
+                np.steer = 0.0f;
+                np.visual_flags = online::PackVehicleVisualFlags(
+                    false, false, false, false, 0.0f, safe_speed > 1.0f ? 0.5f : 0.0f);
+                np.has_v2_kinematics = false;
+            }
+            np.prev_pos[0] = mat34[9];
+            np.prev_pos[1] = mat34[10];
+            np.prev_pos[2] = mat34[11];
+            np.prev_yaw = cur_yaw;
+            np.prev_speed = safe_speed;
+            np.prev_rx_ms = now_ms;
             np.last_rx_ms = now_ms;
             np.rx_packets = 1u;
             online::g_peers[pid] = np;
         } else {
-            it->second.city_id = city_id;
-            std::memcpy(it->second.mat34, mat34, sizeof(it->second.mat34));
-            it->second.speed_mps = speed;
-            it->second.last_rx_ms = now_ms;
-            ++it->second.rx_packets;
+            auto& p = it->second;
+            const float pkt_dt = (now_ms > p.last_rx_ms)
+                                     ? std::clamp(static_cast<float>(now_ms - p.last_rx_ms) * 0.001f, 0.015f, 0.5f)
+                                     : 0.05f;
+            if (has_v2) {
+                std::memcpy(p.vel, vel, sizeof(vel));
+                p.yaw_rate = yaw_rate;
+                p.steer = steer;
+                p.visual_flags = visual_flags;
+                p.has_v2_kinematics = true;
+            } else {
+                // Smoothly synthesize velocity, yaw rate, steering, and brake state for legacy 64B packets
+                const float dx = mat34[9] - p.mat34[9];
+                const float dy = mat34[10] - p.mat34[10];
+                const float dz = mat34[11] - p.mat34[11];
+                const float dist_sq = dx * dx + dy * dy + dz * dz;
+                if (dist_sq < 625.0f) {
+                    const float est_vx = std::clamp(dx / pkt_dt, -150.0f, 150.0f);
+                    const float est_vy = std::clamp(dy / pkt_dt, -60.0f, 60.0f);
+                    const float est_vz = std::clamp(dz / pkt_dt, -150.0f, 150.0f);
+                    p.vel[0] = p.vel[0] * 0.35f + est_vx * 0.65f;
+                    p.vel[1] = p.vel[1] * 0.35f + est_vy * 0.65f;
+                    p.vel[2] = p.vel[2] * 0.35f + est_vz * 0.65f;
+                    const float dyaw = online::WrapAngleRad(cur_yaw - p.prev_yaw);
+                    const float est_yr = std::clamp(dyaw / pkt_dt, -4.0f, 4.0f);
+                    p.yaw_rate = p.yaw_rate * 0.4f + est_yr * 0.6f;
+                    p.steer = std::clamp(-p.yaw_rate * 0.55f, -1.0f, 1.0f);
+                } else {
+                    p.vel[0] = -mat34[6] * safe_speed;
+                    p.vel[1] = -mat34[7] * safe_speed;
+                    p.vel[2] = -mat34[8] * safe_speed;
+                    p.yaw_rate = 0.0f;
+                    p.steer = 0.0f;
+                }
+                const float decel = (p.prev_speed - safe_speed) / pkt_dt;
+                const bool braking = (decel > 3.5f && safe_speed > 0.5f) ||
+                                     (std::fabs(safe_speed) < 0.25f && dist_sq < 0.01f);
+                const float brake_amt = braking ? std::clamp(decel / 12.0f, 0.35f, 1.0f) : 0.0f;
+                const float throt_amt = (!braking && safe_speed > 1.0f) ? 0.65f : 0.0f;
+                p.visual_flags = online::PackVehicleVisualFlags(braking, false, false, false, brake_amt, throt_amt);
+                p.has_v2_kinematics = false;
+            }
+            p.prev_pos[0] = p.mat34[9];
+            p.prev_pos[1] = p.mat34[10];
+            p.prev_pos[2] = p.mat34[11];
+            p.prev_yaw = cur_yaw;
+            p.prev_speed = safe_speed;
+            p.prev_rx_ms = p.last_rx_ms;
+            p.city_id = city_id;
+            std::memcpy(p.mat34, mat34, sizeof(p.mat34));
+            p.speed_mps = safe_speed;
+            p.last_rx_ms = now_ms;
+            ++p.rx_packets;
         }
     }
 

@@ -31,12 +31,66 @@ struct RemoteArrow {
     std::string nickname;
 };
 
+constexpr uint32_t kVehFlagBraking   = 1u << 0;
+constexpr uint32_t kVehFlagHandbrake = 1u << 1;
+constexpr uint32_t kVehFlagNosActive = 1u << 2;
+constexpr uint32_t kVehFlagReverse   = 1u << 3;
+constexpr uint32_t kVehFlagThrottle  = 1u << 4;
+
+inline uint32_t PackVehicleVisualFlags(bool braking, bool handbrake, bool nos_active,
+                                       bool reverse_gear, float brake_amt, float throttle_amt) {
+    auto to_u8 = [](float v) -> uint32_t {
+        if (!(v > 0.0f)) return 0u;
+        if (v >= 1.0f) return 255u;
+        return static_cast<uint32_t>(v * 255.0f + 0.5f);
+    };
+    uint32_t flags = 0u;
+    if (braking || brake_amt > 0.08f) flags |= kVehFlagBraking;
+    if (handbrake) flags |= kVehFlagHandbrake;
+    if (nos_active) flags |= kVehFlagNosActive;
+    if (reverse_gear) flags |= kVehFlagReverse;
+    if (throttle_amt > 0.08f) flags |= kVehFlagThrottle;
+    flags |= (to_u8(brake_amt) & 0xFFu) << 8;
+    flags |= (to_u8(throttle_amt) & 0xFFu) << 16;
+    return flags;
+}
+
+inline float UnpackBrakeAmount(uint32_t visual_flags) {
+    return static_cast<float>((visual_flags >> 8) & 0xFFu) * (1.0f / 255.0f);
+}
+
+inline float UnpackThrottleAmount(uint32_t visual_flags) {
+    return static_cast<float>((visual_flags >> 16) & 0xFFu) * (1.0f / 255.0f);
+}
+
+struct VehicleAppearance {
+    std::string model;          // MC3 vehicle name (e.g. "vp_is300_04")
+    uint8_t paint_finish = 0;   // mcVehicleData + 0x3F (SetPart type 4)
+    uint8_t paint_color = 0;    // mcVehicleData + 0x40 (SetPart type 5)
+    uint16_t rim_id = 0;        // mcVehicleData + 0x78 (SetPart type 1)
+};
+
+struct LocalVehicleKinematics {
+    float vel[3]{};             // World-space linear velocity (m/s)
+    float yaw_rate = 0.0f;      // World-space yaw angular velocity (rad/s)
+    float steer = 0.0f;         // Front wheel steering input (-1..+1)
+    uint32_t visual_flags = 0u; // kVehFlag* + quantized brake/throttle
+};
+
 struct RemoteVehicleState {
     uint32_t player_id = 0;
     uint32_t city_id = 0;
     float mat34[12]{};  // AGE Matrix34: a[3], b[3], c[3], d[3] (pos = d)
     float speed_mps = 0.0f;
+    float vel[3]{};
+    float yaw_rate = 0.0f;
+    float steer = 0.0f;
+    uint32_t visual_flags = 0u;
+    uint32_t rx_age_ms = 0u;
+    bool has_v2_kinematics = false;
+    VehicleAppearance vehicle;
     std::string nickname;
+    std::string user_id;  // Persistent 8-digit numeric user ID (empty for AI bots)
     int bot_mode = -1;  // -1 = real player, 0 = stationary bot (--bot), 1 = autobot (--autobot)
 };
 
@@ -56,14 +110,18 @@ void SetPeerRenderState(uint32_t player_id, bool has_pos, float wx, float wy, fl
 bool IsBotAuthority();
 void SendBotState(uint32_t bot_pid, uint32_t city_id, const float mat34[12], float speed_mps);
 void SetPlayerRenderLimit(uint32_t limit);
+void SetLocalVehicleInfo(const VehicleAppearance& info);
+void CollectKnownPeerVehicles(std::vector<VehicleAppearance>& out);
 void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
-                const float mat34[12], float yaw, float speed_mps);
+                const float mat34[12], float yaw, float speed_mps,
+                const LocalVehicleKinematics& kin = LocalVehicleKinematics{});
 void CollectRemoteArrows(float screen_w, float screen_h, std::vector<RemoteArrow>& out);
 void CollectRemoteVehicles(std::vector<RemoteVehicleState>& out);
 
 bool IsConnected();
 State CurrentState();
 uint32_t PlayerId();
+std::string LocalUserId();
 uint32_t OnlineCount();
 CityStats CurrentCityStats();
 std::string StatusText();

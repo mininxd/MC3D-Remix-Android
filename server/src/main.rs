@@ -330,11 +330,206 @@ enum Transport {
 struct Player {
     id: u32,
     nickname: String,
+    user_id: String,
     addr: SocketAddr,
     udp_addr: Option<SocketAddr>,
     room_id: Option<u32>,
     transport: Transport,
     writer: Option<TcpStream>,
+    veh_model: String,
+    paint_finish: u8,
+    paint_color: u8,
+    rim_id: u16,
+    connected_at: Instant,
+    top_speed_kmh: f32,
+    last_speed_kmh: f32,
+    packets_sent: u64,
+}
+
+#[derive(Clone)]
+struct PlayerRecord {
+    user_id: String,
+    username: String,
+    online: bool,
+    active_player_id: Option<u32>,
+    city: String,
+    room: String,
+    veh_model: String,
+    paint_finish: u8,
+    paint_color: u8,
+    rim_id: u16,
+    sessions: u64,
+    total_playtime_seconds: u64,
+    top_speed_kmh: f32,
+    last_speed_kmh: f32,
+    packets_sent: u64,
+    first_seen_unix: u64,
+    last_seen_unix: u64,
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn is_valid_user_id(s: &str) -> bool {
+    s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn slug_alnum_lower(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn url_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(val) = u8::from_str_radix(hex, 16) {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn format_uptime_human(secs: u64) -> String {
+    let days = secs / 86400;
+    let hours = (secs % 86400) / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem = secs % 60;
+    if days > 0 {
+        format!("{days}d {hours}h {mins}m {rem}s")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m {rem}s")
+    } else if mins > 0 {
+        format!("{mins}m {rem}s")
+    } else {
+        format!("{rem}s")
+    }
+}
+
+impl PlayerRecord {
+    fn short_id(&self) -> &str {
+        if self.user_id.len() >= 4 {
+            &self.user_id[..4]
+        } else {
+            ""
+        }
+    }
+
+    fn handle(&self) -> String {
+        let slug = slug_alnum_lower(&self.username);
+        if !self.user_id.is_empty() {
+            format!("{slug}{}", self.user_id)
+        } else {
+            slug
+        }
+    }
+
+    fn short_handle(&self) -> String {
+        let slug = slug_alnum_lower(&self.username);
+        let sid = self.short_id();
+        if !sid.is_empty() {
+            format!("{slug}{sid}")
+        } else {
+            slug
+        }
+    }
+
+    fn display_name(&self) -> String {
+        if !self.user_id.is_empty() {
+            format!("{} #{}", self.username, self.user_id)
+        } else {
+            self.username.clone()
+        }
+    }
+
+    fn in_game_tag(&self) -> String {
+        let sid = self.short_id();
+        if !sid.is_empty() {
+            format!("{} #{sid}", self.username)
+        } else {
+            self.username.clone()
+        }
+    }
+
+    fn to_json(&self) -> String {
+        let city_json = if self.city.is_empty() {
+            "null".to_string()
+        } else {
+            format!("\"{}\"", json_escape(&self.city))
+        };
+        let room_json = if self.room.is_empty() {
+            "null".to_string()
+        } else {
+            format!("\"{}\"", json_escape(&self.room))
+        };
+        let model_json = if self.veh_model.is_empty() {
+            "null".to_string()
+        } else {
+            format!("\"{}\"", json_escape(&self.veh_model))
+        };
+        format!(
+            "{{\"handle\":\"{}\",\"short_handle\":\"{}\",\"display_name\":\"{}\",\"in_game_tag\":\"{}\",\"username\":\"{}\",\"user_id\":\"{}\",\"short_id\":\"{}\",\"online\":{},\"city\":{},\"room\":{},\"vehicle\":{{\"model\":{},\"paint_finish\":{},\"paint_color\":{},\"rim_id\":{}}},\"stats\":{{\"sessions\":{},\"total_playtime_seconds\":{},\"top_speed_kmh\":{:.1},\"last_speed_kmh\":{:.1},\"packets_sent\":{},\"first_seen_unix\":{},\"last_seen_unix\":{}}}}}",
+            json_escape(&self.handle()),
+            json_escape(&self.short_handle()),
+            json_escape(&self.display_name()),
+            json_escape(&self.in_game_tag()),
+            json_escape(&self.username),
+            json_escape(&self.user_id),
+            json_escape(self.short_id()),
+            if self.online { "true" } else { "false" },
+            city_json,
+            room_json,
+            model_json,
+            self.paint_finish,
+            self.paint_color,
+            self.rim_id,
+            self.sessions,
+            self.total_playtime_seconds,
+            self.top_speed_kmh,
+            self.last_speed_kmh,
+            self.packets_sent,
+            self.first_seen_unix,
+            self.last_seen_unix,
+        )
+    }
 }
 
 impl Player {
@@ -525,6 +720,7 @@ struct ServerState {
     rooms: Mutex<HashMap<u32, Room>>,
     room_anchors: Mutex<HashMap<u32, RoomAnchor>>,
     bots: Mutex<Vec<BotInfo>>,
+    player_history: Mutex<HashMap<String, PlayerRecord>>,
 }
 
 impl ServerState {
@@ -538,7 +734,396 @@ impl ServerState {
             rooms: Mutex::new(HashMap::new()),
             room_anchors: Mutex::new(HashMap::new()),
             bots: Mutex::new(Vec::new()),
+            player_history: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn record_key_for(player_id: u32, user_id: &str) -> String {
+        if is_valid_user_id(user_id) {
+            user_id.to_string()
+        } else {
+            format!("session_{player_id}")
+        }
+    }
+
+    fn upsert_player_history(&self, player_id: u32, is_new_session: bool) {
+        let snap = {
+            let players = match self.players.lock() {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            let Some(p) = players.get(&player_id) else {
+                return;
+            };
+            if p.transport == Transport::Bot {
+                return;
+            }
+            (
+                p.nickname.clone(),
+                p.user_id.clone(),
+                p.room_id,
+                p.veh_model.clone(),
+                p.paint_finish,
+                p.paint_color,
+                p.rim_id,
+                p.top_speed_kmh,
+                p.last_speed_kmh,
+                p.packets_sent,
+            )
+        };
+        let (nick, uid, room_id, model, pfin, pcol, prim, top_spd, last_spd, pkts) = snap;
+        let (city, room_label) = if let Some(rid) = room_id {
+            self.rooms
+                .lock()
+                .ok()
+                .and_then(|rooms| {
+                    rooms.get(&rid).map(|r| {
+                        let rlabel = if r.persistent_city {
+                            "public".to_string()
+                        } else {
+                            r.name.clone()
+                        };
+                        (r.city.clone(), rlabel)
+                    })
+                })
+                .unwrap_or_default()
+        } else {
+            (String::new(), String::new())
+        };
+
+        let now = unix_now_secs();
+        let key = Self::record_key_for(player_id, &uid);
+        let legacy_key = format!("session_{player_id}");
+        if let Ok(mut hist) = self.player_history.lock() {
+            // If player previously registered under session_<pid> before sending USER_ID, merge cleanly!
+            let migrated = if key != legacy_key {
+                hist.remove(&legacy_key)
+            } else {
+                None
+            };
+            let entry = hist.entry(key).or_insert_with(|| {
+                if let Some(m) = migrated.clone() {
+                    m
+                } else {
+                    PlayerRecord {
+                        user_id: uid.clone(),
+                        username: nick.clone(),
+                        online: true,
+                        active_player_id: Some(player_id),
+                        city: city.clone(),
+                        room: room_label.clone(),
+                        veh_model: model.clone(),
+                        paint_finish: pfin,
+                        paint_color: pcol,
+                        rim_id: prim,
+                        sessions: 0,
+                        total_playtime_seconds: 0,
+                        top_speed_kmh: top_spd,
+                        last_speed_kmh: last_spd,
+                        packets_sent: pkts,
+                        first_seen_unix: now,
+                        last_seen_unix: now,
+                    }
+                }
+            });
+            if let Some(m) = migrated {
+                if m.first_seen_unix > 0 && (entry.first_seen_unix == 0 || m.first_seen_unix < entry.first_seen_unix) {
+                    entry.first_seen_unix = m.first_seen_unix;
+                }
+                entry.top_speed_kmh = entry.top_speed_kmh.max(m.top_speed_kmh);
+                if entry.sessions == 0 {
+                    entry.sessions = m.sessions;
+                }
+            }
+            if is_valid_user_id(&uid) {
+                entry.user_id = uid;
+            }
+            entry.username = nick;
+            entry.online = true;
+            entry.active_player_id = Some(player_id);
+            if !city.is_empty() {
+                entry.city = city;
+            }
+            if !room_label.is_empty() {
+                entry.room = room_label;
+            }
+            if !model.is_empty() {
+                entry.veh_model = model;
+                entry.paint_finish = pfin;
+                entry.paint_color = pcol;
+                entry.rim_id = prim;
+            }
+            if is_new_session || entry.sessions == 0 {
+                entry.sessions = entry.sessions.saturating_add(1);
+            }
+            entry.top_speed_kmh = entry.top_speed_kmh.max(top_spd);
+            entry.last_speed_kmh = last_spd;
+            entry.last_seen_unix = now;
+
+            // Keep memory bounded if thousands of unique players ever connect over months of uptime
+            if hist.len() > 5000 {
+                let mut offline_keys: Vec<(u64, String)> = hist
+                    .iter()
+                    .filter(|(_, r)| !r.online)
+                    .map(|(k, r)| (r.last_seen_unix, k.clone()))
+                    .collect();
+                offline_keys.sort_by_key(|(ts, _)| *ts);
+                let to_drop = hist.len().saturating_sub(4500);
+                for (_, k) in offline_keys.into_iter().take(to_drop) {
+                    hist.remove(&k);
+                }
+            }
+        }
+    }
+
+    fn finalize_player_history(&self, p: &Player) {
+        if p.transport == Transport::Bot {
+            return;
+        }
+        let now = unix_now_secs();
+        let elapsed = p.connected_at.elapsed().as_secs();
+        let key = Self::record_key_for(p.id, &p.user_id);
+        if let Ok(mut hist) = self.player_history.lock() {
+            if let Some(rec) = hist.get_mut(&key) {
+                if rec.active_player_id == Some(p.id) {
+                    rec.online = false;
+                    rec.active_player_id = None;
+                }
+                rec.total_playtime_seconds = rec.total_playtime_seconds.saturating_add(elapsed);
+                rec.top_speed_kmh = rec.top_speed_kmh.max(p.top_speed_kmh);
+                rec.last_speed_kmh = p.last_speed_kmh;
+                rec.packets_sent = rec.packets_sent.saturating_add(p.packets_sent);
+                rec.last_seen_unix = now;
+            }
+        }
+    }
+
+    fn collect_live_player_records(&self) -> Vec<PlayerRecord> {
+        let now = unix_now_secs();
+        let live_map: HashMap<u32, (String, String, Option<u32>, String, u8, u8, u16, u64, f32, f32, u64)> = self
+            .players
+            .lock()
+            .map(|players| {
+                players
+                    .values()
+                    .filter(|p| p.transport != Transport::Bot)
+                    .map(|p| {
+                        (
+                            p.id,
+                            (
+                                p.nickname.clone(),
+                                p.user_id.clone(),
+                                p.room_id,
+                                p.veh_model.clone(),
+                                p.paint_finish,
+                                p.paint_color,
+                                p.rim_id,
+                                p.connected_at.elapsed().as_secs(),
+                                p.top_speed_kmh,
+                                p.last_speed_kmh,
+                                p.packets_sent,
+                            ),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let room_meta: HashMap<u32, (String, String)> = self
+            .rooms
+            .lock()
+            .map(|rooms| {
+                rooms
+                    .values()
+                    .map(|r| {
+                        (
+                            r.id,
+                            (
+                                r.city.clone(),
+                                if r.persistent_city {
+                                    "public".to_string()
+                                } else {
+                                    r.name.clone()
+                                },
+                            ),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut records: Vec<PlayerRecord> = self
+            .player_history
+            .lock()
+            .map(|hist| hist.values().cloned().collect())
+            .unwrap_or_default();
+
+        for rec in &mut records {
+            if let Some(pid) = rec.active_player_id {
+                if let Some((nick, uid, rid, model, pfin, pcol, prim, elapsed, top_spd, last_spd, pkts)) =
+                    live_map.get(&pid)
+                {
+                    rec.online = true;
+                    rec.username = nick.clone();
+                    if is_valid_user_id(uid) {
+                        rec.user_id = uid.clone();
+                    }
+                    if let Some(r) = rid.and_then(|id| room_meta.get(&id)) {
+                        rec.city = r.0.clone();
+                        rec.room = r.1.clone();
+                    }
+                    if !model.is_empty() {
+                        rec.veh_model = model.clone();
+                        rec.paint_finish = *pfin;
+                        rec.paint_color = *pcol;
+                        rec.rim_id = *prim;
+                    }
+                    rec.total_playtime_seconds = rec.total_playtime_seconds.saturating_add(*elapsed);
+                    rec.top_speed_kmh = rec.top_speed_kmh.max(*top_spd);
+                    rec.last_speed_kmh = *last_spd;
+                    rec.packets_sent = rec.packets_sent.saturating_add(*pkts);
+                    rec.last_seen_unix = now;
+                } else {
+                    rec.online = false;
+                    rec.active_player_id = None;
+                }
+            }
+        }
+
+        records.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then_with(|| b.last_seen_unix.cmp(&a.last_seen_unix))
+                .then_with(|| a.username.cmp(&b.username))
+        });
+        records
+    }
+
+    fn build_http_server_info_json(&self) -> String {
+        let uptime_secs = self.started_at.elapsed().as_secs();
+        let uptime_human = format_uptime_human(uptime_secs);
+        let (total, humans, bots) = self
+            .players
+            .lock()
+            .map(|players| {
+                let mut h = 0usize;
+                let mut b = 0usize;
+                for p in players.values() {
+                    if p.transport == Transport::Bot {
+                        b += 1;
+                    } else {
+                        h += 1;
+                    }
+                }
+                (players.len(), h, b)
+            })
+            .unwrap_or((0, 0, 0));
+
+        let (mut sd, mut atl, mut det, mut tok) = (0usize, 0usize, 0usize, 0usize);
+        let mut room_jsons: Vec<String> = Vec::new();
+        if let Ok(rooms) = self.rooms.lock() {
+            let mut sorted_rooms: Vec<&Room> = rooms.values().filter(|r| !r.members.is_empty()).collect();
+            sorted_rooms.sort_by_key(|r| r.id);
+            for r in sorted_rooms {
+                let n = r.members.len();
+                match r.city.to_ascii_lowercase().as_str() {
+                    "sandiego" | "san_diego" => sd += n,
+                    "atlanta" => atl += n,
+                    "detroit" => det += n,
+                    "tokyo" => tok += n,
+                    _ => {}
+                }
+                room_jsons.push(format!(
+                    "{{\"id\":{},\"name\":\"{}\",\"city\":\"{}\",\"players\":{},\"max_players\":{}}}",
+                    r.id,
+                    json_escape(&r.name),
+                    json_escape(&r.city),
+                    n,
+                    r.max_players
+                ));
+            }
+        }
+        let recent_count = self
+            .player_history
+            .lock()
+            .map(|h| h.len().min(50))
+            .unwrap_or(0);
+
+        format!(
+            "{{\"server\":\"mc3dr-server\",\"version\":\"0.3.0\",\"status\":\"online\",\"uptime_seconds\":{uptime_secs},\"uptime_human\":\"{}\",\"online_total\":{total},\"online_humans\":{humans},\"online_bots\":{bots},\"cities\":{{\"SanDiego\":{sd},\"Atlanta\":{atl},\"Detroit\":{det},\"Tokyo\":{tok}}},\"rooms_active\":{},\"rooms\":[{}],\"recent_players_count\":{recent_count},\"endpoints\":[\"/\",\"/players\",\"/players?id=<handle_or_user_id>\"]}}\n",
+            json_escape(&uptime_human),
+            room_jsons.len(),
+            room_jsons.join(",")
+        )
+    }
+
+    fn build_http_players_json(&self, query_id: Option<&str>) -> (u16, String) {
+        let records = self.collect_live_player_records();
+        if let Some(raw_q) = query_id {
+            let decoded = url_decode(raw_q).trim().to_string();
+            let norm_q = slug_alnum_lower(&decoded);
+            if norm_q.is_empty() {
+                return (
+                    400,
+                    "{\"error\":\"empty_id_parameter\",\"usage\":\"/players?id=mininxd1234\"}\n".to_string(),
+                );
+            }
+            let mut scored: Vec<(u8, u64, &PlayerRecord)> = Vec::new();
+            for rec in &records {
+                let full_handle = rec.handle();
+                let short_handle = rec.short_handle();
+                let uname = slug_alnum_lower(&rec.username);
+                let uid = rec.user_id.as_str();
+                let sid = rec.short_id();
+
+                let rank = if norm_q == full_handle || (!uid.is_empty() && norm_q == uid) {
+                    Some(0u8)
+                } else if !short_handle.is_empty() && norm_q == short_handle {
+                    Some(1u8)
+                } else if norm_q == uname || (!sid.is_empty() && norm_q == sid) {
+                    Some(2u8)
+                } else if (!full_handle.is_empty() && full_handle.starts_with(&norm_q))
+                    || (!uid.is_empty() && uid.starts_with(&norm_q))
+                {
+                    Some(3u8)
+                } else {
+                    None
+                };
+                if let Some(r) = rank {
+                    scored.push((r, rec.last_seen_unix, rec));
+                }
+            }
+            scored.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| b.2.online.cmp(&a.2.online))
+                    .then_with(|| b.1.cmp(&a.1))
+            });
+            if let Some((_, _, best)) = scored.first() {
+                let matches_count = scored.len();
+                let body = format!(
+                    "{{\"query\":\"{}\",\"matches_count\":{matches_count},\"player\":{}}}\n",
+                    json_escape(&decoded),
+                    best.to_json()
+                );
+                return (200, body);
+            }
+            return (
+                404,
+                format!(
+                    "{{\"error\":\"player_not_found\",\"query\":\"{}\"}}\n",
+                    json_escape(&decoded)
+                ),
+            );
+        }
+
+        let online_humans = records.iter().filter(|r| r.online).count();
+        let top50: Vec<String> = records.iter().take(50).map(|r| r.to_json()).collect();
+        let body = format!(
+            "{{\"count\":{},\"limit\":50,\"online_humans\":{online_humans},\"players\":[{}]}}\n",
+            top50.len(),
+            top50.join(",")
+        );
+        (200, body)
     }
 
     fn uptime_ms(&self) -> u128 {
@@ -665,8 +1250,9 @@ impl ServerState {
                         }
                     }
                     if updated {
-                        let mut fwd = [0u8; 64];
-                        fwd.copy_from_slice(&payload[0..64]);
+                        let fwd_len = payload.len().min(88);
+                        let mut fwd = vec![0u8; fwd_len];
+                        fwd.copy_from_slice(&payload[0..fwd_len]);
                         fwd[0..4].copy_from_slice(UDP_MAGIC);
                         // Forward grounded MC3 physics bot state to all OTHER human clients in the room.
                         let recipients: Vec<u32> = self
@@ -696,8 +1282,21 @@ impl ServerState {
             return;
         }
 
-        // Record real-player world position so AI bots adapt to road elevation and nearby cruising.
+        // Record real-player world position & live speed telemetry for AI bots and public /players stats API.
         if !is_bot && payload.len() >= 64 && &payload[0..4] == UDP_MAGIC {
+            let spd_mps = f32::from_le_bytes([payload[60], payload[61], payload[62], payload[63]]);
+            if spd_mps.is_finite() {
+                let kmh = (spd_mps.abs() * 3.6).clamp(0.0, 650.0);
+                if let Ok(mut players) = self.players.lock() {
+                    if let Some(p) = players.get_mut(&sender_id) {
+                        p.packets_sent = p.packets_sent.saturating_add(1);
+                        p.last_speed_kmh = kmh;
+                        if kmh > p.top_speed_kmh {
+                            p.top_speed_kmh = kmh;
+                        }
+                    }
+                }
+            }
             if let Some(rid) = room_id {
                 let px = f32::from_le_bytes([payload[48], payload[49], payload[50], payload[51]]);
                 let py = f32::from_le_bytes([payload[52], payload[53], payload[54], payload[55]]);
@@ -889,30 +1488,61 @@ impl ServerState {
             (rid, peers)
         };
 
-        let (nick, peer_info): (String, Vec<(u32, String)>) = {
+        let (nick, self_uid, self_veh, peer_info): (
+            String,
+            String,
+            Option<(String, u8, u8, u16)>,
+            Vec<(u32, String, String, String, u8, u8, u16)>,
+        ) = {
             let mut players = match self.players.lock() {
                 Ok(p) => p,
                 Err(_) => return,
             };
-            let nick = if let Some(p) = players.get_mut(&player_id) {
+            let (nick, self_uid, self_veh) = if let Some(p) = players.get_mut(&player_id) {
                 p.room_id = Some(room_id);
-                p.nickname.clone()
+                let sv = if !p.veh_model.is_empty() {
+                    Some((p.veh_model.clone(), p.paint_finish, p.paint_color, p.rim_id))
+                } else {
+                    None
+                };
+                (p.nickname.clone(), p.user_id.clone(), sv)
             } else {
-                format!("Player{player_id}")
+                (format!("Player{player_id}"), String::new(), None)
             };
             let info = existing_members
                 .iter()
-                .filter_map(|&pid| players.get(&pid).map(|pl| (pid, pl.nickname.clone())))
+                .filter_map(|&pid| {
+                    players.get(&pid).map(|pl| {
+                        (
+                            pid,
+                            pl.nickname.clone(),
+                            pl.user_id.clone(),
+                            pl.veh_model.clone(),
+                            pl.paint_finish,
+                            pl.paint_color,
+                            pl.rim_id,
+                        )
+                    })
+                })
                 .collect();
-            (nick, info)
+            (nick, self_uid, self_veh, info)
         };
 
         let count = peer_info.len() + 1;
         let scope = if room_tag.is_empty() { "public" } else { room_tag.as_str() };
         println!("[CRUISE:{city}/{scope}] Player #{player_id} ({nick}) joined room #{room_id} ({count} in room)");
         self.send_to_player(player_id, &format!("CITY_JOINED {room_id} {city} {count}"));
-        for (pid, pnick) in peer_info {
+        for (pid, pnick, puid, pmodel, pfin, pcol, prim) in peer_info {
             self.send_to_player(player_id, &format!("PEER {pid} {pnick}"));
+            if is_valid_user_id(&puid) {
+                self.send_to_player(player_id, &format!("PEER_UID {pid} {puid}"));
+            }
+            if !pmodel.is_empty() {
+                self.send_to_player(
+                    player_id,
+                    &format!("PEER_VEH {pid} {pmodel} {pfin} {pcol} {prim}"),
+                );
+            }
         }
         let room_bots: Vec<(u32, bool)> = self
             .bots
@@ -932,6 +1562,21 @@ impl ServerState {
             Some(player_id),
             &format!("PLAYER_JOINED {player_id} {nick}"),
         );
+        if is_valid_user_id(&self_uid) {
+            self.broadcast_room(
+                room_id,
+                Some(player_id),
+                &format!("PEER_UID {player_id} {self_uid}"),
+            );
+        }
+        if let Some((model, fin, col, rim)) = self_veh {
+            self.broadcast_room(
+                room_id,
+                Some(player_id),
+                &format!("PEER_VEH {player_id} {model} {fin} {col} {rim}"),
+            );
+        }
+        self.upsert_player_history(player_id, false);
         self.refresh_bot_authority(room_id);
         self.broadcast_city_counts();
     }
@@ -940,6 +1585,7 @@ impl ServerState {
         self.leave_room(player_id);
         let removed = self.players.lock().ok().and_then(|mut p| p.remove(&player_id));
         if let Some(p) = removed {
+            self.finalize_player_history(&p);
             let tag = match p.transport {
                 Transport::WebSocket => "WS",
                 Transport::RawTcp => "TCP",
@@ -996,11 +1642,20 @@ impl ServerState {
                         Player {
                             id: pid,
                             nickname: nick.clone(),
+                            user_id: String::new(),
                             addr: SocketAddr::from(([127, 0, 0, 1], 0)),
                             udp_addr: None,
                             room_id: None,
                             transport: Transport::Bot,
                             writer: None,
+                            veh_model: String::new(),
+                            paint_finish: 0,
+                            paint_color: 0,
+                            rim_id: 0,
+                            connected_at: Instant::now(),
+                            top_speed_kmh: 0.0,
+                            last_speed_kmh: 0.0,
+                            packets_sent: 0,
                         },
                     );
                 }
@@ -1267,6 +1922,7 @@ fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &str, raw: &s
                     p.nickname = nick.clone();
                 }
             }
+            state.upsert_player_history(player_id, true);
             let online = state.online_count();
             println!("[{tag}] Player #{player_id} identified as '{nick}' (online={online})");
             state.send_to_player(
@@ -1274,6 +1930,31 @@ fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &str, raw: &s
                 &format!("WELCOME {player_id} {nick} {} {online}", state.udp_port),
             );
             state.broadcast_online_count();
+        }
+        "USER_ID" => {
+            let uid: String = arg
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .take(8)
+                .collect();
+            if !is_valid_user_id(&uid) {
+                return true;
+            }
+            let room_id = if let Ok(mut players) = state.players.lock() {
+                if let Some(p) = players.get_mut(&player_id) {
+                    p.user_id = uid.clone();
+                    p.room_id
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            state.upsert_player_history(player_id, false);
+            if let Some(rid) = room_id {
+                state.broadcast_room(rid, Some(player_id), &format!("PEER_UID {player_id} {uid}"));
+            }
         }
         "PING" => {
             state.send_to_player(
@@ -1314,6 +1995,51 @@ fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &str, raw: &s
         }
         "JOIN_CITY" => {
             state.join_city(player_id, arg);
+        }
+        "VEH_INFO" => {
+            let mut tokens = arg.split_whitespace();
+            let raw_model = tokens.next().unwrap_or("");
+            let model: String = raw_model
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .take(21)
+                .collect();
+            if model.is_empty() {
+                return true;
+            }
+            let paint_finish = tokens
+                .next()
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(0);
+            let paint_color = tokens
+                .next()
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(0);
+            let rim_id = tokens
+                .next()
+                .and_then(|v| v.parse::<u16>().ok())
+                .unwrap_or(0);
+            let room_id = if let Ok(mut players) = state.players.lock() {
+                if let Some(p) = players.get_mut(&player_id) {
+                    p.veh_model = model.clone();
+                    p.paint_finish = paint_finish;
+                    p.paint_color = paint_color;
+                    p.rim_id = rim_id;
+                    p.room_id
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(rid) = room_id {
+                state.broadcast_room(
+                    rid,
+                    Some(player_id),
+                    &format!("PEER_VEH {player_id} {model} {paint_finish} {paint_color} {rim_id}"),
+                );
+            }
+            state.upsert_player_history(player_id, false);
         }
         "CITY_STATS" => {
             let line = state.city_counts_line();
@@ -1501,8 +2227,11 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
         Ok(_) => {}
     }
 
-    let is_http_upgrade = first_line.starts_with("GET ") && first_line.contains("HTTP/");
-    let transport = if is_http_upgrade {
+    let is_http_req = (first_line.starts_with("GET ")
+        || first_line.starts_with("HEAD ")
+        || first_line.starts_with("OPTIONS "))
+        && first_line.contains("HTTP/");
+    let transport = if is_http_req {
         let mut ws_key = String::new();
         let mut is_ws_upgrade = false;
         let mut hdr_line = String::new();
@@ -1529,16 +2258,61 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
         }
 
         if !is_ws_upgrade || ws_key.is_empty() {
-            let body = format!(
-                "MC3D Remix Online Server (online={})\nConnect via WebSocket (ws:// or wss://).\n",
-                state.online_count()
+            let mut req_parts = first_line.split_whitespace();
+            let method = req_parts.next().unwrap_or("GET");
+            let target = req_parts.next().unwrap_or("/");
+            let (raw_path, raw_query) = match target.split_once('?') {
+                Some((p, q)) => (p, Some(q)),
+                None => (target, None),
+            };
+            let path = if raw_path.len() > 1 {
+                raw_path.trim_end_matches('/')
+            } else {
+                raw_path
+            };
+
+            if method.eq_ignore_ascii_case("OPTIONS") {
+                let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n";
+                let _ = writer.write_all(resp.as_bytes());
+                return;
+            }
+
+            let (status_code, body) = match path {
+                "/" | "/status" | "/info" => (200u16, state.build_http_server_info_json()),
+                "/players" => {
+                    let mut id_param: Option<String> = None;
+                    if let Some(qs) = raw_query {
+                        for pair in qs.split('&') {
+                            if let Some((k, v)) = pair.split_once('=') {
+                                if k.eq_ignore_ascii_case("id") {
+                                    id_param = Some(v.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    state.build_http_players_json(id_param.as_deref())
+                }
+                _ => (
+                    404u16,
+                    "{\"error\":\"not_found\",\"endpoints\":[\"/\",\"/players\",\"/players?id=<handle_or_user_id>\"]}\n"
+                        .to_string(),
+                ),
+            };
+            let status_text = match status_code {
+                200 => "200 OK",
+                400 => "400 Bad Request",
+                404 => "404 Not Found",
+                _ => "200 OK",
+            };
+            let resp_head = format!(
+                "HTTP/1.1 {status_text}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
             );
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = writer.write_all(resp.as_bytes());
+            let _ = writer.write_all(resp_head.as_bytes());
+            if !method.eq_ignore_ascii_case("HEAD") {
+                let _ = writer.write_all(body.as_bytes());
+            }
             return;
         }
 
@@ -1562,11 +2336,20 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
                 Player {
                     id: player_id,
                     nickname: format!("Player{player_id}"),
+                    user_id: String::new(),
                     addr,
                     udp_addr: None,
                     room_id: None,
                     transport,
                     writer: Some(writer),
+                    veh_model: String::new(),
+                    paint_finish: 0,
+                    paint_color: 0,
+                    rim_id: 0,
+                    connected_at: Instant::now(),
+                    top_speed_kmh: 0.0,
+                    last_speed_kmh: 0.0,
+                    packets_sent: 0,
                 },
             );
         }
