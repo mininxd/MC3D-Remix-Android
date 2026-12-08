@@ -65,7 +65,6 @@ constexpr uint32_t kActionCheatCollections = 0x7F4Fu;
 constexpr uint32_t kActionServerStatus = 0x7F50u;
 constexpr uint32_t kActionOnlineOptions = 0x7F51u;
 constexpr uint32_t kFnMenuAction = 0x00163830u;
-constexpr uint32_t kFnMainMenuNetworking = 0x0018C5A0u;
 constexpr uint32_t kFnSettingCallback = 0x0018DB10u;
 constexpr uint32_t kMaxListItems = 16u;
 constexpr uint32_t kMaxRootListItems = 20u;
@@ -92,7 +91,6 @@ std::string g_last_mm_status_text;
 bool g_server_status_credits_active = false;
 
 thread_local bool g_in_main_menu_populate = false;
-thread_local bool g_skipped_networking = false;
 
 thread_local bool g_in_options_populate = false;
 thread_local bool g_skipped_controller = false;
@@ -108,11 +106,9 @@ thread_local bool g_backing_to_networking = false;
 struct ScopedMainMenuPopulate {
     ScopedMainMenuPopulate() {
         g_in_main_menu_populate = true;
-        g_skipped_networking = false;
     }
     ~ScopedMainMenuPopulate() {
         g_in_main_menu_populate = false;
-        g_skipped_networking = false;
     }
 };
 
@@ -334,7 +330,7 @@ void AppendCustomOptionsFallback(X86Context& ctx, uint8_t* base) {
         AppendRootOptionItem(ctx, base, list_va, owner_va, kActionDisplayOptions, "Display Options");
         AppendRootOptionItem(ctx, base, list_va, owner_va, kActionQualityOptions, "Quality Options");
         AppendRootOptionItem(ctx, base, list_va, owner_va, kActionTouchOptions, "Touchscreen Options");
-        if (!IsFrontendOptionsMenu() && game::cheats::BetaFeaturesActive() && game::Opt().online_mode) {
+        if (!IsFrontendOptionsMenu() && game::Opt().online_mode) {
             AppendRootOptionItem(ctx, base, list_va, owner_va, kActionOnlineOptions, "Online Options");
         }
     }
@@ -599,25 +595,11 @@ extern "C" void sub_0018C770(X86Context& ctx, uint8_t* base) {
 }
 
 // Intercept CMenuList::AddItem (sub_00348BE0: __thiscall ret 0x1C):
-//  - Main Menu: filter Networking row unless Beta features are active, keeping indices contiguous.
+//  - Main Menu: Networking is always visible (graduated out of Beta Features).
 //  - Options Menu: track Audio Options (0x09) and Cheat Codes (0x32) so custom submenus
 //    insert cleanly underneath them with contiguous row indices.
 extern "C" void sub_00348BE0(X86Context& ctx, uint8_t* base) {
-    if (g_in_main_menu_populate) {
-        const uint32_t cb_fn = game::safe_mem::Read32(ctx.esp + 20u, 0u);
-        if (cb_fn == kFnMainMenuNetworking && !game::cheats::BetaFeaturesActive()) {
-            g_skipped_networking = true;
-            ctx.eax = 0u;
-            ctx.esp += 32u;  // return address + 0x1C args
-            return;
-        }
-        if (g_skipped_networking && game::safe_mem::CanAccess(ctx.esp + 4u, 4u)) {
-            const uint32_t idx = X86_MEM32(ctx.esp + 4u);
-            if (idx > 0u) {
-                X86_MEM32(ctx.esp + 4u) = idx - 1u;
-            }
-        }
-    } else if (g_in_options_populate) {
+    if (g_in_options_populate) {
         const uint32_t cb_obj = game::safe_mem::Read32(ctx.esp + 16u, 0u);
         const uint32_t cb_fn = game::safe_mem::Read32(ctx.esp + 20u, 0u);
         const uint32_t stored_param = game::safe_mem::Read32(ctx.esp + 24u, 0u);
@@ -683,7 +665,7 @@ extern "C" void sub_00348D70(X86Context& ctx, uint8_t* base) {
             AppendRootOptionItem(ctx, base, g_audio_list_va, g_audio_owner_va,
                                  kActionTouchOptions, "Touchscreen Options");
             g_options_shift += 3u;
-            if (!IsFrontendOptionsMenu() && game::cheats::BetaFeaturesActive() && game::Opt().online_mode) {
+            if (!IsFrontendOptionsMenu() && game::Opt().online_mode) {
                 AppendRootOptionItem(ctx, base, g_audio_list_va, g_audio_owner_va,
                                      kActionOnlineOptions, "Online Options");
                 g_options_shift += 1u;
@@ -694,11 +676,11 @@ extern "C" void sub_00348D70(X86Context& ctx, uint8_t* base) {
 }
 
 // Main Menu Xbox Live sign-in status widget ([this + 0x1C0]):
-// Hide unless Beta Features AND Online Mode are both ON; when ON, display live online player count
+// Hide unless Online Mode is ON; when ON, display live online player count
 // persistently in that exact native slot without wiping it on subsequent frames.
 extern "C" void sub_0018CAD0(X86Context& ctx, uint8_t* base) {
     const uint32_t status_widget_va = game::safe_mem::Read32(ctx.ecx + 0x1C0u, 0u);
-    const bool show_online = game::cheats::BetaFeaturesActive() && game::Opt().online_mode;
+    const bool show_online = game::Opt().online_mode;
     if (!show_online || !status_widget_va) {
         if (status_widget_va && game::safe_mem::CanAccess(status_widget_va, kListStructMinBytes)) {
             const uint32_t cur_items = game::safe_mem::Read32(status_widget_va + 0x238u, 0u);

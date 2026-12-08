@@ -559,28 +559,6 @@ void DeleteLegacyCheatDbOnce() {
     std::filesystem::remove(tmp_path, ec);
 }
 
-void DisableOnlineIfBetaOff() {
-    if (g_state.beta_ver.load(std::memory_order_relaxed)) return;
-    game::Options& o = game::Opt();
-    if (o.online_mode || online::IsConnected() || online::CurrentState() != online::State::Offline) {
-        o.online_mode = false;
-        online::SyncConfig(false, o.online_server, EffectiveOnlineNickname(), o.online_room);
-    }
-}
-
-void SyncOnlineWithBetaState() {
-    if (!g_state.beta_ver.load(std::memory_order_relaxed)) {
-        DisableOnlineIfBetaOff();
-        return;
-    }
-    game::Options& o = game::Opt();
-    if (o.online_mode_saved && !o.online_mode) {
-        o.online_mode = true;
-        online::SyncConfig(true, o.online_server, EffectiveOnlineNickname(), o.online_room);
-        LOGI("[OK] online: auto-restored saved Online Mode on Beta Features enable");
-    }
-}
-
 void ClearAllSessionCheats() {
     g_state.full_throttle.store(false, std::memory_order_relaxed);
     g_state.secret_dealer.store(false, std::memory_order_relaxed);
@@ -598,7 +576,6 @@ void ClearAllSessionCheats() {
     WriteByteFlag(kNativeHyperAgroAddr, 0u);
     WriteByteFlag(kUnlockAllCitiesFlag1, 0u);
     WriteByteFlag(kUnlockAllCitiesFlag2, 0u);
-    DisableOnlineIfBetaOff();
 }
 
 std::string ReadGuestActiveSaveName() {
@@ -903,12 +880,10 @@ bool TryHandleCheatCode(const std::string& raw) {
         if (id == CheatId::NoTraffic) ApplyTrafficSettings();
         else if (id == CheatId::Arcade) ApplyArcadeSettings();
         else if (id == CheatId::Delivery) ApplyUnlockFlags();
-        else if (id == CheatId::BetaVer) SyncOnlineWithBetaState();
     } else {
         if (id == CheatId::NoTraffic) RestoreTrafficSettings();
         else if (id == CheatId::Arcade) RestoreArcadeSettings();
         else if (id == CheatId::Delivery) SyncUnlockAllCitiesFlags();
-        else if (id == CheatId::BetaVer) SyncOnlineWithBetaState();
     }
     LOGI("[OK] cheats: %s -> %s (session-only)", GetCheatCodeName(id), on ? "ON" : "OFF");
     return true;
@@ -1141,13 +1116,8 @@ std::string FormatCollectionRowValue(int row_id, int step) {
             if (step != 0) SyncUnlockAllCitiesFlags();
             return res;
         }
-        case kRowBetaVer: {
-            const char* res = StepAtomicToggle(g_state.beta_ver, step);
-            if (step != 0) {
-                SyncOnlineWithBetaState();
-            }
-            return res;
-        }
+        case kRowBetaVer:
+            return StepAtomicToggle(g_state.beta_ver, step);
         case kRowImTheCops:
             return StepAtomicToggle(g_state.im_the_cops, step);
         case kRowRoadtrip: {
@@ -1673,7 +1643,7 @@ bool IsOnlineExtraRacerPtr(uint32_t racer_va) {
 
 void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     CleanupOnlineCruiseRacerPatch(ctx, base);
-    if (!BetaFeaturesActive() || !game::Opt().online_mode) return;
+    if (!game::Opt().online_mode) return;
     if (safe_mem::Read32(0x0053F2D4u, 0u) != 2u) return;  // Career mode only
 
     const uint32_t cfg = safe_mem::Read32(0x0053F2E0u, 0u);
@@ -3357,13 +3327,6 @@ void DrawOnlineArrowsOnMap(X86Context& ctx, uint8_t* base, uint32_t hud_map_va) 
 }
 
 void TickOnlineCruise() {
-    if (!BetaFeaturesActive()) {
-        DisableOnlineIfBetaOff();
-        g_online_cruise_active.store(false, std::memory_order_relaxed);
-        g_local_car_valid.store(false, std::memory_order_relaxed);
-        ClearRemoteCarBindings();
-        return;
-    }
     if (!game::Opt().online_mode) {
         g_online_cruise_active.store(false, std::memory_order_relaxed);
         g_local_car_valid.store(false, std::memory_order_relaxed);
@@ -3655,7 +3618,7 @@ constexpr float kRemoteLod2DistByTier[4] = {44.0f, 24.0f, 14.0f, 0.0f};
 constexpr float kRemoteLodScaleByTier[4] = {0.55f, 0.35f, 0.18f, 0.05f};
 
 uint8_t ComputeDynamicAmbientRemoteLod(float dist_player, float remote_speed_kmh) {
-    if (!game::Opt().online_dynamic_lod) return 0u;
+    if (!BetaFeaturesActive() || !game::Opt().online_dynamic_lod) return 0u;
     if (dist_player < kDynamicLodCloseDisableDist) return 0u;
     const float local_speed_kmh = std::fabs(game::Telemetry().speed_kmh.load(std::memory_order_relaxed));
     const float eff_speed_kmh = std::max(local_speed_kmh, std::isfinite(remote_speed_kmh) ? std::fabs(remote_speed_kmh) : 0.0f);
@@ -3677,7 +3640,7 @@ void ResetOnlineExtraSlotTable() {
 }
 
 void RefreshOnlineExtraSlotTable() {
-    if (!g_online_racer_patch.active || !BetaFeaturesActive() || !game::Opt().online_mode ||
+    if (!g_online_racer_patch.active || !game::Opt().online_mode ||
         !g_online_cruise_active.load(std::memory_order_relaxed)) {
         g_online_extra_slot_count = 0u;
         g_remote_lod_tier = 0u;
@@ -3719,7 +3682,7 @@ void RefreshOnlineExtraSlotTable() {
     const float cam_x = ReadGuestFloat(0x00507C8Cu, local_x);
     const float cam_y = ReadGuestFloat(0x00507C90u, local_y);
     const float cam_z = ReadGuestFloat(0x00507C94u, local_z);
-    const bool dynamic_lod_on = game::Opt().online_dynamic_lod;
+    const bool dynamic_lod_on = BetaFeaturesActive() && game::Opt().online_dynamic_lod;
 
     uint32_t out_count = 0u;
     uint32_t nearby_bound = 0u;
@@ -3851,8 +3814,8 @@ struct ScopedDynamicRemoteCarDraw {
             return;
         }
 
-        // Dynamic Player LOD toggle (On/Off): when Off, keep full native High LOD for all bound players.
-        if (!game::Opt().online_dynamic_lod) return;
+        // Dynamic Player LOD (Beta Feature, OFF by default): keep full native High LOD unless Beta Features + toggle are ON.
+        if (!BetaFeaturesActive() || !game::Opt().online_dynamic_lod) return;
 
         // Only engage Dynamic Player LOD when moving fast (keep full High LOD when parked or cruising slow).
         const float local_speed_kmh = std::fabs(game::Telemetry().speed_kmh.load(std::memory_order_relaxed));
@@ -3985,7 +3948,7 @@ bool IsOnlineLivePauseActive() {
 }
 
 void PrepareOnlineCruiseZoneBeforePlayerUpdate(uint32_t player_car_va) {
-    if (!BetaFeaturesActive() || !game::Opt().online_mode ||
+    if (!game::Opt().online_mode ||
         !g_online_cruise_active.load(std::memory_order_relaxed) || !player_car_va) {
         return;
     }
@@ -3999,7 +3962,7 @@ void PrepareOnlineCruiseZoneBeforePlayerUpdate(uint32_t player_car_va) {
 }
 
 void UpdateOnlineCruiseZoneIsolation(uint32_t player_car_va) {
-    if (!BetaFeaturesActive() || !game::Opt().online_mode ||
+    if (!game::Opt().online_mode ||
         !g_online_cruise_active.load(std::memory_order_relaxed) || !player_car_va) {
         g_online_local_zone_scale = 1.0f;
         g_online_local_player_veh_va = 0u;
@@ -4114,7 +4077,7 @@ void ScaleLocalPlayerColliderDtIfZone(X86Context& ctx) {
 }
 
 bool BeginOnlineLivePauseFrame(X86Context& ctx, uint8_t* base) {
-    if (!BetaFeaturesActive() || !game::Opt().online_mode) return false;
+    if (!game::Opt().online_mode) return false;
     if (!g_online_cruise_active.load(std::memory_order_relaxed)) return false;
     if (game::Telemetry().in_save_screen.load(std::memory_order_relaxed)) return false;
 
@@ -5517,7 +5480,7 @@ X86_FUNC(sub_001118C0) {
 
     __imp__sub_001118C0(ctx, base);
 
-    if (!game::cheats::BetaFeaturesActive() || !game::Opt().online_mode ||
+    if (!game::Opt().online_mode ||
         !game::cheats::g_online_cruise_active.load(std::memory_order_relaxed) ||
         game::cheats::g_online_extra_slot_count == 0u ||
         !this_turbo || !out_strength_va || !out_target_va ||

@@ -163,11 +163,6 @@ void SyncDynamicResolutionBounds(game::Options& o, uint32_t fps_cap) {
 void Changed() {
     game::Options& o = game::Opt();
     audio::SetOutputMode(o.audio_output);
-    if (!game::cheats::BetaFeaturesActive()) {
-        o.online_mode = false;
-    } else {
-        o.online_mode_saved = o.online_mode;
-    }
     online::SetPlayerRenderLimit(o.online_player_limit);
     online::SyncConfig(o.online_mode, o.online_server, game::cheats::EffectiveOnlineNickname(), o.online_room);
     Save();
@@ -213,8 +208,19 @@ constexpr Row kGameOptionsRows[] = {
     {Kind::Value, kButtonStyle, "Button Style"},
 };
 
-// native Networking menu rows (unlocked in Main Menu when "betaver" cheat is active)
+// native Networking menu rows (Dynamic Player LOD is shown only when Beta Features cheat "betaver" is active)
 constexpr Row kNetworkingRows[] = {
+    {Kind::Value, kOnlineMode, "Online Mode"},
+    {Kind::Action, kOnlineNickname, "Username"},
+    {Kind::Action, kOnlineRoom, "Room Name"},
+    {Kind::Value, kOnlinePlayerLimit, "Player Limit"},
+    {Kind::Value, kOnlineShowNames, "Show Player Name"},
+    {Kind::Value, kOnlineNameSize, "Player Name Size"},
+    {Kind::Action, kServerStatus, "Server Status"},
+    {Kind::Action, kOnlineReset, "Reset to Default"},
+};
+
+constexpr Row kNetworkingRowsBeta[] = {
     {Kind::Value, kOnlineMode, "Online Mode"},
     {Kind::Action, kOnlineNickname, "Username"},
     {Kind::Action, kOnlineRoom, "Room Name"},
@@ -228,6 +234,11 @@ constexpr Row kNetworkingRows[] = {
 
 // In-game Pause -> Options -> Online Options rows
 constexpr Row kOnlineOptionsRows[] = {
+    {Kind::Value, kOnlineShowNames, "Show Player Name"},
+    {Kind::Value, kOnlineNameSize, "Player Name Size"},
+};
+
+constexpr Row kOnlineOptionsRowsBeta[] = {
     {Kind::Value, kOnlineShowNames, "Show Player Name"},
     {Kind::Value, kOnlineNameSize, "Player Name Size"},
     {Kind::Value, kOnlineDynamicLod, "Dynamic Player LOD"},
@@ -646,7 +657,7 @@ void StepInputRow(int id, int step, char (&text)[64]) {
                 o.online_show_names = true;
                 o.online_name_size = 3u;
                 o.online_player_limit = 16u;
-                o.online_dynamic_lod = true;
+                o.online_dynamic_lod = false;
             }
             text[0] = '\0';
             break;
@@ -769,6 +780,10 @@ const rows::Row* rows::Page(int page, size_t* count) {
         return kGameOptionsRows;
     }
     if (page == rows::kNetworkingPage) {
+        if (game::cheats::BetaFeaturesActive()) {
+            *count = std::size(kNetworkingRowsBeta);
+            return kNetworkingRowsBeta;
+        }
         *count = std::size(kNetworkingRows);
         return kNetworkingRows;
     }
@@ -777,6 +792,10 @@ const rows::Row* rows::Page(int page, size_t* count) {
         return kServerStatusRows;
     }
     if (page == rows::kOnlineOptionsPage) {
+        if (game::cheats::BetaFeaturesActive()) {
+            *count = std::size(kOnlineOptionsRowsBeta);
+            return kOnlineOptionsRowsBeta;
+        }
         *count = std::size(kOnlineOptionsRows);
         return kOnlineOptionsRows;
     }

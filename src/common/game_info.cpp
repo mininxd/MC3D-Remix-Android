@@ -42,10 +42,7 @@ void Load(const void* table) {
     std::string language = t["language"].value_or(o.language);
     bool known = std::find(std::begin(kLanguages), std::end(kLanguages), language) != std::end(kLanguages);
     if (known) o.language = language;
-    // Online Mode is a Beta feature: start OFF on boot until "betaver" activates,
-    // while preserving the player's saved preference in online_mode_saved.
-    o.online_mode_saved = t["online_mode"].value_or(false);
-    o.online_mode = false;
+    o.online_mode = t["online_mode"].value_or(false);
     o.online_show_names = t["online_show_names"].value_or(o.online_show_names);
     o.online_name_size = std::clamp<uint32_t>(
         static_cast<uint32_t>(t["online_name_size"].value_or(int64_t(o.online_name_size))), 1u, 10u);
@@ -65,8 +62,7 @@ void Init() {
     BootLanguage();
     input::LoadBindings();
     audio::SetOutputMode(Opt().audio_output);
-    const bool online_enabled = cheats::BetaFeaturesActive() && Opt().online_mode;
-    if (!online_enabled) Opt().online_mode = false;
+    const bool online_enabled = Opt().online_mode;
     online::SetPlayerRenderLimit(Opt().online_player_limit);
     online::SyncConfig(online_enabled, Opt().online_server, cheats::EffectiveOnlineNickname(), Opt().online_room);
 }
@@ -83,7 +79,7 @@ void Save(void* table) {
     t.insert("left_stick_sensitivity", double(o.left_sensitivity));
     t.insert("right_stick_sensitivity", double(o.right_sensitivity));
     t.insert("language", o.language);
-    t.insert("online_mode", o.online_mode_saved);
+    t.insert("online_mode", o.online_mode);
     t.insert("online_show_names", o.online_show_names);
     t.insert("online_name_size", int64_t(std::clamp<uint32_t>(o.online_name_size, 1u, 10u)));
     t.insert("online_player_limit", int64_t(std::clamp<uint32_t>(o.online_player_limit, 2u, 32u)));
