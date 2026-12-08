@@ -61,5 +61,7 @@ CityStats CurrentCityStats();
 std::string StatusText();
 std::string MainMenuStatusText();
 bool ConsumeStatusChanged();
+void SetServerStatusScreenOpen(bool open);
+bool IsServerStatusScreenOpen();
 
 }  // namespace online

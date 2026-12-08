@@ -34,8 +34,6 @@ extern "C" void __imp__sub_00348D70(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00139520(X86Context& ctx, uint8_t* base);
 extern "C" void sub_001395E0(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00160B90(X86Context& ctx, uint8_t* base);
-extern "C" void sub_00166B90(X86Context& ctx, uint8_t* base);
-extern "C" void sub_00166BE0(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00348950(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00348AF0(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00349A40(X86Context& ctx, uint8_t* base);
@@ -89,21 +87,7 @@ std::atomic<bool> g_options_populated_touch_active{false};
 std::atomic<int32_t> g_options_controller_idx{-1};
 uint32_t g_last_mm_status_widget = 0u;
 std::string g_last_mm_status_text;
-
-struct SavedListLayout {
-    bool valid = false;
-    int32_t x = 0;
-    int32_t y = 0;
-    uint32_t spacing = 0x16u;
-    uint32_t col_param = 0u;
-    uint32_t zoom = 0x3F800000u;
-    uint16_t unk1ba = 0u;
-};
-
-SavedListLayout g_saved_options_layout{};
 bool g_server_status_credits_active = false;
-uint8_t g_saved_list_showbar = 1u;
-uint8_t g_saved_list_arrows = 1u;
 
 thread_local bool g_in_main_menu_populate = false;
 thread_local bool g_skipped_networking = false;
@@ -292,158 +276,6 @@ void SetFlashStrVar(X86Context& ctx, uint8_t* base, uint32_t flash_mc, uint32_t 
     X86_PUSH32(0u);
     sub_001395E0(ctx, base);
     saved.Restore(ctx);
-}
-
-void SnapshotOptionsListLayout(uint32_t options_screen_va) {
-    const uint32_t list_va = GetOptionScreenList();
-    if (!list_va || !game::safe_mem::CanAccess(list_va + 0x3B8u, 2u)) return;
-    g_saved_options_layout.x = static_cast<int32_t>(game::safe_mem::Read32(list_va + 0x4Cu, 0u));
-    g_saved_options_layout.y = static_cast<int32_t>(game::safe_mem::Read32(list_va + 0x50u, 0u));
-    g_saved_options_layout.spacing = game::safe_mem::Read32(list_va + 0x60u, 0x16u);
-    g_saved_options_layout.zoom = game::safe_mem::Read32(list_va + 0x64u, 0x3F800000u);
-    g_saved_options_layout.unk1ba = game::safe_mem::Read16(list_va + 0x3B6u, 0u);
-    if (options_screen_va && game::safe_mem::CanAccess(options_screen_va + 0x6Cu, 4u)) {
-        g_saved_options_layout.col_param = game::safe_mem::Read32(options_screen_va + 0x68u, 0u);
-    }
-    g_saved_options_layout.valid = true;
-}
-
-void ApplySavedOptionsListLayout(X86Context& ctx, uint8_t* base, uint32_t list_va) {
-    if (!g_saved_options_layout.valid || !list_va || !game::safe_mem::CanAccess(list_va + 0x3B8u, 2u)) return;
-    if (ctx.esp <= 64u) return;
-
-    const SavedRegs saved = SavedRegs::Save(ctx);
-    const uint32_t vtbl_va = game::safe_mem::Read32(list_va, 0u);
-    const uint32_t set_pos_fn = (vtbl_va && game::safe_mem::CanAccess(vtbl_va + 0x90u, 4u))
-        ? game::safe_mem::Read32(vtbl_va + 0x90u, 0u)
-        : 0u;
-    if (set_pos_fn) {
-        X86_PUSH32(static_cast<uint32_t>(g_saved_options_layout.y));
-        X86_PUSH32(static_cast<uint32_t>(g_saved_options_layout.x));
-        ctx.ecx = list_va;
-        X86_PUSH32(0u);
-        x86_icall(ctx, base, set_pos_fn);
-    }
-
-    X86_PUSH32(g_saved_options_layout.zoom);
-    ctx.ecx = list_va;
-    X86_PUSH32(0u);
-    sub_00166BE0(ctx, base);
-
-    X86_MEM32(list_va + 0x60u) = g_saved_options_layout.spacing;
-
-    X86_PUSH32(g_saved_options_layout.col_param);
-    ctx.ecx = list_va;
-    X86_PUSH32(0u);
-    sub_00166B90(ctx, base);
-
-    X86_MEM16(list_va + 0x3B6u) = g_saved_options_layout.unk1ba;
-    saved.Restore(ctx);
-}
-
-void PopulateServerStatusCreditsList(X86Context& ctx, uint8_t* base, uint32_t list_va) {
-    if (!list_va || !game::safe_mem::CanAccess(list_va, kListStructMinBytes)) return;
-    if (ctx.esp <= kScratchBytes + 128u) return;
-
-    const SavedRegs saved = SavedRegs::Save(ctx);
-
-    // Clear CMenuList rows for column 0 via CMenuList::Reset(1).
-    ctx.ecx = list_va;
-    X86_PUSH32(1u);
-    X86_PUSH32(0u);
-    sub_00348950(ctx, base);
-
-    const uint32_t list_cap = std::min<uint32_t>(
-        kMaxListItems, std::max<uint32_t>(1u, game::safe_mem::Read32(list_va + 0x230u, kMaxListItems)));
-
-    size_t total = 0;
-    const app::rows::Row* rows = app::rows::Page(app::rows::kServerStatusPage, &total);
-    const uint32_t scratch_va = saved.esp - kScratchBytes;
-    if (game::safe_mem::CanAccess(scratch_va, kScratchBytes)) {
-        const uint32_t cb0 = game::safe_mem::Read32(0x00534E10u, 0u);
-        const uint32_t cb1 = game::safe_mem::Read32(0x00534E14u, 0u);
-        const uint32_t cb2 = game::safe_mem::Read32(0x00534E18u, 0u);
-        const uint32_t cb3 = game::safe_mem::Read32(0x00534E1Cu, 0u);
-
-        auto add_line = [&](uint32_t idx, const std::string& line) {
-            if (idx >= list_cap) return;
-            ctx.esp = scratch_va;
-            X86_PUSH32(cb3);
-            X86_PUSH32(cb2);
-            X86_PUSH32(cb1);
-            X86_PUSH32(cb0);
-            X86_PUSH32(0u);
-            X86_PUSH32(0u);
-            X86_PUSH32(idx);
-            ctx.ecx = list_va;
-            X86_PUSH32(0u);
-            __imp__sub_00348BE0(ctx, base);
-
-            const uint32_t item_handle = ctx.eax;
-            if (item_handle != 0u && game::safe_mem::CanAccess(item_handle, 16u)) {
-                ctx.esp = scratch_va;
-                WriteGuestUtf16Ascii(scratch_va, line.c_str(), kScratchBytes / 2u);
-                X86_PUSH32(scratch_va);
-                X86_PUSH32(2u);
-                X86_PUSH32(item_handle);
-                ctx.ecx = list_va;
-                X86_PUSH32(0u);
-                __imp__sub_00348D70(ctx, base);
-            }
-        };
-
-        uint32_t out_idx = 0u;
-        add_line(out_idx++, "SERVER STATUS");
-        for (size_t i = 0; i < total && out_idx < list_cap; ++i) {
-            const char* label = rows[i].label ? rows[i].label : "";
-            const std::string val = app::rows::Value(rows[i], 0);
-            const std::string line = val.empty() ? std::string(label) : (std::string(label) + ": " + val);
-            add_line(out_idx++, line);
-        }
-    }
-
-    if (game::safe_mem::CanAccess(list_va + 0x30Du, 2u)) {
-        X86_MEM8(list_va + 0x30Du) = 0u;
-        X86_MEM8(list_va + 0x30Eu) = 0u;
-    }
-    if (game::safe_mem::CanAccess(list_va + 0x331u, 1u)) {
-        X86_MEM8(list_va + 0x331u) = 1u;
-    }
-
-    saved.Restore(ctx);
-}
-
-void SetupServerStatusCreditsView(X86Context& ctx, uint8_t* base, uint32_t screen_va) {
-    const uint32_t list_va = GetOptionScreenList();
-    if (!list_va || !screen_va) return;
-
-    const int16_t sx = game::safe_mem::CanAccess(screen_va + 0x60u, 4u)
-        ? static_cast<int16_t>(game::safe_mem::Read16(screen_va + 0x60u, 0u))
-        : 0;
-    const int16_t sy = game::safe_mem::CanAccess(screen_va + 0x62u, 2u)
-        ? static_cast<int16_t>(game::safe_mem::Read16(screen_va + 0x62u, 0u))
-        : 0;
-    LOGI("[OK] options_menu: Server Status (Credits 0x42) sx=%d sy=%d saved_valid=%d saved=(%d,%d)",
-         int(sx), int(sy), int(g_saved_options_layout.valid), g_saved_options_layout.x, g_saved_options_layout.y);
-
-    // Keep mcMenuCredits's own native coordinates if defined; if default (0,0), preserve Options' exact display position.
-    if (sx == 0 && sy == 0 && g_saved_options_layout.valid) {
-        ApplySavedOptionsListLayout(ctx, base, list_va);
-    }
-
-    if (!g_server_status_credits_active && game::safe_mem::CanAccess(list_va + 0x30Du, 2u)) {
-        g_saved_list_showbar = game::safe_mem::Read8(list_va + 0x30Du, 1u);
-        g_saved_list_arrows = game::safe_mem::Read8(list_va + 0x30Eu, 1u);
-    }
-    g_server_status_credits_active = true;
-
-    PopulateServerStatusCreditsList(ctx, base, list_va);
-
-    const uint32_t flash_mc = GetOptionsFlashMc();
-    if (flash_mc) {
-        SetFlashStrVar(ctx, base, flash_mc, kFlashVarSystem, kFlashValXbox);
-        SetFlashStrVar(ctx, base, flash_mc, kFlashVarVideo, kFlashEmptyString);
-    }
 }
 
 void AppendRootOptionItem(X86Context& ctx, uint8_t* base, uint32_t list_va, uint32_t owner_va,
@@ -751,6 +583,7 @@ extern "C" void sub_0018C770(X86Context& ctx, uint8_t* base) {
     g_native_page.store(static_cast<int>(NativePage::None), std::memory_order_relaxed);
     g_entering_networking.store(false, std::memory_order_relaxed);
     g_server_status_credits_active = false;
+    online::SetServerStatusScreenOpen(false);
     g_last_mm_status_widget = 0u;
     g_last_mm_status_text.clear();
     ScopedMainMenuPopulate guard;
@@ -917,7 +750,6 @@ extern "C" void sub_0018CAD0(X86Context& ctx, uint8_t* base) {
 // Override Options menu populate: hide Control Options on touchscreen, show on external controller,
 // and insert Display/Quality/Touchscreen Options underneath Audio Options.
 extern "C" void sub_0018D610(X86Context& ctx, uint8_t* base) {
-    SnapshotOptionsListLayout(ctx.ecx);
     if (g_entering_networking.load(std::memory_order_relaxed)) {
         g_native_page.store(static_cast<int>(NativePage::Networking), std::memory_order_relaxed);
         (void)app::rows::SyncNetworkingEdits();
@@ -1032,6 +864,7 @@ extern "C" void sub_00163830(X86Context& ctx, uint8_t* base) {
                !g_backing_to_networking) {
         g_entering_networking.store(false, std::memory_order_relaxed);
         g_native_page.store(static_cast<int>(NativePage::None));
+        online::SetServerStatusScreenOpen(false);
     }
     __imp__sub_00163830(ctx, base);
 }
@@ -1040,6 +873,7 @@ extern "C" void sub_00163830(X86Context& ctx, uint8_t* base) {
 extern "C" void sub_00163C40(X86Context& ctx, uint8_t* base) {
     const auto cur = static_cast<NativePage>(g_native_page.load(std::memory_order_relaxed));
     if (cur == NativePage::ServerStatus) {
+        online::SetServerStatusScreenOpen(false);
         g_entering_networking.store(true, std::memory_order_relaxed);
         g_native_page.store(static_cast<int>(NativePage::Networking), std::memory_order_relaxed);
         g_backing_to_networking = true;
@@ -1047,36 +881,45 @@ extern "C" void sub_00163C40(X86Context& ctx, uint8_t* base) {
         g_backing_to_networking = false;
         return;
     }
+    online::SetServerStatusScreenOpen(false);
     g_entering_networking.store(false, std::memory_order_relaxed);
     g_native_page.store(static_cast<int>(NativePage::None), std::memory_order_relaxed);
     __imp__sub_00163C40(ctx, base);
 }
 
 // Native Credits screen (mcMenuCredits, action 0x42) overrides for Server Status:
-// Copies how Credits opens and displays text in the exact same position without breaking Options -> Credits.
+// Leaves CMenuList empty (exact same as Credits), triggers bg_options.xbck Credits layout
+// (MenuOptionScreen=4, Showcredits=1, video=""), and enables our small 2-column left/right-aligned
+// Credits-style Server Status renderer in the exact Credits display area without touching Options -> Credits.
 // mcMenuCredits::OnEnter (__thiscall ret 0x04)
 extern "C" void sub_00186A30(X86Context& ctx, uint8_t* base) {
     if (static_cast<NativePage>(g_native_page.load()) != NativePage::ServerStatus) {
+        online::SetServerStatusScreenOpen(false);
         __imp__sub_00186A30(ctx, base);
         return;
     }
-    const uint32_t screen_va = ctx.ecx;
     // Clear Flash "video" before Credits enters so bg_options.xbck stays on blank frame 1 instead of playing allcreditsX.
     if (const uint32_t flash_mc = GetOptionsFlashMc()) {
         SetFlashStrVar(ctx, base, flash_mc, kFlashVarVideo, kFlashEmptyString);
     }
-    __imp__sub_00186A30(ctx, base);  // runs native mcMenuCredits::OnEnter (ret 0x04 already popped esp+8)
-    SetupServerStatusCreditsView(ctx, base, screen_va);
+    __imp__sub_00186A30(ctx, base);  // native mcMenuCredits::OnEnter clears CMenuList + sets MenuOptionScreen=4
+    g_server_status_credits_active = true;
+    if (const uint32_t flash_mc = GetOptionsFlashMc()) {
+        SetFlashStrVar(ctx, base, flash_mc, kFlashVarSystem, kFlashValXbox);
+        SetFlashStrVar(ctx, base, flash_mc, kFlashVarVideo, kFlashEmptyString);
+    }
 }
 
 // mcMenuCredits::Update (__thiscall ret 0)
 extern "C" void sub_00186A80(X86Context& ctx, uint8_t* base) {
     if (static_cast<NativePage>(g_native_page.load()) != NativePage::ServerStatus) {
+        online::SetServerStatusScreenOpen(false);
         __imp__sub_00186A80(ctx, base);
         return;
     }
     const uint32_t screen_va = ctx.ecx;
     if (!screen_va || (game::safe_mem::Read8(screen_va + 0x44u, 0u) & 0x01u) == 0u) {
+        online::SetServerStatusScreenOpen(false);
         ctx.esp += 4u;  // __thiscall ret 0
         return;
     }
@@ -1087,25 +930,22 @@ extern "C" void sub_00186A80(X86Context& ctx, uint8_t* base) {
     const uint32_t flash_mc = GetOptionsFlashMc();
 
     if (!owner_va || game::safe_mem::Read32(owner_va + 0xD8u, 0u) != kActionCredits) {
+        online::SetServerStatusScreenOpen(false);
         CallWidgetVtblU32(ctx, base, screen_va, 0x64u, 0u);
         if (flash_mc) SetFlashIntVar(ctx, base, flash_mc, kFlashVarShowCredits, 0u);
         ctx.esp += 4u;  // __thiscall ret 0
         return;
     }
 
+    const bool ready_to_show = (game::safe_mem::Read8(owner_va + 0x222u, 1u) == 0u);
     if (flash_mc) {
         SetFlashStrVar(ctx, base, flash_mc, kFlashVarSystem, kFlashValXbox);
         SetFlashStrVar(ctx, base, flash_mc, kFlashVarVideo, kFlashEmptyString);
-        if (game::safe_mem::Read8(owner_va + 0x222u, 1u) == 0u) {
+        if (ready_to_show) {
             SetFlashIntVar(ctx, base, flash_mc, kFlashVarShowCredits, 1u);
         }
     }
-
-    if (online::ConsumeStatusChanged()) {
-        if (const uint32_t list_va = GetOptionScreenList()) {
-            PopulateServerStatusCreditsList(ctx, base, list_va);
-        }
-    }
+    online::SetServerStatusScreenOpen(ready_to_show);
 
     // Tail-call base mcMenuScreen::Update (identical to __imp__sub_00186A80).
     sub_00160B90(ctx, base);
@@ -1113,14 +953,9 @@ extern "C" void sub_00186A80(X86Context& ctx, uint8_t* base) {
 
 // mcMenuCredits::OnExit (__thiscall ret 0x04)
 extern "C" void sub_001869D0(X86Context& ctx, uint8_t* base) {
+    online::SetServerStatusScreenOpen(false);
     if (g_server_status_credits_active || g_backing_to_networking ||
         static_cast<NativePage>(g_native_page.load()) == NativePage::ServerStatus) {
-        if (const uint32_t list_va = GetOptionScreenList()) {
-            if (game::safe_mem::CanAccess(list_va + 0x30Du, 2u)) {
-                X86_MEM8(list_va + 0x30Du) = g_saved_list_showbar;
-                X86_MEM8(list_va + 0x30Eu) = g_saved_list_arrows;
-            }
-        }
         g_server_status_credits_active = false;
         if (const uint32_t flash_mc = GetOptionsFlashMc()) {
             const uint32_t video_val = game::safe_mem::Read8(kGlobalPalFlag, 0u) ? kFlashValPal : kFlashValNtsc;

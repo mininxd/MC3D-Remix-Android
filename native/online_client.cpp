@@ -143,6 +143,7 @@ std::atomic<int> g_state{static_cast<int>(State::Offline)};
 std::atomic<uint32_t> g_player_id{0};
 std::atomic<uint32_t> g_online_count{0};
 std::atomic<bool> g_status_changed{false};
+std::atomic<bool> g_server_status_screen_open{false};
 
 std::mutex g_cruise_mu;
 bool g_in_cruise_room = false;
@@ -622,6 +623,14 @@ std::string MainMenuStatusText() {
 
 bool ConsumeStatusChanged() {
     return g_status_changed.exchange(false, std::memory_order_acq_rel);
+}
+
+void SetServerStatusScreenOpen(bool open) {
+    g_server_status_screen_open.store(open, std::memory_order_release);
+}
+
+bool IsServerStatusScreenOpen() {
+    return g_server_status_screen_open.load(std::memory_order_acquire);
 }
 
 }  // namespace online

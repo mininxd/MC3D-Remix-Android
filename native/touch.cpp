@@ -2287,6 +2287,102 @@ void EmitTextRight(std::vector<Quad>& out, float rx, float cy, float line_h,
     EmitTextCentered(out, rx - total_w * 0.5f, cy, line_h, r, g, b, a, text);
 }
 
+void EmitTextLeft(std::vector<Quad>& out, float lx, float cy, float line_h,
+                  float r, float g, float b, float a, const char* text) {
+    if (!text || !text[0] || !g_skin_ready.load(std::memory_order_relaxed)) return;
+    const float total_w = MeasureTextWidth(line_h, text);
+    EmitTextCentered(out, lx + total_w * 0.5f, cy, line_h, r, g, b, a, text);
+}
+
+// Credits-style Server Status panel (rendered when mcMenuCredits 0x42 is open for Server Status):
+// Matches bg_options.xbck allcreditsX layout: subtle dark backdrop, small uppercase heading,
+// and small two-column left-aligned labels + right-aligned values at the exact Credits screen area.
+void EmitServerStatusCreditsOverlay(std::vector<Quad>& out, float w, float h) {
+    if (!online::IsServerStatusScreenOpen() || !g_skin_ready.load(std::memory_order_relaxed)) return;
+
+    const online::CityStats st = online::CurrentCityStats();
+    const std::string status = online::StatusText();
+    const game::Options& o = game::Opt();
+    const std::string server = o.online_server.empty() ? "localhost:7777" : o.online_server;
+    const std::string room = o.online_room.empty() ? "Public" : o.online_room;
+
+    char total_buf[32], sd_buf[32], atl_buf[32], det_buf[32], tok_buf[32];
+    std::snprintf(total_buf, sizeof(total_buf), "%u", st.total);
+    std::snprintf(sd_buf, sizeof(sd_buf), "%u", st.sandiego);
+    std::snprintf(atl_buf, sizeof(atl_buf), "%u", st.atlanta);
+    std::snprintf(det_buf, sizeof(det_buf), "%u", st.detroit);
+    std::snprintf(tok_buf, sizeof(tok_buf), "%u", st.tokyo);
+
+    // Keep panel inside the 4:3 Credits stage area centered horizontally, cleanly above the bottom Back prompt.
+    const float stage_w = std::min(w, h * (4.0f / 3.0f));
+    const float panel_w = std::clamp(stage_w * 0.78f, w * 0.42f, w * 0.84f);
+    const float cx = w * 0.5f;
+    const float x0 = cx - panel_w * 0.5f;
+    const float x1 = cx + panel_w * 0.5f;
+
+    const float title_h = std::clamp(h * 0.032f, 17.0f, 38.0f);
+    const float sub_h = std::clamp(h * 0.021f, 12.0f, 26.0f);
+    const float line_h = std::clamp(h * 0.026f, 14.0f, 32.0f);
+    const float row_step = line_h * 1.62f;
+    const float pad_x = panel_w * 0.075f;
+    const float pad_y = line_h * 1.15f;
+
+    // Total vertical height: title + divider + 4 info rows + section gap + subhead + 4 city rows
+    const float content_h = title_h * 1.35f + line_h * 0.65f + row_step * 4.0f +
+                            line_h * 0.85f + sub_h * 1.45f + row_step * 4.0f;
+    const float panel_h = content_h + pad_y * 2.0f;
+    const float panel_cy = h * 0.47f;
+    const float y0 = std::max(h * 0.11f, panel_cy - panel_h * 0.5f);
+    const float y1 = y0 + panel_h;
+
+    // Translucent dark Credits backdrop (matches bg_options.xbck darkshape)
+    EmitPanel(out, x0, y0, x1, y1, 0.03f, 0.04f, 0.06f, 0.76f, std::max(4.0f, h * 0.008f),
+              1.0f, 1.0f, 1.0f, 1.0f, 0.14f);
+
+    const float left_x = x0 + pad_x;
+    const float right_x = x1 - pad_x;
+    float y = y0 + pad_y + title_h * 0.5f;
+
+    // Credits-style uppercase header
+    EmitTextCentered(out, cx, y, title_h, 0.96f, 0.97f, 1.0f, 0.98f, "SERVER STATUS");
+    y += title_h * 0.85f;
+    EmitPanel(out, left_x, y, right_x, y + std::max(1.0f, h * 0.002f), 1.0f, 1.0f, 1.0f, 0.22f, 0.0f);
+    y += line_h * 0.95f;
+
+    auto emit_pair = [&](const char* label, const char* value, float vr, float vg, float vb) {
+        EmitTextLeft(out, left_x, y, line_h, 0.72f, 0.77f, 0.84f, 0.94f, label);
+        EmitTextRight(out, right_x, y, line_h, vr, vg, vb, 0.98f, value);
+        y += row_step;
+    };
+
+    const online::State st_enum = online::CurrentState();
+    float sr = 0.78f, sg = 0.80f, sb = 0.84f;
+    if (st_enum == online::State::Connected) {
+        sr = 0.45f; sg = 0.96f; sb = 0.62f;
+    } else if (st_enum == online::State::Connecting) {
+        sr = 0.98f; sg = 0.82f; sb = 0.36f;
+    } else if (st_enum == online::State::Error) {
+        sr = 0.98f; sg = 0.44f; sb = 0.44f;
+    }
+
+    emit_pair("CONNECTION", status.c_str(), sr, sg, sb);
+    emit_pair("SERVER", server.c_str(), 0.95f, 0.97f, 1.0f);
+    emit_pair("ROOM", room.c_str(), 0.95f, 0.97f, 1.0f);
+    emit_pair("TOTAL ONLINE", total_buf, 0.98f, 0.92f, 0.45f);
+
+    // Subtle divider before per-city player counts
+    y += line_h * 0.10f;
+    EmitPanel(out, left_x, y - line_h * 0.42f, right_x, y - line_h * 0.42f + std::max(1.0f, h * 0.0018f),
+              1.0f, 1.0f, 1.0f, 0.14f, 0.0f);
+    EmitTextLeft(out, left_x, y, sub_h, 0.58f, 0.65f, 0.74f, 0.88f, "ACTIVE PLAYERS BY CITY");
+    y += sub_h * 1.45f;
+
+    emit_pair("SAN DIEGO", sd_buf, 0.96f, 0.97f, 1.0f);
+    emit_pair("ATLANTA", atl_buf, 0.96f, 0.97f, 1.0f);
+    emit_pair("DETROIT", det_buf, 0.96f, 0.97f, 1.0f);
+    emit_pair("TOKYO", tok_buf, 0.96f, 0.97f, 1.0f);
+}
+
 void EmitDisplayLogsOverlay(std::vector<Quad>& out, float w, float h, bool touch_visible) {
     const uint32_t mode = game::Opt().display_logs;
     if (mode == 0u || !g_skin_ready.load(std::memory_order_relaxed)) return;
@@ -3095,6 +3191,7 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
                 });
             }
         }
+        EmitServerStatusCreditsOverlay(out, w, h);
         EmitDisplayLogsOverlay(out, w, h, fade_alpha > 0.05f);
     }
 
