@@ -168,6 +168,7 @@ std::unordered_map<uint32_t, std::string> g_peer_names;
 std::unordered_map<uint32_t, int> g_peer_bot_modes;
 std::unordered_map<uint32_t, uint64_t> g_bot_tx_last_ms;
 std::atomic<bool> g_bot_authority{false};
+std::atomic<uint32_t> g_player_render_limit{16u};
 
 std::mutex g_cam_mu;
 float g_view[16]{};
@@ -447,6 +448,10 @@ void SendBotState(uint32_t bot_pid, uint32_t city_id, const float mat34[12], flo
     SendBinary(pkt, kVehiclePacketBytes);
 }
 
+void SetPlayerRenderLimit(uint32_t limit) {
+    g_player_render_limit.store(std::clamp<uint32_t>(limit, 2u, 32u), std::memory_order_relaxed);
+}
+
 void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
                 const float mat34[12], float yaw, float speed_mps) {
     if (!g_online_enabled.load(std::memory_order_relaxed)) return;
@@ -587,32 +592,64 @@ void CollectRemoteVehicles(std::vector<RemoteVehicleState>& out) {
     out.clear();
     if (!g_online_enabled.load(std::memory_order_relaxed) || !IsConnected()) return;
     const uint64_t now_ms = SteadyNowMs();
-    std::lock_guard<std::mutex> lock(g_cruise_mu);
-    if (!g_in_cruise_room || g_peers.empty()) return;
-    out.reserve(g_peers.size());
-    for (const auto& [pid, peer] : g_peers) {
-        if (peer.city_id == g_joined_city_id && now_ms <= peer.last_rx_ms + kPeerStaleTimeoutMs) {
-            RemoteVehicleState st{};
-            st.player_id = peer.player_id;
-            st.city_id = peer.city_id;
-            std::memcpy(st.mat34, peer.mat34, sizeof(st.mat34));
-            st.speed_mps = peer.speed_mps;
-            auto nit = g_peer_names.find(pid);
-            if (nit != g_peer_names.end() && !nit->second.empty()) {
-                st.nickname = nit->second;
-            } else {
-                st.nickname = "Player " + std::to_string(pid);
+    const uint32_t max_peers = std::clamp<uint32_t>(g_player_render_limit.load(std::memory_order_relaxed), 2u, 32u);
+
+    struct RankedPeer {
+        float dist_sq = 0.0f;
+        RemoteVehicleState st;
+    };
+    std::vector<RankedPeer> ranked;
+    {
+        std::lock_guard<std::mutex> lock(g_cruise_mu);
+        if (!g_in_cruise_room || g_peers.empty()) return;
+        ranked.reserve(g_peers.size());
+        for (const auto& [pid, peer] : g_peers) {
+            if (peer.city_id == g_joined_city_id && now_ms <= peer.last_rx_ms + kPeerStaleTimeoutMs) {
+                RemoteVehicleState st{};
+                st.player_id = peer.player_id;
+                st.city_id = peer.city_id;
+                std::memcpy(st.mat34, peer.mat34, sizeof(st.mat34));
+                st.speed_mps = peer.speed_mps;
+                auto nit = g_peer_names.find(pid);
+                if (nit != g_peer_names.end() && !nit->second.empty()) {
+                    st.nickname = nit->second;
+                } else {
+                    st.nickname = "Player " + std::to_string(pid);
+                }
+                auto bit = g_peer_bot_modes.find(pid);
+                if (bit != g_peer_bot_modes.end()) {
+                    st.bot_mode = bit->second;
+                } else if (st.nickname.rfind("AI_", 0) == 0) {
+                    st.bot_mode = (std::fabs(peer.speed_mps) > 0.5f) ? 1 : 0;
+                } else {
+                    st.bot_mode = -1;
+                }
+                float dist_sq = 0.0f;
+                if (g_local_valid) {
+                    const float px = peer.has_render_pos ? peer.render_x : peer.mat34[9];
+                    const float py = peer.has_render_pos ? peer.render_y : peer.mat34[10];
+                    const float pz = peer.has_render_pos ? peer.render_z : peer.mat34[11];
+                    const float dx = px - g_local_x;
+                    const float dy = py - g_local_y;
+                    const float dz = pz - g_local_z;
+                    dist_sq = dx * dx + dy * dy + dz * dz;
+                }
+                ranked.push_back(RankedPeer{dist_sq, std::move(st)});
             }
-            auto bit = g_peer_bot_modes.find(pid);
-            if (bit != g_peer_bot_modes.end()) {
-                st.bot_mode = bit->second;
-            } else if (st.nickname.rfind("AI_", 0) == 0) {
-                st.bot_mode = (std::fabs(peer.speed_mps) > 0.5f) ? 1 : 0;
-            } else {
-                st.bot_mode = -1;
-            }
-            out.push_back(std::move(st));
         }
+    }
+
+    if (ranked.size() > max_peers) {
+        std::sort(ranked.begin(), ranked.end(), [](const RankedPeer& a, const RankedPeer& b) {
+            if (a.dist_sq != b.dist_sq) return a.dist_sq < b.dist_sq;
+            return a.st.player_id < b.st.player_id;
+        });
+        ranked.resize(max_peers);
+    }
+
+    out.reserve(ranked.size());
+    for (auto& rp : ranked) {
+        out.push_back(std::move(rp.st));
     }
 }
 
@@ -679,6 +716,15 @@ void CollectRemoteArrows(float screen_w, float screen_h, std::vector<RemoteArrow
             }
             snap.push_back(ArrowCandidate{peer, dist_m, std::move(nick)});
         }
+    }
+
+    const uint32_t max_peers = std::clamp<uint32_t>(g_player_render_limit.load(std::memory_order_relaxed), 2u, 32u);
+    if (snap.size() > max_peers) {
+        std::sort(snap.begin(), snap.end(), [](const ArrowCandidate& a, const ArrowCandidate& b) {
+            if (a.dist_m != b.dist_m) return a.dist_m < b.dist_m;
+            return a.peer.player_id < b.peer.player_id;
+        });
+        snap.resize(max_peers);
     }
 
     const float scale = std::clamp(screen_h / 1080.0f, 0.55f, 1.5f);

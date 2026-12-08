@@ -62,7 +62,8 @@ struct Options {
     bool online_mode = false;
     bool online_mode_saved = false;  // persisted Online Mode preference restored when "betaver" turns on
     bool online_show_names = true;
-    uint32_t online_name_size = 3;   // 1..10 (1=4px, 2=6px, ..., 10=22px; default 3=8px)
+    uint32_t online_name_size = 3;     // 1..10 (1=4px, 2=6px, ..., 10=22px; default 3=8px)
+    uint32_t online_player_limit = 16; // 2..32 max remote players rendered during cruise
     std::string online_nickname;  // empty = automatically use active savefile name
     std::string online_server = "server-mc3dr.mininxd.tech";
     std::string online_room;

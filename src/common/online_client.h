@@ -55,6 +55,7 @@ bool GetCameraEye(float out[3]);
 void SetPeerRenderState(uint32_t player_id, bool has_pos, float wx, float wy, float wz, bool occluded);
 bool IsBotAuthority();
 void SendBotState(uint32_t bot_pid, uint32_t city_id, const float mat34[12], float speed_mps);
+void SetPlayerRenderLimit(uint32_t limit);
 void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
                 const float mat34[12], float yaw, float speed_mps);
 void CollectRemoteArrows(float screen_w, float screen_h, std::vector<RemoteArrow>& out);

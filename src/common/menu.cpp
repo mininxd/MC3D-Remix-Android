@@ -168,6 +168,7 @@ void Changed() {
     } else {
         o.online_mode_saved = o.online_mode;
     }
+    online::SetPlayerRenderLimit(o.online_player_limit);
     online::SyncConfig(o.online_mode, o.online_server, game::cheats::EffectiveOnlineNickname(), o.online_room);
     Save();
 }
@@ -180,7 +181,7 @@ enum RowId { kRenderResolution, kMaxFps, kVsync, kFpsCounter, kAniso, kReloadBlu
              kAntiAliasing, kMotionBlur, kReflections, kVolumetric, kTouchStick, kDynamicRes, kDynamicTarget, kDynamicMin,
              kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kRadarOnTop, kAutoBurnout, kAutoWeightTransfer, kDisplayLogs, kResetHints, kDifficulty,
              kButtonStyle, kFrameskip, kOnlineMode, kOnlineNickname, kOnlineServer, kOnlineRoom,
-             kOnlineShowNames, kOnlineNameSize, kServerStatus, kOnlineReset, kStatConnection, kStatServer, kStatRoom, kStatTotal,
+             kOnlineShowNames, kOnlineNameSize, kOnlinePlayerLimit, kServerStatus, kOnlineReset, kStatConnection, kStatServer, kStatRoom, kStatTotal,
              kStatSanDiego, kStatAtlanta, kStatDetroit, kStatTokyo };
 
 using rows::Kind;
@@ -217,6 +218,7 @@ constexpr Row kNetworkingRows[] = {
     {Kind::Value, kOnlineMode, "Online Mode"},
     {Kind::Action, kOnlineNickname, "Username"},
     {Kind::Action, kOnlineRoom, "Room Name"},
+    {Kind::Value, kOnlinePlayerLimit, "Player Limit"},
     {Kind::Value, kOnlineShowNames, "Show Player Name"},
     {Kind::Value, kOnlineNameSize, "Player Name Size"},
     {Kind::Action, kServerStatus, "Server Status"},
@@ -630,12 +632,17 @@ void StepInputRow(int id, int step, char (&text)[64]) {
             if (step) o.online_name_size = uint32_t(StepRange(int(o.online_name_size), 1, 10, 1, step));
             std::snprintf(text, sizeof(text), "%u", std::clamp<uint32_t>(o.online_name_size, 1u, 10u));
             break;
+        case kOnlinePlayerLimit:
+            if (step) o.online_player_limit = uint32_t(StepRange(int(o.online_player_limit), 2, 32, 1, step));
+            std::snprintf(text, sizeof(text), "%u", std::clamp<uint32_t>(o.online_player_limit, 2u, 32u));
+            break;
         case kOnlineReset:
             if (step) {
                 o.online_room.clear();
                 o.online_server = "server-mc3dr.mininxd.tech";
                 o.online_show_names = true;
                 o.online_name_size = 3u;
+                o.online_player_limit = 16u;
             }
             text[0] = '\0';
             break;
