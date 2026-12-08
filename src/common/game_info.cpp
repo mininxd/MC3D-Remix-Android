@@ -44,6 +44,7 @@ void Load(const void* table) {
     o.online_mode = t["online_mode"].value_or(o.online_mode);
     o.online_nickname = t["online_nickname"].value_or(o.online_nickname);
     o.online_server = t["online_server"].value_or(o.online_server);
+    o.online_room = t["online_room"].value_or(o.online_room);
     if (o.online_nickname.empty()) o.online_nickname = "Player";
     if (o.online_server.empty() || o.online_server == "localhost") o.online_server = "localhost:7777";
     if (const toml::table* keys = t["keys"].as_table())
@@ -55,7 +56,7 @@ void Init() {
     BootLanguage();
     input::LoadBindings();
     audio::SetOutputMode(Opt().audio_output);
-    online::SyncConfig(Opt().online_mode, Opt().online_server, Opt().online_nickname);
+    online::SyncConfig(Opt().online_mode, Opt().online_server, Opt().online_nickname, Opt().online_room);
 }
 
 void Save(void* table) {
@@ -73,6 +74,7 @@ void Save(void* table) {
     t.insert("online_mode", o.online_mode);
     t.insert("online_nickname", o.online_nickname);
     t.insert("online_server", o.online_server);
+    t.insert("online_room", o.online_room);
     toml::table keys;
     for (const auto& [id, value] : o.keys) keys.insert(id, value);
     t.insert("keys", keys);

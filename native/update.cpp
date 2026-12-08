@@ -57,8 +57,10 @@ std::mutex g_online_edit_mutex;
 std::atomic<bool> g_online_edit_dirty{false};
 bool g_has_pending_nickname = false;
 bool g_has_pending_server = false;
+bool g_has_pending_room = false;
 std::string g_pending_nickname;
 std::string g_pending_server;
+std::string g_pending_room;
 
 std::string TrimAscii(const std::string& raw) {
     size_t a = 0;
@@ -91,16 +93,24 @@ void PromptOnlineServer(const std::string& current) {
     PromptOnlineField(1, "Set Server URL", current, "localhost:7777", 128);
 }
 
+void PromptOnlineRoom(const std::string& current) {
+    PromptOnlineField(2, "Set Room Name", current, "Leave empty for Public", 24);
+}
+
 bool ConsumeOnlineSettingsChanged(std::string* out_nickname, bool* has_nickname,
-                                  std::string* out_server, bool* has_server) {
+                                  std::string* out_server, bool* has_server,
+                                  std::string* out_room, bool* has_room) {
     if (!g_online_edit_dirty.exchange(false, std::memory_order_acq_rel)) return false;
     std::lock_guard<std::mutex> lock(g_online_edit_mutex);
     if (has_nickname) *has_nickname = g_has_pending_nickname;
     if (out_nickname && g_has_pending_nickname) *out_nickname = g_pending_nickname;
     if (has_server) *has_server = g_has_pending_server;
     if (out_server && g_has_pending_server) *out_server = g_pending_server;
+    if (has_room) *has_room = g_has_pending_room;
+    if (out_room && g_has_pending_room) *out_room = g_pending_room;
     g_has_pending_nickname = false;
     g_has_pending_server = false;
+    g_has_pending_room = false;
     return true;
 }
 
@@ -125,6 +135,9 @@ Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeOnOnlineField
         } else if (field == 1) {
             host::g_pending_server = text.empty() ? "localhost:7777" : text;
             host::g_has_pending_server = true;
+        } else if (field == 2) {
+            host::g_pending_room = text;
+            host::g_has_pending_room = true;
         }
     }
     host::g_online_edit_dirty.store(true, std::memory_order_release);

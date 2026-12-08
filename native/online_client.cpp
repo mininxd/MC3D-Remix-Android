@@ -25,7 +25,7 @@ namespace online {
 namespace {
 
 constexpr uint8_t kPacketMagic[4] = {'M', 'C', '3', 'D'};
-constexpr size_t kVehiclePacketBytes = 32u;
+constexpr size_t kVehiclePacketBytes = 64u;         // 4 magic + 4 pid + 4 city + 48 mat34 + 4 speed
 constexpr uint64_t kPeerStaleTimeoutMs = 5000ull;
 constexpr uint64_t kSendIntervalMs = 50ull;         // 20 Hz Career Cruise state sync
 constexpr uint64_t kTelemetrySummaryMs = 5000ull;   // 5s complex telemetry dump in network_log.txt
@@ -33,10 +33,7 @@ constexpr uint64_t kTelemetrySummaryMs = 5000ull;   // 5s complex telemetry dump
 struct RemotePeer {
     uint32_t player_id = 0;
     uint32_t city_id = 0;
-    float x = 0.0f;
-    float y = 0.0f;
-    float z = 0.0f;
-    float yaw = 0.0f;
+    float mat34[12]{};
     float speed_mps = 0.0f;
     uint64_t last_rx_ms = 0;
     uint64_t rx_packets = 0;
@@ -139,7 +136,9 @@ std::mutex g_mu;
 bool g_last_enabled = false;
 std::string g_last_url;
 std::string g_last_user;
+std::string g_last_room;
 std::string g_status_text = "Offline";
+CityStats g_city_stats{};
 std::atomic<int> g_state{static_cast<int>(State::Offline)};
 std::atomic<uint32_t> g_player_id{0};
 std::atomic<uint32_t> g_online_count{0};
@@ -148,6 +147,7 @@ std::atomic<bool> g_status_changed{false};
 std::mutex g_cruise_mu;
 bool g_in_cruise_room = false;
 uint32_t g_joined_city_id = 0xFFFFFFFFu;
+std::string g_joined_room_tag;
 uint64_t g_last_tx_ms = 0;
 uint64_t g_last_summary_ms = 0;
 uint64_t g_tx_packets = 0;
@@ -229,29 +229,41 @@ void LogNet(const char* level, const char* subsys, const char* fmt, ...) {
     WriteLogLine(level, subsys, buf);
 }
 
-void SyncConfig(bool enabled, const std::string& server_url, const std::string& username) {
+void SyncConfig(bool enabled, const std::string& server_url, const std::string& username,
+                const std::string& room_name) {
     const std::string norm_url = server_url.empty() ? "localhost:7777" : server_url;
     const std::string norm_user = username.empty() ? "Player" : username;
 
     bool need_connect = false;
     bool need_disconnect = false;
+    bool room_changed_only = false;
     {
         std::lock_guard<std::mutex> lock(g_mu);
-        if (enabled == g_last_enabled && norm_url == g_last_url && norm_user == g_last_user) {
+        if (enabled == g_last_enabled && norm_url == g_last_url &&
+            norm_user == g_last_user && room_name == g_last_room) {
             return;
         }
+        const bool conn_changed = (enabled != g_last_enabled || norm_url != g_last_url || norm_user != g_last_user);
         g_last_enabled = enabled;
         g_last_url = norm_url;
         g_last_user = norm_user;
+        g_last_room = room_name;
         if (enabled) {
             g_online_enabled.store(true, std::memory_order_release);
-            need_connect = true;
-            g_status_text = "Connecting...";
-            g_state.store(static_cast<int>(State::Connecting), std::memory_order_relaxed);
-            g_status_changed.store(true, std::memory_order_release);
+            if (conn_changed) {
+                need_connect = true;
+                g_status_text = "Connecting...";
+                g_state.store(static_cast<int>(State::Connecting), std::memory_order_relaxed);
+                g_city_stats = CityStats{};
+                g_status_changed.store(true, std::memory_order_release);
+            } else {
+                room_changed_only = true;
+                g_status_changed.store(true, std::memory_order_release);
+            }
         } else {
             need_disconnect = true;
             g_status_text = "Offline";
+            g_city_stats = CityStats{};
             g_state.store(static_cast<int>(State::Offline), std::memory_order_relaxed);
             g_player_id.store(0, std::memory_order_relaxed);
             g_online_count.store(0, std::memory_order_relaxed);
@@ -260,16 +272,24 @@ void SyncConfig(bool enabled, const std::string& server_url, const std::string& 
     }
 
     if (need_connect) {
-        LogNet("INFO", "CONFIG", "Online Mode ENABLED | url='%s' | username='%s'",
-               norm_url.c_str(), norm_user.c_str());
+        LogNet("INFO", "CONFIG", "Online Mode ENABLED | url='%s' | username='%s' | room='%s'",
+               norm_url.c_str(), norm_user.c_str(), room_name.empty() ? "(public)" : room_name.c_str());
         {
             std::lock_guard<std::mutex> clock(g_cruise_mu);
             g_in_cruise_room = false;
             g_joined_city_id = 0xFFFFFFFFu;
+            g_joined_room_tag.clear();
             g_peers.clear();
         }
         std::lock_guard<std::mutex> lock(g_mu);
         CallConnectLocked();
+    } else if (room_changed_only) {
+        LogNet("INFO", "CONFIG", "Room Name changed to '%s'", room_name.empty() ? "(public)" : room_name.c_str());
+        std::lock_guard<std::mutex> clock(g_cruise_mu);
+        g_in_cruise_room = false;
+        g_joined_city_id = 0xFFFFFFFFu;
+        g_joined_room_tag.clear();
+        g_peers.clear();
     } else if (need_disconnect) {
         LogNet("INFO", "CONFIG", "Online Mode DISABLED | disconnecting cleanly");
         g_online_enabled.store(false, std::memory_order_release);
@@ -277,6 +297,7 @@ void SyncConfig(bool enabled, const std::string& server_url, const std::string& 
             std::lock_guard<std::mutex> clock(g_cruise_mu);
             g_in_cruise_room = false;
             g_joined_city_id = 0xFFFFFFFFu;
+            g_joined_room_tag.clear();
             g_peers.clear();
         }
         CallDisconnect();
@@ -286,8 +307,8 @@ void SyncConfig(bool enabled, const std::string& server_url, const std::string& 
 void ReconnectNow() {
     std::lock_guard<std::mutex> lock(g_mu);
     if (!g_last_enabled) return;
-    LogNet("INFO", "CONFIG", "Manual reconnect requested | url='%s' | username='%s'",
-           g_last_url.c_str(), g_last_user.c_str());
+    LogNet("INFO", "CONFIG", "Manual reconnect requested | url='%s' | username='%s' | room='%s'",
+           g_last_url.c_str(), g_last_user.c_str(), g_last_room.empty() ? "(public)" : g_last_room.c_str());
     g_status_text = "Connecting...";
     g_state.store(static_cast<int>(State::Connecting), std::memory_order_relaxed);
     g_status_changed.store(true, std::memory_order_release);
@@ -319,11 +340,24 @@ void SendBinary(const uint8_t* data, size_t len) {
 }
 
 void JoinCity(const std::string& city) {
-    SendText("JOIN_CITY " + city);
+    std::string room;
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        room = g_last_room;
+    }
+    if (room.empty()) {
+        SendText("JOIN_CITY " + city);
+    } else {
+        SendText("JOIN_CITY " + city + " " + room);
+    }
 }
 
 void LeaveCity() {
     SendText("LEAVE");
+}
+
+void RequestCityStats() {
+    SendText("CITY_STATS");
 }
 
 void SetCameraMatrices(const float view[16], const float proj[16]) {
@@ -335,12 +369,21 @@ void SetCameraMatrices(const float view[16], const float proj[16]) {
 }
 
 void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
-                float px, float py, float pz, float yaw, float speed_mps) {
+                const float mat34[12], float yaw, float speed_mps) {
     if (!g_online_enabled.load(std::memory_order_relaxed)) return;
 
     const bool connected = IsConnected();
     const uint32_t my_id = PlayerId();
     const uint64_t now_ms = SteadyNowMs();
+    std::string cur_room;
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        cur_room = g_last_room;
+    }
+
+    const float px = has_car ? mat34[9] : 0.0f;
+    const float py = has_car ? mat34[10] : 0.0f;
+    const float pz = has_car ? mat34[11] : 0.0f;
 
     bool do_join = false;
     bool do_leave = false;
@@ -376,15 +419,17 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
             if (g_in_cruise_room) {
                 g_in_cruise_room = false;
                 g_joined_city_id = 0xFFFFFFFFu;
+                g_joined_room_tag.clear();
                 g_peers.clear();
             }
             return;
         }
 
         if (in_career_cruise && has_car) {
-            if (!g_in_cruise_room || g_joined_city_id != city_id) {
+            if (!g_in_cruise_room || g_joined_city_id != city_id || g_joined_room_tag != cur_room) {
                 g_in_cruise_room = true;
                 g_joined_city_id = city_id;
+                g_joined_room_tag = cur_room;
                 g_peers.clear();
                 do_join = true;
                 join_city_name = CityNameForId(city_id);
@@ -395,11 +440,10 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
                 std::memcpy(pkt, kPacketMagic, 4);
                 WriteU32LE(pkt + 4, my_id);
                 WriteU32LE(pkt + 8, city_id);
-                WriteF32LE(pkt + 12, px);
-                WriteF32LE(pkt + 16, py);
-                WriteF32LE(pkt + 20, pz);
-                WriteF32LE(pkt + 24, yaw);
-                WriteF32LE(pkt + 28, speed_mps);
+                for (int i = 0; i < 12; ++i) {
+                    WriteF32LE(pkt + 12 + i * 4, mat34[i]);
+                }
+                WriteF32LE(pkt + 60, speed_mps);
                 do_send_pkt = true;
                 ++g_tx_packets;
                 g_tx_bytes += kVehiclePacketBytes;
@@ -417,14 +461,17 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
         } else if (g_in_cruise_room) {
             g_in_cruise_room = false;
             g_joined_city_id = 0xFFFFFFFFu;
+            g_joined_room_tag.clear();
             g_peers.clear();
             do_leave = true;
         }
     }
 
     if (do_join) {
-        LogNet("INFO", "CRUISE", "Entered Career Cruise in %s (city_id=%u) | my_id=%u | pos=(%.1f, %.1f, %.1f)",
-               join_city_name.c_str(), city_id, my_id, px, py, pz);
+        LogNet("INFO", "CRUISE",
+               "Entered Career Cruise in %s (city_id=%u, room='%s') | my_id=%u | pos=(%.1f, %.1f, %.1f)",
+               join_city_name.c_str(), city_id, cur_room.empty() ? "public" : cur_room.c_str(),
+               my_id, px, py, pz);
         JoinCity(join_city_name);
     } else if (do_leave) {
         LogNet("INFO", "CRUISE", "Left Career Cruise -> sending LEAVE");
@@ -437,11 +484,30 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
 
     if (do_summary) {
         LogNet("STAT", "CRUISE",
-               "city=%s(%u) id=%u online=%u peers=%zu | local=(%.1f,%.1f,%.1f yaw=%.2f) | tx=%llu pkts (%llu B) | rx=%llu pkts (%llu B)",
-               CityNameForId(city_id), city_id, my_id, OnlineCount(), s_peer_cnt,
-               px, py, pz, yaw,
+               "city=%s(%u) room='%s' id=%u online=%u peers=%zu | local=(%.1f,%.1f,%.1f yaw=%.2f spd=%.1f) | tx=%llu pkts (%llu B) | rx=%llu pkts (%llu B)",
+               CityNameForId(city_id), city_id, cur_room.empty() ? "public" : cur_room.c_str(),
+               my_id, OnlineCount(), s_peer_cnt, px, py, pz, yaw, speed_mps,
                static_cast<unsigned long long>(s_tx_p), static_cast<unsigned long long>(s_tx_b),
                static_cast<unsigned long long>(s_rx_p), static_cast<unsigned long long>(s_rx_b));
+    }
+}
+
+void CollectRemoteVehicles(std::vector<RemoteVehicleState>& out) {
+    out.clear();
+    if (!g_online_enabled.load(std::memory_order_relaxed) || !IsConnected()) return;
+    const uint64_t now_ms = SteadyNowMs();
+    std::lock_guard<std::mutex> lock(g_cruise_mu);
+    if (!g_in_cruise_room || g_peers.empty()) return;
+    out.reserve(g_peers.size());
+    for (const auto& [pid, peer] : g_peers) {
+        if (peer.city_id == g_joined_city_id && now_ms <= peer.last_rx_ms + kPeerStaleTimeoutMs) {
+            RemoteVehicleState st{};
+            st.player_id = peer.player_id;
+            st.city_id = peer.city_id;
+            std::memcpy(st.mat34, peer.mat34, sizeof(st.mat34));
+            st.speed_mps = peer.speed_mps;
+            out.push_back(st);
+        }
     }
 }
 
@@ -481,8 +547,10 @@ void CollectRemoteArrows(float screen_w, float screen_h, std::vector<RemoteArrow
 
     const float scale = std::clamp(screen_h / 1080.0f, 0.55f, 1.5f);
     for (const auto& peer : snap) {
-        // Project point slightly above the remote player's car roof (no name text, just compact yellow arrow)
-        const float world_pos[4] = {peer.x, peer.y + 2.25f, peer.z, 1.0f};
+        const float px = peer.mat34[9];
+        const float py = peer.mat34[10];
+        const float pz = peer.mat34[11];
+        const float world_pos[4] = {px, py + 2.25f, pz, 1.0f};
         float view_pos[4], clip[4];
         MulVec4Mat4(world_pos, view, view_pos);
         MulVec4Mat4(view_pos, proj, clip);
@@ -498,13 +566,12 @@ void CollectRemoteArrows(float screen_w, float screen_h, std::vector<RemoteArrow
 
         float dist = 30.0f;
         if (have_local) {
-            const float dx = peer.x - lx;
-            const float dy = peer.y - ly;
-            const float dz = peer.z - lz;
+            const float dx = px - lx;
+            const float dy = py - ly;
+            const float dz = pz - lz;
             dist = std::sqrt(dx * dx + dy * dy + dz * dz);
         }
 
-        // Reduced compact arrow size (smaller than MC3's stock opponent arrows): 13..22px at 1080p
         const float t = std::clamp(1.0f - (dist - 8.0f) / 140.0f, 0.0f, 1.0f);
         const float size_px = (13.0f + 9.0f * t) * scale;
 
@@ -528,9 +595,29 @@ uint32_t OnlineCount() {
     return g_online_count.load(std::memory_order_relaxed);
 }
 
+CityStats CurrentCityStats() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    CityStats s = g_city_stats;
+    if (s.total == 0u) s.total = g_online_count.load(std::memory_order_relaxed);
+    return s;
+}
+
 std::string StatusText() {
     std::lock_guard<std::mutex> lock(g_mu);
     return g_status_text;
+}
+
+std::string MainMenuStatusText() {
+    const State st = CurrentState();
+    if (st == State::Connected) {
+        const uint32_t n = std::max<uint32_t>(1u, OnlineCount());
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "Online: %u %s", n, n == 1u ? "Player" : "Players");
+        return buf;
+    }
+    if (st == State::Connecting) return "Online: Connecting...";
+    if (st == State::Error) return "Online: Reconnecting...";
+    return "Online: Offline";
 }
 
 bool ConsumeStatusChanged() {
@@ -553,6 +640,11 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineStatu
     {
         std::lock_guard<std::mutex> lock(online::g_mu);
         online::g_status_text = text.empty() ? "Offline" : text;
+        if (state != static_cast<int>(online::State::Connected)) {
+            online::g_city_stats = online::CityStats{};
+        } else if (online_count > 0) {
+            online::g_city_stats.total = static_cast<uint32_t>(online_count);
+        }
     }
     online::g_state.store(state, std::memory_order_relaxed);
     online::g_player_id.store(static_cast<uint32_t>(player_id > 0 ? player_id : 0),
@@ -565,6 +657,7 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineStatu
         std::lock_guard<std::mutex> clock(online::g_cruise_mu);
         online::g_in_cruise_room = false;
         online::g_joined_city_id = 0xFFFFFFFFu;
+        online::g_joined_room_tag.clear();
         online::g_peers.clear();
     }
 
@@ -611,7 +704,17 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
     online::LogNet("RX", "WS_TEXT", "<< %s", msg.c_str());
     LOGI("[ONLINE] << %s", msg.c_str());
 
-    if (msg.rfind("PLAYER_LEFT ", 0) == 0) {
+    if (msg.rfind("CITY_COUNTS ", 0) == 0) {
+        unsigned total = 0, sd = 0, atl = 0, det = 0, tok = 0;
+        if (std::sscanf(msg.c_str() + 12, "%u %u %u %u %u", &total, &sd, &atl, &det, &tok) == 5) {
+            {
+                std::lock_guard<std::mutex> lock(online::g_mu);
+                online::g_city_stats = online::CityStats{total, sd, atl, det, tok};
+            }
+            online::g_online_count.store(total, std::memory_order_relaxed);
+            online::g_status_changed.store(true, std::memory_order_release);
+        }
+    } else if (msg.rfind("PLAYER_LEFT ", 0) == 0) {
         const uint32_t left_id = static_cast<uint32_t>(std::strtoul(msg.c_str() + 12, nullptr, 10));
         if (left_id != 0u) {
             std::lock_guard<std::mutex> lock(online::g_cruise_mu);
@@ -636,14 +739,14 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineBinar
     if (std::memcmp(buf, online::kPacketMagic, 4) != 0) return;
     const uint32_t pid = online::ReadU32LE(buf + 4);
     const uint32_t city_id = online::ReadU32LE(buf + 8);
-    const float px = online::ReadF32LE(buf + 12);
-    const float py = online::ReadF32LE(buf + 16);
-    const float pz = online::ReadF32LE(buf + 20);
-    const float yaw = online::ReadF32LE(buf + 24);
-    const float speed = online::ReadF32LE(buf + 28);
+    float mat34[12];
+    for (int i = 0; i < 12; ++i) {
+        mat34[i] = online::ReadF32LE(buf + 12 + i * 4);
+        if (!std::isfinite(mat34[i])) return;
+    }
+    const float speed = online::ReadF32LE(buf + 60);
 
     if (pid == 0u || pid == online::PlayerId()) return;
-    if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) return;
 
     const uint64_t now_ms = online::SteadyNowMs();
     bool first_seen = false;
@@ -654,13 +757,17 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineBinar
         auto it = online::g_peers.find(pid);
         if (it == online::g_peers.end()) {
             first_seen = true;
-            online::g_peers[pid] = online::RemotePeer{pid, city_id, px, py, pz, yaw, speed, now_ms, 1u};
+            online::RemotePeer np{};
+            np.player_id = pid;
+            np.city_id = city_id;
+            std::memcpy(np.mat34, mat34, sizeof(np.mat34));
+            np.speed_mps = speed;
+            np.last_rx_ms = now_ms;
+            np.rx_packets = 1u;
+            online::g_peers[pid] = np;
         } else {
             it->second.city_id = city_id;
-            it->second.x = px;
-            it->second.y = py;
-            it->second.z = pz;
-            it->second.yaw = yaw;
+            std::memcpy(it->second.mat34, mat34, sizeof(it->second.mat34));
             it->second.speed_mps = speed;
             it->second.last_rx_ms = now_ms;
             ++it->second.rx_packets;
@@ -669,7 +776,8 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineBinar
 
     if (first_seen) {
         online::LogNet("RX", "PEER",
-                       "Discovered remote player #%u in %s(%u) at pos=(%.1f, %.1f, %.1f) yaw=%.2f",
-                       pid, online::CityNameForId(city_id), city_id, px, py, pz, yaw);
+                       "Discovered remote player #%u in %s(%u) at pos=(%.1f, %.1f, %.1f)",
+                       pid, online::CityNameForId(city_id), city_id,
+                       mat34[9], mat34[10], mat34[11]);
     }
 }

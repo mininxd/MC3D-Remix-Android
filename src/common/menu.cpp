@@ -65,8 +65,10 @@ bool StartupCheck();  // whether each launch asks GitHub
 void SetStartupCheck(bool on);
 void PromptOnlineNickname(const std::string& current);
 void PromptOnlineServer(const std::string& current);
+void PromptOnlineRoom(const std::string& current);
 bool ConsumeOnlineSettingsChanged(std::string* out_nickname, bool* has_nickname,
-                                  std::string* out_server, bool* has_server);
+                                  std::string* out_server, bool* has_server,
+                                  std::string* out_room, bool* has_room);
 }  // namespace host
 
 namespace app {
@@ -161,7 +163,7 @@ void SyncDynamicResolutionBounds(game::Options& o, uint32_t fps_cap) {
 void Changed() {
     const game::Options& o = game::Opt();
     audio::SetOutputMode(o.audio_output);
-    online::SyncConfig(o.online_mode, o.online_server, o.online_nickname);
+    online::SyncConfig(o.online_mode, o.online_server, o.online_nickname, o.online_room);
     Save();
 }
 
@@ -172,7 +174,9 @@ enum RowId { kRenderResolution, kMaxFps, kVsync, kFpsCounter, kAniso, kReloadBlu
              kScreenFilter, kGyroInvertX, kGyroInvertY, kTouchSkin, kCredit, kBloom,
              kAntiAliasing, kMotionBlur, kReflections, kVolumetric, kTouchStick, kDynamicRes, kDynamicTarget, kDynamicMin,
              kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kRadarOnTop, kAutoBurnout, kAutoWeightTransfer, kDisplayLogs, kResetHints, kDifficulty,
-             kButtonStyle, kFrameskip, kOnlineMode, kOnlineNickname, kOnlineServer, kOnlineStatus };
+             kButtonStyle, kFrameskip, kOnlineMode, kOnlineNickname, kOnlineServer, kOnlineRoom,
+             kServerStatus, kOnlineReset, kStatConnection, kStatRoom, kStatTotal,
+             kStatSanDiego, kStatAtlanta, kStatDetroit, kStatTokyo };
 
 using rows::Kind;
 using rows::Row;
@@ -208,7 +212,20 @@ constexpr Row kNetworkingRows[] = {
     {Kind::Value, kOnlineMode, "Online Mode"},
     {Kind::Action, kOnlineNickname, "Username"},
     {Kind::Action, kOnlineServer, "Server URL"},
-    {Kind::Action, kOnlineStatus, "Status"},
+    {Kind::Action, kOnlineRoom, "Room Name"},
+    {Kind::Action, kServerStatus, "Server Status"},
+    {Kind::Action, kOnlineReset, "Reset to Default"},
+};
+
+// Career-Stats-style Server Status rows showing total active players in each city
+constexpr Row kServerStatusRows[] = {
+    {Kind::Action, kStatConnection, "Connection"},
+    {Kind::Action, kStatRoom, "Room"},
+    {Kind::Action, kStatTotal, "Total Online"},
+    {Kind::Action, kStatSanDiego, "San Diego"},
+    {Kind::Action, kStatAtlanta, "Atlanta"},
+    {Kind::Action, kStatDetroit, "Detroit"},
+    {Kind::Action, kStatTokyo, "Tokyo"},
 };
 
 // native Touchscreen Options rows (visibility is dynamic: 200ms auto fade-out on controller / fade-in on touch)
@@ -587,10 +604,44 @@ void StepInputRow(int id, int step, char (&text)[64]) {
             if (step) host::PromptOnlineServer(o.online_server);
             std::snprintf(text, sizeof(text), "%s", o.online_server.empty() ? "localhost:7777" : o.online_server.c_str());
             break;
-        case kOnlineStatus:
-            if (step && o.online_mode) online::ReconnectNow();
+        case kOnlineRoom:
+            if (step) host::PromptOnlineRoom(o.online_room);
+            std::snprintf(text, sizeof(text), "%s", o.online_room.empty() ? "Public" : o.online_room.c_str());
+            break;
+        case kServerStatus:
+            text[0] = '\0';
+            break;
+        case kOnlineReset:
+            if (step) {
+                o.online_room.clear();
+                o.online_server = "localhost:7777";
+            }
+            text[0] = '\0';
+            break;
+        case kStatConnection:
+            if (step && o.online_mode) online::RequestCityStats();
             std::snprintf(text, sizeof(text), "%s", online::StatusText().c_str());
             break;
+        case kStatRoom:
+            if (step && o.online_mode) online::RequestCityStats();
+            std::snprintf(text, sizeof(text), "%s", o.online_room.empty() ? "Public" : o.online_room.c_str());
+            break;
+        case kStatTotal:
+        case kStatSanDiego:
+        case kStatAtlanta:
+        case kStatDetroit:
+        case kStatTokyo: {
+            if (step && o.online_mode) online::RequestCityStats();
+            const online::CityStats st = online::CurrentCityStats();
+            uint32_t n = 0;
+            if (id == kStatTotal) n = st.total;
+            else if (id == kStatSanDiego) n = st.sandiego;
+            else if (id == kStatAtlanta) n = st.atlanta;
+            else if (id == kStatDetroit) n = st.detroit;
+            else n = st.tokyo;
+            std::snprintf(text, sizeof(text), "%u %s", n, n == 1u ? "Player" : "Players");
+            break;
+        }
     }
 }
 
@@ -684,6 +735,10 @@ const rows::Row* rows::Page(int page, size_t* count) {
     if (page == rows::kNetworkingPage) {
         *count = std::size(kNetworkingRows);
         return kNetworkingRows;
+    }
+    if (page == rows::kServerStatusPage) {
+        *count = std::size(kServerStatusRows);
+        return kServerStatusRows;
     }
     if (page == rows::kTouchPage) {
         if (game::Opt().tutorial_seen != 0u) {
@@ -780,12 +835,15 @@ bool rows::SliderRatio(int id, float* out_ratio) {
 }
 
 bool rows::SyncNetworkingEdits() {
-    std::string nick, server;
-    bool has_nick = false, has_server = false;
-    if (!host::ConsumeOnlineSettingsChanged(&nick, &has_nick, &server, &has_server)) return false;
+    std::string nick, server, room;
+    bool has_nick = false, has_server = false, has_room = false;
+    if (!host::ConsumeOnlineSettingsChanged(&nick, &has_nick, &server, &has_server, &room, &has_room)) {
+        return false;
+    }
     game::Options& o = game::Opt();
     if (has_nick) o.online_nickname = nick.empty() ? "Player" : nick;
     if (has_server) o.online_server = server.empty() ? "localhost:7777" : server;
+    if (has_room) o.online_room = room;
     Changed();
     return true;
 }

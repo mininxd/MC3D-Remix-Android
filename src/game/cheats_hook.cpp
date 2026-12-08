@@ -23,6 +23,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 X86_EXTERN_FUNC(sub_00326FE0);
@@ -50,6 +51,7 @@ X86_EXTERN_FUNC(__imp__sub_00144C90);
 X86_EXTERN_FUNC(__imp__sub_001474A0);
 X86_EXTERN_FUNC(__imp__sub_0014E300);
 X86_EXTERN_FUNC(__imp__sub_000B2F80);
+X86_EXTERN_FUNC(__imp__sub_000FF320);
 X86_EXTERN_FUNC(__imp__sub_00269720);
 X86_EXTERN_FUNC(__imp__sub_0026BD10);
 X86_EXTERN_FUNC(__imp__sub_00065950);
@@ -1320,8 +1322,208 @@ void UpdateTouchTelemetry() {
     }
 }
 
+struct HijackedRemoteCar {
+    uint32_t player_id = 0u;
+    uint32_t slot_idx = 0u;
+    uint32_t veh_car_va = 0u;
+    uint32_t veh_mat_va = 0u;
+    float smoothed_mat34[12]{};
+    bool initialized = false;
+};
+
+std::mutex g_remote_cars_mu;
+std::unordered_map<uint32_t, HijackedRemoteCar> g_peer_cars;       // player_id -> hijacked roaming car
+std::unordered_map<uint32_t, uint32_t> g_veh_car_to_peer;          // veh_car_va -> player_id
+
+void ReadMat34(uint32_t veh_mat_va, float out[12]) {
+    for (uint32_t i = 0; i < 12u; ++i) {
+        const uint32_t bits = safe_mem::Read32(veh_mat_va + 0x10u + i * 4u, 0u);
+        std::memcpy(&out[i], &bits, sizeof(float));
+    }
+}
+
+void WriteMat34(uint32_t veh_mat_va, const float in[12]) {
+    if (!veh_mat_va || !safe_mem::CanAccess(veh_mat_va + 0x10u, 48u)) return;
+    for (uint32_t i = 0; i < 12u; ++i) {
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &in[i], sizeof(float));
+        kernel::W32(veh_mat_va + 0x10u + i * 4u, bits);
+    }
+}
+
+void OrthonormalizeBasis(float m[12]) {
+    // Re-orthonormalize rows a (0..2), b (3..5), c (6..8) after linear interpolation
+    auto norm3 = [](float* v, float fx, float fy, float fz) {
+        const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (l > 1e-4f && std::isfinite(l)) {
+            v[0] /= l; v[1] /= l; v[2] /= l;
+        } else {
+            v[0] = fx; v[1] = fy; v[2] = fz;
+        }
+    };
+    norm3(&m[6], 0.0f, 0.0f, 1.0f);
+    norm3(&m[3], 0.0f, 1.0f, 0.0f);
+    // a = b x c
+    m[0] = m[4] * m[8] - m[5] * m[7];
+    m[1] = m[5] * m[6] - m[3] * m[8];
+    m[2] = m[3] * m[7] - m[4] * m[6];
+    norm3(&m[0], 1.0f, 0.0f, 0.0f);
+    // b = c x a
+    m[3] = m[7] * m[2] - m[8] * m[1];
+    m[4] = m[8] * m[0] - m[6] * m[2];
+    m[5] = m[6] * m[1] - m[7] * m[0];
+    norm3(&m[3], 0.0f, 1.0f, 0.0f);
+}
+
+void ClearRemoteCarBindings() {
+    std::lock_guard<std::mutex> lock(g_remote_cars_mu);
+    g_peer_cars.clear();
+    g_veh_car_to_peer.clear();
+}
+
+void SyncRemoteCarsToRoamingPool(bool in_career_cruise) {
+    if (!in_career_cruise) {
+        ClearRemoteCarBindings();
+        return;
+    }
+
+    static thread_local std::vector<online::RemoteVehicleState> s_peers;
+    online::CollectRemoteVehicles(s_peers);
+    if (s_peers.empty()) {
+        ClearRemoteCarBindings();
+        return;
+    }
+
+    const uint32_t roam_mgr = safe_mem::Read32(0x00534074u, 0u);
+    const int32_t roam_count_raw = roam_mgr ? static_cast<int32_t>(safe_mem::Read32(roam_mgr, 0u)) : 0;
+    const uint32_t roam_entries = roam_mgr ? safe_mem::Read32(roam_mgr + 0x08u, 0u) : 0u;
+    if (!roam_mgr || roam_count_raw <= 0 || !roam_entries) {
+        ClearRemoteCarBindings();
+        return;
+    }
+    const uint32_t roam_count = std::min<uint32_t>(static_cast<uint32_t>(roam_count_raw), 16u);
+
+    std::lock_guard<std::mutex> lock(g_remote_cars_mu);
+
+    // Release slots whose remote peer is no longer present
+    for (auto it = g_peer_cars.begin(); it != g_peer_cars.end();) {
+        bool still_here = false;
+        for (const auto& p : s_peers) {
+            if (p.player_id == it->first) {
+                still_here = true;
+                break;
+            }
+        }
+        if (!still_here) {
+            online::LogNet("INFO", "PHASE2", "Released roaming slot #%u from peer #%u",
+                           it->second.slot_idx, it->first);
+            g_veh_car_to_peer.erase(it->second.veh_car_va);
+            it = g_peer_cars.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // Bind & smoothly drive each active remote player using an available roaming racer car
+    for (const auto& peer : s_peers) {
+        auto it = g_peer_cars.find(peer.player_id);
+        if (it == g_peer_cars.end()) {
+            // Pick first valid roaming slot not already bound to another remote player
+            for (uint32_t slot = 0; slot < roam_count; ++slot) {
+                bool used = false;
+                for (const auto& [other_pid, hc] : g_peer_cars) {
+                    if (hc.slot_idx == slot) {
+                        used = true;
+                        break;
+                    }
+                }
+                if (used) continue;
+
+                const uint32_t entry = roam_entries + slot * 0x43Cu;
+                const uint32_t veh_car = safe_mem::Read32(entry + 0x20u, 0u);
+                const uint32_t veh_mat = veh_car ? safe_mem::Read32(veh_car + 0x1Cu, 0u) : 0u;
+                if (!veh_car || !veh_mat || !safe_mem::CanAccess(veh_mat + 0x10u, 48u)) continue;
+
+                HijackedRemoteCar hc{};
+                hc.player_id = peer.player_id;
+                hc.slot_idx = slot;
+                hc.veh_car_va = veh_car;
+                hc.veh_mat_va = veh_mat;
+                std::memcpy(hc.smoothed_mat34, peer.mat34, sizeof(hc.smoothed_mat34));
+                hc.initialized = true;
+
+                auto [ins_it, ok] = g_peer_cars.emplace(peer.player_id, hc);
+                g_veh_car_to_peer[veh_car] = peer.player_id;
+                it = ins_it;
+                online::LogNet("INFO", "PHASE2",
+                               "Bound remote peer #%u -> roaming slot #%u (veh_car=0x%08X veh_mat=0x%08X pos=(%.1f,%.1f,%.1f))",
+                               peer.player_id, slot, veh_car, veh_mat,
+                               peer.mat34[9], peer.mat34[10], peer.mat34[11]);
+                break;
+            }
+        }
+
+        if (it == g_peer_cars.end()) continue;
+        HijackedRemoteCar& hc = it->second;
+
+        // Refresh pointers in case MC3 recycled the slot
+        const uint32_t entry = roam_entries + hc.slot_idx * 0x43Cu;
+        const uint32_t veh_car = safe_mem::Read32(entry + 0x20u, 0u);
+        const uint32_t veh_mat = veh_car ? safe_mem::Read32(veh_car + 0x1Cu, 0u) : 0u;
+        if (!veh_car || !veh_mat || !safe_mem::CanAccess(veh_mat + 0x10u, 48u)) continue;
+        if (veh_car != hc.veh_car_va) {
+            g_veh_car_to_peer.erase(hc.veh_car_va);
+            hc.veh_car_va = veh_car;
+            g_veh_car_to_peer[veh_car] = peer.player_id;
+        }
+        hc.veh_mat_va = veh_mat;
+
+        const float dx = peer.mat34[9] - hc.smoothed_mat34[9];
+        const float dy = peer.mat34[10] - hc.smoothed_mat34[10];
+        const float dz = peer.mat34[11] - hc.smoothed_mat34[11];
+        const float dist_sq = dx * dx + dy * dy + dz * dz;
+        if (!hc.initialized || dist_sq > 625.0f) {  // > 25m -> snap cleanly
+            std::memcpy(hc.smoothed_mat34, peer.mat34, sizeof(hc.smoothed_mat34));
+            hc.initialized = true;
+        } else {
+            constexpr float kAlpha = 0.28f;
+            for (int k = 0; k < 12; ++k) {
+                hc.smoothed_mat34[k] += (peer.mat34[k] - hc.smoothed_mat34[k]) * kAlpha;
+            }
+            OrthonormalizeBasis(hc.smoothed_mat34);
+        }
+
+        WriteMat34(hc.veh_mat_va, hc.smoothed_mat34);
+
+        // Keep roaming car marked visible/active
+        const uint32_t veh_ai = safe_mem::Read32(veh_car + 0x0Cu, 0u);
+        if (veh_ai && safe_mem::CanAccess(veh_ai + 0x12Du, 1u)) {
+            WriteByteFlag(veh_ai + 0x12Du, 1u);
+        }
+    }
+}
+
+void ReapplyHijackedCarPostUpdate(uint32_t veh_car_va) {
+    if (!veh_car_va || !game::Opt().online_mode) return;
+    uint32_t mat_va = 0u;
+    float mat[12]{};
+    {
+        std::lock_guard<std::mutex> lock(g_remote_cars_mu);
+        auto map_it = g_veh_car_to_peer.find(veh_car_va);
+        if (map_it == g_veh_car_to_peer.end()) return;
+        auto car_it = g_peer_cars.find(map_it->second);
+        if (car_it == g_peer_cars.end() || !car_it->second.initialized) return;
+        mat_va = car_it->second.veh_mat_va;
+        std::memcpy(mat, car_it->second.smoothed_mat34, sizeof(mat));
+    }
+    WriteMat34(mat_va, mat);
+}
+
 void TickOnlineCruise() {
-    if (!game::Opt().online_mode) return;
+    if (!game::Opt().online_mode) {
+        ClearRemoteCarBindings();
+        return;
+    }
 
     const bool in_career = (safe_mem::Read32(kGameStateAddr, 0u) == 2u);
     const bool in_gameplay =
@@ -1346,19 +1548,15 @@ void TickOnlineCruise() {
     const uint32_t city_id = rs ? safe_mem::Read32(rs, 0u) : 0u;
 
     bool has_car = false;
-    float px = 0.0f, py = 0.0f, pz = 0.0f, yaw = 0.0f;
-    if (veh_mat != 0u && safe_mem::CanAccess(veh_mat, 0x40u)) {
-        auto read_f32 = [](uint32_t va, uint32_t off) -> float {
-            const uint32_t bits = safe_mem::Read32(va, off);
-            float out = 0.0f;
-            std::memcpy(&out, &bits, sizeof(out));
-            return out;
-        };
-        px = read_f32(veh_mat, 0x34u);
-        py = read_f32(veh_mat, 0x38u);
-        pz = read_f32(veh_mat, 0x3Cu);
-        const float fx = -read_f32(veh_mat, 0x28u);
-        const float fz = -read_f32(veh_mat, 0x30u);
+    float mat34[12]{};
+    float yaw = 0.0f;
+    if (veh_mat != 0u && safe_mem::CanAccess(veh_mat + 0x10u, 48u)) {
+        ReadMat34(veh_mat, mat34);
+        const float px = mat34[9];
+        const float py = mat34[10];
+        const float pz = mat34[11];
+        const float fx = -mat34[6];
+        const float fz = -mat34[8];
         if (std::isfinite(px) && std::isfinite(py) && std::isfinite(pz)) {
             has_car = true;
             if (std::isfinite(fx) && std::isfinite(fz) && (fx * fx + fz * fz) > 1e-4f) {
@@ -1369,7 +1567,8 @@ void TickOnlineCruise() {
 
     const bool in_career_cruise = in_career && in_gameplay && not_in_race && has_car;
     const float speed_mps = game::Telemetry().speed_kmh.load(std::memory_order_relaxed) / 3.6f;
-    online::TickCruise(in_career_cruise, city_id, has_car, px, py, pz, yaw, speed_mps);
+    online::TickCruise(in_career_cruise, city_id, has_car, mat34, yaw, speed_mps);
+    SyncRemoteCarsToRoamingPool(in_career_cruise);
 }
 
 void OnFrameTick() {
@@ -1406,6 +1605,14 @@ void NotifyFmvFrame() {
 }
 
 }  // namespace game
+
+// Roaming vehicle update hook (__thiscall void sub_000FF320() [ret 0]):
+// Re-apply interpolated Matrix34 right after vehCar::Update on any roaming slot hijacked by an online player.
+X86_FUNC(sub_000FF320) {
+    const uint32_t veh_car_va = ctx.ecx;
+    __imp__sub_000FF320(ctx, base);
+    game::cheats::ReapplyHijackedCarPostUpdate(veh_car_va);
+}
 
 // Active savegame name setter: __thiscall void sub_000197C0(const char* name) [ret 0x04].
 // Reset session cheats cleanly whenever switching or unloading saves.

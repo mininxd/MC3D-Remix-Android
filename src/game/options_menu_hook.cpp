@@ -8,6 +8,7 @@
 #include "common/menu.h"
 #include "common/mouse_keyboard.h"
 #include "common/online_client.h"
+#include "common/options.h"
 #include "core/log.h"
 #include "cpu/x86_context.h"
 #include "cpu/x86_ops.h"
@@ -30,6 +31,7 @@ extern "C" void __imp__sub_00348D70(X86Context& ctx, uint8_t* base);
 extern "C" void sub_001395E0(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00348950(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00348AF0(X86Context& ctx, uint8_t* base);
+extern "C" void sub_00349A40(X86Context& ctx, uint8_t* base);
 extern "C" void sub_0018D610(X86Context& ctx, uint8_t* base);
 
 namespace {
@@ -47,6 +49,7 @@ constexpr uint32_t kActionDisplayOptions = 0x7F4Bu;
 constexpr uint32_t kActionQualityOptions = 0x7F4Cu;
 constexpr uint32_t kActionTouchOptions = 0x7F4Eu;
 constexpr uint32_t kActionCheatCollections = 0x7F4Fu;
+constexpr uint32_t kActionServerStatus = 0x7F50u;
 constexpr uint32_t kFnMenuAction = 0x00163830u;
 constexpr uint32_t kFnMainMenuNetworking = 0x0018C5A0u;
 constexpr uint32_t kFnSettingCallback = 0x0018DB10u;
@@ -62,12 +65,15 @@ enum class NativePage : int {
     Touch = 4,
     CheatCollections = 5,
     Networking = 6,
+    ServerStatus = 7,
 };
 
 std::atomic<int> g_native_page{static_cast<int>(NativePage::None)};
 std::atomic<bool> g_entering_networking{false};
 std::atomic<bool> g_options_populated_touch_active{false};
 std::atomic<int32_t> g_options_controller_idx{-1};
+uint32_t g_last_mm_status_widget = 0u;
+std::string g_last_mm_status_text;
 
 thread_local bool g_in_main_menu_populate = false;
 thread_local bool g_skipped_networking = false;
@@ -284,6 +290,7 @@ int ToAppPage(NativePage page) {
     if (page == NativePage::Touch) return app::rows::kTouchPage;
     if (page == NativePage::CheatCollections) return app::rows::kCheatCollectionsPage;
     if (page == NativePage::Networking) return app::rows::kNetworkingPage;
+    if (page == NativePage::ServerStatus) return app::rows::kServerStatusPage;
     return app::rows::kDisplayPage;
 }
 
@@ -325,13 +332,16 @@ void PopulateNativeOptionsList(X86Context& ctx, uint8_t* base, uint32_t screen_v
     if (game::safe_mem::CanAccess(scratch_va, kScratchBytes)) {
         for (uint32_t r = 0; r < g_entry_count; ++r) {
             NativeEntry& e = g_entries[r];
+            const bool opens_server_status =
+                (page == NativePage::Networking && owner_va != 0u &&
+                 e.row.label != nullptr && std::strcmp(e.row.label, "Server Status") == 0);
             // row_type=0 triggers callback on A-button click; row_type=2 enables Left (-1) / Right (+1).
             const uint32_t row_type = (e.row.kind == app::rows::Kind::Action) ? 0u : 2u;
             ctx.esp = scratch_va;
             X86_PUSH32(2u);
-            X86_PUSH32(1u);
-            X86_PUSH32(kFnSettingCallback);
-            X86_PUSH32(screen_va);
+            X86_PUSH32(opens_server_status ? kActionServerStatus : 1u);
+            X86_PUSH32(opens_server_status ? kFnMenuAction : kFnSettingCallback);
+            X86_PUSH32(opens_server_status ? owner_va : screen_va);
             X86_PUSH32(row_type);
             X86_PUSH32(0u);
             X86_PUSH32(r);
@@ -445,12 +455,14 @@ void ApplyNativeScreenTitle(X86Context& ctx, uint8_t* base, NativePage page) {
         else if (page == NativePage::Quality) title = "Quality";
         else if (page == NativePage::CheatCollections) title = "Cheats";
         else if (page == NativePage::Networking) title = "Network";
+        else if (page == NativePage::ServerStatus) title = "Stats";
         else title = "Touch";
     } else {
         if (page == NativePage::Display) title = "Display Options";
         else if (page == NativePage::Quality) title = "Quality Options";
         else if (page == NativePage::CheatCollections) title = "Cheat Collections";
         else if (page == NativePage::Networking) title = "Networking";
+        else if (page == NativePage::ServerStatus) title = "Server Status";
         else title = "Touchscreen";
     }
 
@@ -486,6 +498,9 @@ extern "C" void sub_00154E40(X86Context& ctx, uint8_t* base) {
     const auto page = static_cast<NativePage>(g_native_page.load());
     if (page != NativePage::None) {
         ApplyNativeScreenTitle(ctx, base, page);
+        if (page == NativePage::ServerStatus && online::ConsumeStatusChanged()) {
+            RefreshVisibleRows(ctx, base);
+        }
         ctx.esp += 4u;  // __cdecl ret 0
         return;
     }
@@ -611,10 +626,48 @@ extern "C" void sub_00348D70(X86Context& ctx, uint8_t* base) {
     }
 }
 
-// Hide Main Menu Xbox Live sign-in status widget ([this + 0x1C0], "Not Signed In" / "Signed in...").
+// Main Menu Xbox Live sign-in status widget ([this + 0x1C0]):
+// Hide when Online Mode is OFF; when Online Mode is ON, display live online player count in that exact native slot.
 extern "C" void sub_0018CAD0(X86Context& ctx, uint8_t* base) {
     const uint32_t status_widget_va = game::safe_mem::Read32(ctx.ecx + 0x1C0u, 0u);
-    CallWidgetSetVisible(ctx, base, status_widget_va, 0u);
+    if (!game::Opt().online_mode || !status_widget_va) {
+        CallWidgetSetVisible(ctx, base, status_widget_va, 0u);
+        g_last_mm_status_widget = 0u;
+        g_last_mm_status_text.clear();
+        ctx.esp += 4u;  // __thiscall ret 0
+        return;
+    }
+
+    CallWidgetSetVisible(ctx, base, status_widget_va, 1u);
+    const std::string status = online::MainMenuStatusText();
+    if ((status_widget_va != g_last_mm_status_widget || status != g_last_mm_status_text) &&
+        ctx.esp > kScratchBytes + 64u) {
+        g_last_mm_status_widget = status_widget_va;
+        g_last_mm_status_text = status;
+        const SavedRegs saved = SavedRegs::Save(ctx);
+        const uint32_t scratch_va = saved.esp - kScratchBytes;
+        if (game::safe_mem::CanAccess(scratch_va, kScratchBytes)) {
+            ctx.esp = scratch_va;
+            WriteGuestUtf16Ascii(scratch_va, status.c_str(), kScratchBytes / 2u);
+            const uint32_t cb0 = game::safe_mem::Read32(0x00534E10u, 0u);
+            const uint32_t cb1 = game::safe_mem::Read32(0x00534E14u, 0u);
+            const uint32_t cb2 = game::safe_mem::Read32(0x00534E18u, 0u);
+            const uint32_t cb3 = game::safe_mem::Read32(0x00534E1Cu, 0u);
+            X86_PUSH32(scratch_va);
+            X86_PUSH32(0u);
+            X86_PUSH32(cb3);
+            X86_PUSH32(cb2);
+            X86_PUSH32(cb1);
+            X86_PUSH32(cb0);
+            X86_PUSH32(1u);
+            X86_PUSH32(0u);
+            X86_PUSH32(0u);
+            ctx.ecx = status_widget_va;
+            X86_PUSH32(0u);
+            sub_00349A40(ctx, base);
+        }
+        saved.Restore(ctx);
+    }
     ctx.esp += 4u;  // __thiscall ret 0
 }
 
@@ -726,6 +779,11 @@ extern "C" void sub_00163830(X86Context& ctx, uint8_t* base) {
         g_native_page.store(static_cast<int>(NativePage::CheatCollections));
         if (game::safe_mem::CanAccess(ctx.esp + 4u, 4u)) X86_MEM32(ctx.esp + 4u) = kActionGameOptions;
         LOGI("[OK] options_menu: entering native Cheat Collections screen");
+    } else if (action == kActionServerStatus) {
+        g_native_page.store(static_cast<int>(NativePage::ServerStatus));
+        online::RequestCityStats();
+        if (game::safe_mem::CanAccess(ctx.esp + 4u, 4u)) X86_MEM32(ctx.esp + 4u) = kActionGameOptions;
+        LOGI("[OK] options_menu: entering native Server Status screen");
     } else if (action == kActionOptionsRoot || action == kActionGameOptions) {
         g_entering_networking.store(false, std::memory_order_relaxed);
         g_native_page.store(static_cast<int>(NativePage::None));
@@ -735,8 +793,14 @@ extern "C" void sub_00163830(X86Context& ctx, uint8_t* base) {
 
 // Reset custom screen mode when backing out of child screens.
 extern "C" void sub_00163C40(X86Context& ctx, uint8_t* base) {
-    g_entering_networking.store(false, std::memory_order_relaxed);
-    g_native_page.store(static_cast<int>(NativePage::None));
+    const auto cur = static_cast<NativePage>(g_native_page.load(std::memory_order_relaxed));
+    if (cur == NativePage::ServerStatus) {
+        g_entering_networking.store(true, std::memory_order_relaxed);
+        g_native_page.store(static_cast<int>(NativePage::Networking), std::memory_order_relaxed);
+    } else {
+        g_entering_networking.store(false, std::memory_order_relaxed);
+        g_native_page.store(static_cast<int>(NativePage::None), std::memory_order_relaxed);
+    }
     __imp__sub_00163C40(ctx, base);
 }
 

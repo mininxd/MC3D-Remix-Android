@@ -14,6 +14,14 @@ enum class State : int {
     Error = 3,
 };
 
+struct CityStats {
+    uint32_t total = 0;
+    uint32_t sandiego = 0;
+    uint32_t atlanta = 0;
+    uint32_t detroit = 0;
+    uint32_t tokyo = 0;
+};
+
 struct RemoteArrow {
     uint32_t player_id = 0;
     float screen_x = 0.0f;
@@ -22,24 +30,36 @@ struct RemoteArrow {
     float distance_m = 0.0f;
 };
 
-void SyncConfig(bool enabled, const std::string& server_url, const std::string& username);
+struct RemoteVehicleState {
+    uint32_t player_id = 0;
+    uint32_t city_id = 0;
+    float mat34[12]{};  // AGE Matrix34: a[3], b[3], c[3], d[3] (pos = d)
+    float speed_mps = 0.0f;
+};
+
+void SyncConfig(bool enabled, const std::string& server_url, const std::string& username,
+                const std::string& room_name);
 void ReconnectNow();
 void JoinCity(const std::string& city);
 void LeaveCity();
+void RequestCityStats();
 void SendText(const std::string& msg);
 void SendBinary(const uint8_t* data, size_t len);
 
 void LogNet(const char* level, const char* subsys, const char* fmt, ...);
 void SetCameraMatrices(const float view[16], const float proj[16]);
 void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
-                float px, float py, float pz, float yaw, float speed_mps);
+                const float mat34[12], float yaw, float speed_mps);
 void CollectRemoteArrows(float screen_w, float screen_h, std::vector<RemoteArrow>& out);
+void CollectRemoteVehicles(std::vector<RemoteVehicleState>& out);
 
 bool IsConnected();
 State CurrentState();
 uint32_t PlayerId();
 uint32_t OnlineCount();
+CityStats CurrentCityStats();
 std::string StatusText();
+std::string MainMenuStatusText();
 bool ConsumeStatusChanged();
 
 }  // namespace online
