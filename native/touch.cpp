@@ -3164,17 +3164,20 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
 
     // Always render Display Logs (Off / Minimal / Full) and Online Player yellow arrows even when touch controls are faded out
     if (!editing) {
+        const auto ui_ctx = static_cast<game::UiContext>(game::Telemetry().ui_context.load(std::memory_order_relaxed));
+        const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
+        const bool in_game_pause = game::Telemetry().in_game_pause.load(std::memory_order_relaxed);
+        const bool in_save_screen = game::Telemetry().in_save_screen.load(std::memory_order_relaxed);
         if (g_skin_ready.load(std::memory_order_relaxed) && g_online_player_arrow_uv.valid &&
             game::Opt().online_mode &&
-            static_cast<game::UiContext>(game::Telemetry().ui_context.load(std::memory_order_relaxed)) ==
-                game::UiContext::Gameplay &&
-            !game::Telemetry().in_city_map.load(std::memory_order_relaxed) &&
-            !game::Telemetry().in_game_pause.load(std::memory_order_relaxed)) {
+            (ui_ctx == game::UiContext::Gameplay || in_game_pause) &&
+            !in_city_map && !in_save_screen) {
             static thread_local std::vector<online::RemoteArrow> s_arrows;
             online::CollectRemoteArrows(w, h, s_arrows);
             const bool show_names = game::Opt().online_show_names;
             const uint32_t name_step = std::clamp<uint32_t>(game::Opt().online_name_size, 1u, 10u);
-            const float name_px = (2.0f + float(name_step) * 2.0f) * std::clamp(h / 1080.0f, 0.75f, 1.35f);
+            // Step 1 = 8px, +4px per step (2=12px, 3=16px, ..., 10=44px)
+            const float name_px = (4.0f + float(name_step) * 4.0f) * std::clamp(h / 1080.0f, 0.75f, 1.35f);
             for (const auto& ar : s_arrows) {
                 const float half_w = ar.size_px * 0.55f;
                 const float height = ar.size_px;

@@ -42,6 +42,11 @@ X86_EXTERN_FUNC(sub_0006CC90);
 X86_EXTERN_FUNC(sub_0001ED00);
 X86_EXTERN_FUNC(sub_001E4EC0);
 X86_EXTERN_FUNC(sub_0021E160);
+X86_EXTERN_FUNC(sub_001B3B90);
+X86_EXTERN_FUNC(sub_001B3C00);
+X86_EXTERN_FUNC(sub_00271D20);
+X86_EXTERN_FUNC(sub_00272020);
+X86_EXTERN_FUNC(sub_00272FA0);
 
 X86_EXTERN_FUNC(__imp__sub_000197C0);
 X86_EXTERN_FUNC(__imp__sub_0001EDB0);
@@ -50,7 +55,12 @@ X86_EXTERN_FUNC(__imp__sub_0006CC90);
 X86_EXTERN_FUNC(__imp__sub_00080C10);
 X86_EXTERN_FUNC(__imp__sub_00080D10);
 X86_EXTERN_FUNC(__imp__sub_000BFFB0);
+X86_EXTERN_FUNC(__imp__sub_00154B10);
+X86_EXTERN_FUNC(__imp__sub_001E43C0);
+X86_EXTERN_FUNC(__imp__sub_001E4710);
 X86_EXTERN_FUNC(__imp__sub_001EE1A0);
+X86_EXTERN_FUNC(__imp__sub_002C0C60);
+X86_EXTERN_FUNC(__imp__sub_002C1520);
 X86_EXTERN_FUNC(__imp__sub_001923B0);
 X86_EXTERN_FUNC(__imp__sub_00292CD0);
 X86_EXTERN_FUNC(__imp__sub_00153510);
@@ -1451,6 +1461,268 @@ std::atomic<float> g_local_car_x{0.0f};
 std::atomic<float> g_local_car_y{0.0f};
 std::atomic<float> g_local_car_z{0.0f};
 
+void WriteGuestFloat(uint32_t va, float v);
+uint32_t FloatToBits(float v);
+
+// Extra same-class MC3 race cars (mcRacer / vehCar) injected into Career Cruise mcRacerManager
+// so online bots and remote players ALWAYS drive real tuned MC3 cars even when 0-3 Hookmen exist!
+struct OnlineCruiseRacerPatch {
+    bool active = false;
+    uint32_t ev_va = 0u;
+    uint32_t cfg_va = 0u;
+    uint32_t orig_count = 0u;
+    uint32_t total_count = 0u;
+    uint32_t orig_opps_va = 0u;
+    uint8_t orig_has_opp = 0u;
+    uint32_t alloc_opps_va = 0u;
+    uint32_t alloc_vdata_va = 0u;
+};
+OnlineCruiseRacerPatch g_online_racer_patch{};
+
+uint32_t GuestMalloc(X86Context& ctx, uint8_t* base, uint32_t size) {
+    if (size == 0u) return 0u;
+    const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+    const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
+    if (scratch_va < 0x10000u || !safe_mem::CanAccess(scratch_va - 256u, 384u)) return 0u;
+    ctx.esp = scratch_va;
+    X86_PUSH32(size);
+    X86_PUSH32(0u);
+    sub_001B3B90(ctx, base);
+    const uint32_t ptr = ctx.eax;
+    saved.Restore(ctx);
+    return ptr;
+}
+
+void GuestFree(X86Context& ctx, uint8_t* base, uint32_t ptr) {
+    if (!ptr) return;
+    const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+    const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
+    if (scratch_va < 0x10000u || !safe_mem::CanAccess(scratch_va - 256u, 384u)) return;
+    ctx.esp = scratch_va;
+    X86_PUSH32(ptr);
+    X86_PUSH32(0u);
+    sub_001B3C00(ctx, base);
+    saved.Restore(ctx);
+}
+
+void CleanupOnlineCruiseRacerPatch(X86Context& ctx, uint8_t* base) {
+    if (!g_online_racer_patch.active) return;
+    const OnlineCruiseRacerPatch p = g_online_racer_patch;
+    g_online_racer_patch = OnlineCruiseRacerPatch{};
+    if (p.ev_va != 0u && safe_mem::CanAccess(p.ev_va, 0x34u)) {
+        kernel::W32(p.ev_va + 0x18u, p.orig_count);
+        kernel::W32(p.ev_va + 0x2Cu, p.orig_opps_va);
+    }
+    if (p.cfg_va != 0u && safe_mem::CanAccess(p.cfg_va + 0x10Du, 1u)) {
+        WriteByteFlag(p.cfg_va + 0x10Du, p.orig_has_opp);
+    }
+    if (p.alloc_opps_va != 0u) GuestFree(ctx, base, p.alloc_opps_va);
+    if (p.alloc_vdata_va != 0u) GuestFree(ctx, base, p.alloc_vdata_va);
+}
+
+bool IsOnlineExtraRacerPtr(uint32_t racer_va) {
+    if (!g_online_racer_patch.active || !racer_va) return false;
+    const uint32_t roam_mgr = safe_mem::Read32(kRacerMgrGlobalPtr, 0u);
+    if (!roam_mgr) return false;
+    const int32_t count = static_cast<int32_t>(safe_mem::Read32(roam_mgr, 0u));
+    const uint32_t entries = safe_mem::Read32(roam_mgr + 0x08u, 0u);
+    if (count <= 0 || count > 32 || !entries) return false;
+    if (racer_va < entries) return false;
+    const uint32_t off = racer_va - entries;
+    if ((off % kRacerStride) != 0u) return false;
+    const uint32_t slot = off / kRacerStride;
+    return (slot >= g_online_racer_patch.orig_count && slot < static_cast<uint32_t>(count));
+}
+
+void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
+    CleanupOnlineCruiseRacerPatch(ctx, base);
+    if (!BetaFeaturesActive() || !game::Opt().online_mode) return;
+    if (safe_mem::Read32(0x0053F2D4u, 0u) != 2u) return;  // Career mode only
+
+    const uint32_t cfg = safe_mem::Read32(0x0053F2E0u, 0u);
+    const uint32_t city_mgr = safe_mem::Read32(0x00533E24u, 0u);
+    if (!cfg || !city_mgr || !safe_mem::CanAccess(cfg, 0x140u) || !safe_mem::CanAccess(city_mgr, 0x10u)) return;
+    const uint32_t ev = safe_mem::Read32(city_mgr + 0x04u, 0u);
+    if (!ev || !safe_mem::CanAccess(ev, 0x38u)) return;
+    if (safe_mem::Read32(ev + 0x10u, 0u) != 1u) return;  // Cruise mode only (never touch races!)
+
+    const uint8_t orig_has_opp = safe_mem::Read8(cfg + 0x10Du, 0u);
+    const uint32_t orig_count = safe_mem::Read32(ev + 0x18u, 0u);
+    const uint32_t orig_opps = safe_mem::Read32(ev + 0x2Cu, 0u);
+    if (orig_count > 16u) return;
+
+    // Guarantee at least 6 real tuned MC3 race cars loaded in Cruise (safely inside MC3's 8-car RAM budget)
+    constexpr uint32_t kTargetOnlineRacers = 6u;
+    if (orig_count >= kTargetOnlineRacers && orig_has_opp != 0u) return;
+    const uint32_t target_count = std::max(orig_count, kTargetOnlineRacers);
+    const uint32_t extra_count = target_count - orig_count;
+
+    // Determine the player's current vehicle class & category (car vs bike)
+    const uint32_t player_vdata = safe_mem::Read32(cfg + 0x120u, 0u);
+    if (!player_vdata || !safe_mem::CanAccess(player_vdata, 0x108u)) return;
+    const std::string player_model = safe_mem::ReadSanitizedCString(player_vdata + 0xE3u, 22);
+    if (player_model.empty()) return;
+
+    uint32_t player_class = 0u;
+    bool player_is_bike = false;
+    {
+        const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+        const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
+        if (scratch_va >= 0x10000u && safe_mem::CanAccess(scratch_va - 256u, 384u)) {
+            ctx.esp = scratch_va;
+            ctx.ecx = player_vdata;
+            X86_PUSH32(0u);
+            sub_00272FA0(ctx, base);
+            const uint32_t pinfo = ctx.eax;
+            if (pinfo && safe_mem::CanAccess(pinfo, 0x28u)) {
+                player_class = safe_mem::Read32(pinfo + 0x04u, 0u);
+                const uint32_t ptype = safe_mem::Read32(pinfo + 0x08u, 0u);
+                player_is_bike = (ptype == 9u || ptype == 10u);
+            }
+        }
+        saved.Restore(ctx);
+    }
+
+    // Collect playable MC3 race cars matching the player's exact class & car/bike category
+    std::vector<std::string> candidates;
+    std::vector<std::string> fallback_same_class;
+    const uint32_t veh_table = safe_mem::Read32(0x00557EB0u, 0u);
+    const uint16_t veh_total = safe_mem::Read16(0x00557EB4u, 0u);
+    if (veh_table && veh_total > 0u && veh_total <= 512u) {
+        for (uint16_t i = 0; i < veh_total; ++i) {
+            const uint32_t info = veh_table + static_cast<uint32_t>(i) * 0x28u;
+            if (!safe_mem::CanAccess(info, 0x28u)) break;
+            if (safe_mem::Read8(info + 0x14u, 1u) != 0u) continue;  // skip hidden/special/non-playable
+            const uint32_t name_va = safe_mem::Read32(info, 0u);
+            if (!name_va) continue;
+            const std::string name = safe_mem::ReadSanitizedCString(name_va, 22);
+            if (name.size() < 4 || name.size() > 21) continue;
+            if (name.rfind("va_", 0) == 0 || name.rfind("vp_cop", 0) == 0 || name.rfind("vp_pol", 0) == 0) continue;
+            const uint32_t vclass = safe_mem::Read32(info + 0x04u, 0xFFFFFFFFu);
+            const uint32_t vtype = safe_mem::Read32(info + 0x08u, 0u);
+            const bool is_bike = (vtype == 9u || vtype == 10u);
+            if (vclass == player_class) {
+                fallback_same_class.push_back(name);
+                if (is_bike == player_is_bike) {
+                    candidates.push_back(name);
+                }
+            }
+        }
+    }
+    if (candidates.empty()) candidates = fallback_same_class;
+    if (candidates.empty()) candidates.push_back(player_model);
+
+    const uint32_t new_opps_va = GuestMalloc(ctx, base, target_count * 0x88u);
+    const uint32_t new_vdata_va = (extra_count > 0u) ? GuestMalloc(ctx, base, extra_count * 0x108u) : 0u;
+    if (!new_opps_va || (extra_count > 0u && !new_vdata_va) ||
+        !safe_mem::CanAccess(new_opps_va, target_count * 0x88u) ||
+        (extra_count > 0u && !safe_mem::CanAccess(new_vdata_va, extra_count * 0x108u))) {
+        if (new_opps_va) GuestFree(ctx, base, new_opps_va);
+        if (new_vdata_va) GuestFree(ctx, base, new_vdata_va);
+        return;
+    }
+
+    std::memset(base + new_opps_va, 0, target_count * 0x88u);
+    if (orig_count > 0u && orig_opps != 0u && safe_mem::CanAccess(orig_opps, orig_count * 0x88u)) {
+        std::memcpy(base + new_opps_va, base + orig_opps, orig_count * 0x88u);
+    }
+
+    // Construct clean same-class mcVehicleData + roaming Hookman/Cruise AI entries for extra slots
+    for (uint32_t e = 0; e < extra_count; ++e) {
+        const uint32_t slot = orig_count + e;
+        const uint32_t vdata_va = new_vdata_va + e * 0x108u;
+        const uint32_t opp_va = new_opps_va + slot * 0x88u;
+        const std::string& model = candidates[(e * 3u + 1u) % candidates.size()];
+
+        std::memset(base + vdata_va, 0, 0x108u);
+        {
+            const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+            const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
+            if (scratch_va >= 0x10000u && safe_mem::CanAccess(scratch_va - 256u, 384u)) {
+                ctx.esp = scratch_va;
+                ctx.ecx = vdata_va;
+                X86_PUSH32(0u);
+                sub_00271D20(ctx, base);
+            }
+            saved.Restore(ctx);
+        }
+        // Write NUL-terminated model name at +0xE3 (max 22 bytes)
+        std::memset(base + vdata_va + 0xE3u, 0, 22u);
+        const size_t nlen = std::min<size_t>(model.size(), 21u);
+        std::memcpy(base + vdata_va + 0xE3u, model.data(), nlen);
+        // Apply varied paint color & finish using MC3's native mcVehicleData::SetPaint
+        {
+            const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+            const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
+            if (scratch_va >= 0x10000u && safe_mem::CanAccess(scratch_va - 256u, 384u)) {
+                const uint32_t paint_finish = e & 1u;
+                const uint32_t paint_color = (e * 2u + 1u) % 7u;
+                ctx.esp = scratch_va;
+                X86_PUSH32(0u);
+                X86_PUSH32(paint_finish);
+                X86_PUSH32(0u);
+                X86_PUSH32(4u);
+                ctx.ecx = vdata_va;
+                X86_PUSH32(0u);
+                sub_00272020(ctx, base);
+
+                ctx.esp = scratch_va;
+                X86_PUSH32(0u);
+                X86_PUSH32(paint_color);
+                X86_PUSH32(0u);
+                X86_PUSH32(5u);
+                ctx.ecx = vdata_va;
+                X86_PUSH32(0u);
+                sub_00272020(ctx, base);
+            }
+            saved.Restore(ctx);
+        }
+
+        if (orig_count > 0u && orig_opps != 0u && safe_mem::CanAccess(orig_opps, 0x88u)) {
+            std::memcpy(base + opp_va, base + orig_opps, 0x88u);
+        } else {
+            const float neg_one = -1.0f;
+            const uint32_t neg_bits = FloatToBits(neg_one);
+            const uint32_t one_bits = FloatToBits(1.0f);
+            kernel::W32(opp_va + 0x0Cu, one_bits);
+            for (uint32_t off : {0x14u, 0x18u, 0x1Cu, 0x20u, 0x24u, 0x28u, 0x2Cu, 0x30u, 0x34u,
+                                 0x68u, 0x6Cu, 0x70u, 0x74u, 0x78u, 0x7Cu, 0x80u, 0x84u}) {
+                kernel::W32(opp_va + off, neg_bits);
+            }
+            WriteGuestFloat(opp_va + 0x38u, 12.0f * float(e + 1u));
+            WriteGuestFloat(opp_va + 0x3Cu, 5.0f);
+            WriteGuestFloat(opp_va + 0x40u, 12.0f * float(e + 1u));
+            WriteGuestFloat(opp_va + 0x44u, 0.0f);
+        }
+        // Use aiHookman free-roam street racer AI (type 2) with all challenge flags cleared (0) so it cruises
+        // on real city roads without triggering Career Hookman cutscenes or headlight challenges!
+        WriteByteFlag(opp_va + 0x00u, 2u);
+        for (uint32_t flag_off = 0x02u; flag_off <= 0x07u; ++flag_off) {
+            WriteByteFlag(opp_va + flag_off, 0u);
+        }
+        kernel::W32(opp_va + 0x64u, vdata_va);
+    }
+
+    WriteByteFlag(cfg + 0x10Du, 1u);
+    kernel::W32(ev + 0x18u, target_count);
+    kernel::W32(ev + 0x2Cu, new_opps_va);
+
+    g_online_racer_patch.active = true;
+    g_online_racer_patch.ev_va = ev;
+    g_online_racer_patch.cfg_va = cfg;
+    g_online_racer_patch.orig_count = orig_count;
+    g_online_racer_patch.total_count = target_count;
+    g_online_racer_patch.orig_opps_va = orig_opps;
+    g_online_racer_patch.orig_has_opp = orig_has_opp;
+    g_online_racer_patch.alloc_opps_va = new_opps_va;
+    g_online_racer_patch.alloc_vdata_va = new_vdata_va;
+
+    online::LogNet("INFO", "RACER",
+                   "Spawned %u extra same-class MC3 race cars (total=%u, orig=%u, player='%s', class=%u, bike=%d, pool=%zu)",
+                   extra_count, target_count, orig_count, player_model.c_str(), player_class,
+                   player_is_bike ? 1 : 0, candidates.size());
+}
+
 void ReadMat34(uint32_t veh_mat_va, float out[12]) {
     for (uint32_t i = 0; i < 12u; ++i) {
         const uint32_t bits = safe_mem::Read32(veh_mat_va + 0x10u + i * 4u, 0u);
@@ -1888,7 +2160,27 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
             if (existing != g_peer_cars.end()) {
                 existing->second.native_ai_driven = (bot_authority && peer.bot_mode == 1);
                 existing->second.host_static_anchored = (bot_authority && peer.bot_mode == 0);
-                continue;
+                // If currently on an ambient city-car fallback while a real MC3 mcRacer slot is free, upgrade it!
+                bool should_upgrade = false;
+                if (!existing->second.is_racer && racer_pool_ready) {
+                    for (uint32_t slot = 0; slot < racer_count; ++slot) {
+                        const uint32_t r = roam_entries + slot * kRacerStride;
+                        if (g_racer_to_peer.find(r) != g_racer_to_peer.end()) continue;
+                        if (!safe_mem::CanAccess(r, kRacerStride)) continue;
+                        const uint32_t vc = safe_mem::Read32(r + 0x20u, 0u);
+                        const uint32_t vm = vc ? safe_mem::Read32(vc + 0x1Cu, 0u) : 0u;
+                        const uint32_t vp = vc ? safe_mem::Read32(vc + 0x08u, 0u) : 0u;
+                        if (vc && vm && vp && safe_mem::CanAccess(vm + 0x10u, 48u)) {
+                            should_upgrade = true;
+                            break;
+                        }
+                    }
+                }
+                if (!should_upgrade) {
+                    continue;
+                }
+                g_amb_to_peer.erase(existing->second.amb_va);
+                g_peer_cars.erase(existing);
             }
 
             const bool is_host_bot = (bot_authority && peer.bot_mode >= 0);
@@ -1911,7 +2203,10 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                     const uint32_t vp = vc ? safe_mem::Read32(vc + 0x08u, 0u) : 0u;
                     if (!vc || !vm || !vp || !safe_mem::CanAccess(vm + 0x10u, 48u)) continue;
 
-                    float score = racer_active[slot] ? 5000.0f : 0.0f;
+                    // Strongly prefer our online-spawned same-class MC3 race cars before touching Career Hookmen
+                    const bool is_online_extra =
+                        g_online_racer_patch.active && slot >= g_online_racer_patch.orig_count;
+                    float score = is_online_extra ? 20000.0f : (racer_active[slot] ? 5000.0f : 0.0f);
                     if (have_local) {
                         float cur_mat[12]{};
                         ReadMat34(vm, cur_mat);
@@ -1941,6 +2236,44 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                     hc.host_static_anchored = (bot_authority && peer.bot_mode == 0);
                     if (is_host_bot) {
                         ReadMat34(best_veh_mat, hc.smoothed_mat34);
+                        // If this online-spawned race car was parked out of sight (y < -100) or too far,
+                        // place it directly onto a real nearby road lane borrowed from an active ambient car!
+                        bool needs_road_spawn = !std::isfinite(hc.smoothed_mat34[10]) || hc.smoothed_mat34[10] < -100.0f;
+                        if (!needs_road_spawn && have_local) {
+                            const float rdx = hc.smoothed_mat34[9] - lx;
+                            const float rdz = hc.smoothed_mat34[11] - lz;
+                            if (rdx * rdx + rdz * rdz > 280.0f * 280.0f) needs_road_spawn = true;
+                        }
+                        if (needs_road_spawn && pool_ready && have_local) {
+                            float best_road_score = -1e9f;
+                            float best_road_mat[12]{};
+                            bool found_road = false;
+                            for (uint32_t aslot = 0; aslot < amb_count; ++aslot) {
+                                const uint32_t amb = amb_array + aslot * kAmbientStride;
+                                if (!safe_mem::CanAccess(amb, kAmbientStride)) continue;
+                                const uint16_t lidx = safe_mem::Read16(amb + 0x2Cu, 0xFFFFu);
+                                if (lidx == 0xFFFFu || safe_mem::Read32(amb + 0xFCu, 0u) == 0u) continue;
+                                float am[12]{};
+                                ReadRawMat34(amb + 0x34u, am);
+                                if (!std::isfinite(am[9]) || !std::isfinite(am[10]) || !std::isfinite(am[11])) continue;
+                                const float adx = am[9] - lx;
+                                const float adz = am[11] - lz;
+                                const float adist = std::sqrt(adx * adx + adz * adz);
+                                const float rscore = (adist >= 35.0f && adist <= 180.0f)
+                                                         ? (1000.0f - std::fabs(adist - 85.0f))
+                                                         : -std::fabs(adist - 85.0f);
+                                if (rscore > best_road_score) {
+                                    best_road_score = rscore;
+                                    std::memcpy(best_road_mat, am, sizeof(am));
+                                    found_road = true;
+                                }
+                            }
+                            if (found_road) {
+                                best_road_mat[10] += 0.45f;
+                                std::memcpy(hc.smoothed_mat34, best_road_mat, sizeof(best_road_mat));
+                                WriteRawMat34(best_veh_mat + 0x10u, hc.smoothed_mat34);
+                            }
+                        }
                         hc.grounded = true;
                     } else {
                         std::memcpy(hc.smoothed_mat34, peer.mat34, sizeof(hc.smoothed_mat34));
@@ -2473,41 +2806,26 @@ void TickOnlineCruise() {
     }
 }
 
-// Keep the open world, traffic, physics, and online bots ticking live even while paused or viewing
-// NavSystem map — ONLY when Online Mode is active during Career Cruise!
-void StepLiveWorldWhilePausedOnline(X86Context& ctx, uint8_t* base, uint32_t mc_game_va) {
-    if (!BetaFeaturesActive() || !game::Opt().online_mode) return;
-    if (!g_online_cruise_active.load(std::memory_order_relaxed)) return;
-    if (game::Telemetry().in_save_screen.load(std::memory_order_relaxed)) return;
+// Keep the ENTIRE open world, physics, traffic, online bots, AND the player's own car moving LIVE
+// while paused in Online Mode (so the player car never freezes visually or teleports on resume!).
+// Mechanism: temporarily clear [state_mgr + 0x09] during the simulation portion of sub_0001EDB0/sub_0001F400,
+// brake-lock player driving inputs so Pause Menu buttons never rev/steer, and restore [state_mgr + 0x09] = 1
+// right before sub_00154B10 (UI menu update/click handler) so Resume / Pause Menu / Map work 100% natively!
+thread_local bool g_temp_unpaused_for_online = false;
+thread_local uint32_t g_temp_unpaused_state_mgr = 0u;
+
+bool BeginOnlineLivePauseFrame(X86Context& ctx, uint8_t* base) {
+    if (!BetaFeaturesActive() || !game::Opt().online_mode) return false;
+    if (!g_online_cruise_active.load(std::memory_order_relaxed)) return false;
+    if (game::Telemetry().in_save_screen.load(std::memory_order_relaxed)) return false;
 
     const uint32_t state_mgr = safe_mem::Read32(0x00557ED0u, 0u);
-    if (!state_mgr || !safe_mem::CanAccess(state_mgr, 0x10u)) return;
+    if (!state_mgr || !safe_mem::CanAccess(state_mgr, 0x10u)) return false;
     const uint32_t app_state = safe_mem::Read32(state_mgr + 0x04u, 0u);
     const bool sim_paused = (safe_mem::Read8(state_mgr + 0x09u, 0u) != 0u);
-    if (!sim_paused || (app_state != 0x02u && app_state != 0x03u)) return;
+    if (!sim_paused || (app_state != 0x02u && app_state != 0x03u)) return false;
 
-    const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
-    const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
-    if (scratch_va < 0x10000u || !safe_mem::CanAccess(scratch_va - 256u, 384u)) {
-        return;
-    }
-
-    // Compute real wall-clock dt for smooth 1.0x world simulation while MC3's pause timer is frozen
-    static uint64_t s_last_pause_step_ms = 0ull;
-    const uint64_t now_ms = SteadyNowMs();
-    float step_dt = (s_last_pause_step_ms != 0ull && now_ms > s_last_pause_step_ms)
-                        ? float(now_ms - s_last_pause_step_ms) * 0.001f
-                        : (1.0f / 60.0f);
-    s_last_pause_step_ms = now_ms;
-    step_dt = std::clamp(step_dt, 0.004f, 0.05f);
-
-    const uint32_t orig_dt_bits = safe_mem::Read32(0x004B2D48u, 0u);
-    const uint32_t orig_inv_dt_bits = safe_mem::Read32(0x004B2D50u, 0u);
-    WriteGuestFloat(0x004B2D48u, step_dt);
-    WriteGuestFloat(0x004B2D50u, 1.0f / step_dt);
-
-    // 0. Lock player driving controls (throttle=0, brake=1) while Pause/Map is open so menu navigation
-    //    never revs or steers the player's car, while still letting the car roll/brake/move LIVE!
+    // Brake-lock player's vehCar input before physics runs so Pause Menu navigation never drives the car
     const uint32_t car_mgr = safe_mem::Read32(0x00558814u, 0u);
     const uint32_t player_car = car_mgr ? safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
     const uint32_t player_veh = player_car ? safe_mem::Read32(player_car + 0x14u, 0u) : 0u;
@@ -2515,117 +2833,59 @@ void StepLiveWorldWhilePausedOnline(X86Context& ctx, uint8_t* base, uint32_t mc_
         ApplyVehCarBrakeLock(ctx, base, player_veh);
     }
 
-    // 1. Physics simulator step (gravity, colliders, vehicle/building collisions)
-    const uint32_t ph_mgr = safe_mem::Read32(0x00558120u, 0u);
-    if (ph_mgr != 0u && safe_mem::CanAccess(ph_mgr, 4u)) {
-        ctx.esp = scratch_va;
-        ctx.ecx = ph_mgr;
-        X86_PUSH32(0u);
-        sub_0029D210(ctx, base);
-    }
+    WriteByteFlag(state_mgr + 0x09u, 0u);
+    g_temp_unpaused_state_mgr = state_mgr;
+    g_temp_unpaused_for_online = true;
+    return true;
+}
 
-    // 1b. Update player's vehCar visual mesh, wheels, suspension, and render visibility sector from live physics!
-    //     Fixes the visual freeze + teleport-on-resume bug so the player's car moves live with the world.
-    const uint32_t vis_grid = safe_mem::Read32(kRenderVisGridPtr, 0u);
-    if (player_veh != 0u && safe_mem::CanAccess(player_veh, 4u)) {
-        ctx.esp = scratch_va;
-        ctx.ecx = player_veh;
-        X86_PUSH32(0u);
-        sub_000FF320(ctx, base);
-        if (vis_grid != 0u && safe_mem::CanAccess(vis_grid, 4u)) {
-            ctx.esp = scratch_va;
-            X86_PUSH32(player_car);
-            ctx.ecx = vis_grid;
-            X86_PUSH32(0u);
-            sub_002B74B0(ctx, base);
+void RestoreOnlineLivePauseBeforeUi() {
+    if (!g_temp_unpaused_for_online) return;
+    const uint32_t state_mgr = g_temp_unpaused_state_mgr;
+    g_temp_unpaused_for_online = false;
+    g_temp_unpaused_state_mgr = 0u;
+    if (state_mgr != 0u && safe_mem::CanAccess(state_mgr + 0x09u, 1u)) {
+        WriteByteFlag(state_mgr + 0x09u, 1u);
+    }
+}
+
+bool BeforePlayerStartInputOnlinePause() {
+    if (!g_temp_unpaused_for_online) return false;
+    const uint32_t state_mgr = g_temp_unpaused_state_mgr;
+    if (state_mgr != 0u && safe_mem::CanAccess(state_mgr + 0x09u, 1u)) {
+        WriteByteFlag(state_mgr + 0x09u, 1u);
+    }
+    return true;
+}
+
+void AfterPlayerStartInputOnlinePause() {
+    if (!g_temp_unpaused_for_online) return;
+    const uint32_t state_mgr = g_temp_unpaused_state_mgr;
+    if (state_mgr != 0u && safe_mem::CanAccess(state_mgr + 0x09u, 1u)) {
+        if (safe_mem::Read8(state_mgr + 0x09u, 0u) != 0u) {
+            // Still paused: resume live simulation for the rest of this frame
+            WriteByteFlag(state_mgr + 0x09u, 0u);
+        } else {
+            // Player pressed START to unpause via sub_001545C0! Keep it unpaused!
+            g_temp_unpaused_for_online = false;
+            g_temp_unpaused_state_mgr = 0u;
         }
     }
+}
 
-    // 1c. Update mcRacerManager (all tuned race cars / hookmen / online race-car bots!)
-    const uint32_t racer_mgr = safe_mem::Read32(kRacerMgrGlobalPtr, 0u);
-    if (racer_mgr != 0u && safe_mem::CanAccess(racer_mgr, 12u)) {
-        ctx.esp = scratch_va;
-        ctx.ecx = racer_mgr;
-        X86_PUSH32(0u);
-        sub_001E4840(ctx, base);
-
-        const int32_t rcnt = static_cast<int32_t>(safe_mem::Read32(racer_mgr, 0u));
-        const uint32_t rentries = safe_mem::Read32(racer_mgr + 0x08u, 0u);
-        if (rcnt > 0 && rcnt <= 32 && rentries != 0u) {
-            for (int32_t i = 0; i < rcnt; ++i) {
-                const uint32_t r = rentries + static_cast<uint32_t>(i) * kRacerStride;
-                const uint32_t vc = safe_mem::Read32(r + 0x20u, 0u);
-                if (vc != 0u && safe_mem::CanAccess(vc, 4u)) {
-                    ctx.esp = scratch_va;
-                    ctx.ecx = vc;
-                    X86_PUSH32(0u);
-                    sub_000FF320(ctx, base);
-                }
-            }
-        }
+void LockPlayerCarInputIfOnlinePaused(X86Context& ctx, uint8_t* base, uint32_t player_car_va) {
+    if (!g_temp_unpaused_for_online || !player_car_va) return;
+    const uint32_t player_veh = safe_mem::Read32(player_car_va + 0x14u, 0u);
+    if (player_veh != 0u) {
+        ApplyVehCarBrakeLock(ctx, base, player_veh);
     }
-
-    // 2. Animated world props / timers
-    ctx.esp = scratch_va;
-    X86_PUSH32(0u);
-    sub_000398B0(ctx, base);
-
-    // 3. World entities / peds / dynamic props
-    const uint32_t ph_sim = safe_mem::Read32(0x005587E0u, 0u);
-    if (ph_sim != 0u && safe_mem::CanAccess(ph_sim, 4u)) {
-        ctx.esp = scratch_va;
-        ctx.ecx = ph_sim;
-        X86_PUSH32(0u);
-        sub_002B8D00(ctx, base);
-    }
-
-    // 4. Ambient traffic + online bots & remote players (goes through our sub_0006CC90 hook!)
-    const uint32_t ai_mgr = safe_mem::Read32(0x0050152Cu, 0u);
-    const uint32_t amb_mgr = ai_mgr ? safe_mem::Read32(ai_mgr + 0x08u, 0u) : 0u;
-    if (amb_mgr != 0u && safe_mem::CanAccess(amb_mgr, 4u)) {
-        ctx.esp = scratch_va;
-        ctx.ecx = amb_mgr;
-        X86_PUSH32(0u);
-        sub_0006CC90(ctx, base);
-    }
-
-    // 5. City / sky / world update
-    if (mc_game_va != 0u && safe_mem::CanAccess(mc_game_va, 4u)) {
-        ctx.esp = scratch_va;
-        ctx.ecx = mc_game_va;
-        X86_PUSH32(0u);
-        sub_0001ED00(ctx, base);
-    }
-
-    // 6. Particles / exhaust / effects
-    ctx.esp = scratch_va;
-    X86_PUSH32(0u);
-    sub_001E4EC0(ctx, base);
-
-    // 7. Weather / dynamic lighting
-    const uint32_t weather_mgr = safe_mem::Read32(0x00536704u, 0u);
-    if (weather_mgr != 0u && safe_mem::CanAccess(weather_mgr, 4u)) {
-        ctx.esp = scratch_va;
-        ctx.ecx = weather_mgr;
-        X86_PUSH32(0u);
-        sub_0021E160(ctx, base);
-    }
-
-    if (safe_mem::CanAccess(0x004B2D48u, 4u)) {
-        kernel::W32(0x004B2D48u, orig_dt_bits);
-    }
-    if (safe_mem::CanAccess(0x004B2D50u, 4u)) {
-        kernel::W32(0x004B2D50u, orig_inv_dt_bits);
-    }
-
-    saved.Restore(ctx);
 }
 
 void PostUpdateHijackedRacer(X86Context& ctx, uint8_t* base, uint32_t racer_va) {
-    if (!racer_va || !g_has_hijacked_cars.load(std::memory_order_relaxed)) return;
+    if (!racer_va) return;
     HijackedAmbientCar hc{};
     bool found = false;
-    {
+    if (g_has_hijacked_cars.load(std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> lock(g_remote_cars_mu);
         auto mit = g_racer_to_peer.find(racer_va);
         if (mit != g_racer_to_peer.end()) {
@@ -2636,11 +2896,38 @@ void PostUpdateHijackedRacer(X86Context& ctx, uint8_t* base, uint32_t racer_va) 
             }
         }
     }
-    if (!found || hc.native_ai_driven) return;
+    if (!found) {
+        // Keep unbound online-spawned extra MC3 race cars brake-locked & parked out of view until a bot/player binds them
+        if (IsOnlineExtraRacerPtr(racer_va)) {
+            const uint32_t vc = safe_mem::Read32(racer_va + 0x20u, 0u);
+            const uint32_t vm = vc ? safe_mem::Read32(vc + 0x1Cu, 0u) : 0u;
+            if (vc) ApplyVehCarBrakeLock(ctx, base, vc);
+            if (vm && safe_mem::CanAccess(vm + 0x38u, 4u)) {
+                WriteGuestFloat(vm + 0x38u, -500.0f);
+            }
+        }
+        return;
+    }
+    if (hc.native_ai_driven) return;
     // Stationary host bot or remote/guest player on a mcRacer: override AI throttle/steer cleanly
     ApplyVehCarBrakeLock(ctx, base, hc.veh_car_va);
     if (!hc.host_static_anchored && hc.initialized && hc.veh_mat_va != 0u) {
         WriteRawMat34(hc.veh_mat_va + 0x10u, hc.smoothed_mat34);
+    }
+}
+
+void SetOnlineExtraRacerMapType(uint32_t type_val) {
+    if (!g_online_racer_patch.active) return;
+    const uint32_t roam_mgr = safe_mem::Read32(kRacerMgrGlobalPtr, 0u);
+    if (!roam_mgr) return;
+    const int32_t count = static_cast<int32_t>(safe_mem::Read32(roam_mgr, 0u));
+    const uint32_t entries = safe_mem::Read32(roam_mgr + 0x08u, 0u);
+    if (count <= 0 || count > 32 || !entries) return;
+    for (uint32_t slot = g_online_racer_patch.orig_count; slot < static_cast<uint32_t>(count); ++slot) {
+        const uint32_t r = entries + slot * kRacerStride;
+        if (safe_mem::CanAccess(r + 0x68u, 4u)) {
+            kernel::W32(r + 0x68u, type_val);
+        }
     }
 }
 
@@ -2680,19 +2967,64 @@ void NotifyFmvFrame() {
 }  // namespace game
 
 // Career Cruise / Race main frame update hook (__thiscall void sub_0001EDB0() [ret 0]):
-// When Online Mode is ON in Career Cruise, keep world simulation, physics, traffic, and bots alive while paused!
+// When Online Mode is ON in Career Cruise, temporarily unpause simulation during the frame update so the
+// ENTIRE world, bots, AND player car move & render LIVE (zero freeze, zero teleport on resume!).
 X86_FUNC(sub_0001EDB0) {
-    const uint32_t mc_game_va = ctx.ecx;
+    const bool live_paused = game::cheats::BeginOnlineLivePauseFrame(ctx, base);
     __imp__sub_0001EDB0(ctx, base);
-    game::cheats::StepLiveWorldWhilePausedOnline(ctx, base, mc_game_va);
+    if (live_paused) {
+        game::cheats::RestoreOnlineLivePauseBeforeUi();
+    }
 }
 
 // Secondary game frame update hook (__thiscall void sub_0001F400() [ret 0]):
-// When Online Mode is ON in Career Cruise, keep world simulation, traffic, and bots alive even while paused!
 X86_FUNC(sub_0001F400) {
-    const uint32_t mc_game_va = ctx.ecx;
+    const bool live_paused = game::cheats::BeginOnlineLivePauseFrame(ctx, base);
     __imp__sub_0001F400(ctx, base);
-    game::cheats::StepLiveWorldWhilePausedOnline(ctx, base, mc_game_va);
+    if (live_paused) {
+        game::cheats::RestoreOnlineLivePauseBeforeUi();
+    }
+}
+
+// mcUiManager::Update (__thiscall void sub_00154B10() [ret 0]):
+// Restore [state_mgr + 0x09] = 1 right before UI update so Pause Menu, Resume, Map, and Options behave 100% natively!
+X86_FUNC(sub_00154B10) {
+    game::cheats::RestoreOnlineLivePauseBeforeUi();
+    __imp__sub_00154B10(ctx, base);
+}
+
+// mcPlayer::HandlePauseInput (__thiscall void sub_002C0C60() [ret 0]):
+// Sees [state_mgr + 0x09] == 1 while paused so pressing START cleanly calls sub_001545C0 (Resume)!
+X86_FUNC(sub_002C0C60) {
+    const bool was_live = game::cheats::BeforePlayerStartInputOnlinePause();
+    __imp__sub_002C0C60(ctx, base);
+    if (was_live) {
+        game::cheats::AfterPlayerStartInputOnlinePause();
+    }
+}
+
+// mcPlayer::Update (__thiscall void sub_002C1520() [ret 0]):
+// While paused in Online Mode, immediately brake-lock player driving controls after mcPlayer::Update so Pause Menu
+// buttons never rev or steer the player car while it smoothly coasts/brakes live on screen.
+X86_FUNC(sub_002C1520) {
+    const uint32_t player_car_va = ctx.ecx;
+    __imp__sub_002C1520(ctx, base);
+    game::cheats::LockPlayerCarInputIfOnlinePaused(ctx, base, player_car_va);
+}
+
+// mcRacerManager::Init (__thiscall void sub_001E43C0(uint32_t arg) [ret 0x04]):
+// When Online Mode is ON in Career Cruise, ensure at least 6 same-class MC3 race cars (mcRacer / vehCar) are loaded!
+X86_FUNC(sub_001E43C0) {
+    game::cheats::PrepareOnlineCruiseRacers(ctx, base);
+    __imp__sub_001E43C0(ctx, base);
+}
+
+// mcRacerManager::Shutdown (__cdecl void sub_001E4710() [ret 0]):
+// Restore original mcEventData opponent pointers and free our temporary guest allocations cleanly on city exit.
+X86_FUNC(sub_001E4710) {
+    game::cheats::ClearRemoteCarBindings();
+    __imp__sub_001E4710(ctx, base);
+    game::cheats::CleanupOnlineCruiseRacerPatch(ctx, base);
 }
 
 // Ambient traffic manager update hook (__thiscall void sub_0006CC90() [ret 0]):
@@ -2737,10 +3069,13 @@ X86_FUNC(sub_001EE1A0) {
 
 // Native map racer icon drawer (__thiscall void sub_000BFFB0(arg0) [ret 0x04]):
 // Called by BOTH minimap (hudMapLocal) and fullscreen NavSystem map (hudMapGlobal).
-// Appends native directional yellow arrows for online players/bots with zero map text labels.
+// Temporarily masks our extra online-spawned mcRacer slots so MC3 never draws pink Hookman icons for them,
+// then appends native directional yellow arrows for online players/bots with zero map text labels.
 X86_FUNC(sub_000BFFB0) {
     const uint32_t hud_map_va = ctx.ecx;
+    game::cheats::SetOnlineExtraRacerMapType(0u);
     __imp__sub_000BFFB0(ctx, base);
+    game::cheats::SetOnlineExtraRacerMapType(3u);
     game::cheats::DrawOnlineArrowsOnMap(ctx, base, hud_map_va);
 }
 

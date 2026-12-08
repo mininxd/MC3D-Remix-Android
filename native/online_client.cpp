@@ -733,8 +733,8 @@ void CollectRemoteArrows(float screen_w, float screen_h, std::vector<RemoteArrow
         const float px = peer.has_render_pos ? peer.render_x : peer.mat34[9];
         const float py = peer.has_render_pos ? peer.render_y : peer.mat34[10];
         const float pz = peer.has_render_pos ? peer.render_z : peer.mat34[11];
-        // Anchor directly over the car roof so the arrow tracks the vehicle cleanly.
-        const float world_pos[4] = {px, py + 2.25f, pz, 1.0f};
+        // Anchor slightly above the car roof so the downward yellow arrow sits cleanly over the vehicle.
+        const float world_pos[4] = {px, py + 1.45f, pz, 1.0f};
         float view_pos[4], clip[4];
         MulVec4Mat4(world_pos, view, view_pos);
         MulVec4Mat4(view_pos, proj, clip);
