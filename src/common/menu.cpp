@@ -17,6 +17,7 @@
 #include "common/keys.h"
 #include "common/menu.h"
 #include "common/mouse_keyboard.h"
+#include "common/online_client.h"
 #include "common/options.h"
 #include "common/translations.h"
 #include "game/cheats_hook.h"
@@ -158,7 +159,9 @@ void SyncDynamicResolutionBounds(game::Options& o, uint32_t fps_cap) {
 
 // applies and saves
 void Changed() {
-    audio::SetOutputMode(game::Opt().audio_output);
+    const game::Options& o = game::Opt();
+    audio::SetOutputMode(o.audio_output);
+    online::SyncConfig(o.online_mode, o.online_server, o.online_nickname);
     Save();
 }
 
@@ -169,7 +172,7 @@ enum RowId { kRenderResolution, kMaxFps, kVsync, kFpsCounter, kAniso, kReloadBlu
              kScreenFilter, kGyroInvertX, kGyroInvertY, kTouchSkin, kCredit, kBloom,
              kAntiAliasing, kMotionBlur, kReflections, kVolumetric, kTouchStick, kDynamicRes, kDynamicTarget, kDynamicMin,
              kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kRadarOnTop, kAutoBurnout, kAutoWeightTransfer, kDisplayLogs, kResetHints, kDifficulty,
-             kButtonStyle, kFrameskip, kOnlineMode, kOnlineNickname, kOnlineServer };
+             kButtonStyle, kFrameskip, kOnlineMode, kOnlineNickname, kOnlineServer, kOnlineStatus };
 
 using rows::Kind;
 using rows::Row;
@@ -205,6 +208,7 @@ constexpr Row kNetworkingRows[] = {
     {Kind::Value, kOnlineMode, "Online Mode"},
     {Kind::Action, kOnlineNickname, "Username"},
     {Kind::Action, kOnlineServer, "Server URL"},
+    {Kind::Action, kOnlineStatus, "Status"},
 };
 
 // native Touchscreen Options rows (visibility is dynamic: 200ms auto fade-out on controller / fade-in on touch)
@@ -581,7 +585,11 @@ void StepInputRow(int id, int step, char (&text)[64]) {
             break;
         case kOnlineServer:
             if (step) host::PromptOnlineServer(o.online_server);
-            std::snprintf(text, sizeof(text), "%s", o.online_server.empty() ? "localhost" : o.online_server.c_str());
+            std::snprintf(text, sizeof(text), "%s", o.online_server.empty() ? "localhost:7777" : o.online_server.c_str());
+            break;
+        case kOnlineStatus:
+            if (step && o.online_mode) online::ReconnectNow();
+            std::snprintf(text, sizeof(text), "%s", online::StatusText().c_str());
             break;
     }
 }
@@ -777,7 +785,7 @@ bool rows::SyncNetworkingEdits() {
     if (!host::ConsumeOnlineSettingsChanged(&nick, &has_nick, &server, &has_server)) return false;
     game::Options& o = game::Opt();
     if (has_nick) o.online_nickname = nick.empty() ? "Player" : nick;
-    if (has_server) o.online_server = server.empty() ? "localhost" : server;
+    if (has_server) o.online_server = server.empty() ? "localhost:7777" : server;
     Changed();
     return true;
 }

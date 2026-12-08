@@ -88,7 +88,7 @@ void PromptOnlineNickname(const std::string& current) {
 }
 
 void PromptOnlineServer(const std::string& current) {
-    PromptOnlineField(1, "Set Server URL", current, "localhost", 128);
+    PromptOnlineField(1, "Set Server URL", current, "localhost:7777", 128);
 }
 
 bool ConsumeOnlineSettingsChanged(std::string* out_nickname, bool* has_nickname,
@@ -123,7 +123,7 @@ Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeOnOnlineField
             host::g_pending_nickname = text.empty() ? "Player" : text;
             host::g_has_pending_nickname = true;
         } else if (field == 1) {
-            host::g_pending_server = text.empty() ? "localhost" : text;
+            host::g_pending_server = text.empty() ? "localhost:7777" : text;
             host::g_has_pending_server = true;
         }
     }

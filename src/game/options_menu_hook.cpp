@@ -7,6 +7,7 @@
 
 #include "common/menu.h"
 #include "common/mouse_keyboard.h"
+#include "common/online_client.h"
 #include "core/log.h"
 #include "cpu/x86_context.h"
 #include "cpu/x86_ops.h"
@@ -648,9 +649,12 @@ extern "C" void sub_0018D610(X86Context& ctx, uint8_t* base) {
 // Live-rebuild root Options list when switching between touchscreen and external controller while Options is open,
 // and refresh native Networking rows when Android dialog text edits arrive.
 extern "C" void sub_0018D590(X86Context& ctx, uint8_t* base) {
-    if (g_native_page.load(std::memory_order_relaxed) == static_cast<int>(NativePage::Networking) &&
-        app::rows::SyncNetworkingEdits()) {
-        RefreshVisibleRows(ctx, base);
+    if (g_native_page.load(std::memory_order_relaxed) == static_cast<int>(NativePage::Networking)) {
+        const bool edits_changed = app::rows::SyncNetworkingEdits();
+        const bool status_changed = online::ConsumeStatusChanged();
+        if (edits_changed || status_changed) {
+            RefreshVisibleRows(ctx, base);
+        }
     }
     if (!g_rebuilding_options &&
         g_native_page.load(std::memory_order_relaxed) == static_cast<int>(NativePage::None) &&

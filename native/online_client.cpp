@@ -1,0 +1,675 @@
+#include "common/online_client.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <jni.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_system.h>
+
+#include "core/log.h"
+
+namespace online {
+
+namespace {
+
+constexpr uint8_t kPacketMagic[4] = {'M', 'C', '3', 'D'};
+constexpr size_t kVehiclePacketBytes = 32u;
+constexpr uint64_t kPeerStaleTimeoutMs = 5000ull;
+constexpr uint64_t kSendIntervalMs = 50ull;         // 20 Hz Career Cruise state sync
+constexpr uint64_t kTelemetrySummaryMs = 5000ull;   // 5s complex telemetry dump in network_log.txt
+
+struct RemotePeer {
+    uint32_t player_id = 0;
+    uint32_t city_id = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float yaw = 0.0f;
+    float speed_mps = 0.0f;
+    uint64_t last_rx_ms = 0;
+    uint64_t rx_packets = 0;
+};
+
+template <typename F>
+void WithActivity(const char* name, const char* sig, F&& call) {
+    auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (!env || !activity) return;
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID m = env->GetMethodID(cls, name, sig);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (m) call(env, activity, m);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+}
+
+uint64_t SteadyNowMs() {
+    auto since = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(since).count());
+}
+
+const char* CityNameForId(uint32_t city_id) {
+    switch (city_id) {
+        case 0u: return "SanDiego";
+        case 1u: return "Atlanta";
+        case 2u: return "Detroit";
+        case 3u: return "Tokyo";
+        default: return "SanDiego";
+    }
+}
+
+std::mutex g_log_mu;
+std::FILE* g_log_fp = nullptr;
+bool g_log_open_attempted = false;
+std::atomic<bool> g_online_enabled{false};
+
+void EnsureLogOpenLocked() {
+    if (g_log_fp || g_log_open_attempted) return;
+    g_log_open_attempted = true;
+
+    const char* candidates[] = {
+        "/sdcard/mc3dr/network_log.txt",
+        "/storage/emulated/0/mc3dr/network_log.txt",
+        "network_log.txt",
+    };
+    const char* chosen = nullptr;
+    for (const char* path : candidates) {
+        g_log_fp = std::fopen(path, "a");
+        if (g_log_fp) {
+            chosen = path;
+            break;
+        }
+    }
+    if (!g_log_fp) {
+        LOGE("[ONLINE] failed to open network_log.txt for writing");
+        return;
+    }
+
+    auto now = std::chrono::system_clock::now();
+    std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_val{};
+    localtime_r(&tt, &tm_val);
+    char date_buf[64];
+    std::strftime(date_buf, sizeof(date_buf), "%Y-%m-%d %H:%M:%S", &tm_val);
+    std::fprintf(g_log_fp,
+                 "\n====================================================================\n"
+                 "=== MC3D-Remix Online Network Debug Log (Session %s) ===\n"
+                 "=== Path: %s ===\n"
+                 "====================================================================\n",
+                 date_buf, chosen ? chosen : "unknown");
+    std::fflush(g_log_fp);
+}
+
+void WriteLogLine(const char* level, const char* subsys, const char* msg) {
+    if (!g_online_enabled.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(g_log_mu);
+    EnsureLogOpenLocked();
+    if (!g_log_fp) return;
+
+    auto now = std::chrono::system_clock::now();
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+    std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_val{};
+    localtime_r(&tt, &tm_val);
+    char time_buf[32];
+    std::strftime(time_buf, sizeof(time_buf), "%H:%M:%S", &tm_val);
+
+    std::fprintf(g_log_fp, "[%s.%03lld] [%-5s] [%-8s] %s\n",
+                 time_buf, static_cast<long long>(ms.count()),
+                 level ? level : "INFO",
+                 subsys ? subsys : "NET",
+                 msg ? msg : "");
+    std::fflush(g_log_fp);
+}
+
+std::mutex g_mu;
+bool g_last_enabled = false;
+std::string g_last_url;
+std::string g_last_user;
+std::string g_status_text = "Offline";
+std::atomic<int> g_state{static_cast<int>(State::Offline)};
+std::atomic<uint32_t> g_player_id{0};
+std::atomic<uint32_t> g_online_count{0};
+std::atomic<bool> g_status_changed{false};
+
+std::mutex g_cruise_mu;
+bool g_in_cruise_room = false;
+uint32_t g_joined_city_id = 0xFFFFFFFFu;
+uint64_t g_last_tx_ms = 0;
+uint64_t g_last_summary_ms = 0;
+uint64_t g_tx_packets = 0;
+uint64_t g_tx_bytes = 0;
+uint64_t g_rx_packets = 0;
+uint64_t g_rx_bytes = 0;
+float g_local_x = 0.0f, g_local_y = 0.0f, g_local_z = 0.0f, g_local_yaw = 0.0f;
+bool g_local_valid = false;
+std::unordered_map<uint32_t, RemotePeer> g_peers;
+
+std::mutex g_cam_mu;
+float g_view[16]{};
+float g_proj[16]{};
+bool g_cam_valid = false;
+
+void CallConnectLocked() {
+    const std::string url = g_last_url.empty() ? "localhost:7777" : g_last_url;
+    const std::string user = g_last_user.empty() ? "Player" : g_last_user;
+    WithActivity("onlineConnect", "(Ljava/lang/String;Ljava/lang/String;)V",
+                 [&](JNIEnv* env, jobject a, jmethodID m) {
+                     jstring jurl = env->NewStringUTF(url.c_str());
+                     jstring juser = env->NewStringUTF(user.c_str());
+                     env->CallVoidMethod(a, m, jurl, juser);
+                     env->DeleteLocalRef(jurl);
+                     env->DeleteLocalRef(juser);
+                 });
+}
+
+void CallDisconnect() {
+    WithActivity("onlineDisconnect", "()V",
+                 [](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m); });
+}
+
+void MulVec4Mat4(const float v[4], const float m[16], float out[4]) {
+    for (int col = 0; col < 4; ++col) {
+        out[col] = v[0] * m[0 * 4 + col] +
+                   v[1] * m[1 * 4 + col] +
+                   v[2] * m[2 * 4 + col] +
+                   v[3] * m[3 * 4 + col];
+    }
+}
+
+void WriteU32LE(uint8_t* dst, uint32_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    dst[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    dst[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+void WriteF32LE(uint8_t* dst, float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    WriteU32LE(dst, bits);
+}
+
+uint32_t ReadU32LE(const uint8_t* src) {
+    return uint32_t(src[0]) |
+           (uint32_t(src[1]) << 8) |
+           (uint32_t(src[2]) << 16) |
+           (uint32_t(src[3]) << 24);
+}
+
+float ReadF32LE(const uint8_t* src) {
+    const uint32_t bits = ReadU32LE(src);
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+}  // namespace
+
+void LogNet(const char* level, const char* subsys, const char* fmt, ...) {
+    if (!g_online_enabled.load(std::memory_order_relaxed)) return;
+    char buf[768];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    WriteLogLine(level, subsys, buf);
+}
+
+void SyncConfig(bool enabled, const std::string& server_url, const std::string& username) {
+    const std::string norm_url = server_url.empty() ? "localhost:7777" : server_url;
+    const std::string norm_user = username.empty() ? "Player" : username;
+
+    bool need_connect = false;
+    bool need_disconnect = false;
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        if (enabled == g_last_enabled && norm_url == g_last_url && norm_user == g_last_user) {
+            return;
+        }
+        g_last_enabled = enabled;
+        g_last_url = norm_url;
+        g_last_user = norm_user;
+        if (enabled) {
+            g_online_enabled.store(true, std::memory_order_release);
+            need_connect = true;
+            g_status_text = "Connecting...";
+            g_state.store(static_cast<int>(State::Connecting), std::memory_order_relaxed);
+            g_status_changed.store(true, std::memory_order_release);
+        } else {
+            need_disconnect = true;
+            g_status_text = "Offline";
+            g_state.store(static_cast<int>(State::Offline), std::memory_order_relaxed);
+            g_player_id.store(0, std::memory_order_relaxed);
+            g_online_count.store(0, std::memory_order_relaxed);
+            g_status_changed.store(true, std::memory_order_release);
+        }
+    }
+
+    if (need_connect) {
+        LogNet("INFO", "CONFIG", "Online Mode ENABLED | url='%s' | username='%s'",
+               norm_url.c_str(), norm_user.c_str());
+        {
+            std::lock_guard<std::mutex> clock(g_cruise_mu);
+            g_in_cruise_room = false;
+            g_joined_city_id = 0xFFFFFFFFu;
+            g_peers.clear();
+        }
+        std::lock_guard<std::mutex> lock(g_mu);
+        CallConnectLocked();
+    } else if (need_disconnect) {
+        LogNet("INFO", "CONFIG", "Online Mode DISABLED | disconnecting cleanly");
+        g_online_enabled.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> clock(g_cruise_mu);
+            g_in_cruise_room = false;
+            g_joined_city_id = 0xFFFFFFFFu;
+            g_peers.clear();
+        }
+        CallDisconnect();
+    }
+}
+
+void ReconnectNow() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (!g_last_enabled) return;
+    LogNet("INFO", "CONFIG", "Manual reconnect requested | url='%s' | username='%s'",
+           g_last_url.c_str(), g_last_user.c_str());
+    g_status_text = "Connecting...";
+    g_state.store(static_cast<int>(State::Connecting), std::memory_order_relaxed);
+    g_status_changed.store(true, std::memory_order_release);
+    CallConnectLocked();
+}
+
+void SendText(const std::string& msg) {
+    if (!IsConnected()) return;
+    LogNet("TX", "WS_TEXT", ">> %s", msg.c_str());
+    WithActivity("onlineSendText", "(Ljava/lang/String;)V",
+                 [&](JNIEnv* env, jobject a, jmethodID m) {
+                     jstring jmsg = env->NewStringUTF(msg.c_str());
+                     env->CallVoidMethod(a, m, jmsg);
+                     env->DeleteLocalRef(jmsg);
+                 });
+}
+
+void SendBinary(const uint8_t* data, size_t len) {
+    if (!IsConnected() || !data || len == 0) return;
+    WithActivity("onlineSendBinary", "([B)V",
+                 [&](JNIEnv* env, jobject a, jmethodID m) {
+                     jbyteArray arr = env->NewByteArray(static_cast<jsize>(len));
+                     if (!arr) return;
+                     env->SetByteArrayRegion(arr, 0, static_cast<jsize>(len),
+                                             reinterpret_cast<const jbyte*>(data));
+                     env->CallVoidMethod(a, m, arr);
+                     env->DeleteLocalRef(arr);
+                 });
+}
+
+void JoinCity(const std::string& city) {
+    SendText("JOIN_CITY " + city);
+}
+
+void LeaveCity() {
+    SendText("LEAVE");
+}
+
+void SetCameraMatrices(const float view[16], const float proj[16]) {
+    if (!g_online_enabled.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(g_cam_mu);
+    std::memcpy(g_view, view, sizeof(g_view));
+    std::memcpy(g_proj, proj, sizeof(g_proj));
+    g_cam_valid = true;
+}
+
+void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
+                float px, float py, float pz, float yaw, float speed_mps) {
+    if (!g_online_enabled.load(std::memory_order_relaxed)) return;
+
+    const bool connected = IsConnected();
+    const uint32_t my_id = PlayerId();
+    const uint64_t now_ms = SteadyNowMs();
+
+    bool do_join = false;
+    bool do_leave = false;
+    std::string join_city_name;
+    bool do_send_pkt = false;
+    uint8_t pkt[kVehiclePacketBytes]{};
+    bool do_summary = false;
+    uint64_t s_tx_p = 0, s_tx_b = 0, s_rx_p = 0, s_rx_b = 0;
+    size_t s_peer_cnt = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(g_cruise_mu);
+        g_local_valid = has_car;
+        if (has_car) {
+            g_local_x = px;
+            g_local_y = py;
+            g_local_z = pz;
+            g_local_yaw = yaw;
+        }
+
+        // Prune stale remote peers
+        for (auto it = g_peers.begin(); it != g_peers.end();) {
+            if (now_ms > it->second.last_rx_ms + kPeerStaleTimeoutMs) {
+                LogNet("WARN", "CRUISE", "Peer #%u timed out (>%llums without state packet), removed",
+                       it->first, static_cast<unsigned long long>(kPeerStaleTimeoutMs));
+                it = g_peers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        if (!connected || my_id == 0u) {
+            if (g_in_cruise_room) {
+                g_in_cruise_room = false;
+                g_joined_city_id = 0xFFFFFFFFu;
+                g_peers.clear();
+            }
+            return;
+        }
+
+        if (in_career_cruise && has_car) {
+            if (!g_in_cruise_room || g_joined_city_id != city_id) {
+                g_in_cruise_room = true;
+                g_joined_city_id = city_id;
+                g_peers.clear();
+                do_join = true;
+                join_city_name = CityNameForId(city_id);
+            }
+
+            if (now_ms >= g_last_tx_ms + kSendIntervalMs) {
+                g_last_tx_ms = now_ms;
+                std::memcpy(pkt, kPacketMagic, 4);
+                WriteU32LE(pkt + 4, my_id);
+                WriteU32LE(pkt + 8, city_id);
+                WriteF32LE(pkt + 12, px);
+                WriteF32LE(pkt + 16, py);
+                WriteF32LE(pkt + 20, pz);
+                WriteF32LE(pkt + 24, yaw);
+                WriteF32LE(pkt + 28, speed_mps);
+                do_send_pkt = true;
+                ++g_tx_packets;
+                g_tx_bytes += kVehiclePacketBytes;
+            }
+
+            if (now_ms >= g_last_summary_ms + kTelemetrySummaryMs) {
+                g_last_summary_ms = now_ms;
+                do_summary = true;
+                s_tx_p = g_tx_packets;
+                s_tx_b = g_tx_bytes;
+                s_rx_p = g_rx_packets;
+                s_rx_b = g_rx_bytes;
+                s_peer_cnt = g_peers.size();
+            }
+        } else if (g_in_cruise_room) {
+            g_in_cruise_room = false;
+            g_joined_city_id = 0xFFFFFFFFu;
+            g_peers.clear();
+            do_leave = true;
+        }
+    }
+
+    if (do_join) {
+        LogNet("INFO", "CRUISE", "Entered Career Cruise in %s (city_id=%u) | my_id=%u | pos=(%.1f, %.1f, %.1f)",
+               join_city_name.c_str(), city_id, my_id, px, py, pz);
+        JoinCity(join_city_name);
+    } else if (do_leave) {
+        LogNet("INFO", "CRUISE", "Left Career Cruise -> sending LEAVE");
+        LeaveCity();
+    }
+
+    if (do_send_pkt) {
+        SendBinary(pkt, kVehiclePacketBytes);
+    }
+
+    if (do_summary) {
+        LogNet("STAT", "CRUISE",
+               "city=%s(%u) id=%u online=%u peers=%zu | local=(%.1f,%.1f,%.1f yaw=%.2f) | tx=%llu pkts (%llu B) | rx=%llu pkts (%llu B)",
+               CityNameForId(city_id), city_id, my_id, OnlineCount(), s_peer_cnt,
+               px, py, pz, yaw,
+               static_cast<unsigned long long>(s_tx_p), static_cast<unsigned long long>(s_tx_b),
+               static_cast<unsigned long long>(s_rx_p), static_cast<unsigned long long>(s_rx_b));
+    }
+}
+
+void CollectRemoteArrows(float screen_w, float screen_h, std::vector<RemoteArrow>& out) {
+    out.clear();
+    if (!g_online_enabled.load(std::memory_order_relaxed) || !IsConnected()) return;
+    if (screen_w < 16.0f || screen_h < 16.0f) return;
+
+    float view[16], proj[16];
+    {
+        std::lock_guard<std::mutex> lock(g_cam_mu);
+        if (!g_cam_valid) return;
+        std::memcpy(view, g_view, sizeof(view));
+        std::memcpy(proj, g_proj, sizeof(proj));
+    }
+
+    const uint64_t now_ms = SteadyNowMs();
+    std::vector<RemotePeer> snap;
+    uint32_t cur_city = 0xFFFFFFFFu;
+    float lx = 0.0f, ly = 0.0f, lz = 0.0f;
+    bool have_local = false;
+    {
+        std::lock_guard<std::mutex> lock(g_cruise_mu);
+        if (!g_in_cruise_room || g_peers.empty()) return;
+        cur_city = g_joined_city_id;
+        lx = g_local_x;
+        ly = g_local_y;
+        lz = g_local_z;
+        have_local = g_local_valid;
+        snap.reserve(g_peers.size());
+        for (const auto& [pid, peer] : g_peers) {
+            if (peer.city_id == cur_city && now_ms <= peer.last_rx_ms + kPeerStaleTimeoutMs) {
+                snap.push_back(peer);
+            }
+        }
+    }
+
+    const float scale = std::clamp(screen_h / 1080.0f, 0.55f, 1.5f);
+    for (const auto& peer : snap) {
+        // Project point slightly above the remote player's car roof (no name text, just compact yellow arrow)
+        const float world_pos[4] = {peer.x, peer.y + 2.25f, peer.z, 1.0f};
+        float view_pos[4], clip[4];
+        MulVec4Mat4(world_pos, view, view_pos);
+        MulVec4Mat4(view_pos, proj, clip);
+        if (!std::isfinite(clip[3]) || clip[3] <= 0.15f) continue;
+
+        const float nx = clip[0] / clip[3];
+        const float ny = clip[1] / clip[3];
+        if (!std::isfinite(nx) || !std::isfinite(ny)) continue;
+        if (nx < -1.05f || nx > 1.05f || ny < -1.05f || ny > 1.05f) continue;
+
+        const float sx = (nx * 0.5f + 0.5f) * screen_w;
+        const float sy = (0.5f - ny * 0.5f) * screen_h;
+
+        float dist = 30.0f;
+        if (have_local) {
+            const float dx = peer.x - lx;
+            const float dy = peer.y - ly;
+            const float dz = peer.z - lz;
+            dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+
+        // Reduced compact arrow size (smaller than MC3's stock opponent arrows): 13..22px at 1080p
+        const float t = std::clamp(1.0f - (dist - 8.0f) / 140.0f, 0.0f, 1.0f);
+        const float size_px = (13.0f + 9.0f * t) * scale;
+
+        out.push_back(RemoteArrow{peer.player_id, sx, sy, size_px, dist});
+    }
+}
+
+bool IsConnected() {
+    return g_state.load(std::memory_order_relaxed) == static_cast<int>(State::Connected);
+}
+
+State CurrentState() {
+    return static_cast<State>(g_state.load(std::memory_order_relaxed));
+}
+
+uint32_t PlayerId() {
+    return g_player_id.load(std::memory_order_relaxed);
+}
+
+uint32_t OnlineCount() {
+    return g_online_count.load(std::memory_order_relaxed);
+}
+
+std::string StatusText() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_status_text;
+}
+
+bool ConsumeStatusChanged() {
+    return g_status_changed.exchange(false, std::memory_order_acq_rel);
+}
+
+}  // namespace online
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineStatus(
+    JNIEnv* env, jclass, jint state, jstring status_text, jint player_id, jint online_count) {
+    std::string text;
+    if (status_text) {
+        const char* chars = env->GetStringUTFChars(status_text, nullptr);
+        if (chars) {
+            text = chars;
+            env->ReleaseStringUTFChars(status_text, chars);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(online::g_mu);
+        online::g_status_text = text.empty() ? "Offline" : text;
+    }
+    online::g_state.store(state, std::memory_order_relaxed);
+    online::g_player_id.store(static_cast<uint32_t>(player_id > 0 ? player_id : 0),
+                              std::memory_order_relaxed);
+    online::g_online_count.store(static_cast<uint32_t>(online_count > 0 ? online_count : 0),
+                                 std::memory_order_relaxed);
+    online::g_status_changed.store(true, std::memory_order_release);
+
+    if (state != static_cast<int>(online::State::Connected)) {
+        std::lock_guard<std::mutex> clock(online::g_cruise_mu);
+        online::g_in_cruise_room = false;
+        online::g_joined_city_id = 0xFFFFFFFFu;
+        online::g_peers.clear();
+    }
+
+    online::LogNet("STATE", "STATUS", "state=%d text='%s' player_id=%d online_count=%d",
+                   int(state), text.c_str(), int(player_id), int(online_count));
+    LOGI("[ONLINE] status=%s (state=%d id=%d online=%d)", text.c_str(), int(state),
+         int(player_id), int(online_count));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineLog(
+    JNIEnv* env, jclass, jstring level, jstring subsys, jstring message) {
+    std::string lvl = "INFO", sub = "WS", msg;
+    if (level) {
+        if (const char* s = env->GetStringUTFChars(level, nullptr)) {
+            lvl = s;
+            env->ReleaseStringUTFChars(level, s);
+        }
+    }
+    if (subsys) {
+        if (const char* s = env->GetStringUTFChars(subsys, nullptr)) {
+            sub = s;
+            env->ReleaseStringUTFChars(subsys, s);
+        }
+    }
+    if (message) {
+        if (const char* s = env->GetStringUTFChars(message, nullptr)) {
+            msg = s;
+            env->ReleaseStringUTFChars(message, s);
+        }
+    }
+    online::WriteLogLine(lvl.c_str(), sub.c_str(), msg.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
+    JNIEnv* env, jclass, jstring line) {
+    if (!line) return;
+    const char* chars = env->GetStringUTFChars(line, nullptr);
+    if (!chars) return;
+    std::string msg(chars);
+    env->ReleaseStringUTFChars(line, chars);
+
+    online::LogNet("RX", "WS_TEXT", "<< %s", msg.c_str());
+    LOGI("[ONLINE] << %s", msg.c_str());
+
+    if (msg.rfind("PLAYER_LEFT ", 0) == 0) {
+        const uint32_t left_id = static_cast<uint32_t>(std::strtoul(msg.c_str() + 12, nullptr, 10));
+        if (left_id != 0u) {
+            std::lock_guard<std::mutex> lock(online::g_cruise_mu);
+            if (online::g_peers.erase(left_id) > 0u) {
+                online::LogNet("INFO", "CRUISE", "Removed remote peer #%u on PLAYER_LEFT", left_id);
+            }
+        }
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineBinary(
+    JNIEnv* env, jclass, jbyteArray data) {
+    if (!data) return;
+    const jsize len = env->GetArrayLength(data);
+    if (len < static_cast<jsize>(online::kVehiclePacketBytes)) return;
+
+    uint8_t buf[online::kVehiclePacketBytes];
+    env->GetByteArrayRegion(data, 0, static_cast<jsize>(online::kVehiclePacketBytes),
+                            reinterpret_cast<jbyte*>(buf));
+
+    if (std::memcmp(buf, online::kPacketMagic, 4) != 0) return;
+    const uint32_t pid = online::ReadU32LE(buf + 4);
+    const uint32_t city_id = online::ReadU32LE(buf + 8);
+    const float px = online::ReadF32LE(buf + 12);
+    const float py = online::ReadF32LE(buf + 16);
+    const float pz = online::ReadF32LE(buf + 20);
+    const float yaw = online::ReadF32LE(buf + 24);
+    const float speed = online::ReadF32LE(buf + 28);
+
+    if (pid == 0u || pid == online::PlayerId()) return;
+    if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) return;
+
+    const uint64_t now_ms = online::SteadyNowMs();
+    bool first_seen = false;
+    {
+        std::lock_guard<std::mutex> lock(online::g_cruise_mu);
+        ++online::g_rx_packets;
+        online::g_rx_bytes += static_cast<uint64_t>(len);
+        auto it = online::g_peers.find(pid);
+        if (it == online::g_peers.end()) {
+            first_seen = true;
+            online::g_peers[pid] = online::RemotePeer{pid, city_id, px, py, pz, yaw, speed, now_ms, 1u};
+        } else {
+            it->second.city_id = city_id;
+            it->second.x = px;
+            it->second.y = py;
+            it->second.z = pz;
+            it->second.yaw = yaw;
+            it->second.speed_mps = speed;
+            it->second.last_rx_ms = now_ms;
+            ++it->second.rx_packets;
+        }
+    }
+
+    if (first_seen) {
+        online::LogNet("RX", "PEER",
+                       "Discovered remote player #%u in %s(%u) at pos=(%.1f, %.1f, %.1f) yaw=%.2f",
+                       pid, online::CityNameForId(city_id), city_id, px, py, pz, yaw);
+    }
+}

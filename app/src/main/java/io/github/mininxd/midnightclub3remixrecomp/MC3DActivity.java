@@ -56,6 +56,7 @@ public class MC3DActivity extends SDLActivity {
     private final GameImporter importer = new GameImporter(this);
     private boolean importing;  // the file picker or the copy is up: nothing else is asked meanwhile
     private boolean checking;   // a check asked from the menu is under way
+    private final OnlineClient onlineClient = new OnlineClient();
 
     @Override
     protected String[] getLibraries() {
@@ -301,6 +302,28 @@ public class MC3DActivity extends SDLActivity {
         hideSoftKeyboard();
         askForGame();
         tellOfUpdate();
+    }
+
+    public void onlineConnect(final String url, final String username) {
+        onlineClient.connect(url, username);
+    }
+
+    public void onlineDisconnect() {
+        onlineClient.disconnect();
+    }
+
+    public void onlineSendText(final String msg) {
+        onlineClient.sendText(msg);
+    }
+
+    public void onlineSendBinary(final byte[] data) {
+        onlineClient.sendBinary(data);
+    }
+
+    @Override
+    protected void onDestroy() {
+        onlineClient.disconnect();
+        super.onDestroy();
     }
 
     @Override

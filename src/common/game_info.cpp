@@ -7,6 +7,7 @@
 #include "audio/output.h"
 #include "common/menu.h"
 #include "common/mouse_keyboard.h"
+#include "common/online_client.h"
 #include "common/options.h"
 
 namespace game {
@@ -44,7 +45,7 @@ void Load(const void* table) {
     o.online_nickname = t["online_nickname"].value_or(o.online_nickname);
     o.online_server = t["online_server"].value_or(o.online_server);
     if (o.online_nickname.empty()) o.online_nickname = "Player";
-    if (o.online_server.empty()) o.online_server = "localhost";
+    if (o.online_server.empty() || o.online_server == "localhost") o.online_server = "localhost:7777";
     if (const toml::table* keys = t["keys"].as_table())
         for (auto&& [id, value] : *keys)
             if (auto v = value.value<std::string>()) o.keys[std::string(id.str())] = *v;
@@ -54,6 +55,7 @@ void Init() {
     BootLanguage();
     input::LoadBindings();
     audio::SetOutputMode(Opt().audio_output);
+    online::SyncConfig(Opt().online_mode, Opt().online_server, Opt().online_nickname);
 }
 
 void Save(void* table) {

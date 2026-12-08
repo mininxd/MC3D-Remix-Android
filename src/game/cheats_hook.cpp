@@ -4,6 +4,8 @@
 #include "app/app.h"
 #include "common/aspect.h"
 #include "common/mouse_keyboard.h"
+#include "common/online_client.h"
+#include "common/options.h"
 #include "core/log.h"
 #include "cpu/x86_ops.h"
 #include "game/guest_mem_safe.h"
@@ -1318,6 +1320,56 @@ void UpdateTouchTelemetry() {
     }
 }
 
+void TickOnlineCruise() {
+    if (!game::Opt().online_mode) return;
+
+    const bool in_career = (safe_mem::Read32(kGameStateAddr, 0u) == 2u);
+    const bool in_gameplay =
+        (game::Telemetry().context.load(std::memory_order_relaxed) == game::UiContext::Gameplay) &&
+        !game::Telemetry().in_city_map.load(std::memory_order_relaxed) &&
+        !game::Telemetry().in_game_pause.load(std::memory_order_relaxed);
+
+    const uint32_t race_timer = safe_mem::Read32(0x00557EECu, 0u);
+    const uint32_t race_state = race_timer ? safe_mem::Read32(race_timer + 0x04u, 0u) : 0u;
+    const uint32_t car_mgr = safe_mem::Read32(0x00558814u, 0u);
+    const uint32_t player_car = car_mgr ? safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
+    const uint32_t veh_p14 = player_car ? safe_mem::Read32(player_car + 0x14u, 0u) : 0u;
+    const uint32_t veh_phys = veh_p14 ? safe_mem::Read32(veh_p14 + 0x08u, 0u) : 0u;
+    const uint32_t veh_mat = veh_p14 ? safe_mem::Read32(veh_p14 + 0x1Cu, 0u) : 0u;
+
+    const bool not_in_race = (veh_phys != 0u) &&
+                             ((safe_mem::Read8(veh_phys + 0x15Cu, 0u) & 0x02u) == 0u) &&
+                             (race_state != 2u) && (race_state != 4u) && (race_state < 7u);
+
+    const uint32_t rs = safe_mem::Read32(kRaceSettingsPtrAddr, 0u);
+    const uint32_t city_id = rs ? safe_mem::Read32(rs, 0u) : 0u;
+
+    bool has_car = false;
+    float px = 0.0f, py = 0.0f, pz = 0.0f, yaw = 0.0f;
+    if (veh_mat != 0u && safe_mem::CanAccess(veh_mat, 0x40u)) {
+        auto read_f32 = [](uint32_t va, uint32_t off) -> float {
+            const uint32_t bits = safe_mem::Read32(va, off);
+            float out = 0.0f;
+            std::memcpy(&out, &bits, sizeof(out));
+            return out;
+        };
+        px = read_f32(veh_mat, 0x34u);
+        py = read_f32(veh_mat, 0x38u);
+        pz = read_f32(veh_mat, 0x3Cu);
+        const float fx = -read_f32(veh_mat, 0x28u);
+        const float fz = -read_f32(veh_mat, 0x30u);
+        if (std::isfinite(px) && std::isfinite(py) && std::isfinite(pz)) {
+            has_car = true;
+            if (std::isfinite(fx) && std::isfinite(fz) && (fx * fx + fz * fz) > 1e-4f) {
+                yaw = std::atan2(fx, fz);
+            }
+        }
+    }
+
+    const bool in_career_cruise = in_career && in_gameplay && not_in_race && has_car;
+    online::TickCruise(in_career_cruise, city_id, has_car, px, py, pz, yaw, 0.0f);
+}
+
 void OnFrameTick() {
     UpdateTouchTelemetry();
     ResetCheatsOnSaveSwitch();
@@ -1325,6 +1377,7 @@ void OnFrameTick() {
     ApplyTrafficSettings();
     ApplyArcadeSettings();
     ApplyFullThrottleNos();
+    TickOnlineCruise();
 }
 
 }  // namespace game::cheats

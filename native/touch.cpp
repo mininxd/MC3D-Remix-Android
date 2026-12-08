@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "app/app.h"
+#include "common/online_client.h"
 #include "common/aspect.h"
 #include "common/keys.h"
 #include "common/menu.h"
@@ -924,6 +925,7 @@ struct GlyphUv {
     bool valid = false;
 };
 AtlasUv g_atlas_uv[kSkins][kSvgIconCount]{};
+AtlasUv g_online_player_arrow_uv{};
 GlyphUv g_font_uv[95]{};  // ASCII 32..126
 float g_font_cap_center = 0.36f;  // baseline offset from vertical center (fraction of line_h)
 std::atomic<bool> g_skin_ready{false};
@@ -3066,8 +3068,32 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
     const float w = (screen_w > 1.0f) ? screen_w : Width();
     const float h = (screen_h > 1.0f) ? screen_h : Height();
 
-    // Always render Display Logs (Off / Minimal / Full) even when touch controls are faded out (controller active)
+    // Always render Display Logs (Off / Minimal / Full) and Online Player yellow arrows even when touch controls are faded out
     if (!editing) {
+        if (g_skin_ready.load(std::memory_order_relaxed) && g_online_player_arrow_uv.valid &&
+            game::Opt().online_mode &&
+            game::Telemetry().context.load(std::memory_order_relaxed) == game::UiContext::Gameplay &&
+            !game::Telemetry().in_city_map.load(std::memory_order_relaxed) &&
+            !game::Telemetry().in_game_pause.load(std::memory_order_relaxed)) {
+            static thread_local std::vector<online::RemoteArrow> s_arrows;
+            online::CollectRemoteArrows(w, h, s_arrows);
+            for (const auto& ar : s_arrows) {
+                const float half_w = ar.size_px * 0.55f;
+                const float height = ar.size_px;
+                const float x0 = ar.screen_x - half_w;
+                const float y0 = ar.screen_y - height;
+                const float x1 = ar.screen_x + half_w;
+                const float y1 = ar.screen_y;
+                out.push_back(Quad{
+                    x0, y0, x1, y1,
+                    g_online_player_arrow_uv.u0, g_online_player_arrow_uv.v0,
+                    g_online_player_arrow_uv.u1, g_online_player_arrow_uv.v1,
+                    1.0f, 1.0f, 1.0f, 0.96f,
+                    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                    0u,
+                });
+            }
+        }
         EmitDisplayLogsOverlay(out, w, h, fade_alpha > 0.05f);
     }
 
@@ -3863,6 +3889,48 @@ bool LoadSkin(std::vector<uint8_t>& rgba, uint32_t& out_w, uint32_t& out_h) {
             cur_x += spec.cell_w + kPad;
             row_h = std::max(row_h, spec.cell_h);
             ++loaded_count;
+        }
+    }
+
+    // Bake compact MC3-style yellow downward racer arrow for online players (no username text)
+    g_online_player_arrow_uv = AtlasUv{};
+    {
+        static constexpr const char kYellowRacerArrowSvg[] =
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
+            "<polygon points='8,10 56,10 32,56' fill='#141414' fill-opacity='0.92'/>"
+            "<polygon points='13,13 51,13 32,50' fill='#FFD829'/>"
+            "<polygon points='17,15 47,15 32,33' fill='#FFF078'/>"
+            "<polygon points='32,33 47,15 32,50' fill='#E8A800'/>"
+            "</svg>";
+        constexpr uint32_t kArrowCell = 64u;
+        auto doc = lunasvg::Document::loadFromData(kYellowRacerArrowSvg, sizeof(kYellowRacerArrowSvg) - 1u);
+        if (doc) {
+            auto bmp = doc->renderToBitmap(kArrowCell, kArrowCell, 0x00000000u);
+            if (bmp.valid()) {
+                bmp.convertToRGBA();
+                if (cur_x + kArrowCell + kPad > kAtlasW) {
+                    cur_x = kPad;
+                    cur_y += row_h + kPad;
+                    row_h = 0;
+                }
+                if (cur_y + kArrowCell + kPad <= 920u) {
+                    const uint8_t* src = bmp.data();
+                    const uint32_t src_stride = bmp.stride();
+                    for (uint32_t y = 0; y < kArrowCell; ++y) {
+                        uint8_t* dst = &rgba[(size_t(cur_y + y) * kAtlasW + cur_x) * 4u];
+                        std::memcpy(dst, src + size_t(y) * src_stride, size_t(kArrowCell) * 4u);
+                    }
+                    g_online_player_arrow_uv = AtlasUv{
+                        float(cur_x) / float(kAtlasW),
+                        float(cur_y) / float(kAtlasH),
+                        float(cur_x + kArrowCell) / float(kAtlasW),
+                        float(cur_y + kArrowCell) / float(kAtlasH),
+                        true,
+                    };
+                    cur_x += kArrowCell + kPad;
+                    row_h = std::max(row_h, kArrowCell);
+                }
+            }
         }
     }
 

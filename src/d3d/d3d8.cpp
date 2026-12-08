@@ -9,6 +9,7 @@
 
 #include "app/app.h"
 #include "common/menu.h"
+#include "common/online_client.h"
 #include "common/options.h"
 #include "core/diag.h"
 #include "d3d/gpu_frame.h"
@@ -884,6 +885,14 @@ HLE_STDCALL(D3DDevice_SetTransform, 2) {
     std::memcpy(g_state.transforms[pc].data(), HostPtr(a[1]), 64);
     gpu::MarkStateDirty(t < 2 ? gpu::kDirtyTransformVP
                         : (t < 6 ? gpu::kDirtyTransformTex : gpu::kDirtyTransformW));
+    if (t < 2 && game::Opt().online_mode &&
+        g_state.viewport.width >= 320u && g_state.viewport.height >= 200u) {
+        const float* p = g_state.transforms[3].data();
+        if (std::fabs(p[15]) < 0.01f && std::fabs(p[11]) > 0.5f &&
+            std::fabs(p[0]) > 0.1f && std::fabs(p[5]) > 0.1f) {
+            online::SetCameraMatrices(g_state.transforms[2].data(), p);
+        }
+    }
     return 0;
 }
 

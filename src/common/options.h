@@ -61,7 +61,7 @@ struct Options {
     bool aimbot = false;
     bool online_mode = false;
     std::string online_nickname = "Player";
-    std::string online_server = "localhost";
+    std::string online_server = "localhost:7777";
     std::map<std::string, std::string> keys;
 };
 
