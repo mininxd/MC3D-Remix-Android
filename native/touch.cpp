@@ -3173,6 +3173,8 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
             static thread_local std::vector<online::RemoteArrow> s_arrows;
             online::CollectRemoteArrows(w, h, s_arrows);
             const bool show_names = game::Opt().online_show_names;
+            const uint32_t name_step = std::clamp<uint32_t>(game::Opt().online_name_size, 1u, 10u);
+            const float name_px = (2.0f + float(name_step) * 2.0f) * std::clamp(h / 1080.0f, 0.75f, 1.35f);
             for (const auto& ar : s_arrows) {
                 const float half_w = ar.size_px * 0.55f;
                 const float height = ar.size_px;
@@ -3189,9 +3191,9 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
                     0u,
                 });
                 if (show_names && !ar.nickname.empty()) {
-                    const float name_h = std::clamp(ar.size_px * 0.72f, 11.0f, 20.0f);
-                    const float name_cy = y0 - name_h * 0.70f;
-                    const float sh = std::max(1.2f, name_h * 0.08f);
+                    const float name_h = name_px;
+                    const float name_cy = y0 - name_h * 0.70f - 2.0f;
+                    const float sh = std::max(1.0f, name_h * 0.09f);
                     EmitTextCentered(out, ar.screen_x + sh, name_cy + sh, name_h,
                                      0.0f, 0.0f, 0.0f, 0.85f, ar.nickname.c_str());
                     EmitTextCentered(out, ar.screen_x, name_cy, name_h,

@@ -63,6 +63,7 @@ constexpr uint32_t kActionQualityOptions = 0x7F4Cu;
 constexpr uint32_t kActionTouchOptions = 0x7F4Eu;
 constexpr uint32_t kActionCheatCollections = 0x7F4Fu;
 constexpr uint32_t kActionServerStatus = 0x7F50u;
+constexpr uint32_t kActionOnlineOptions = 0x7F51u;
 constexpr uint32_t kFnMenuAction = 0x00163830u;
 constexpr uint32_t kFnMainMenuNetworking = 0x0018C5A0u;
 constexpr uint32_t kFnSettingCallback = 0x0018DB10u;
@@ -79,6 +80,7 @@ enum class NativePage : int {
     CheatCollections = 5,
     Networking = 6,
     ServerStatus = 7,
+    OnlineOptions = 8,
 };
 
 std::atomic<int> g_native_page{static_cast<int>(NativePage::None)};
@@ -332,6 +334,9 @@ void AppendCustomOptionsFallback(X86Context& ctx, uint8_t* base) {
         AppendRootOptionItem(ctx, base, list_va, owner_va, kActionDisplayOptions, "Display Options");
         AppendRootOptionItem(ctx, base, list_va, owner_va, kActionQualityOptions, "Quality Options");
         AppendRootOptionItem(ctx, base, list_va, owner_va, kActionTouchOptions, "Touchscreen Options");
+        if (!IsFrontendOptionsMenu() && game::cheats::BetaFeaturesActive() && game::Opt().online_mode) {
+            AppendRootOptionItem(ctx, base, list_va, owner_va, kActionOnlineOptions, "Online Options");
+        }
     }
     if (!g_inserted_cheat_collections && IsFrontendOptionsMenu()) {
         AppendRootOptionItem(ctx, base, list_va, owner_va, kActionCheatCollections, "Cheat Collections");
@@ -344,6 +349,7 @@ int ToAppPage(NativePage page) {
     if (page == NativePage::CheatCollections) return app::rows::kCheatCollectionsPage;
     if (page == NativePage::Networking) return app::rows::kNetworkingPage;
     if (page == NativePage::ServerStatus) return app::rows::kServerStatusPage;
+    if (page == NativePage::OnlineOptions) return app::rows::kOnlineOptionsPage;
     return app::rows::kDisplayPage;
 }
 
@@ -509,6 +515,7 @@ void ApplyNativeScreenTitle(X86Context& ctx, uint8_t* base, NativePage page) {
         else if (page == NativePage::CheatCollections) title = "Cheats";
         else if (page == NativePage::Networking) title = "Network";
         else if (page == NativePage::ServerStatus) title = "Stats";
+        else if (page == NativePage::OnlineOptions) title = "Online";
         else title = "Touch";
     } else {
         if (page == NativePage::Display) title = "Display Options";
@@ -516,6 +523,7 @@ void ApplyNativeScreenTitle(X86Context& ctx, uint8_t* base, NativePage page) {
         else if (page == NativePage::CheatCollections) title = "Cheat Collections";
         else if (page == NativePage::Networking) title = "Networking";
         else if (page == NativePage::ServerStatus) title = "Server Status";
+        else if (page == NativePage::OnlineOptions) title = "Online Options";
         else title = "Touchscreen";
     }
 
@@ -674,8 +682,13 @@ extern "C" void sub_00348D70(X86Context& ctx, uint8_t* base) {
                                  kActionQualityOptions, "Quality Options");
             AppendRootOptionItem(ctx, base, g_audio_list_va, g_audio_owner_va,
                                  kActionTouchOptions, "Touchscreen Options");
-            g_inserted_audio_subitems = true;
             g_options_shift += 3u;
+            if (!IsFrontendOptionsMenu() && game::cheats::BetaFeaturesActive() && game::Opt().online_mode) {
+                AppendRootOptionItem(ctx, base, g_audio_list_va, g_audio_owner_va,
+                                     kActionOnlineOptions, "Online Options");
+                g_options_shift += 1u;
+            }
+            g_inserted_audio_subitems = true;
         }
     }
 }
@@ -855,6 +868,10 @@ extern "C" void sub_00163830(X86Context& ctx, uint8_t* base) {
         g_native_page.store(static_cast<int>(NativePage::CheatCollections));
         if (game::safe_mem::CanAccess(ctx.esp + 4u, 4u)) X86_MEM32(ctx.esp + 4u) = kActionGameOptions;
         LOGI("[OK] options_menu: entering native Cheat Collections screen");
+    } else if (action == kActionOnlineOptions) {
+        g_native_page.store(static_cast<int>(NativePage::OnlineOptions));
+        if (game::safe_mem::CanAccess(ctx.esp + 4u, 4u)) X86_MEM32(ctx.esp + 4u) = kActionGameOptions;
+        LOGI("[OK] options_menu: entering native Online Options screen");
     } else if (action == kActionServerStatus) {
         g_native_page.store(static_cast<int>(NativePage::ServerStatus));
         online::RequestCityStats();

@@ -27,6 +27,7 @@ inline constexpr int kCheatCollectionsPage = 6;
 inline constexpr int kGameOptionsPage = 7;
 inline constexpr int kNetworkingPage = 8;
 inline constexpr int kServerStatusPage = 9;
+inline constexpr int kOnlineOptionsPage = 10;
 
 // 0 display, 1 touch controls, 2 general, 3 mouse and keyboard, 4 quality, 5 credits, 6 cheat collections, 7 game options, 8 networking, 9 server status
 const Row* Page(int page, size_t* count);

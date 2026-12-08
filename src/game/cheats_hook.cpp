@@ -33,6 +33,8 @@ X86_EXTERN_FUNC(sub_002AA2A0);
 X86_EXTERN_FUNC(sub_001A5530);
 X86_EXTERN_FUNC(sub_002B74B0);
 X86_EXTERN_FUNC(sub_00073340);
+X86_EXTERN_FUNC(sub_000FF320);
+X86_EXTERN_FUNC(sub_001E4840);
 X86_EXTERN_FUNC(sub_0029D210);
 X86_EXTERN_FUNC(sub_000398B0);
 X86_EXTERN_FUNC(sub_002B8D00);
@@ -48,6 +50,7 @@ X86_EXTERN_FUNC(__imp__sub_0006CC90);
 X86_EXTERN_FUNC(__imp__sub_00080C10);
 X86_EXTERN_FUNC(__imp__sub_00080D10);
 X86_EXTERN_FUNC(__imp__sub_000BFFB0);
+X86_EXTERN_FUNC(__imp__sub_001EE1A0);
 X86_EXTERN_FUNC(__imp__sub_001923B0);
 X86_EXTERN_FUNC(__imp__sub_00292CD0);
 X86_EXTERN_FUNC(__imp__sub_00153510);
@@ -529,6 +532,19 @@ void DisableOnlineIfBetaOff() {
     }
 }
 
+void SyncOnlineWithBetaState() {
+    if (!g_state.beta_ver.load(std::memory_order_relaxed)) {
+        DisableOnlineIfBetaOff();
+        return;
+    }
+    game::Options& o = game::Opt();
+    if (o.online_mode_saved && !o.online_mode) {
+        o.online_mode = true;
+        online::SyncConfig(true, o.online_server, EffectiveOnlineNickname(), o.online_room);
+        LOGI("[OK] online: auto-restored saved Online Mode on Beta Features enable");
+    }
+}
+
 void ClearAllSessionCheats() {
     g_state.full_throttle.store(false, std::memory_order_relaxed);
     g_state.secret_dealer.store(false, std::memory_order_relaxed);
@@ -810,10 +826,12 @@ bool TryHandleCheatCode(const std::string& raw) {
         if (id == CheatId::NoTraffic) ApplyTrafficSettings();
         else if (id == CheatId::Arcade) ApplyArcadeSettings();
         else if (id == CheatId::Delivery) ApplyUnlockFlags();
+        else if (id == CheatId::BetaVer) SyncOnlineWithBetaState();
     } else {
         if (id == CheatId::NoTraffic) RestoreTrafficSettings();
         else if (id == CheatId::Arcade) RestoreArcadeSettings();
         else if (id == CheatId::Delivery) SyncUnlockAllCitiesFlags();
+        else if (id == CheatId::BetaVer) SyncOnlineWithBetaState();
     }
     LOGI("[OK] cheats: %s -> %s (session-only)", GetCheatCodeName(id), on ? "ON" : "OFF");
     return true;
@@ -1047,8 +1065,8 @@ std::string FormatCollectionRowValue(int row_id, int step) {
         }
         case kRowBetaVer: {
             const char* res = StepAtomicToggle(g_state.beta_ver, step);
-            if (step != 0 && !g_state.beta_ver.load(std::memory_order_relaxed)) {
-                DisableOnlineIfBetaOff();
+            if (step != 0) {
+                SyncOnlineWithBetaState();
             }
             return res;
         }
@@ -1400,7 +1418,10 @@ struct SavedGuestRegs {
 struct HijackedAmbientCar {
     uint32_t player_id = 0u;
     uint32_t slot_idx = 0u;
-    uint32_t amb_va = 0u;
+    bool is_racer = false;              // true = tuned mcRacer (vehCar) race car; false = ambient city car fallback
+    uint32_t amb_va = 0u;               // mcRacer* when is_racer, aiVehicleAmbient* when !is_racer
+    uint32_t veh_car_va = 0u;           // vehCar* when is_racer
+    uint32_t veh_mat_va = 0u;           // phInst/vehMat* when is_racer
     float smoothed_mat34[12]{};
     bool initialized = false;
     bool native_ai_driven = false;      // true for --autobot on physics authority: MC3 native AI drives on real roads
@@ -1412,14 +1433,17 @@ struct HijackedAmbientCar {
 };
 
 constexpr uint32_t kAmbientStride = 0x21Cu;
+constexpr uint32_t kRacerStride = 0x43Cu;
+constexpr uint32_t kRacerMgrGlobalPtr = 0x00534074u;
 constexpr uint32_t kPhLevelGlobalPtr = 0x005580F0u;
 constexpr uint32_t kRenderVisGridPtr = 0x005587D8u;
 constexpr float kMaxArrowCullDistM = 120.0f;
 constexpr float kMaxArrowCullDistSq = kMaxArrowCullDistM * kMaxArrowCullDistM;
 
 std::mutex g_remote_cars_mu;
-std::unordered_map<uint32_t, HijackedAmbientCar> g_peer_cars;  // player_id -> hijacked ambient traffic car
-std::unordered_map<uint32_t, uint32_t> g_amb_to_peer;          // amb_va -> player_id
+std::unordered_map<uint32_t, HijackedAmbientCar> g_peer_cars;  // player_id -> hijacked mcRacer or ambient car
+std::unordered_map<uint32_t, uint32_t> g_amb_to_peer;          // amb_va -> player_id (ambient cars only)
+std::unordered_map<uint32_t, uint32_t> g_racer_to_peer;        // racer_va -> player_id (mcRacer race cars)
 std::atomic<bool> g_has_hijacked_cars{false};
 std::atomic<bool> g_online_cruise_active{false};
 std::atomic<bool> g_local_car_valid{false};
@@ -1491,7 +1515,66 @@ void ClearRemoteCarBindings() {
     std::lock_guard<std::mutex> lock(g_remote_cars_mu);
     g_peer_cars.clear();
     g_amb_to_peer.clear();
+    g_racer_to_peer.clear();
     g_has_hijacked_cars.store(false, std::memory_order_relaxed);
+}
+
+// Rockstar's exact online-pause vehCar input lock (verified from sub_002BDEC0 @ 002BE048..002BE059):
+// zeroes throttle/steering and engages brakes so a vehCar coasts safely to a stop under live physics.
+void ApplyVehCarBrakeLock(X86Context& ctx, uint8_t* base, uint32_t veh_car_va) {
+    if (!veh_car_va || !safe_mem::CanAccess(veh_car_va + 0x18u, 4u)) return;
+    const uint32_t veh_input = safe_mem::Read32(veh_car_va + 0x18u, 0u);
+    if (!veh_input || !safe_mem::CanAccess(veh_input, 4u)) return;
+    const uint32_t vtbl = safe_mem::Read32(veh_input, 0u);
+    if (!vtbl || !safe_mem::CanAccess(vtbl, 0x30u)) return;
+    const uint32_t fn_clear = safe_mem::Read32(vtbl + 0x04u, 0u);
+    const uint32_t fn_brake = safe_mem::Read32(vtbl + 0x28u, 0u);
+
+    const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+    const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
+    if (scratch_va < 0x10000u || !safe_mem::CanAccess(scratch_va - 256u, 384u)) {
+        return;
+    }
+    if (fn_clear != 0u) {
+        ctx.esp = scratch_va;
+        X86_PUSH32(0u);
+        ctx.ecx = veh_input;
+        X86_PUSH32(0u);
+        x86_icall(ctx, base, fn_clear);
+    }
+    if (fn_brake != 0u) {
+        ctx.esp = scratch_va;
+        X86_PUSH32(1u);
+        ctx.ecx = veh_input;
+        X86_PUSH32(0u);
+        x86_icall(ctx, base, fn_brake);
+    }
+    saved.Restore(ctx);
+}
+
+bool IsRacerHookmanActive(X86Context& ctx, uint8_t* base, uint32_t racer_va) {
+    if (!racer_va || !safe_mem::CanAccess(racer_va + 0x6Cu, 4u)) return false;
+    if (safe_mem::Read32(racer_va + 0x68u, 0u) != 3u) return true;
+    const uint32_t ai_opp = safe_mem::Read32(racer_va + 0x5Cu, 0u);
+    if (!ai_opp || !safe_mem::CanAccess(ai_opp, 4u)) return false;
+    const uint32_t vtbl = safe_mem::Read32(ai_opp, 0u);
+    const uint32_t fn_active = (vtbl && safe_mem::CanAccess(vtbl + 0x28u, 4u))
+                                   ? safe_mem::Read32(vtbl + 0x28u, 0u)
+                                   : 0u;
+    if (!fn_active) return false;
+
+    const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+    const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
+    if (scratch_va < 0x10000u || !safe_mem::CanAccess(scratch_va - 256u, 384u)) {
+        return false;
+    }
+    ctx.esp = scratch_va;
+    ctx.ecx = ai_opp;
+    X86_PUSH32(0u);
+    x86_icall(ctx, base, fn_active);
+    const bool active = (ctx.eax != 0u);
+    saved.Restore(ctx);
+    return active;
 }
 
 bool IsAmbientHijacked(uint32_t amb_va) {
@@ -1737,6 +1820,13 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
     const uint32_t ph_states = ph_level ? safe_mem::Read32(ph_level + 0x20u, 0u) : 0u;
     const uint32_t vis_grid = safe_mem::Read32(kRenderVisGridPtr, 0u);
 
+    const uint32_t roam_mgr = safe_mem::Read32(kRacerMgrGlobalPtr, 0u);
+    const int32_t roam_count_raw = roam_mgr ? static_cast<int32_t>(safe_mem::Read32(roam_mgr, 0u)) : 0;
+    const uint32_t roam_entries = roam_mgr ? safe_mem::Read32(roam_mgr + 0x08u, 0u) : 0u;
+    const bool racer_pool_ready = (roam_mgr != 0u && roam_count_raw > 0 && roam_count_raw <= 32 && roam_entries != 0u);
+    const uint32_t racer_count = racer_pool_ready ? static_cast<uint32_t>(roam_count_raw) : 0u;
+    const uint32_t racer_end = racer_pool_ready ? (roam_entries + racer_count * kRacerStride) : 0u;
+
     const bool pool_ready = (amb_count_raw > 0 && amb_count_raw <= 128 && amb_array != 0u &&
                              ph_level != 0u && ph_states != 0u);
     const uint32_t amb_count = pool_ready ? static_cast<uint32_t>(amb_count_raw) : 0u;
@@ -1751,8 +1841,19 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
     const bool bot_authority = online::IsBotAuthority();
     const uint64_t now_ms = SteadyNowMs();
 
-    // 1. Prune stale bindings and allocate ambient traffic car slots under g_remote_cars_mu
-    if (pool_ready) {
+    // Probe active flags for loaded mcRacer (vehCar) race cars outside g_remote_cars_mu (never hold mutex across guest calls!)
+    bool racer_active[32]{};
+    if (racer_pool_ready) {
+        for (uint32_t slot = 0; slot < racer_count; ++slot) {
+            const uint32_t r = roam_entries + slot * kRacerStride;
+            racer_active[slot] = IsRacerHookmanActive(ctx, base, r);
+        }
+    }
+
+    // 1. Prune stale bindings and allocate slots under g_remote_cars_mu
+    //    Priority 1: Real tuned mcRacer (vehCar) race cars from [0x00534074]
+    //    Priority 2: Ambient traffic pool fallback when more bots/players exist than loaded race cars
+    if (racer_pool_ready || pool_ready) {
         std::lock_guard<std::mutex> lock(g_remote_cars_mu);
 
         for (auto it = g_peer_cars.begin(); it != g_peer_cars.end();) {
@@ -1764,11 +1865,18 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                 }
             }
             const uint32_t a = it->second.amb_va;
-            const bool valid_ptr = (a >= amb_array && a < amb_end && ((a - amb_array) % kAmbientStride) == 0u);
+            bool valid_ptr = false;
+            if (it->second.is_racer) {
+                valid_ptr = racer_pool_ready && (a >= roam_entries && a < racer_end && ((a - roam_entries) % kRacerStride) == 0u);
+            } else {
+                valid_ptr = pool_ready && (a >= amb_array && a < amb_end && ((a - amb_array) % kAmbientStride) == 0u);
+            }
             if (!still_here || !valid_ptr) {
-                online::LogNet("INFO", "AMBIENT", "Released ambient slot #%u (0x%08X) from peer #%u",
-                               it->second.slot_idx, a, it->first);
-                g_amb_to_peer.erase(a);
+                online::LogNet("INFO", it->second.is_racer ? "RACER" : "AMBIENT",
+                               "Released %s slot #%u (0x%08X) from peer #%u",
+                               it->second.is_racer ? "mcRacer" : "ambient", it->second.slot_idx, a, it->first);
+                if (it->second.is_racer) g_racer_to_peer.erase(a);
+                else g_amb_to_peer.erase(a);
                 it = g_peer_cars.erase(it);
             } else {
                 ++it;
@@ -1778,7 +1886,6 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
         for (const auto& peer : s_peers) {
             auto existing = g_peer_cars.find(peer.player_id);
             if (existing != g_peer_cars.end()) {
-                // Keep native_ai_driven / host_static_anchored updated if authority or bot_mode changes
                 existing->second.native_ai_driven = (bot_authority && peer.bot_mode == 1);
                 existing->second.host_static_anchored = (bot_authority && peer.bot_mode == 0);
                 continue;
@@ -1786,8 +1893,74 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
 
             const bool is_host_bot = (bot_authority && peer.bot_mode >= 0);
 
-            // For host-controlled bots: pick an active ambient car ALREADY on a real road 35m..180m from player!
-            // For remote human players / guest bots: pick the active ambient car furthest from player.
+            // Priority 1: Bind a real tuned MC3 race car (mcRacer / vehCar — same class as the player's car!)
+            bool bound = false;
+            if (racer_pool_ready) {
+                uint32_t best_slot = 0xFFFFFFFFu;
+                uint32_t best_racer = 0u;
+                uint32_t best_veh_car = 0u;
+                uint32_t best_veh_mat = 0u;
+                float best_score = -1e9f;
+
+                for (uint32_t slot = 0; slot < racer_count; ++slot) {
+                    const uint32_t r = roam_entries + slot * kRacerStride;
+                    if (g_racer_to_peer.find(r) != g_racer_to_peer.end()) continue;
+                    if (!safe_mem::CanAccess(r, kRacerStride)) continue;
+                    const uint32_t vc = safe_mem::Read32(r + 0x20u, 0u);
+                    const uint32_t vm = vc ? safe_mem::Read32(vc + 0x1Cu, 0u) : 0u;
+                    const uint32_t vp = vc ? safe_mem::Read32(vc + 0x08u, 0u) : 0u;
+                    if (!vc || !vm || !vp || !safe_mem::CanAccess(vm + 0x10u, 48u)) continue;
+
+                    float score = racer_active[slot] ? 5000.0f : 0.0f;
+                    if (have_local) {
+                        float cur_mat[12]{};
+                        ReadMat34(vm, cur_mat);
+                        const float dx = cur_mat[9] - lx;
+                        const float dz = cur_mat[11] - lz;
+                        const float dist = std::sqrt(dx * dx + dz * dz);
+                        score -= is_host_bot ? std::fabs(dist - 110.0f) : -dist;
+                    }
+                    if (score > best_score) {
+                        best_score = score;
+                        best_slot = slot;
+                        best_racer = r;
+                        best_veh_car = vc;
+                        best_veh_mat = vm;
+                    }
+                }
+
+                if (best_racer != 0u) {
+                    HijackedAmbientCar hc{};
+                    hc.player_id = peer.player_id;
+                    hc.slot_idx = best_slot;
+                    hc.is_racer = true;
+                    hc.amb_va = best_racer;
+                    hc.veh_car_va = best_veh_car;
+                    hc.veh_mat_va = best_veh_mat;
+                    hc.native_ai_driven = (bot_authority && peer.bot_mode == 1);
+                    hc.host_static_anchored = (bot_authority && peer.bot_mode == 0);
+                    if (is_host_bot) {
+                        ReadMat34(best_veh_mat, hc.smoothed_mat34);
+                        hc.grounded = true;
+                    } else {
+                        std::memcpy(hc.smoothed_mat34, peer.mat34, sizeof(hc.smoothed_mat34));
+                    }
+                    hc.initialized = true;
+                    hc.last_update_ms = now_ms;
+                    g_peer_cars.emplace(peer.player_id, hc);
+                    g_racer_to_peer[best_racer] = peer.player_id;
+                    bound = true;
+                    online::LogNet("INFO", "RACER",
+                                   "Bound peer #%u ('%s', bot_mode=%d, auth=%d) -> RACE CAR mcRacer slot #%u (racer=0x%08X veh_car=0x%08X active=%d pos=(%.1f,%.1f,%.1f))",
+                                   peer.player_id, peer.nickname.c_str(), peer.bot_mode, bot_authority ? 1 : 0,
+                                   best_slot, best_racer, best_veh_car, racer_active[best_slot] ? 1 : 0,
+                                   hc.smoothed_mat34[9], hc.smoothed_mat34[10], hc.smoothed_mat34[11]);
+                }
+            }
+
+            if (bound || !pool_ready) continue;
+
+            // Priority 2: Fallback to ambient traffic pool if all loaded mcRacer slots are already bound
             uint32_t best_slot = 0xFFFFFFFFu;
             uint32_t best_amb = 0u;
             float best_score = -1e9f;
@@ -1801,10 +1974,8 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                 if (level_idx == 0xFFFFu) continue;
                 const uint32_t amb_type = safe_mem::Read32(amb + 0x138u, 0u);
                 if (!amb_type || !safe_mem::CanAccess(amb_type + 0x294u, 4u)) continue;
-                // Skip articulated vehicles / trains / trailers
                 if (safe_mem::Read32(amb_type + 0x294u, 0u) == 6u) continue;
                 if (safe_mem::Read32(amb + 0xECu, 0u) != 0u) continue;
-                // Skip cars currently bouncing from a player crash
                 if (safe_mem::Read32(amb + 0x13Cu, 0u) != 0u) continue;
 
                 const uint8_t ph_state = safe_mem::Read8(ph_states + level_idx, 0xFFu);
@@ -1819,7 +1990,6 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                     const float dz = cur_mat[11] - lz;
                     const float dist = std::sqrt(dx * dx + dz * dz);
                     if (is_host_bot) {
-                        // Prefer cars cleanly on nearby city roads (sweet spot ~90m, avoid right next to bumper)
                         if (dist >= 30.0f && dist <= 180.0f) {
                             score = 1000.0f - std::fabs(dist - 90.0f);
                         } else {
@@ -1840,11 +2010,11 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                 HijackedAmbientCar hc{};
                 hc.player_id = peer.player_id;
                 hc.slot_idx = best_slot;
+                hc.is_racer = false;
                 hc.amb_va = best_amb;
                 hc.native_ai_driven = (bot_authority && peer.bot_mode == 1);
                 hc.host_static_anchored = (bot_authority && peer.bot_mode == 0);
                 if (is_host_bot) {
-                    // Anchor immediately to this ambient car's REAL road matrix (grounded, outside buildings!)
                     ReadRawMat34(best_amb + 0x34u, hc.smoothed_mat34);
                     hc.grounded = true;
                 } else {
@@ -1855,7 +2025,7 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                 g_peer_cars.emplace(peer.player_id, hc);
                 g_amb_to_peer[best_amb] = peer.player_id;
                 online::LogNet("INFO", "AMBIENT",
-                               "Bound peer #%u ('%s', bot_mode=%d, auth=%d) -> ambient slot #%u (amb=0x%08X pos=(%.1f,%.1f,%.1f))",
+                               "Bound peer #%u ('%s', bot_mode=%d, auth=%d) -> ambient fallback slot #%u (amb=0x%08X pos=(%.1f,%.1f,%.1f))",
                                peer.player_id, peer.nickname.c_str(), peer.bot_mode, bot_authority ? 1 : 0,
                                best_slot, best_amb,
                                hc.smoothed_mat34[9], hc.smoothed_mat34[10], hc.smoothed_mat34[11]);
@@ -1864,7 +2034,7 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
         g_has_hijacked_cars.store(!g_peer_cars.empty(), std::memory_order_relaxed);
     }
 
-    // 2. Drive each bound ambient car with real gravity & building collision + occlusion raycasts
+    // 2. Drive each bound race car / ambient car with real gravity & building collision + occlusion raycasts
     for (const auto& peer : s_peers) {
         HijackedAmbientCar hc{};
         bool has_car = false;
@@ -1881,7 +2051,78 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
         float render_y = peer.mat34[10];
         float render_z = peer.mat34[11];
 
-        if (has_car && hc.amb_va != 0u && safe_mem::CanAccess(hc.amb_va, kAmbientStride)) {
+        if (has_car && hc.is_racer && hc.amb_va != 0u && hc.veh_mat_va != 0u &&
+            safe_mem::CanAccess(hc.veh_mat_va + 0x10u, 48u)) {
+            const float dt = std::clamp(
+                (now_ms > hc.last_update_ms) ? float(now_ms - hc.last_update_ms) * 0.001f : (1.0f / 60.0f),
+                0.001f, 0.08f);
+            hc.last_update_ms = now_ms;
+
+            if (hc.native_ai_driven || hc.host_static_anchored) {
+                // Host-authority mcRacer (vehCar):
+                // - --autobot: MC3's native street-racer AI (aiVehicleOpponent) drives the tuned vehCar on real roads!
+                // - --bot: brake-locked under MC3's native vehSim gravity, suspension, and crash physics!
+                if (hc.host_static_anchored) {
+                    ApplyVehCarBrakeLock(ctx, base, hc.veh_car_va);
+                }
+                float live_mat[12]{};
+                ReadMat34(hc.veh_mat_va, live_mat);
+                if (std::isfinite(live_mat[9]) && std::isfinite(live_mat[10]) && std::isfinite(live_mat[11])) {
+                    const float ddx = live_mat[9] - hc.smoothed_mat34[9];
+                    const float ddz = live_mat[11] - hc.smoothed_mat34[11];
+                    const float est_speed = hc.host_static_anchored
+                                                ? 0.0f
+                                                : std::clamp(std::sqrt(ddx * ddx + ddz * ddz) / dt, 0.0f, 95.0f);
+                    std::memcpy(hc.smoothed_mat34, live_mat, sizeof(live_mat));
+                    hc.initialized = true;
+                    hc.grounded = true;
+                    hc.vel_y = 0.0f;
+                    online::SendBotState(peer.player_id, peer.city_id, live_mat, est_speed);
+                    render_x = live_mat[9];
+                    render_y = live_mat[10];
+                    render_z = live_mat[11];
+                }
+            } else {
+                // Guest client or remote human player bound to a tuned mcRacer (vehCar)
+                ApplyVehCarBrakeLock(ctx, base, hc.veh_car_va);
+                const float prev_x = hc.smoothed_mat34[9];
+                const float prev_y = hc.smoothed_mat34[10];
+                const float prev_z = hc.smoothed_mat34[11];
+                const float dx = peer.mat34[9] - prev_x;
+                const float dy = peer.mat34[10] - prev_y;
+                const float dz = peer.mat34[11] - prev_z;
+                const float dist_sq = dx * dx + dy * dy + dz * dz;
+                if (!hc.initialized || dist_sq > 625.0f) {
+                    std::memcpy(hc.smoothed_mat34, peer.mat34, sizeof(hc.smoothed_mat34));
+                    hc.initialized = true;
+                    hc.vel_y = 0.0f;
+                    hc.grounded = false;
+                } else {
+                    constexpr float kAlpha = 0.28f;
+                    for (int k = 0; k < 12; ++k) {
+                        hc.smoothed_mat34[k] += (peer.mat34[k] - hc.smoothed_mat34[k]) * kAlpha;
+                    }
+                    OrthonormalizeBasis(hc.smoothed_mat34);
+                }
+                if (peer.bot_mode >= 0) {
+                    EnforceGravityAndBuildingCollision(ctx, base, hc, prev_x, prev_y, prev_z, dt);
+                }
+                WriteRawMat34(hc.veh_mat_va + 0x10u, hc.smoothed_mat34);
+                const uint16_t level_idx = safe_mem::Read16(hc.veh_mat_va + 0x08u, 0xFFFFu);
+                UpdateAmbientCollisionAndVis(ctx, base, ph_level, vis_grid, hc.amb_va + 0x0Cu, level_idx);
+                render_x = hc.smoothed_mat34[9];
+                render_y = hc.smoothed_mat34[10];
+                render_z = hc.smoothed_mat34[11];
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(g_remote_cars_mu);
+                auto it = g_peer_cars.find(peer.player_id);
+                if (it != g_peer_cars.end() && it->second.amb_va == hc.amb_va) {
+                    it->second = hc;
+                }
+            }
+        } else if (has_car && !hc.is_racer && hc.amb_va != 0u && safe_mem::CanAccess(hc.amb_va, kAmbientStride)) {
             const float dt = std::clamp(
                 (now_ms > hc.last_update_ms) ? float(now_ms - hc.last_update_ms) * 0.001f : (1.0f / 60.0f),
                 0.001f, 0.08f);
@@ -2265,6 +2506,15 @@ void StepLiveWorldWhilePausedOnline(X86Context& ctx, uint8_t* base, uint32_t mc_
     WriteGuestFloat(0x004B2D48u, step_dt);
     WriteGuestFloat(0x004B2D50u, 1.0f / step_dt);
 
+    // 0. Lock player driving controls (throttle=0, brake=1) while Pause/Map is open so menu navigation
+    //    never revs or steers the player's car, while still letting the car roll/brake/move LIVE!
+    const uint32_t car_mgr = safe_mem::Read32(0x00558814u, 0u);
+    const uint32_t player_car = car_mgr ? safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
+    const uint32_t player_veh = player_car ? safe_mem::Read32(player_car + 0x14u, 0u) : 0u;
+    if (player_veh != 0u) {
+        ApplyVehCarBrakeLock(ctx, base, player_veh);
+    }
+
     // 1. Physics simulator step (gravity, colliders, vehicle/building collisions)
     const uint32_t ph_mgr = safe_mem::Read32(0x00558120u, 0u);
     if (ph_mgr != 0u && safe_mem::CanAccess(ph_mgr, 4u)) {
@@ -2272,6 +2522,47 @@ void StepLiveWorldWhilePausedOnline(X86Context& ctx, uint8_t* base, uint32_t mc_
         ctx.ecx = ph_mgr;
         X86_PUSH32(0u);
         sub_0029D210(ctx, base);
+    }
+
+    // 1b. Update player's vehCar visual mesh, wheels, suspension, and render visibility sector from live physics!
+    //     Fixes the visual freeze + teleport-on-resume bug so the player's car moves live with the world.
+    const uint32_t vis_grid = safe_mem::Read32(kRenderVisGridPtr, 0u);
+    if (player_veh != 0u && safe_mem::CanAccess(player_veh, 4u)) {
+        ctx.esp = scratch_va;
+        ctx.ecx = player_veh;
+        X86_PUSH32(0u);
+        sub_000FF320(ctx, base);
+        if (vis_grid != 0u && safe_mem::CanAccess(vis_grid, 4u)) {
+            ctx.esp = scratch_va;
+            X86_PUSH32(player_car);
+            ctx.ecx = vis_grid;
+            X86_PUSH32(0u);
+            sub_002B74B0(ctx, base);
+        }
+    }
+
+    // 1c. Update mcRacerManager (all tuned race cars / hookmen / online race-car bots!)
+    const uint32_t racer_mgr = safe_mem::Read32(kRacerMgrGlobalPtr, 0u);
+    if (racer_mgr != 0u && safe_mem::CanAccess(racer_mgr, 12u)) {
+        ctx.esp = scratch_va;
+        ctx.ecx = racer_mgr;
+        X86_PUSH32(0u);
+        sub_001E4840(ctx, base);
+
+        const int32_t rcnt = static_cast<int32_t>(safe_mem::Read32(racer_mgr, 0u));
+        const uint32_t rentries = safe_mem::Read32(racer_mgr + 0x08u, 0u);
+        if (rcnt > 0 && rcnt <= 32 && rentries != 0u) {
+            for (int32_t i = 0; i < rcnt; ++i) {
+                const uint32_t r = rentries + static_cast<uint32_t>(i) * kRacerStride;
+                const uint32_t vc = safe_mem::Read32(r + 0x20u, 0u);
+                if (vc != 0u && safe_mem::CanAccess(vc, 4u)) {
+                    ctx.esp = scratch_va;
+                    ctx.ecx = vc;
+                    X86_PUSH32(0u);
+                    sub_000FF320(ctx, base);
+                }
+            }
+        }
     }
 
     // 2. Animated world props / timers
@@ -2328,6 +2619,29 @@ void StepLiveWorldWhilePausedOnline(X86Context& ctx, uint8_t* base, uint32_t mc_
     }
 
     saved.Restore(ctx);
+}
+
+void PostUpdateHijackedRacer(X86Context& ctx, uint8_t* base, uint32_t racer_va) {
+    if (!racer_va || !g_has_hijacked_cars.load(std::memory_order_relaxed)) return;
+    HijackedAmbientCar hc{};
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(g_remote_cars_mu);
+        auto mit = g_racer_to_peer.find(racer_va);
+        if (mit != g_racer_to_peer.end()) {
+            auto cit = g_peer_cars.find(mit->second);
+            if (cit != g_peer_cars.end() && cit->second.is_racer) {
+                hc = cit->second;
+                found = true;
+            }
+        }
+    }
+    if (!found || hc.native_ai_driven) return;
+    // Stationary host bot or remote/guest player on a mcRacer: override AI throttle/steer cleanly
+    ApplyVehCarBrakeLock(ctx, base, hc.veh_car_va);
+    if (!hc.host_static_anchored && hc.initialized && hc.veh_mat_va != 0u) {
+        WriteRawMat34(hc.veh_mat_va + 0x10u, hc.smoothed_mat34);
+    }
 }
 
 void OnFrameTick() {
@@ -2411,6 +2725,14 @@ X86_FUNC(sub_00080D10) {
         return;
     }
     __imp__sub_00080D10(ctx, base);
+}
+
+// Tuned street-racer single-vehicle update (__thiscall void sub_001EE1A0() [ret 0]):
+// Lets native street-racer AI drive --autobot race cars; overrides AI controls on stationary/remote hijacked race cars.
+X86_FUNC(sub_001EE1A0) {
+    const uint32_t racer_va = ctx.ecx;
+    __imp__sub_001EE1A0(ctx, base);
+    game::cheats::PostUpdateHijackedRacer(ctx, base, racer_va);
 }
 
 // Native map racer icon drawer (__thiscall void sub_000BFFB0(arg0) [ret 0x04]):

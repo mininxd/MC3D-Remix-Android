@@ -42,9 +42,13 @@ void Load(const void* table) {
     std::string language = t["language"].value_or(o.language);
     bool known = std::find(std::begin(kLanguages), std::end(kLanguages), language) != std::end(kLanguages);
     if (known) o.language = language;
-    // Online Mode is a Beta feature: always start OFF on boot until "betaver" is active.
+    // Online Mode is a Beta feature: start OFF on boot until "betaver" activates,
+    // while preserving the player's saved preference in online_mode_saved.
+    o.online_mode_saved = t["online_mode"].value_or(false);
     o.online_mode = false;
     o.online_show_names = t["online_show_names"].value_or(o.online_show_names);
+    o.online_name_size = std::clamp<uint32_t>(
+        static_cast<uint32_t>(t["online_name_size"].value_or(int64_t(o.online_name_size))), 1u, 10u);
     o.online_nickname = t["online_nickname"].value_or(o.online_nickname);
     o.online_server = "server-mc3dr.mininxd.tech";
     o.online_room = t["online_room"].value_or(o.online_room);
@@ -75,8 +79,9 @@ void Save(void* table) {
     t.insert("left_stick_sensitivity", double(o.left_sensitivity));
     t.insert("right_stick_sensitivity", double(o.right_sensitivity));
     t.insert("language", o.language);
-    t.insert("online_mode", o.online_mode);
+    t.insert("online_mode", o.online_mode_saved);
     t.insert("online_show_names", o.online_show_names);
+    t.insert("online_name_size", int64_t(std::clamp<uint32_t>(o.online_name_size, 1u, 10u)));
     t.insert("online_nickname", o.online_nickname);
     t.insert("online_server", o.online_server);
     t.insert("online_room", o.online_room);
