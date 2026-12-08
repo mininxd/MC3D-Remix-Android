@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdio>
 
+#include "common/options.h"
 #include "game/object_logger.h"
 #include "sound/sound.h"
 
@@ -378,6 +379,10 @@ bool StreamFrame(Voice& v, float s[2]) {
     if (v.packets.empty()) {
         if (v.active && !v.ending && v.pos > 0 && v.pkts_since_reset >= 2u) {
             game::objlog::RecordAudioPacketEvent(3);
+            if (v.max_packets >= 2u) {
+                v.rebuffering = true;
+                v.rebuffer_start_ms = 0;
+            }
         }
         v.pos = 0;
         if (v.ending || v.active) Deactivate(v);
@@ -428,6 +433,10 @@ void SkipStreamBlock(Voice& v, uint32_t frames, double step) {
     if (v.packets.empty()) {
         if (v.active && !v.ending && v.pos > 0 && v.pkts_since_reset >= 2u) {
             game::objlog::RecordAudioPacketEvent(3);
+            if (v.max_packets >= 2u) {
+                v.rebuffering = true;
+                v.rebuffer_start_ms = 0;
+            }
         }
         v.pos = 0;
         if (v.ending || v.active) Deactivate(v);
@@ -566,6 +575,7 @@ void MixVoice(Voice& v, float* out, float* send, uint32_t frames) {
 void Render(float* out, uint32_t frames) {
     if (!out || frames == 0) return;
     std::memset(out, 0, frames * kOuts * sizeof(float));
+    if (game::g_focus_paused.load(std::memory_order_relaxed)) return;
     static std::vector<float> send;  // the output thread alone renders
     send.assign(frames, 0.0f);
     uint32_t active_streams = 0;
@@ -574,10 +584,20 @@ void Render(float* out, uint32_t frames) {
     {
         std::unique_lock<SoundMutex> lock(g_lock, std::defer_lock);
         if (lock.try_lock_for(std::chrono::milliseconds(2))) {
+            const int64_t now_ms = NowMs();
             for (auto& slot : g_voices) {
                 Voice& v = *slot.voice;
                 if (v.paused || v.sync || (!v.stream && !v.playing)) continue;
                 if (v.stream) {
+                    if (v.rebuffering) {
+                        if (v.packets.size() >= 2u || v.ending || v.max_packets < 2u ||
+                            (v.rebuffer_start_ms != 0 && (now_ms - v.rebuffer_start_ms) >= 120)) {
+                            v.rebuffering = false;
+                            v.rebuffer_start_ms = 0;
+                        } else {
+                            continue;
+                        }
+                    }
                     if (!v.packets.empty()) ++active_streams;
                 } else {
                     ++active_buffers;

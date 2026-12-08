@@ -77,6 +77,8 @@ static void FlushStream(Voice& v) {
     v.block = -1;
     v.spare_block = -1;
     v.pkts_since_reset = 0u;
+    v.rebuffering = false;
+    v.rebuffer_start_ms = 0;
     for (auto it = g_done.begin(); it != g_done.end();) {
         if (it->voice != v.obj) {
             ++it;
@@ -96,6 +98,8 @@ STREAM(SetFormat, 2) {
     v.spare_block = -1;
     v.stopping = false;
     v.pkts_since_reset = 0u;
+    v.rebuffering = false;
+    v.rebuffer_start_ms = 0;
     v.last_logged_status = 0xFFFFFFFFu;
     game::objlog::LogAudioVoice("FORMAT", v.obj, true, v.tag, v.channels, v.rate, v.bits, v.is3d,
                                 v.nbins, v.bin, v.bin_mb, v.max_packets, v.callback);
@@ -188,6 +192,14 @@ HLE_STDCALL(CDirectSoundStream_Process, 3) {
                 game::objlog::RecordAudioPacketEvent(0);
                 ++v.pkts_since_reset;
                 v.packets.push_back(std::move(pk));
+                if (v.rebuffering) {
+                    if (v.packets.size() >= 2u || v.max_packets < 2u) {
+                        v.rebuffering = false;
+                        v.rebuffer_start_ms = 0;
+                    } else if (v.rebuffer_start_ms == 0) {
+                        v.rebuffer_start_ms = NowMs();
+                    }
+                }
                 v.active = true;
                 v.ending = false;
             }

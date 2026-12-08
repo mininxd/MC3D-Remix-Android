@@ -3647,7 +3647,6 @@ thread_local DynamicRemoteLodController g_dynamic_remote_lod{};
 
 constexpr float kDynamicLodMinSpeedKmh = 55.0f;
 constexpr float kDynamicLodCloseDisableDist = 22.0f;
-constexpr float kRemoteCullDistByTier[4] = {320.0f, 260.0f, 210.0f, 175.0f};
 constexpr float kRemoteDriverDistByTier[4] = {28.0f, 16.0f, 8.0f, 0.0f};
 constexpr float kRemoteShadowDistByTier[4] = {90.0f, 55.0f, 32.0f, 16.0f};
 constexpr float kRemoteGlowDistByTier[4] = {155.0f, 115.0f, 80.0f, 50.0f};
@@ -3721,9 +3720,6 @@ void RefreshOnlineExtraSlotTable() {
     const float cam_y = ReadGuestFloat(0x00507C90u, local_y);
     const float cam_z = ReadGuestFloat(0x00507C94u, local_z);
     const bool dynamic_lod_on = game::Opt().online_dynamic_lod;
-    const float local_speed_kmh = std::fabs(game::Telemetry().speed_kmh.load(std::memory_order_relaxed));
-    const float cull_dist = kRemoteCullDistByTier[std::min<uint32_t>(g_remote_lod_tier, 3u)];
-    const float cull_dist_sq = cull_dist * cull_dist;
 
     uint32_t out_count = 0u;
     uint32_t nearby_bound = 0u;
@@ -3782,11 +3778,9 @@ void RefreshOnlineExtraSlotTable() {
                     if (dist_sq < 150.0f * 150.0f) {
                         ++nearby_bound;
                     }
-                    const float eff_speed_kmh = std::max(local_speed_kmh, info.speed_kmh);
-                    info.culled_far = dynamic_lod_on &&
-                                      (eff_speed_kmh >= kDynamicLodMinSpeedKmh) &&
-                                      (info.dist_player >= kDynamicLodCloseDisableDist) &&
-                                      (dist_sq > cull_dist_sq);
+                    // Never far-cull/hide bound online players or bots; keep them visible at long range
+                    // while Dynamic Player LOD lowers their mesh complexity at distance.
+                    info.culled_far = false;
                 }
             }
             g_online_extra_slots[out_count++] = info;
@@ -3891,10 +3885,8 @@ struct ScopedDynamicRemoteCarDraw {
         const uint32_t speed_tier = (eff_speed_kmh >= 190.0f) ? 3u : ((eff_speed_kmh >= 125.0f) ? 2u : 1u);
         const uint32_t tier = std::min<uint32_t>(3u, std::max(g_remote_lod_tier, speed_tier));
 
-        if (dist > kRemoteCullDistByTier[tier]) {
-            skip_draw = true;
-            return;
-        }
+        // Never distance-cull the main car body (0x100) so players & bots stay visible at long range;
+        // only skip expensive secondary passes (driver, shadow, underglow) at distance.
         if (pass_flags == 0x80u && dist >= kRemoteDriverDistByTier[tier]) {
             skip_draw = true;
             return;
@@ -3917,14 +3909,21 @@ struct ScopedDynamicRemoteCarDraw {
             target_lod = 1u;
         }
 
-        // Verify the model's rmcDrawable actually owns a non-null LOD mesh at target_lod (never deref NULL!).
+        // Find the highest contiguous non-null LOD mesh on this model's rmcDrawable so we never select
+        // a NULL LOD slot and never shrink the max-draw-distance cutoff threshold!
+        uint8_t max_valid_lod = 0u;
         const uint32_t md = safe_mem::Read32(veh_model_va + 0x10u, 0u);
         if (md && safe_mem::CanAccess(md + 0xD8u, 4u)) {
             const uint32_t drawable = safe_mem::Read32(md + 0xD8u, 0u);
             if (drawable && safe_mem::CanAccess(drawable + 0x10u, 16u)) {
-                while (target_lod > 0u && safe_mem::Read32(drawable + 0x10u + target_lod * 4u, 0u) == 0u) {
-                    --target_lod;
+                for (uint8_t k = 1u; k < 4u; ++k) {
+                    if (safe_mem::Read32(drawable + 0x10u + k * 4u, 0u) != 0u) {
+                        max_valid_lod = k;
+                    } else {
+                        break;
+                    }
                 }
+                if (target_lod > max_valid_lod) target_lod = max_valid_lod;
             } else {
                 target_lod = 0u;
             }
@@ -3948,16 +3947,17 @@ struct ScopedDynamicRemoteCarDraw {
             }
         }
 
-        // Scale the shared model's 4 LOD switch distance floats ([md + 0x386C..0x3878]) for this remote car draw
-        // so wheels, rims, spoilers, bumpers, and parts also select lower-poly LOD meshes, then restore immediately
-        // so the local player's car (even if identical model!) stays at 100% High LOD.
-        if (md && safe_mem::CanAccess(md + 0x386Cu, 16u)) {
+        // Scale ONLY the LOD transition thresholds below max_valid_lod ([md + 0x386C + i*4] for i < max_valid_lod)
+        // so wheels, rims, spoilers, bumpers, and parts switch to lower-poly meshes sooner, while leaving
+        // thresh[max_valid_lod..3] 100% untouched so MC3's rmcLodGroup (sub_000E3A30) NEVER culls distant cars invisible!
+        if (md && max_valid_lod > 0u && safe_mem::CanAccess(md + 0x386Cu, 16u)) {
             const float scale = kRemoteLodScaleByTier[tier];
             model_data_va = md;
             saved_thresh = true;
             for (uint32_t i = 0u; i < 4u; ++i) {
                 const uint32_t va = md + 0x386Cu + i * 4u;
                 saved_thresh_bits[i] = safe_mem::Read32(va, 0u);
+                if (i >= max_valid_lod) continue;  // preserve native max-draw-distance cutoff!
                 float d = 0.0f;
                 std::memcpy(&d, &saved_thresh_bits[i], sizeof(float));
                 if (std::isfinite(d) && d > 0.0f) {

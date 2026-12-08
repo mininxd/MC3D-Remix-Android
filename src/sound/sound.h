@@ -87,6 +87,8 @@ struct Voice {
     std::deque<Packet> packets;
     uint32_t last_logged_status = 0xFFFFFFFFu;
     uint32_t pkts_since_reset = 0u;
+    bool rebuffering = false;
+    int64_t rebuffer_start_ms = 0;
     // levels
     float volume = 1;
     float headroom = 1;
