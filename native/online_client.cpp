@@ -175,7 +175,7 @@ float g_proj[16]{};
 bool g_cam_valid = false;
 
 void CallConnectLocked() {
-    const std::string url = g_last_url.empty() ? "localhost:7777" : g_last_url;
+    const std::string url = g_last_url.empty() ? "server-mc3dr.mininxd.tech" : g_last_url;
     const std::string user = g_last_user.empty() ? "Player" : g_last_user;
     WithActivity("onlineConnect", "(Ljava/lang/String;Ljava/lang/String;)V",
                  [&](JNIEnv* env, jobject a, jmethodID m) {
@@ -242,7 +242,7 @@ void LogNet(const char* level, const char* subsys, const char* fmt, ...) {
 
 void SyncConfig(bool enabled, const std::string& server_url, const std::string& username,
                 const std::string& room_name) {
-    const std::string norm_url = server_url.empty() ? "localhost:7777" : server_url;
+    const std::string norm_url = server_url.empty() ? "server-mc3dr.mininxd.tech" : server_url;
     const std::string norm_user = username.empty() ? "Player" : username;
 
     bool need_connect = false;

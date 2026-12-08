@@ -46,10 +46,9 @@ void Load(const void* table) {
     o.online_mode = false;
     o.online_show_names = t["online_show_names"].value_or(o.online_show_names);
     o.online_nickname = t["online_nickname"].value_or(o.online_nickname);
-    o.online_server = t["online_server"].value_or(o.online_server);
+    o.online_server = "server-mc3dr.mininxd.tech";
     o.online_room = t["online_room"].value_or(o.online_room);
     if (o.online_nickname == "Player") o.online_nickname.clear();
-    if (o.online_server.empty() || o.online_server == "localhost") o.online_server = "localhost:7777";
     if (const toml::table* keys = t["keys"].as_table())
         for (auto&& [id, value] : *keys)
             if (auto v = value.value<std::string>()) o.keys[std::string(id.str())] = *v;

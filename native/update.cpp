@@ -90,7 +90,7 @@ void PromptOnlineNickname(const std::string& current) {
 }
 
 void PromptOnlineServer(const std::string& current) {
-    PromptOnlineField(1, "Set Server URL", current, "localhost:7777", 128);
+    PromptOnlineField(1, "Set Server URL", current, "server-mc3dr.mininxd.tech", 128);
 }
 
 void PromptOnlineRoom(const std::string& current) {
@@ -133,7 +133,7 @@ Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeOnOnlineField
             host::g_pending_nickname = text.empty() ? "Player" : text;
             host::g_has_pending_nickname = true;
         } else if (field == 1) {
-            host::g_pending_server = text.empty() ? "localhost:7777" : text;
+            host::g_pending_server = text.empty() ? "server-mc3dr.mininxd.tech" : text;
             host::g_has_pending_server = true;
         } else if (field == 2) {
             host::g_pending_room = text;

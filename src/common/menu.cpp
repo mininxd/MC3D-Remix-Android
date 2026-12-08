@@ -214,7 +214,6 @@ constexpr Row kGameOptionsRows[] = {
 constexpr Row kNetworkingRows[] = {
     {Kind::Value, kOnlineMode, "Online Mode"},
     {Kind::Action, kOnlineNickname, "Username"},
-    {Kind::Action, kOnlineServer, "Server URL"},
     {Kind::Action, kOnlineRoom, "Room Name"},
     {Kind::Value, kOnlineShowNames, "Show Player Name"},
     {Kind::Action, kServerStatus, "Server Status"},
@@ -224,7 +223,6 @@ constexpr Row kNetworkingRows[] = {
 // Career General-Stats-style Server Status rows showing total active players in each city
 constexpr Row kServerStatusRows[] = {
     {Kind::Action, kStatConnection, "Connection"},
-    {Kind::Action, kStatServer, "Server"},
     {Kind::Action, kStatRoom, "Room"},
     {Kind::Action, kStatTotal, "Total Online"},
     {Kind::Action, kStatSanDiego, "San Diego"},
@@ -610,7 +608,7 @@ void StepInputRow(int id, int step, char (&text)[64]) {
         }
         case kOnlineServer:
             if (step) host::PromptOnlineServer(o.online_server);
-            std::snprintf(text, sizeof(text), "%s", o.online_server.empty() ? "localhost:7777" : o.online_server.c_str());
+            std::snprintf(text, sizeof(text), "%s", o.online_server.empty() ? "server-mc3dr.mininxd.tech" : o.online_server.c_str());
             break;
         case kOnlineRoom:
             if (step) host::PromptOnlineRoom(o.online_room);
@@ -622,7 +620,7 @@ void StepInputRow(int id, int step, char (&text)[64]) {
         case kOnlineReset:
             if (step) {
                 o.online_room.clear();
-                o.online_server = "localhost:7777";
+                o.online_server = "server-mc3dr.mininxd.tech";
                 o.online_show_names = true;
             }
             text[0] = '\0';
@@ -633,7 +631,7 @@ void StepInputRow(int id, int step, char (&text)[64]) {
             break;
         case kStatServer:
             if (step && o.online_mode) online::RequestCityStats();
-            std::snprintf(text, sizeof(text), "%s", o.online_server.empty() ? "localhost:7777" : o.online_server.c_str());
+            std::snprintf(text, sizeof(text), "Official");
             break;
         case kStatRoom:
             if (step && o.online_mode) online::RequestCityStats();
@@ -862,7 +860,7 @@ bool rows::SyncNetworkingEdits() {
             o.online_nickname = nick;
         }
     }
-    if (has_server) o.online_server = server.empty() ? "localhost:7777" : server;
+    if (has_server) o.online_server = server.empty() ? "server-mc3dr.mininxd.tech" : server;
     if (has_room) o.online_room = room;
     Changed();
     return true;

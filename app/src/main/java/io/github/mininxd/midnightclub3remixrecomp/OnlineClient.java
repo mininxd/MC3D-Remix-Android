@@ -68,7 +68,7 @@ public final class OnlineClient {
 
     public void connect(final String rawUrl, final String rawUsername) {
         final int gen = generation.incrementAndGet();
-        final String url = (rawUrl == null || rawUrl.trim().isEmpty()) ? "localhost:7777" : rawUrl.trim();
+        final String url = (rawUrl == null || rawUrl.trim().isEmpty()) ? "server-mc3dr.mininxd.tech" : rawUrl.trim();
         final String username = (rawUsername == null || rawUsername.trim().isEmpty()) ? "Player" : rawUsername.trim();
 
         synchronized (lock) {

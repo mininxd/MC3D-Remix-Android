@@ -62,7 +62,7 @@ struct Options {
     bool online_mode = false;
     bool online_show_names = true;
     std::string online_nickname;  // empty = automatically use active savefile name
-    std::string online_server = "localhost:7777";
+    std::string online_server = "server-mc3dr.mininxd.tech";
     std::string online_room;
     std::map<std::string, std::string> keys;
 };
