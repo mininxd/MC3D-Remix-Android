@@ -33,6 +33,7 @@ X86_EXTERN_FUNC(sub_002AA2A0);
 X86_EXTERN_FUNC(sub_001A5530);
 X86_EXTERN_FUNC(sub_002B74B0);
 X86_EXTERN_FUNC(sub_00073340);
+X86_EXTERN_FUNC(sub_0029D210);
 X86_EXTERN_FUNC(sub_000398B0);
 X86_EXTERN_FUNC(sub_002B8D00);
 X86_EXTERN_FUNC(sub_0006CC90);
@@ -41,6 +42,7 @@ X86_EXTERN_FUNC(sub_001E4EC0);
 X86_EXTERN_FUNC(sub_0021E160);
 
 X86_EXTERN_FUNC(__imp__sub_000197C0);
+X86_EXTERN_FUNC(__imp__sub_0001EDB0);
 X86_EXTERN_FUNC(__imp__sub_0001F400);
 X86_EXTERN_FUNC(__imp__sub_0006CC90);
 X86_EXTERN_FUNC(__imp__sub_00080C10);
@@ -2249,22 +2251,35 @@ void StepLiveWorldWhilePausedOnline(X86Context& ctx, uint8_t* base, uint32_t mc_
         return;
     }
 
-    // Ensure TIME.Seconds (0x004B2D48) is valid positive delta time while paused
+    // Compute real wall-clock dt for smooth 1.0x world simulation while MC3's pause timer is frozen
+    static uint64_t s_last_pause_step_ms = 0ull;
+    const uint64_t now_ms = SteadyNowMs();
+    float step_dt = (s_last_pause_step_ms != 0ull && now_ms > s_last_pause_step_ms)
+                        ? float(now_ms - s_last_pause_step_ms) * 0.001f
+                        : (1.0f / 60.0f);
+    s_last_pause_step_ms = now_ms;
+    step_dt = std::clamp(step_dt, 0.004f, 0.05f);
+
     const uint32_t orig_dt_bits = safe_mem::Read32(0x004B2D48u, 0u);
-    float dt_val = 0.0f;
-    std::memcpy(&dt_val, &orig_dt_bits, sizeof(float));
-    bool patched_dt = false;
-    if (!std::isfinite(dt_val) || dt_val <= 1e-5f || dt_val > 0.1f) {
-        WriteGuestFloat(0x004B2D48u, 1.0f / 60.0f);
-        patched_dt = true;
+    const uint32_t orig_inv_dt_bits = safe_mem::Read32(0x004B2D50u, 0u);
+    WriteGuestFloat(0x004B2D48u, step_dt);
+    WriteGuestFloat(0x004B2D50u, 1.0f / step_dt);
+
+    // 1. Physics simulator step (gravity, colliders, vehicle/building collisions)
+    const uint32_t ph_mgr = safe_mem::Read32(0x00558120u, 0u);
+    if (ph_mgr != 0u && safe_mem::CanAccess(ph_mgr, 4u)) {
+        ctx.esp = scratch_va;
+        ctx.ecx = ph_mgr;
+        X86_PUSH32(0u);
+        sub_0029D210(ctx, base);
     }
 
-    // 1. Animated world props / timers
+    // 2. Animated world props / timers
     ctx.esp = scratch_va;
     X86_PUSH32(0u);
     sub_000398B0(ctx, base);
 
-    // 2. Physics world simulator (gravity, colliders, collisions)
+    // 3. World entities / peds / dynamic props
     const uint32_t ph_sim = safe_mem::Read32(0x005587E0u, 0u);
     if (ph_sim != 0u && safe_mem::CanAccess(ph_sim, 4u)) {
         ctx.esp = scratch_va;
@@ -2273,7 +2288,7 @@ void StepLiveWorldWhilePausedOnline(X86Context& ctx, uint8_t* base, uint32_t mc_
         sub_002B8D00(ctx, base);
     }
 
-    // 3. Ambient traffic + online bots & remote players (goes through our sub_0006CC90 hook!)
+    // 4. Ambient traffic + online bots & remote players (goes through our sub_0006CC90 hook!)
     const uint32_t ai_mgr = safe_mem::Read32(0x0050152Cu, 0u);
     const uint32_t amb_mgr = ai_mgr ? safe_mem::Read32(ai_mgr + 0x08u, 0u) : 0u;
     if (amb_mgr != 0u && safe_mem::CanAccess(amb_mgr, 4u)) {
@@ -2283,7 +2298,7 @@ void StepLiveWorldWhilePausedOnline(X86Context& ctx, uint8_t* base, uint32_t mc_
         sub_0006CC90(ctx, base);
     }
 
-    // 4. City / sky / world update
+    // 5. City / sky / world update
     if (mc_game_va != 0u && safe_mem::CanAccess(mc_game_va, 4u)) {
         ctx.esp = scratch_va;
         ctx.ecx = mc_game_va;
@@ -2291,12 +2306,12 @@ void StepLiveWorldWhilePausedOnline(X86Context& ctx, uint8_t* base, uint32_t mc_
         sub_0001ED00(ctx, base);
     }
 
-    // 5. Particles / exhaust / effects
+    // 6. Particles / exhaust / effects
     ctx.esp = scratch_va;
     X86_PUSH32(0u);
     sub_001E4EC0(ctx, base);
 
-    // 6. Weather / dynamic lighting
+    // 7. Weather / dynamic lighting
     const uint32_t weather_mgr = safe_mem::Read32(0x00536704u, 0u);
     if (weather_mgr != 0u && safe_mem::CanAccess(weather_mgr, 4u)) {
         ctx.esp = scratch_va;
@@ -2305,8 +2320,11 @@ void StepLiveWorldWhilePausedOnline(X86Context& ctx, uint8_t* base, uint32_t mc_
         sub_0021E160(ctx, base);
     }
 
-    if (patched_dt && safe_mem::CanAccess(0x004B2D48u, 4u)) {
+    if (safe_mem::CanAccess(0x004B2D48u, 4u)) {
         kernel::W32(0x004B2D48u, orig_dt_bits);
+    }
+    if (safe_mem::CanAccess(0x004B2D50u, 4u)) {
+        kernel::W32(0x004B2D50u, orig_inv_dt_bits);
     }
 
     saved.Restore(ctx);
@@ -2347,7 +2365,15 @@ void NotifyFmvFrame() {
 
 }  // namespace game
 
-// Main game frame update hook (__thiscall void sub_0001F400() [ret 0]):
+// Career Cruise / Race main frame update hook (__thiscall void sub_0001EDB0() [ret 0]):
+// When Online Mode is ON in Career Cruise, keep world simulation, physics, traffic, and bots alive while paused!
+X86_FUNC(sub_0001EDB0) {
+    const uint32_t mc_game_va = ctx.ecx;
+    __imp__sub_0001EDB0(ctx, base);
+    game::cheats::StepLiveWorldWhilePausedOnline(ctx, base, mc_game_va);
+}
+
+// Secondary game frame update hook (__thiscall void sub_0001F400() [ret 0]):
 // When Online Mode is ON in Career Cruise, keep world simulation, traffic, and bots alive even while paused!
 X86_FUNC(sub_0001F400) {
     const uint32_t mc_game_va = ctx.ecx;

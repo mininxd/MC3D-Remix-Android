@@ -34,6 +34,25 @@ if ! command -v cargo >/dev/null 2>&1; then
     exit 1
 fi
 
+if ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1; then
+    echo "[SETUP] C linker (cc) not found — installing build tools..."
+    if command -v apt-get >/dev/null 2>&1; then
+        $SUDO apt-get update -y
+        $SUDO apt-get install -y build-essential
+    elif command -v dnf >/dev/null 2>&1; then
+        $SUDO dnf install -y gcc
+    elif command -v yum >/dev/null 2>&1; then
+        $SUDO yum install -y gcc
+    elif command -v apk >/dev/null 2>&1; then
+        $SUDO apk add --no-cache build-base
+    elif command -v pacman >/dev/null 2>&1; then
+        $SUDO pacman -Sy --noconfirm base-devel
+    else
+        echo "[ERR] Could not detect package manager. Please install gcc/cc manually and re-run ./setup.sh." >&2
+        exit 1
+    fi
+fi
+
 chmod +x "${SCRIPT_DIR}/server.sh"
 
 echo "[BUILD] Building mc3dr-server (release)..."
