@@ -203,8 +203,8 @@ constexpr Row kGameOptionsRows[] = {
 // native Networking menu rows (unlocked in Main Menu when "betaver" cheat is active)
 constexpr Row kNetworkingRows[] = {
     {Kind::Value, kOnlineMode, "Online Mode"},
-    {Kind::Action, kOnlineNickname, "Nickname"},
-    {Kind::Action, kOnlineServer, "Online Server"},
+    {Kind::Action, kOnlineNickname, "Username"},
+    {Kind::Action, kOnlineServer, "Server URL"},
 };
 
 // native Touchscreen Options rows (visibility is dynamic: 200ms auto fade-out on controller / fade-in on touch)

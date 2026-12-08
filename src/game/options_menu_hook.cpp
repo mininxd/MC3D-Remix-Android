@@ -27,7 +27,7 @@ extern "C" void __imp__sub_00348BE0(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00348D70(X86Context& ctx, uint8_t* base);
 
 extern "C" void sub_001395E0(X86Context& ctx, uint8_t* base);
-extern "C" void sub_0018C530(X86Context& ctx, uint8_t* base);
+extern "C" void sub_001642C0(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00348950(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00348AF0(X86Context& ctx, uint8_t* base);
 extern "C" void sub_0018D610(X86Context& ctx, uint8_t* base);
@@ -491,12 +491,25 @@ extern "C" void sub_00154E40(X86Context& ctx, uint8_t* base) {
     __imp__sub_00154E40(ctx, base);
 }
 
-// Intercept Main Menu "Networking" click: open our native Networking screen without Xbox Live login.
+// Intercept Main Menu "Networking" click: open our native Networking screen via Options host (0x0F) without Xbox Live login.
 extern "C" void sub_0018C5A0(X86Context& ctx, uint8_t* base) {
+    const uint32_t mgr_va = game::safe_mem::Read32(kMenuMgrGlobalPtr, 0u);
+    const uint32_t menu_obj_va = mgr_va ? game::safe_mem::Read32(mgr_va + 0x0Cu, 0u) : 0u;
+    const uint32_t owner_va = menu_obj_va ? game::safe_mem::Read32(menu_obj_va + 0x0Cu, 0u) : 0u;
+    if (!owner_va) {
+        ctx.esp += 4u;
+        return;
+    }
     g_entering_networking.store(true, std::memory_order_relaxed);
     g_native_page.store(static_cast<int>(NativePage::Networking), std::memory_order_relaxed);
     LOGI("[OK] options_menu: entering native Networking screen (Beta)");
-    sub_0018C530(ctx, base);
+    const SavedRegs saved = SavedRegs::Save(ctx);
+    X86_PUSH32(0x0Fu);
+    ctx.ecx = owner_va;
+    X86_PUSH32(0u);
+    sub_001642C0(ctx, base);
+    saved.Restore(ctx);
+    ctx.esp += 4u;  // __thiscall ret 0
 }
 
 // Hide Networking item from Main Menu list unless "betaver" beta features cheat is active.

@@ -84,11 +84,11 @@ void PromptOnlineField(int field, const char* title, const std::string& current,
 }  // namespace
 
 void PromptOnlineNickname(const std::string& current) {
-    PromptOnlineField(0, "Set Nickname", current, "Player", 24);
+    PromptOnlineField(0, "Set Username", current, "Player", 24);
 }
 
 void PromptOnlineServer(const std::string& current) {
-    PromptOnlineField(1, "Set Online Server", current, "localhost", 128);
+    PromptOnlineField(1, "Set Server URL", current, "localhost", 128);
 }
 
 bool ConsumeOnlineSettingsChanged(std::string* out_nickname, bool* has_nickname,
