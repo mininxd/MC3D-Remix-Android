@@ -27,7 +27,6 @@ extern "C" void __imp__sub_00348BE0(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00348D70(X86Context& ctx, uint8_t* base);
 
 extern "C" void sub_001395E0(X86Context& ctx, uint8_t* base);
-extern "C" void sub_001642C0(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00348950(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00348AF0(X86Context& ctx, uint8_t* base);
 extern "C" void sub_0018D610(X86Context& ctx, uint8_t* base);
@@ -38,6 +37,7 @@ constexpr uint32_t kMenuMgrGlobalPtr = 0x0050F148u;
 constexpr uint32_t kFlashRootGlobalPtr = 0x0050F15Cu;
 constexpr uint32_t kFlashVarTitle = 0x0045B9F8u;        // "title"
 constexpr uint32_t kFlashVarSectionName = 0x0045772Cu;  // "sectionName"
+constexpr uint32_t kActionOptionsRoot = 0x07u;
 constexpr uint32_t kActionAudioOptions = 0x09u;
 constexpr uint32_t kActionControllerOptions = 0x0Cu;
 constexpr uint32_t kActionGameOptions = 0x41u;
@@ -491,7 +491,7 @@ extern "C" void sub_00154E40(X86Context& ctx, uint8_t* base) {
     __imp__sub_00154E40(ctx, base);
 }
 
-// Intercept Main Menu "Networking" click: open our native Networking screen via Options host (0x0F) without Xbox Live login.
+// Intercept Main Menu "Networking" click: open our native Networking screen via Options (0x07) without Xbox Live login.
 extern "C" void sub_0018C5A0(X86Context& ctx, uint8_t* base) {
     const uint32_t mgr_va = game::safe_mem::Read32(kMenuMgrGlobalPtr, 0u);
     const uint32_t menu_obj_va = mgr_va ? game::safe_mem::Read32(mgr_va + 0x0Cu, 0u) : 0u;
@@ -502,12 +502,12 @@ extern "C" void sub_0018C5A0(X86Context& ctx, uint8_t* base) {
     }
     g_entering_networking.store(true, std::memory_order_relaxed);
     g_native_page.store(static_cast<int>(NativePage::Networking), std::memory_order_relaxed);
-    LOGI("[OK] options_menu: entering native Networking screen (Beta)");
+    LOGI("[OK] options_menu: entering native Networking screen via Options (0x07)");
     const SavedRegs saved = SavedRegs::Save(ctx);
-    X86_PUSH32(0x0Fu);
+    X86_PUSH32(kActionOptionsRoot);
     ctx.ecx = owner_va;
     X86_PUSH32(0u);
-    sub_001642C0(ctx, base);
+    __imp__sub_00163830(ctx, base);
     saved.Restore(ctx);
     ctx.esp += 4u;  // __thiscall ret 0
 }
@@ -620,7 +620,7 @@ extern "C" void sub_0018CAD0(X86Context& ctx, uint8_t* base) {
 // Override Options menu populate: hide Control Options on touchscreen, show on external controller,
 // and insert Display/Quality/Touchscreen Options underneath Audio Options.
 extern "C" void sub_0018D610(X86Context& ctx, uint8_t* base) {
-    if (g_entering_networking.exchange(false, std::memory_order_relaxed)) {
+    if (g_entering_networking.load(std::memory_order_relaxed)) {
         g_native_page.store(static_cast<int>(NativePage::Networking), std::memory_order_relaxed);
         (void)app::rows::SyncNetworkingEdits();
         PopulateNativeOptionsList(ctx, base, ctx.ecx, NativePage::Networking);
@@ -722,7 +722,8 @@ extern "C" void sub_00163830(X86Context& ctx, uint8_t* base) {
         g_native_page.store(static_cast<int>(NativePage::CheatCollections));
         if (game::safe_mem::CanAccess(ctx.esp + 4u, 4u)) X86_MEM32(ctx.esp + 4u) = kActionGameOptions;
         LOGI("[OK] options_menu: entering native Cheat Collections screen");
-    } else if (action == kActionGameOptions) {
+    } else if (action == kActionOptionsRoot || action == kActionGameOptions) {
+        g_entering_networking.store(false, std::memory_order_relaxed);
         g_native_page.store(static_cast<int>(NativePage::None));
     }
     __imp__sub_00163830(ctx, base);
@@ -730,6 +731,7 @@ extern "C" void sub_00163830(X86Context& ctx, uint8_t* base) {
 
 // Reset custom screen mode when backing out of child screens.
 extern "C" void sub_00163C40(X86Context& ctx, uint8_t* base) {
+    g_entering_networking.store(false, std::memory_order_relaxed);
     g_native_page.store(static_cast<int>(NativePage::None));
     __imp__sub_00163C40(ctx, base);
 }
