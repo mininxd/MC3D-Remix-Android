@@ -1557,14 +1557,14 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     const uint32_t orig_stats = safe_mem::Read32(ev + 0x658u, 0u);
     if (orig_count > 16u) return;
 
-    // Match the user's Player Limit setting for loaded tuned MC3 race cars, safely capped at 8
-    // (MC3's sub_0002FC80 physics stack buffer [esp+0x9C..0xC3] holds at most 10 total cars = 1 player + 9 racers).
-    constexpr uint32_t kMaxOnlineRaceCars = 8u;
+    // Spawn dedicated online-only same-class MC3 race cars WITHOUT ever hijacking real Career Challengers (0..orig_count-1).
+    // MC3's sub_0002FC80 physics stack buffer [esp+0x9C..0xC3] holds at most 10 total cars (1 player + 9 racers).
+    constexpr uint32_t kMaxTotalRacers = 9u;
     const uint32_t player_limit = std::clamp<uint32_t>(game::Opt().online_player_limit, 2u, 32u);
-    const uint32_t desired_racers = std::min<uint32_t>(player_limit, kMaxOnlineRaceCars);
-    if (orig_count >= desired_racers && orig_has_opp != 0u) return;
-    const uint32_t target_count = std::max(orig_count, desired_racers);
-    const uint32_t extra_count = target_count - orig_count;
+    const uint32_t max_online_extra = (orig_count < kMaxTotalRacers) ? (kMaxTotalRacers - orig_count) : 0u;
+    const uint32_t extra_count = std::min<uint32_t>(player_limit, max_online_extra);
+    if (extra_count == 0u) return;
+    const uint32_t target_count = orig_count + extra_count;
 
     // Determine the player's current vehicle class & category (car vs bike)
     const uint32_t player_vdata = safe_mem::Read32(cfg + 0x120u, 0u);
@@ -2192,10 +2192,16 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
     }
 
     // 1. Prune stale bindings and allocate slots under g_remote_cars_mu
-    //    Priority 1: Real tuned mcRacer (vehCar) race cars from [0x00534074]
-    //    Priority 2: Ambient traffic pool fallback when more bots/players exist than loaded race cars
-    if (racer_pool_ready || pool_ready) {
+    //    Priority 1: ONLY our dedicated online-only tuned MC3 race cars (slot >= orig_count) —
+    //                NEVER hijack real Career Challengers / Hookmen (slots 0..orig_count-1)!
+    //    Priority 2: Ambient traffic pool fallback when more bots/players exist than dedicated online race cars
+    const bool online_racer_slots_ready =
+        racer_pool_ready && g_online_racer_patch.active && g_online_racer_patch.orig_count < racer_count;
+    const uint32_t first_online_racer_slot =
+        online_racer_slots_ready ? g_online_racer_patch.orig_count : racer_count;
+    if (online_racer_slots_ready || pool_ready) {
         std::lock_guard<std::mutex> lock(g_remote_cars_mu);
+        std::vector<uint32_t> used_road_ambs;
 
         for (auto it = g_peer_cars.begin(); it != g_peer_cars.end();) {
             bool still_here = false;
@@ -2208,7 +2214,9 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
             const uint32_t a = it->second.amb_va;
             bool valid_ptr = false;
             if (it->second.is_racer) {
-                valid_ptr = racer_pool_ready && (a >= roam_entries && a < racer_end && ((a - roam_entries) % kRacerStride) == 0u);
+                valid_ptr = online_racer_slots_ready &&
+                            (a >= roam_entries + first_online_racer_slot * kRacerStride && a < racer_end &&
+                             ((a - roam_entries) % kRacerStride) == 0u);
             } else {
                 valid_ptr = pool_ready && (a >= amb_array && a < amb_end && ((a - amb_array) % kAmbientStride) == 0u);
             }
@@ -2229,10 +2237,10 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
             if (existing != g_peer_cars.end()) {
                 existing->second.native_ai_driven = (bot_authority && peer.bot_mode == 1);
                 existing->second.host_static_anchored = (bot_authority && peer.bot_mode == 0);
-                // If currently on an ambient city-car fallback while a real MC3 mcRacer slot is free, upgrade it!
+                // If currently on an ambient city-car fallback while a dedicated online MC3 race car slot is free, upgrade it!
                 bool should_upgrade = false;
-                if (!existing->second.is_racer && racer_pool_ready) {
-                    for (uint32_t slot = 0; slot < racer_count; ++slot) {
+                if (!existing->second.is_racer && online_racer_slots_ready) {
+                    for (uint32_t slot = first_online_racer_slot; slot < racer_count; ++slot) {
                         const uint32_t r = roam_entries + slot * kRacerStride;
                         if (g_racer_to_peer.find(r) != g_racer_to_peer.end()) continue;
                         if (!safe_mem::CanAccess(r, kRacerStride)) continue;
@@ -2254,16 +2262,16 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
 
             const bool is_host_bot = (bot_authority && peer.bot_mode >= 0);
 
-            // Priority 1: Bind a real tuned MC3 race car (mcRacer / vehCar — same class as the player's car!)
+            // Priority 1: Bind ONLY our dedicated online-only MC3 race cars (never Career Challengers!)
             bool bound = false;
-            if (racer_pool_ready) {
+            if (online_racer_slots_ready) {
                 uint32_t best_slot = 0xFFFFFFFFu;
                 uint32_t best_racer = 0u;
                 uint32_t best_veh_car = 0u;
                 uint32_t best_veh_mat = 0u;
                 float best_score = -1e9f;
 
-                for (uint32_t slot = 0; slot < racer_count; ++slot) {
+                for (uint32_t slot = first_online_racer_slot; slot < racer_count; ++slot) {
                     const uint32_t r = roam_entries + slot * kRacerStride;
                     if (g_racer_to_peer.find(r) != g_racer_to_peer.end()) continue;
                     if (!safe_mem::CanAccess(r, kRacerStride)) continue;
@@ -2272,10 +2280,7 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                     const uint32_t vp = vc ? safe_mem::Read32(vc + 0x08u, 0u) : 0u;
                     if (!vc || !vm || !vp || !safe_mem::CanAccess(vm + 0x10u, 48u)) continue;
 
-                    // Strongly prefer our online-spawned same-class MC3 race cars before touching Career Hookmen
-                    const bool is_online_extra =
-                        g_online_racer_patch.active && slot >= g_online_racer_patch.orig_count;
-                    float score = is_online_extra ? 20000.0f : (racer_active[slot] ? 5000.0f : 0.0f);
+                    float score = 20000.0f;
                     if (have_local) {
                         float cur_mat[12]{};
                         ReadMat34(vm, cur_mat);
@@ -2306,7 +2311,7 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                     if (is_host_bot) {
                         ReadMat34(best_veh_mat, hc.smoothed_mat34);
                         // If this online-spawned race car was parked out of sight (y < -100) or too far,
-                        // place it directly onto a real nearby road lane borrowed from an active ambient car!
+                        // place it onto a DISTINCT nearby road lane borrowed from an active ambient car!
                         bool needs_road_spawn = !std::isfinite(hc.smoothed_mat34[10]) || hc.smoothed_mat34[10] < -100.0f;
                         if (!needs_road_spawn && have_local) {
                             const float rdx = hc.smoothed_mat34[9] - lx;
@@ -2316,9 +2321,12 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                         if (needs_road_spawn && pool_ready && have_local) {
                             float best_road_score = -1e9f;
                             float best_road_mat[12]{};
+                            uint32_t best_road_amb = 0u;
                             bool found_road = false;
                             for (uint32_t aslot = 0; aslot < amb_count; ++aslot) {
                                 const uint32_t amb = amb_array + aslot * kAmbientStride;
+                                if (g_amb_to_peer.find(amb) != g_amb_to_peer.end()) continue;
+                                if (std::find(used_road_ambs.begin(), used_road_ambs.end(), amb) != used_road_ambs.end()) continue;
                                 if (!safe_mem::CanAccess(amb, kAmbientStride)) continue;
                                 const uint16_t lidx = safe_mem::Read16(amb + 0x2Cu, 0xFFFFu);
                                 if (lidx == 0xFFFFu || safe_mem::Read32(amb + 0xFCu, 0u) == 0u) continue;
@@ -2328,16 +2336,18 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                                 const float adx = am[9] - lx;
                                 const float adz = am[11] - lz;
                                 const float adist = std::sqrt(adx * adx + adz * adz);
-                                const float rscore = (adist >= 35.0f && adist <= 180.0f)
-                                                         ? (1000.0f - std::fabs(adist - 85.0f))
-                                                         : -std::fabs(adist - 85.0f);
+                                const float rscore = (adist >= 35.0f && adist <= 220.0f)
+                                                         ? (1000.0f - std::fabs(adist - 95.0f))
+                                                         : -std::fabs(adist - 95.0f);
                                 if (rscore > best_road_score) {
                                     best_road_score = rscore;
+                                    best_road_amb = amb;
                                     std::memcpy(best_road_mat, am, sizeof(am));
                                     found_road = true;
                                 }
                             }
                             if (found_road) {
+                                used_road_ambs.push_back(best_road_amb);
                                 best_road_mat[10] += 0.45f;
                                 std::memcpy(hc.smoothed_mat34, best_road_mat, sizeof(best_road_mat));
                                 WriteRawMat34(best_veh_mat + 0x10u, hc.smoothed_mat34);
