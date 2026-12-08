@@ -1527,6 +1527,14 @@ void CleanupOnlineCruiseRacerPatch(X86Context& ctx, uint8_t* base) {
 
 bool IsOnlineExtraRacerPtr(uint32_t racer_va) {
     if (!g_online_racer_patch.active || !racer_va) return false;
+    const uint32_t city_mgr = safe_mem::Read32(0x00533E24u, 0u);
+    const uint32_t cur_ev = (city_mgr && safe_mem::CanAccess(city_mgr, 0x08u))
+                                ? safe_mem::Read32(city_mgr + 0x04u, 0u)
+                                : 0u;
+    if (cur_ev != g_online_racer_patch.ev_va || !cur_ev || !safe_mem::CanAccess(cur_ev, 0x20u)) return false;
+    if (safe_mem::Read32(cur_ev + 0x10u, 0u) != 1u) return false;
+    const uint32_t safe_first_slot =
+        std::max(g_online_racer_patch.orig_count, safe_mem::Read32(cur_ev + 0x18u, g_online_racer_patch.orig_count));
     const uint32_t roam_mgr = safe_mem::Read32(kRacerMgrGlobalPtr, 0u);
     if (!roam_mgr) return false;
     const int32_t count = static_cast<int32_t>(safe_mem::Read32(roam_mgr, 0u));
@@ -1536,7 +1544,7 @@ bool IsOnlineExtraRacerPtr(uint32_t racer_va) {
     const uint32_t off = racer_va - entries;
     if ((off % kRacerStride) != 0u) return false;
     const uint32_t slot = off / kRacerStride;
-    return (slot >= g_online_racer_patch.orig_count && slot < static_cast<uint32_t>(count));
+    return (slot >= safe_first_slot && slot < static_cast<uint32_t>(count));
 }
 
 void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
@@ -1557,11 +1565,14 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     const uint32_t orig_stats = safe_mem::Read32(ev + 0x658u, 0u);
     if (orig_count > 16u) return;
 
-    // Spawn dedicated online-only same-class MC3 race cars WITHOUT ever hijacking real Career Challengers (0..orig_count-1).
-    // MC3's sub_0002FC80 physics stack buffer [esp+0x9C..0xC3] holds at most 10 total cars (1 player + 9 racers).
-    constexpr uint32_t kMaxTotalRacers = 9u;
+    // Dynamically size dedicated online-only same-class MC3 race cars based on LIVE Career Challenger count (orig_count)
+    // and player count so completing/unlocking Career Challengers NEVER overflows MC3's 10-car sub_0002FC80 stack buffer
+    // ([esp+0x9C..0xC3] = 10 slots total = num_players + orig_count + extra_count <= 10) and NEVER hijacks Challengers!
+    const uint32_t cfg_players = safe_mem::Read32(cfg + 0x4Cu, 1u);
+    const uint32_t num_players = std::clamp<uint32_t>(cfg_players > 0u ? cfg_players : 1u, 1u, 4u);
+    const uint32_t max_total_racers = (num_players < 10u) ? (10u - num_players) : 0u;
     const uint32_t player_limit = std::clamp<uint32_t>(game::Opt().online_player_limit, 2u, 32u);
-    const uint32_t max_online_extra = (orig_count < kMaxTotalRacers) ? (kMaxTotalRacers - orig_count) : 0u;
+    const uint32_t max_online_extra = (orig_count < max_total_racers) ? (max_total_racers - orig_count) : 0u;
     const uint32_t extra_count = std::min<uint32_t>(player_limit, max_online_extra);
     if (extra_count == 0u) return;
     const uint32_t target_count = orig_count + extra_count;
@@ -1721,10 +1732,15 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
         if (orig_count > 0u && orig_opps != 0u && safe_mem::CanAccess(orig_opps, 0x88u)) {
             std::memcpy(base + opp_va, base + orig_opps, 0x88u);
         } else {
-            const float neg_one = -1.0f;
-            const uint32_t neg_bits = FloatToBits(neg_one);
-            const uint32_t one_bits = FloatToBits(1.0f);
+            // Mirror MC3's exact native opponent constructor (sub_001D2D90 @ 001D3550..001D3617)
+            // so cities with 0 remaining Career Challengers (after completing all challengers) spawn cleanly!
+            const uint32_t neg_bits = safe_mem::Read32(0x00448DF4u, FloatToBits(-1.0f));
+            const uint32_t one_bits = safe_mem::Read32(0x00447C1Cu, FloatToBits(1.0f));
+            WriteByteFlag(opp_va + 0x01u, 1u);
+            WriteByteFlag(opp_va + 0x08u, 0xFFu);
+            WriteByteFlag(opp_va + 0x09u, 1u);
             kernel::W32(opp_va + 0x0Cu, one_bits);
+            std::memset(base + opp_va + 0x50u, 0xFF, 10u);
             for (uint32_t off : {0x14u, 0x18u, 0x1Cu, 0x20u, 0x24u, 0x28u, 0x2Cu, 0x30u, 0x34u,
                                  0x68u, 0x6Cu, 0x70u, 0x74u, 0x78u, 0x7Cu, 0x80u, 0x84u}) {
                 kernel::W32(opp_va + off, neg_bits);
@@ -2192,13 +2208,25 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
     }
 
     // 1. Prune stale bindings and allocate slots under g_remote_cars_mu
-    //    Priority 1: ONLY our dedicated online-only tuned MC3 race cars (slot >= orig_count) —
-    //                NEVER hijack real Career Challengers / Hookmen (slots 0..orig_count-1)!
+    //    Priority 1: ONLY our dedicated online-only tuned MC3 race cars (slot >= max(orig_count, live ev->num_racers)) —
+    //                NEVER hijack real Career Challengers / Hookmen even if challenge count changes mid-session!
     //    Priority 2: Ambient traffic pool fallback when more bots/players exist than dedicated online race cars
+    const uint32_t live_city_mgr = safe_mem::Read32(0x00533E24u, 0u);
+    const uint32_t live_ev = (live_city_mgr && safe_mem::CanAccess(live_city_mgr, 0x08u))
+                                 ? safe_mem::Read32(live_city_mgr + 0x04u, 0u)
+                                 : 0u;
+    const bool live_cruise_ev_match =
+        (live_ev != 0u && live_ev == g_online_racer_patch.ev_va && safe_mem::CanAccess(live_ev, 0x20u) &&
+         safe_mem::Read32(live_ev + 0x10u, 0u) == 1u);
+    const uint32_t live_orig_count =
+        live_cruise_ev_match
+            ? std::max(g_online_racer_patch.orig_count,
+                       safe_mem::Read32(live_ev + 0x18u, g_online_racer_patch.orig_count))
+            : racer_count;
     const bool online_racer_slots_ready =
-        racer_pool_ready && g_online_racer_patch.active && g_online_racer_patch.orig_count < racer_count;
+        racer_pool_ready && g_online_racer_patch.active && live_cruise_ev_match && live_orig_count < racer_count;
     const uint32_t first_online_racer_slot =
-        online_racer_slots_ready ? g_online_racer_patch.orig_count : racer_count;
+        online_racer_slots_ready ? live_orig_count : racer_count;
     if (online_racer_slots_ready || pool_ready) {
         std::lock_guard<std::mutex> lock(g_remote_cars_mu);
         std::vector<uint32_t> used_road_ambs;
@@ -2997,12 +3025,20 @@ void PostUpdateHijackedRacer(X86Context& ctx, uint8_t* base, uint32_t racer_va) 
 
 void SetOnlineExtraRacerMapType(uint32_t type_val) {
     if (!g_online_racer_patch.active) return;
+    const uint32_t city_mgr = safe_mem::Read32(0x00533E24u, 0u);
+    const uint32_t cur_ev = (city_mgr && safe_mem::CanAccess(city_mgr, 0x08u))
+                                ? safe_mem::Read32(city_mgr + 0x04u, 0u)
+                                : 0u;
+    if (cur_ev != g_online_racer_patch.ev_va || !cur_ev || !safe_mem::CanAccess(cur_ev, 0x20u)) return;
+    if (safe_mem::Read32(cur_ev + 0x10u, 0u) != 1u) return;
+    const uint32_t safe_first_slot =
+        std::max(g_online_racer_patch.orig_count, safe_mem::Read32(cur_ev + 0x18u, g_online_racer_patch.orig_count));
     const uint32_t roam_mgr = safe_mem::Read32(kRacerMgrGlobalPtr, 0u);
     if (!roam_mgr) return;
     const int32_t count = static_cast<int32_t>(safe_mem::Read32(roam_mgr, 0u));
     const uint32_t entries = safe_mem::Read32(roam_mgr + 0x08u, 0u);
     if (count <= 0 || count > 32 || !entries) return;
-    for (uint32_t slot = g_online_racer_patch.orig_count; slot < static_cast<uint32_t>(count); ++slot) {
+    for (uint32_t slot = safe_first_slot; slot < static_cast<uint32_t>(count); ++slot) {
         const uint32_t r = entries + slot * kRacerStride;
         if (safe_mem::CanAccess(r + 0x68u, 4u)) {
             kernel::W32(r + 0x68u, type_val);
