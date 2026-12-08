@@ -181,7 +181,7 @@ enum RowId { kRenderResolution, kMaxFps, kVsync, kFpsCounter, kAniso, kReloadBlu
              kAntiAliasing, kMotionBlur, kReflections, kVolumetric, kTouchStick, kDynamicRes, kDynamicTarget, kDynamicMin,
              kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kRadarOnTop, kAutoBurnout, kAutoWeightTransfer, kDisplayLogs, kResetHints, kDifficulty,
              kButtonStyle, kFrameskip, kOnlineMode, kOnlineNickname, kOnlineServer, kOnlineRoom,
-             kOnlineShowNames, kOnlineNameSize, kOnlinePlayerLimit, kServerStatus, kOnlineReset, kStatConnection, kStatServer, kStatRoom, kStatTotal,
+             kOnlineShowNames, kOnlineNameSize, kOnlinePlayerLimit, kOnlineDynamicLod, kServerStatus, kOnlineReset, kStatConnection, kStatServer, kStatRoom, kStatTotal,
              kStatSanDiego, kStatAtlanta, kStatDetroit, kStatTokyo };
 
 using rows::Kind;
@@ -221,6 +221,7 @@ constexpr Row kNetworkingRows[] = {
     {Kind::Value, kOnlinePlayerLimit, "Player Limit"},
     {Kind::Value, kOnlineShowNames, "Show Player Name"},
     {Kind::Value, kOnlineNameSize, "Player Name Size"},
+    {Kind::Value, kOnlineDynamicLod, "Dynamic Player LOD"},
     {Kind::Action, kServerStatus, "Server Status"},
     {Kind::Action, kOnlineReset, "Reset to Default"},
 };
@@ -229,6 +230,7 @@ constexpr Row kNetworkingRows[] = {
 constexpr Row kOnlineOptionsRows[] = {
     {Kind::Value, kOnlineShowNames, "Show Player Name"},
     {Kind::Value, kOnlineNameSize, "Player Name Size"},
+    {Kind::Value, kOnlineDynamicLod, "Dynamic Player LOD"},
 };
 
 // Career General-Stats-style Server Status rows showing total active players in each city
@@ -349,6 +351,7 @@ bool* ToggleFlag(Settings& s, int id) {
         case kAutoWeightTransfer: return &o.auto_weight_transfer;
         case kOnlineMode: return &o.online_mode;
         case kOnlineShowNames: return &o.online_show_names;
+        case kOnlineDynamicLod: return &o.online_dynamic_lod;
         default: return nullptr;
     }
 }
@@ -643,6 +646,7 @@ void StepInputRow(int id, int step, char (&text)[64]) {
                 o.online_show_names = true;
                 o.online_name_size = 3u;
                 o.online_player_limit = 16u;
+                o.online_dynamic_lod = true;
             }
             text[0] = '\0';
             break;

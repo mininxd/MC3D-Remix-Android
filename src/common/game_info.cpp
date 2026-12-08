@@ -51,6 +51,7 @@ void Load(const void* table) {
         static_cast<uint32_t>(t["online_name_size"].value_or(int64_t(o.online_name_size))), 1u, 10u);
     o.online_player_limit = std::clamp<uint32_t>(
         static_cast<uint32_t>(t["online_player_limit"].value_or(int64_t(o.online_player_limit))), 2u, 32u);
+    o.online_dynamic_lod = t["online_dynamic_lod"].value_or(o.online_dynamic_lod);
     o.online_nickname = t["online_nickname"].value_or(o.online_nickname);
     o.online_server = "server-mc3dr.mininxd.tech";
     o.online_room = t["online_room"].value_or(o.online_room);
@@ -86,6 +87,7 @@ void Save(void* table) {
     t.insert("online_show_names", o.online_show_names);
     t.insert("online_name_size", int64_t(std::clamp<uint32_t>(o.online_name_size, 1u, 10u)));
     t.insert("online_player_limit", int64_t(std::clamp<uint32_t>(o.online_player_limit, 2u, 32u)));
+    t.insert("online_dynamic_lod", o.online_dynamic_lod);
     t.insert("online_nickname", o.online_nickname);
     t.insert("online_server", o.online_server);
     t.insert("online_room", o.online_room);

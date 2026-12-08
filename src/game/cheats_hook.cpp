@@ -49,6 +49,8 @@ X86_EXTERN_FUNC(sub_00271D20);
 X86_EXTERN_FUNC(sub_00272020);
 X86_EXTERN_FUNC(sub_00272FA0);
 X86_EXTERN_FUNC(sub_002C8370);
+X86_EXTERN_FUNC(sub_000FF200);
+X86_EXTERN_FUNC(sub_00111060);
 
 X86_EXTERN_FUNC(__imp__sub_000197C0);
 X86_EXTERN_FUNC(__imp__sub_0001EDB0);
@@ -105,6 +107,10 @@ X86_EXTERN_FUNC(__imp__sub_001DB557);
 X86_EXTERN_FUNC(__imp__sub_00206400);
 X86_EXTERN_FUNC(__imp__sub_002071C0);
 X86_EXTERN_FUNC(__imp__sub_00350120);
+X86_EXTERN_FUNC(__imp__sub_001118C0);
+X86_EXTERN_FUNC(__imp__sub_00184770);
+X86_EXTERN_FUNC(__imp__sub_00269CA0);
+X86_EXTERN_FUNC(__imp__sub_00264730);
 
 namespace game::cheats {
 namespace {
@@ -178,7 +184,8 @@ enum class CheatId : int {
     Arcade = 5,
     Delivery = 6,
     BetaVer = 7,
-    Count = 8,
+    ImTheCops = 8,
+    Count = 9,
 };
 
 enum class CollectBit : int {
@@ -203,7 +210,8 @@ enum class CollectBit : int {
     HeadBunny = 18,
     HeadSnowman = 19,
     BetaVer = 20,
-    Count = 21,
+    ImTheCops = 21,
+    Count = 22,
 };
 
 struct CollectEntryDef {
@@ -233,6 +241,7 @@ constexpr CollectEntryDef kCollectEntries[] = {
     {CollectBit::HeadBunny, "getheadl"},
     {CollectBit::HeadSnowman, "getheadm"},
     {CollectBit::BetaVer, "betaver"},
+    {CollectBit::ImTheCops, "imthecops"},
 };
 
 struct CheatState {
@@ -243,6 +252,7 @@ struct CheatState {
     std::atomic<bool> arcade_powerups{false};
     std::atomic<bool> delivery{false};
     std::atomic<bool> beta_ver{false};
+    std::atomic<bool> im_the_cops{false};
     std::atomic<bool> native_roadtrip{false};
 
     bool powerup_hud_loaded_by_cheat = false;
@@ -253,6 +263,7 @@ struct CheatState {
 
 CheatState g_state;
 thread_local int g_zero_cost_depth = 0;
+thread_local int g_bypass_cop_career_depth = 0;
 
 std::mutex g_save_mutex;
 std::string g_synced_save_name;
@@ -275,6 +286,7 @@ enum CollectionRowId : int {
     kRowArcade,
     kRowDelivery,
     kRowBetaVer,
+    kRowImTheCops,
     kRowRoadtrip,
     kRowNoDamage,
     kRowHyperAgro,
@@ -312,6 +324,7 @@ const char* GetCheatCodeName(CheatId id) {
         case CheatId::Arcade:       return "ARCADE";
         case CheatId::Delivery:     return "DELIVERY";
         case CheatId::BetaVer:      return "BETAVER";
+        case CheatId::ImTheCops:    return "IMTHECOPS";
         default:                    return "UNKNOWN";
     }
 }
@@ -326,6 +339,7 @@ CollectBit BitForCustomCheat(CheatId id) {
         case CheatId::Arcade:       return CollectBit::Arcade;
         case CheatId::Delivery:     return CollectBit::Delivery;
         case CheatId::BetaVer:      return CollectBit::BetaVer;
+        case CheatId::ImTheCops:    return CollectBit::ImTheCops;
         default:                    return CollectBit::Cash5000;
     }
 }
@@ -528,6 +542,7 @@ bool ParseCheatName(const std::string& raw, CheatId* out_id) {
     if (code == "ARCADE") { *out_id = CheatId::Arcade; return true; }
     if (code == "DELIVERY") { *out_id = CheatId::Delivery; return true; }
     if (code == "BETAVER") { *out_id = CheatId::BetaVer; return true; }
+    if (code == "IMTHECOPS") { *out_id = CheatId::ImTheCops; return true; }
     return false;
 }
 
@@ -574,6 +589,7 @@ void ClearAllSessionCheats() {
     g_state.arcade_powerups.store(false, std::memory_order_relaxed);
     g_state.delivery.store(false, std::memory_order_relaxed);
     g_state.beta_ver.store(false, std::memory_order_relaxed);
+    g_state.im_the_cops.store(false, std::memory_order_relaxed);
     g_state.native_roadtrip.store(false, std::memory_order_relaxed);
     if (safe_mem::CanAccess(kNativeSpecialAddr, 4u)) kernel::W32(kNativeSpecialAddr, 0xFFFFFFFFu);
     if (safe_mem::CanAccess(kNativeHeadAddr, 4u)) kernel::W32(kNativeHeadAddr, 0xFFFFFFFFu);
@@ -632,6 +648,45 @@ bool IsSpecialEditionVehicle(uint32_t veh_id) {
     if (!arr || veh_id >= count) return false;
     const uint32_t entry = arr + veh_id * 0x28u;
     return safe_mem::Read8(entry + 0x14u, 0u) != 0u;
+}
+
+// Vehicle list entries at [0x00557EB0] (stride 0x28) store vehicle type_id at +0x08:
+// 9 = copcar, 10 = copbike (matches native IsCopVehicle sub_00269CA0).
+bool IsCopVehicleId(uint32_t veh_id) {
+    const uint16_t count = safe_mem::Read16(kVehicleListCountAddr, 0u);
+    const uint32_t arr = safe_mem::Read32(kVehicleListPtrAddr, 0u);
+    if (!arr || veh_id >= count) return false;
+    const uint32_t entry = arr + veh_id * 0x28u;
+    const uint32_t type_id = safe_mem::Read32(entry + 0x08u, 0u);
+    return type_id == 9u || type_id == 10u;
+}
+
+bool IsCopVehicleShowroomEntry(uint32_t car_entry_va) {
+    if (!car_entry_va || !safe_mem::CanAccess(car_entry_va + 0xE3u, 2u)) return false;
+    const std::string target = UpperTrim(safe_mem::ReadSanitizedCString(car_entry_va + 0xE3u, 32));
+    if (target.empty()) return false;
+    const uint16_t count = safe_mem::Read16(kVehicleListCountAddr, 0u);
+    const uint32_t arr = safe_mem::Read32(kVehicleListPtrAddr, 0u);
+    if (!arr || count == 0u || count > 512u) return false;
+    for (uint16_t i = 0; i < count; ++i) {
+        const uint32_t entry = arr + static_cast<uint32_t>(i) * 0x28u;
+        if (!safe_mem::CanAccess(entry, 0x28u)) break;
+        const uint32_t name_va = safe_mem::Read32(entry, 0u);
+        if (!name_va) continue;
+        if (UpperTrim(safe_mem::ReadSanitizedCString(name_va, 32)) == target) {
+            const uint32_t type_id = safe_mem::Read32(entry + 0x08u, 0u);
+            return type_id == 9u || type_id == 10u;
+        }
+    }
+    return false;
+}
+
+bool IsLocalPlayerDrivingCopVehicle() {
+    const uint32_t car_mgr = safe_mem::Read32(0x00558814u, 0u);
+    const uint32_t local_player = car_mgr ? safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
+    const uint32_t vdata = local_player ? safe_mem::Read32(local_player + 0x10u, 0u) : 0u;
+    if (!vdata || !safe_mem::CanAccess(vdata + 0x04u, 4u)) return false;
+    return IsCopVehicleId(safe_mem::Read32(vdata + 0x04u, 0u));
 }
 
 void ApplyTrafficSettings() {
@@ -822,6 +877,7 @@ std::atomic<bool>* FlagForCheat(CheatId id) {
         case CheatId::Arcade:       return &g_state.arcade_powerups;
         case CheatId::Delivery:     return &g_state.delivery;
         case CheatId::BetaVer:      return &g_state.beta_ver;
+        case CheatId::ImTheCops:    return &g_state.im_the_cops;
         default:                    return nullptr;
     }
 }
@@ -899,6 +955,7 @@ constexpr SimpleRowDef kSimpleRowDefs[] = {
     {CollectBit::Arcade, app::rows::Kind::Value, kRowArcade, "Career Powerups"},
     {CollectBit::Delivery, app::rows::Kind::Value, kRowDelivery, "Unlock All Cities"},
     {CollectBit::BetaVer, app::rows::Kind::Value, kRowBetaVer, "Beta Features"},
+    {CollectBit::ImTheCops, app::rows::Kind::Value, kRowImTheCops, "Cop Cars in Career"},
     {CollectBit::Roadtrip, app::rows::Kind::Value, kRowRoadtrip, "Unlock All Cities & Events"},
     {CollectBit::NoDamage, app::rows::Kind::Value, kRowNoDamage, "No Damage"},
     {CollectBit::HyperAgro, app::rows::Kind::Value, kRowHyperAgro, "Hyper Agro Physics"},
@@ -1091,6 +1148,8 @@ std::string FormatCollectionRowValue(int row_id, int step) {
             }
             return res;
         }
+        case kRowImTheCops:
+            return StepAtomicToggle(g_state.im_the_cops, step);
         case kRowRoadtrip: {
             bool on = g_state.native_roadtrip.load(std::memory_order_relaxed) ||
                       (safe_mem::Read8(kUnlockAllCitiesFlag1, 0u) != 0u &&
@@ -1570,7 +1629,7 @@ void GuestFree(X86Context& ctx, uint8_t* base, uint32_t ptr) {
 
 void ResetOnlineExtraSlotTable();
 void RefreshOnlineExtraSlotTable();
-uint8_t ComputeDynamicAmbientRemoteLod(float dist_player);
+uint8_t ComputeDynamicAmbientRemoteLod(float dist_player, float remote_speed_kmh);
 
 void CleanupOnlineCruiseRacerPatch(X86Context& ctx, uint8_t* base) {
     ResetOnlineExtraSlotTable();
@@ -2090,6 +2149,19 @@ void ApplyRemoteVehCarVisuals(X86Context& ctx, uint8_t* base, uint32_t veh_car_v
         WriteGuestFloat(veh_sim + 0x74u, eff_brake);
         WriteGuestFloat(veh_sim + 0x78u, eff_handbrake);
 
+        const float vx = std::isfinite(smoothed_vel[0]) ? smoothed_vel[0] : 0.0f;
+        const float vy = std::isfinite(smoothed_vel[1]) ? smoothed_vel[1] : 0.0f;
+        const float vz = std::isfinite(smoothed_vel[2]) ? smoothed_vel[2] : 0.0f;
+        const float vel_mag = std::sqrt(vx * vx + vy * vy + vz * vz);
+        const float scalar_speed_mps = std::max(
+            std::isfinite(peer.speed_mps) ? std::fabs(peer.speed_mps) : 0.0f,
+            std::isfinite(vel_mag) ? vel_mag : 0.0f);
+        // Sync scalar forward speed (m/s) into vehCarSim+0xB0 so MC3's native vehTurbo::CalcDraftStrength
+        // (sub_00111060) lets players slipstream-draft behind online players and bots while cruising!
+        if (safe_mem::CanAccess(veh_sim + 0xB0u, 4u)) {
+            WriteGuestFloat(veh_sim + 0xB0u, scalar_speed_mps);
+        }
+
         // Sync true linear velocity & momentum into phInertialCS (exact sub_003432B0 layout) so wheel spin,
         // doppler audio, and high-speed collision momentum match the remote car's real velocity!
         const uint32_t collider = safe_mem::Read32(veh_sim + 0x68u, 0u);
@@ -2097,9 +2169,6 @@ void ApplyRemoteVehCarVisuals(X86Context& ctx, uint8_t* base, uint32_t veh_car_v
                                  ? safe_mem::Read32(collider + 0x10u, 0u)
                                  : 0u;
         if (ics && safe_mem::CanAccess(ics, 0x5Cu)) {
-            const float vx = std::isfinite(smoothed_vel[0]) ? smoothed_vel[0] : 0.0f;
-            const float vy = std::isfinite(smoothed_vel[1]) ? smoothed_vel[1] : 0.0f;
-            const float vz = std::isfinite(smoothed_vel[2]) ? smoothed_vel[2] : 0.0f;
             const float mass = ReadGuestFloat(ics + 0x04u, 1200.0f);
             WriteGuestFloat(ics + 0x44u, vx);
             WriteGuestFloat(ics + 0x48u, vy);
@@ -3009,7 +3078,12 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                     hc.grounded = true;
                     hc.vel_y = 0.0f;
 
-                    // Keep car model crisp when nearby
+                    const uint32_t spd_bits = safe_mem::Read32(hc.amb_va + 0xE0u, 0u);
+                    float live_speed = 0.0f;
+                    std::memcpy(&live_speed, &spd_bits, sizeof(float));
+                    if (!std::isfinite(live_speed)) live_speed = 0.0f;
+
+                    // Keep car model crisp when nearby or stopped/slow
                     float dist_player = 50.0f;
                     if (have_local) {
                         const float pdx = live_mat[9] - lx;
@@ -3017,13 +3091,8 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                         const float pdz = live_mat[11] - lz;
                         dist_player = std::sqrt(pdx * pdx + pdy * pdy + pdz * pdz);
                     }
-                    const uint8_t lod = ComputeDynamicAmbientRemoteLod(dist_player);
+                    const uint8_t lod = ComputeDynamicAmbientRemoteLod(dist_player, std::fabs(live_speed) * 3.6f);
                     WriteByteFlag(hc.amb_va + 0xB1u, lod);
-
-                    const uint32_t spd_bits = safe_mem::Read32(hc.amb_va + 0xE0u, 0u);
-                    float live_speed = 0.0f;
-                    std::memcpy(&live_speed, &spd_bits, sizeof(float));
-                    if (!std::isfinite(live_speed)) live_speed = 0.0f;
 
                     // Stream authoritative grounded road-AI state to the server so all clients & NavSystem map stay synced
                     online::SendBotState(peer.player_id, peer.city_id, live_mat, live_speed);
@@ -3103,7 +3172,7 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                         const float pdz = hc.smoothed_mat34[11] - lz;
                         dist_player = std::sqrt(pdx * pdx + pdy * pdy + pdz * pdz);
                     }
-                    const uint8_t lod = ComputeDynamicAmbientRemoteLod(dist_player);
+                    const uint8_t lod = ComputeDynamicAmbientRemoteLod(dist_player, std::fabs(eff_speed) * 3.6f);
                     WriteByteFlag(hc.amb_va + 0xB1u, lod);
 
                     // Update physics broadphase + render visibility sector
@@ -3461,6 +3530,8 @@ struct OnlineExtraSlotInfo {
     uint32_t veh_va = 0u;
     uint32_t veh_phys_va = 0u;
     uint32_t collider_va = 0u;
+    float speed_kmh = 0.0f;
+    float dist_player = 9999.0f;
     bool bound = false;
     bool native_ai_driven = false;
     bool culled_far = false;
@@ -3574,6 +3645,8 @@ struct DynamicRemoteLodController {
 
 thread_local DynamicRemoteLodController g_dynamic_remote_lod{};
 
+constexpr float kDynamicLodMinSpeedKmh = 55.0f;
+constexpr float kDynamicLodCloseDisableDist = 22.0f;
 constexpr float kRemoteCullDistByTier[4] = {320.0f, 260.0f, 210.0f, 175.0f};
 constexpr float kRemoteDriverDistByTier[4] = {28.0f, 16.0f, 8.0f, 0.0f};
 constexpr float kRemoteShadowDistByTier[4] = {90.0f, 55.0f, 32.0f, 16.0f};
@@ -3582,8 +3655,15 @@ constexpr float kRemoteLod1DistByTier[4] = {16.0f, 8.0f, 0.0f, 0.0f};
 constexpr float kRemoteLod2DistByTier[4] = {44.0f, 24.0f, 14.0f, 0.0f};
 constexpr float kRemoteLodScaleByTier[4] = {0.55f, 0.35f, 0.18f, 0.05f};
 
-uint8_t ComputeDynamicAmbientRemoteLod(float dist_player) {
-    const uint32_t tier = std::min<uint32_t>(g_remote_lod_tier, 3u);
+uint8_t ComputeDynamicAmbientRemoteLod(float dist_player, float remote_speed_kmh) {
+    if (!game::Opt().online_dynamic_lod) return 0u;
+    if (dist_player < kDynamicLodCloseDisableDist) return 0u;
+    const float local_speed_kmh = std::fabs(game::Telemetry().speed_kmh.load(std::memory_order_relaxed));
+    const float eff_speed_kmh = std::max(local_speed_kmh, std::isfinite(remote_speed_kmh) ? std::fabs(remote_speed_kmh) : 0.0f);
+    if (eff_speed_kmh < kDynamicLodMinSpeedKmh) return 0u;
+
+    const uint32_t speed_tier = (eff_speed_kmh >= 190.0f) ? 3u : ((eff_speed_kmh >= 125.0f) ? 2u : 1u);
+    const uint32_t tier = std::min<uint32_t>(3u, std::max(g_remote_lod_tier, speed_tier));
     const float lod1 = (tier == 0u) ? 50.0f : ((tier == 1u) ? 28.0f : ((tier == 2u) ? 12.0f : 0.0f));
     const float lod2 = (tier == 0u) ? 130.0f : ((tier == 1u) ? 80.0f : ((tier == 2u) ? 45.0f : 20.0f));
     if (dist_player >= lod2) return 2u;
@@ -3633,9 +3713,15 @@ void RefreshOnlineExtraSlotTable() {
         return;
     }
 
-    const float cam_x = ReadGuestFloat(0x00507C8Cu, g_local_car_x.load(std::memory_order_relaxed));
-    const float cam_y = ReadGuestFloat(0x00507C90u, g_local_car_y.load(std::memory_order_relaxed));
-    const float cam_z = ReadGuestFloat(0x00507C94u, g_local_car_z.load(std::memory_order_relaxed));
+    const bool have_local = g_local_car_valid.load(std::memory_order_relaxed);
+    const float local_x = g_local_car_x.load(std::memory_order_relaxed);
+    const float local_y = g_local_car_y.load(std::memory_order_relaxed);
+    const float local_z = g_local_car_z.load(std::memory_order_relaxed);
+    const float cam_x = ReadGuestFloat(0x00507C8Cu, local_x);
+    const float cam_y = ReadGuestFloat(0x00507C90u, local_y);
+    const float cam_z = ReadGuestFloat(0x00507C94u, local_z);
+    const bool dynamic_lod_on = game::Opt().online_dynamic_lod;
+    const float local_speed_kmh = std::fabs(game::Telemetry().speed_kmh.load(std::memory_order_relaxed));
     const float cull_dist = kRemoteCullDistByTier[std::min<uint32_t>(g_remote_lod_tier, 3u)];
     const float cull_dist_sq = cull_dist * cull_dist;
 
@@ -3667,21 +3753,47 @@ void RefreshOnlineExtraSlotTable() {
                 if (cit != g_peer_cars.end() && cit->second.is_racer) {
                     info.bound = true;
                     info.native_ai_driven = cit->second.native_ai_driven;
-                    const float dx = cit->second.smoothed_mat34[9] - cam_x;
-                    const float dy = cit->second.smoothed_mat34[10] - cam_y;
-                    const float dz = cit->second.smoothed_mat34[11] - cam_z;
+                    const float rx = cit->second.smoothed_mat34[9];
+                    const float ry = cit->second.smoothed_mat34[10];
+                    const float rz = cit->second.smoothed_mat34[11];
+                    const float dx = rx - cam_x;
+                    const float dy = ry - cam_y;
+                    const float dz = rz - cam_z;
                     const float dist_sq = dx * dx + dy * dy + dz * dz;
+                    if (have_local) {
+                        const float pdx = rx - local_x;
+                        const float pdy = ry - local_y;
+                        const float pdz = rz - local_z;
+                        info.dist_player = std::sqrt(pdx * pdx + pdy * pdy + pdz * pdz);
+                    } else {
+                        info.dist_player = std::sqrt(dist_sq);
+                    }
+                    const float sim_spd = (veh_phys && safe_mem::CanAccess(veh_phys + 0xB0u, 4u))
+                                              ? std::fabs(ReadGuestFloat(veh_phys + 0xB0u, 0.0f))
+                                              : 0.0f;
+                    const float vx = cit->second.smoothed_vel[0];
+                    const float vy = cit->second.smoothed_vel[1];
+                    const float vz = cit->second.smoothed_vel[2];
+                    const float vel_spd = std::sqrt(vx * vx + vy * vy + vz * vz);
+                    const float mps = std::max(std::isfinite(sim_spd) ? sim_spd : 0.0f,
+                                               std::isfinite(vel_spd) ? vel_spd : 0.0f);
+                    info.speed_kmh = mps * 3.6f;
+
                     if (dist_sq < 150.0f * 150.0f) {
                         ++nearby_bound;
                     }
-                    info.culled_far = (dist_sq > cull_dist_sq);
+                    const float eff_speed_kmh = std::max(local_speed_kmh, info.speed_kmh);
+                    info.culled_far = dynamic_lod_on &&
+                                      (eff_speed_kmh >= kDynamicLodMinSpeedKmh) &&
+                                      (info.dist_player >= kDynamicLodCloseDisableDist) &&
+                                      (dist_sq > cull_dist_sq);
                 }
             }
             g_online_extra_slots[out_count++] = info;
         }
     }
     g_online_extra_slot_count = out_count;
-    g_remote_lod_tier = g_dynamic_remote_lod.Tick(nearby_bound);
+    g_remote_lod_tier = dynamic_lod_on ? g_dynamic_remote_lod.Tick(nearby_bound) : 0u;
 }
 
 const OnlineExtraSlotInfo* FindOnlineSlotByRacer(uint32_t racer_va) {
@@ -3745,7 +3857,14 @@ struct ScopedDynamicRemoteCarDraw {
             return;
         }
 
-        const uint32_t tier = std::min<uint32_t>(g_remote_lod_tier, 3u);
+        // Dynamic Player LOD toggle (On/Off): when Off, keep full native High LOD for all bound players.
+        if (!game::Opt().online_dynamic_lod) return;
+
+        // Only engage Dynamic Player LOD when moving fast (keep full High LOD when parked or cruising slow).
+        const float local_speed_kmh = std::fabs(game::Telemetry().speed_kmh.load(std::memory_order_relaxed));
+        const float eff_speed_kmh = std::max(local_speed_kmh, slot->speed_kmh);
+        if (eff_speed_kmh < kDynamicLodMinSpeedKmh) return;
+
         const float cx = ReadGuestFloat(veh_model_va + 0xBCu, 0.0f);
         const float cy = ReadGuestFloat(veh_model_va + 0xC0u, 0.0f);
         const float cz = ReadGuestFloat(veh_model_va + 0xC4u, 0.0f);
@@ -3756,6 +3875,21 @@ struct ScopedDynamicRemoteCarDraw {
         const float dy = cy - cam_y;
         const float dz = cz - cam_z;
         const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+        // Disable Dynamic Player LOD completely whenever the remote car is close to the player or camera.
+        float dist_player = slot->dist_player;
+        if (g_local_car_valid.load(std::memory_order_relaxed)) {
+            const float pdx = cx - g_local_car_x.load(std::memory_order_relaxed);
+            const float pdy = cy - g_local_car_y.load(std::memory_order_relaxed);
+            const float pdz = cz - g_local_car_z.load(std::memory_order_relaxed);
+            dist_player = std::sqrt(pdx * pdx + pdy * pdy + pdz * pdz);
+        }
+        if (dist < kDynamicLodCloseDisableDist || dist_player < kDynamicLodCloseDisableDist) {
+            return;
+        }
+
+        const uint32_t speed_tier = (eff_speed_kmh >= 190.0f) ? 3u : ((eff_speed_kmh >= 125.0f) ? 2u : 1u);
+        const uint32_t tier = std::min<uint32_t>(3u, std::max(g_remote_lod_tier, speed_tier));
 
         if (dist > kRemoteCullDistByTier[tier]) {
             skip_draw = true;
@@ -4506,13 +4640,23 @@ X86_FUNC(sub_00292CD0) {
         ctx.esp += 16u;
         return;
     }
+    // IMTHECOPS: unlock all police cars and cop bikes in Career Showroom & Garage.
+    if ((type == 1u || type == 2u) &&
+        game::cheats::g_state.im_the_cops.load(std::memory_order_relaxed) &&
+        game::cheats::IsCopVehicleId(id)) {
+        ctx.eax = (ctx.eax & 0xFFFFFF00u) | 1u;
+        ctx.esp += 16u;
+        return;
+    }
     __imp__sub_00292CD0(ctx, base);
 }
 
 // Showroom vehicle filter: __thiscall bool sub_00153510(car_entry, filter, allow_special_edition) [ret 0x0C].
 // In stock Showroom, allow_special_edition == 0 hides SpecialEdition (REMIX) cars so they can't be bought.
 X86_FUNC(sub_00153510) {
-    if (game::cheats::g_state.secret_dealer.load(std::memory_order_relaxed)) {
+    if (game::cheats::g_state.secret_dealer.load(std::memory_order_relaxed) ||
+        (game::cheats::g_state.im_the_cops.load(std::memory_order_relaxed) &&
+         game::cheats::IsCopVehicleShowroomEntry(X86_MEM32(ctx.esp + 4u)))) {
         X86_MEM32(ctx.esp + 0x0Cu) = 1u;
     }
     __imp__sub_00153510(ctx, base);
@@ -5361,4 +5505,138 @@ X86_FUNC(sub_001DB0D0) {
     t_flash_box_candidate = eligible;
     __imp__sub_001DB0D0(ctx, base);
     t_flash_box_candidate = false;
+}
+
+// Online Career Cruise Slipstream Turbo: __thiscall bool vehTurbo::CheckSlipstream(float* out_strength, vehCar** out_target) [ret 0x08].
+// MC3's stock [0x00558838] table holds at most 10 mcRacers, so extra online player/bot slots beyond index 9
+// are invisible to slipstream drafting. Extend the scan across all active bound online mcRacer slots!
+X86_FUNC(sub_001118C0) {
+    const uint32_t this_turbo = ctx.ecx;
+    const uint32_t out_strength_va = game::safe_mem::Read32(ctx.esp + 4u, 0u);
+    const uint32_t out_target_va = game::safe_mem::Read32(ctx.esp + 8u, 0u);
+
+    __imp__sub_001118C0(ctx, base);
+
+    if (!game::cheats::BetaFeaturesActive() || !game::Opt().online_mode ||
+        !game::cheats::g_online_cruise_active.load(std::memory_order_relaxed) ||
+        game::cheats::g_online_extra_slot_count == 0u ||
+        !this_turbo || !out_strength_va || !out_target_va ||
+        !game::safe_mem::CanAccess(this_turbo + 0x04u, 8u) ||
+        !game::safe_mem::CanAccess(out_strength_va, 4u) ||
+        !game::safe_mem::CanAccess(out_target_va, 4u)) {
+        return;
+    }
+
+    const uint32_t turbo_data = game::safe_mem::Read32(this_turbo + 0x04u, 0u);
+    const uint32_t my_veh = game::safe_mem::Read32(this_turbo + 0x08u, 0u);
+    if (!turbo_data || !my_veh || my_veh != game::cheats::g_online_local_player_veh_va) return;
+
+    const uint32_t my_sim = game::safe_mem::Read32(my_veh + 0x08u, 0u);
+    if (!my_sim || !game::safe_mem::CanAccess(my_sim + 0xB0u, 4u) ||
+        !game::safe_mem::CanAccess(turbo_data + 0x20u, 4u)) {
+        return;
+    }
+    const float my_mps = game::cheats::ReadGuestFloat(my_sim + 0xB0u, 0.0f);
+    const float mps_to_mph = game::cheats::ReadGuestFloat(0x0044AAF4u, 2.2369363f);
+    const float min_mph = game::cheats::ReadGuestFloat(turbo_data + 0x20u, 0.0f);
+    if (!std::isfinite(my_mps) || (my_mps * mps_to_mph) < min_mph) return;
+
+    float best_strength = game::cheats::ReadGuestFloat(out_strength_va, 0.0f);
+    if (!std::isfinite(best_strength) || best_strength < 0.0f) best_strength = 0.0f;
+    uint32_t best_target = game::safe_mem::Read32(out_target_va, 0u);
+    bool improved = false;
+
+    for (uint32_t i = 0u; i < game::cheats::g_online_extra_slot_count; ++i) {
+        const auto& slot = game::cheats::g_online_extra_slots[i];
+        if (!slot.bound || !slot.veh_va || slot.veh_va == my_veh || slot.culled_far) continue;
+        if (!game::safe_mem::CanAccess(slot.veh_va, 0x50u)) continue;
+
+        const uint32_t other_sim = game::safe_mem::Read32(slot.veh_va + 0x08u, 0u);
+        if (!other_sim || !game::safe_mem::CanAccess(other_sim + 0x184u, 4u)) continue;
+        const uint32_t other_turbo = game::safe_mem::Read32(other_sim + 0x184u, 0u);
+        if (!other_turbo || !game::safe_mem::CanAccess(other_turbo + 0x04u, 4u)) continue;
+        if (game::safe_mem::Read32(other_turbo + 0x04u, 0u) == 0u) continue;
+
+        const uint32_t dmg = game::safe_mem::Read32(slot.veh_va + 0x28u, 0u);
+        if (dmg && game::safe_mem::CanAccess(dmg + 0x12u, 2u) &&
+            game::safe_mem::Read16(dmg + 0x12u, 0u) != 0u) {
+            continue;
+        }
+
+        const auto saved = game::cheats::SavedGuestRegs::Save(ctx);
+        const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
+        if (scratch_va < 0x10000u || !game::safe_mem::CanAccess(scratch_va - 256u, 384u)) {
+            saved.Restore(ctx);
+            break;
+        }
+
+        ctx.esp = scratch_va;
+        ctx.ecx = slot.veh_va;
+        X86_PUSH32(0u);
+        sub_000FF200(ctx, base);
+        const bool skip_other = ((ctx.eax & 0xFFu) != 0u);
+        float strength = 0.0f;
+        if (!skip_other) {
+            ctx.esp = scratch_va;
+            X86_PUSH32(slot.veh_va);
+            ctx.ecx = this_turbo;
+            X86_PUSH32(0u);
+            sub_00111060(ctx, base);
+            strength = static_cast<float>(X87_ST(0));
+            x87_pop(ctx);
+        }
+        saved.Restore(ctx);
+
+        if (std::isfinite(strength) && strength > best_strength) {
+            best_strength = strength;
+            best_target = slot.veh_va;
+            improved = true;
+        }
+    }
+
+    if (improved && best_strength > 0.0f && best_target != 0u) {
+        game::cheats::WriteGuestFloat(out_strength_va, best_strength);
+        kernel::W32(out_target_va, best_target);
+        ctx.eax = (ctx.eax & 0xFFFFFF00u) | 1u;
+    }
+}
+
+// IMTHECOPS: bypass MC3's Career launch "NO_COP_FOR_YOU" block inside sub_00184770 while keeping
+// police lightbars/sirens, Showroom police filter, and Garage upgrade safety lock 100% intact.
+X86_FUNC(sub_00184770) {
+    const bool bypass = game::cheats::g_state.im_the_cops.load(std::memory_order_relaxed);
+    if (bypass) ++game::cheats::g_bypass_cop_career_depth;
+    __imp__sub_00184770(ctx, base);
+    if (bypass) --game::cheats::g_bypass_cop_career_depth;
+}
+
+X86_FUNC(sub_00269CA0) {
+    if (game::cheats::g_bypass_cop_career_depth > 0) {
+        ctx.eax = 0u;
+        ctx.esp += 4u;  // __thiscall ret 0
+        return;
+    }
+    __imp__sub_00269CA0(ctx, base);
+}
+
+// IMTHECOPS: let police cars & cop bikes enter and race any Career race (including restricted Club/Class races).
+X86_FUNC(sub_00264730) {
+    const uint32_t obj = ctx.ecx;
+    bool patched = false;
+    uint32_t saved_class = 4u;
+    uint32_t saved_type = 0x0Bu;
+    if (game::cheats::g_state.im_the_cops.load(std::memory_order_relaxed) &&
+        obj != 0u && game::safe_mem::CanAccess(obj + 0xF4u, 8u) &&
+        game::cheats::IsLocalPlayerDrivingCopVehicle()) {
+        saved_class = game::safe_mem::Read32(obj + 0xF4u, 4u);
+        saved_type = game::safe_mem::Read32(obj + 0xF8u, 0x0Bu);
+        kernel::W32(obj + 0xF4u, 4u);     // ANY vehicle class
+        kernel::W32(obj + 0xF8u, 0x0Bu);  // ANY vehicle type
+        patched = true;
+    }
+    __imp__sub_00264730(ctx, base);
+    if (patched && game::safe_mem::CanAccess(obj + 0xF4u, 8u)) {
+        kernel::W32(obj + 0xF4u, saved_class);
+        kernel::W32(obj + 0xF8u, saved_type);
+    }
 }
