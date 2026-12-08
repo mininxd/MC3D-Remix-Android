@@ -1,0 +1,1720 @@
+use std::collections::HashMap;
+use std::env;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const DEFAULT_HOST: &str = "0.0.0.0";
+const DEFAULT_PORT: u16 = 7777;
+const DEFAULT_BOTS_PER_CITY: usize = 0;
+const MAX_BOTS_PER_CITY: usize = 16;
+const MAX_ROOM_PLAYERS: usize = 32;
+const UDP_MAGIC: &[u8; 4] = b"MC3D";
+const BOTS_MAGIC: &[u8; 4] = b"BOTS";
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_WS_PAYLOAD: usize = 65536;
+const BOT_CITIES: [(&str, u32, f32, f32, f32, f32, f32); 4] = [
+    // (name, city_id, min_x, max_x, min_z, max_z, default_y)
+    ("SanDiego", 0, -750.0, 750.0, -750.0, 750.0, 2.0),
+    ("Atlanta", 1, -700.0, 850.0, -1150.0, 650.0, 2.0),
+    ("Detroit", 2, -750.0, 750.0, -750.0, 750.0, 2.0),
+    ("Tokyo", 3, -750.0, 750.0, -750.0, 750.0, 2.0),
+];
+
+struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    fn from_seed(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 { 0x9E3779B97F4A7C15 } else { seed },
+        }
+    }
+
+    fn from_time() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x1234_5678_9ABC_DEF0);
+        Self::from_seed(nanos ^ 0xA5A5_5A5A_F0F0_0F0F)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / ((1u64 << 24) as f32)
+    }
+
+    fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.next_f32()
+    }
+}
+
+struct Config {
+    host: String,
+    port: u16,
+    udp_port: u16,
+    bots_per_city: usize,
+    bot_city: String,
+    autobot: bool,
+}
+
+impl Config {
+    fn from_args() -> Self {
+        let mut host = env::var("MC3DR_HOST").unwrap_or_else(|_| DEFAULT_HOST.to_string());
+        let mut port = env::var("MC3DR_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(DEFAULT_PORT);
+        let mut udp_port: Option<u16> = env::var("MC3DR_UDP_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok());
+        let mut bots_per_city = env::var("MC3DR_BOTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_BOTS_PER_CITY)
+            .min(MAX_BOTS_PER_CITY);
+        let mut bot_city = env::var("MC3DR_BOT_CITY").unwrap_or_else(|_| "all".to_string());
+        let mut autobot = env::var("MC3DR_AUTOBOT")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+
+        let args: Vec<String> = env::args().collect();
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "-h" | "--help" => {
+                    println!("MC3D Remix Online Server (Rust WebSocket + TCP + UDP)");
+                    println!("Usage: mc3dr-server [OPTIONS]");
+                    println!("  --host <ADDR>      Bind address (default: {DEFAULT_HOST}, env: MC3DR_HOST)");
+                    println!("  --port <PORT>      WebSocket/TCP port (default: {DEFAULT_PORT}, env: MC3DR_PORT)");
+                    println!("  --udp-port <PORT>  UDP relay port (default: same as port, env: MC3DR_UDP_PORT)");
+                    println!("  --bot <N>          Spawn N stationary debug bots in EACH city (alias: --bots, env: MC3DR_BOTS)");
+                    println!("  --autobot          Make spawned bots auto-move like AI drivers (env: MC3DR_AUTOBOT=1)");
+                    println!("  --bot-city <CITY>  all | SanDiego | Atlanta | Detroit | Tokyo (default: all, env: MC3DR_BOT_CITY)");
+                    std::process::exit(0);
+                }
+                "--host" if i + 1 < args.len() => {
+                    host = args[i + 1].clone();
+                    i += 1;
+                }
+                "--port" if i + 1 < args.len() => {
+                    if let Ok(p) = args[i + 1].parse::<u16>() {
+                        port = p;
+                    }
+                    i += 1;
+                }
+                "--udp-port" if i + 1 < args.len() => {
+                    if let Ok(p) = args[i + 1].parse::<u16>() {
+                        udp_port = Some(p);
+                    }
+                    i += 1;
+                }
+                "--bot" | "--bots" if i + 1 < args.len() => {
+                    if let Ok(n) = args[i + 1].parse::<usize>() {
+                        bots_per_city = n.min(MAX_BOTS_PER_CITY);
+                    }
+                    i += 1;
+                }
+                "--autobot" => {
+                    autobot = true;
+                }
+                "--bot-city" if i + 1 < args.len() => {
+                    bot_city = args[i + 1].clone();
+                    i += 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+
+        Self {
+            host,
+            port,
+            udp_port: udp_port.unwrap_or(port),
+            bots_per_city,
+            bot_city,
+            autobot,
+        }
+    }
+}
+
+// Minimal RFC 3174 SHA-1 for RFC 6455 Sec-WebSocket-Accept (zero external crates)
+fn sha1(input: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x67452301;
+    let mut h1: u32 = 0xEFCDAB89;
+    let mut h2: u32 = 0x98BADCFE;
+    let mut h3: u32 = 0x10325476;
+    let mut h4: u32 = 0xC3D2E1F0;
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn ws_accept_key(client_key: &str) -> String {
+    let mut combined = String::with_capacity(client_key.len() + WS_GUID.len());
+    combined.push_str(client_key.trim());
+    combined.push_str(WS_GUID);
+    base64_encode(&sha1(combined.as_bytes()))
+}
+
+fn write_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+    let mut header = Vec::with_capacity(10);
+    header.push(0x80 | (opcode & 0x0F));
+    let len = payload.len();
+    if len <= 125 {
+        header.push(len as u8);
+    } else if len <= 65535 {
+        header.push(126);
+        header.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        header.push(127);
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    stream.write_all(&header)?;
+    stream.write_all(payload)?;
+    Ok(())
+}
+
+enum WsFrame {
+    Text(String),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong,
+    Close,
+}
+
+fn read_ws_frame<R: Read>(reader: &mut R) -> std::io::Result<WsFrame> {
+    let mut hdr = [0u8; 2];
+    reader.read_exact(&mut hdr)?;
+    let opcode = hdr[0] & 0x0F;
+    let masked = (hdr[1] & 0x80) != 0;
+    let len_code = hdr[1] & 0x7F;
+
+    let payload_len: usize = if len_code <= 125 {
+        len_code as usize
+    } else if len_code == 126 {
+        let mut ext = [0u8; 2];
+        reader.read_exact(&mut ext)?;
+        u16::from_be_bytes(ext) as usize
+    } else {
+        let mut ext = [0u8; 8];
+        reader.read_exact(&mut ext)?;
+        u64::from_be_bytes(ext) as usize
+    };
+
+    if payload_len > MAX_WS_PAYLOAD {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "websocket payload too large",
+        ));
+    }
+
+    let mut mask = [0u8; 4];
+    if masked {
+        reader.read_exact(&mut mask)?;
+    }
+
+    let mut payload = vec![0u8; payload_len];
+    if payload_len > 0 {
+        reader.read_exact(&mut payload)?;
+        if masked {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+        }
+    }
+
+    match opcode {
+        0x1 => Ok(WsFrame::Text(String::from_utf8_lossy(&payload).into_owned())),
+        0x2 => Ok(WsFrame::Binary(payload)),
+        0x8 => Ok(WsFrame::Close),
+        0x9 => Ok(WsFrame::Ping(payload)),
+        0xA => Ok(WsFrame::Pong),
+        _ => Ok(WsFrame::Pong),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    RawTcp,
+    WebSocket,
+    Bot,
+}
+
+struct Player {
+    id: u32,
+    nickname: String,
+    addr: SocketAddr,
+    udp_addr: Option<SocketAddr>,
+    room_id: Option<u32>,
+    transport: Transport,
+    writer: Option<TcpStream>,
+}
+
+impl Player {
+    fn write_text(&mut self, line: &str) {
+        let Some(ref mut stream) = self.writer else {
+            return;
+        };
+        match self.transport {
+            Transport::RawTcp => {
+                let _ = stream.write_all(line.as_bytes());
+                let _ = stream.write_all(b"\n");
+            }
+            Transport::WebSocket => {
+                let _ = write_ws_frame(stream, 0x1, line.as_bytes());
+            }
+            Transport::Bot => {}
+        }
+    }
+
+    fn write_binary(&mut self, data: &[u8]) {
+        if self.transport == Transport::WebSocket {
+            if let Some(ref mut stream) = self.writer {
+                let _ = write_ws_frame(stream, 0x2, data);
+            }
+        }
+    }
+
+    fn write_ws_pong(&mut self, data: &[u8]) {
+        if self.transport == Transport::WebSocket {
+            if let Some(ref mut stream) = self.writer {
+                let _ = write_ws_frame(stream, 0xA, data);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RoomAnchor {
+    x: f32,
+    y: f32,
+    z: f32,
+    updated_at: Instant,
+}
+
+struct BotInfo {
+    player_id: u32,
+    room_id: u32,
+    city_id: u32,
+    local_slot: usize,
+    min_x: f32,
+    max_x: f32,
+    min_z: f32,
+    max_z: f32,
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw: f32,
+    speed: f32,
+    cruise_speed: f32,
+    wp_x: f32,
+    wp_z: f32,
+    autobot: bool,
+    rng: Rng,
+    seeded_near_player: bool,
+    mat34: [f32; 12],
+    has_real_mat: bool,
+    last_client_sync: Option<Instant>,
+}
+
+impl BotInfo {
+    fn pick_next_waypoint(&mut self) {
+        // Choose a realistic street-grid leg: mostly straight or smooth +/-90 deg intersection turn.
+        let roll = self.rng.next_f32();
+        let turn = if roll < 0.45 {
+            self.rng.range(-0.22, 0.22) // straight / gentle curve
+        } else if roll < 0.72 {
+            1.5707963 + self.rng.range(-0.20, 0.20) // right street turn
+        } else {
+            -1.5707963 + self.rng.range(-0.20, 0.20) // left street turn
+        };
+        let mut desired_yaw = self.yaw + turn;
+        let leg = self.rng.range(95.0, 240.0);
+        let mut nx = self.x + desired_yaw.sin() * leg;
+        let mut nz = self.z + desired_yaw.cos() * leg;
+
+        // If outside city bounds, steer smoothly back toward a random downtown point.
+        if nx < self.min_x || nx > self.max_x || nz < self.min_z || nz > self.max_z {
+            let cx = self.rng.range(self.min_x * 0.65, self.max_x * 0.65);
+            let cz = self.rng.range(self.min_z * 0.65, self.max_z * 0.65);
+            desired_yaw = (cx - self.x).atan2(cz - self.z);
+            nx = (self.x + desired_yaw.sin() * leg).clamp(self.min_x, self.max_x);
+            nz = (self.z + desired_yaw.cos() * leg).clamp(self.min_z, self.max_z);
+        }
+
+        self.wp_x = nx;
+        self.wp_z = nz;
+        // Vary cruising pace like MC3 AI street racers (occasional bursts, normal cruising).
+        self.cruise_speed = if self.rng.next_f32() < 0.25 {
+            self.rng.range(30.0, 42.0)
+        } else {
+            self.rng.range(16.0, 29.0)
+        };
+    }
+
+    fn step_ai(&mut self, dt: f32, anchor: Option<RoomAnchor>) {
+        if let Some(a) = anchor {
+            // Smoothly follow real-player ground elevation so bots stay on road level.
+            self.y += (a.y - self.y) * (dt * 1.5).min(1.0);
+            // Put the first 2 bots per city into the player's broad neighborhood once so they are easy to spot,
+            // while still staying parked (static --bot) or cruising freely (--autobot).
+            if !self.seeded_near_player && self.local_slot < 2 {
+                self.seeded_near_player = true;
+                let ang = self.rng.range(0.0, std::f32::consts::TAU);
+                let dist = self.rng.range(45.0, 140.0);
+                self.x = (a.x + ang.cos() * dist).clamp(self.min_x, self.max_x);
+                self.z = (a.z + ang.sin() * dist).clamp(self.min_z, self.max_z);
+                self.y = a.y;
+                self.yaw = self.rng.range(-std::f32::consts::PI, std::f32::consts::PI);
+                if self.autobot {
+                    self.pick_next_waypoint();
+                }
+            }
+        } else {
+            self.seeded_near_player = false;
+        }
+
+        if !self.autobot {
+            self.speed = 0.0;
+            return;
+        }
+
+        let dx = self.wp_x - self.x;
+        let dz = self.wp_z - self.z;
+        let dist = (dx * dx + dz * dz).sqrt();
+        if dist < 24.0 {
+            self.pick_next_waypoint();
+        }
+
+        let dx = self.wp_x - self.x;
+        let dz = self.wp_z - self.z;
+        let desired_yaw = dx.atan2(dz);
+        let mut diff = desired_yaw - self.yaw;
+        while diff > std::f32::consts::PI {
+            diff -= std::f32::consts::TAU;
+        }
+        while diff < -std::f32::consts::PI {
+            diff += std::f32::consts::TAU;
+        }
+
+        // Corner speed slowdown & realistic steering turn rate (rad/s)
+        let corner_factor = (1.0 - (diff.abs() / 1.4).min(0.68)).max(0.32);
+        let target_speed = self.cruise_speed * corner_factor;
+        let accel = if target_speed > self.speed { 8.5 } else { 14.0 };
+        let delta_v = (target_speed - self.speed).clamp(-accel * dt, accel * dt);
+        self.speed = (self.speed + delta_v).max(4.0);
+
+        let max_turn_rate = (1.45 - (self.speed / 65.0)).clamp(0.65, 1.45);
+        let max_step = max_turn_rate * dt;
+        self.yaw += diff.clamp(-max_step, max_step);
+        while self.yaw > std::f32::consts::PI {
+            self.yaw -= std::f32::consts::TAU;
+        }
+        while self.yaw < -std::f32::consts::PI {
+            self.yaw += std::f32::consts::TAU;
+        }
+
+        self.x += self.yaw.sin() * self.speed * dt;
+        self.z += self.yaw.cos() * self.speed * dt;
+    }
+}
+
+struct Room {
+    id: u32,
+    name: String,
+    city: String,
+    persistent_city: bool,
+    host_id: u32,
+    max_players: usize,
+    members: Vec<u32>,
+}
+
+struct ServerState {
+    started_at: Instant,
+    udp_port: u16,
+    next_player_id: AtomicU32,
+    next_room_id: AtomicU32,
+    players: Mutex<HashMap<u32, Player>>,
+    rooms: Mutex<HashMap<u32, Room>>,
+    room_anchors: Mutex<HashMap<u32, RoomAnchor>>,
+    bots: Mutex<Vec<BotInfo>>,
+}
+
+impl ServerState {
+    fn new(udp_port: u16) -> Self {
+        Self {
+            started_at: Instant::now(),
+            udp_port,
+            next_player_id: AtomicU32::new(1),
+            next_room_id: AtomicU32::new(1),
+            players: Mutex::new(HashMap::new()),
+            rooms: Mutex::new(HashMap::new()),
+            room_anchors: Mutex::new(HashMap::new()),
+            bots: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn uptime_ms(&self) -> u128 {
+        self.started_at.elapsed().as_millis()
+    }
+
+    fn online_count(&self) -> usize {
+        self.players.lock().map(|p| p.len()).unwrap_or(0)
+    }
+
+    fn send_to_player(&self, player_id: u32, line: &str) {
+        if let Ok(mut players) = self.players.lock() {
+            if let Some(p) = players.get_mut(&player_id) {
+                p.write_text(line);
+            }
+        }
+    }
+
+    fn send_ws_pong(&self, player_id: u32, payload: &[u8]) {
+        if let Ok(mut players) = self.players.lock() {
+            if let Some(p) = players.get_mut(&player_id) {
+                p.write_ws_pong(payload);
+            }
+        }
+    }
+
+    fn broadcast_room(&self, room_id: u32, exclude_id: Option<u32>, line: &str) {
+        let recipients: Vec<u32> = {
+            let rooms = match self.rooms.lock() {
+                Ok(r) => r,
+                Err(_) => return,
+            };
+            match rooms.get(&room_id) {
+                Some(room) => room
+                    .members
+                    .iter()
+                    .copied()
+                    .filter(|id| Some(*id) != exclude_id)
+                    .collect(),
+                None => return,
+            }
+        };
+        if let Ok(mut players) = self.players.lock() {
+            for pid in recipients {
+                if let Some(p) = players.get_mut(&pid) {
+                    p.write_text(line);
+                }
+            }
+        }
+    }
+
+    fn refresh_bot_authority(&self, room_id: u32) {
+        let humans: Vec<u32> = {
+            let members = self
+                .rooms
+                .lock()
+                .ok()
+                .and_then(|rooms| rooms.get(&room_id).map(|r| r.members.clone()))
+                .unwrap_or_default();
+            let players = match self.players.lock() {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            members
+                .into_iter()
+                .filter(|id| players.get(id).map(|p| p.transport != Transport::Bot).unwrap_or(false))
+                .collect()
+        };
+        for (idx, pid) in humans.into_iter().enumerate() {
+            let is_auth = if idx == 0 { 1 } else { 0 };
+            self.send_to_player(pid, &format!("BOT_AUTH {is_auth}"));
+        }
+    }
+
+    fn broadcast_room_binary(&self, sender_id: u32, payload: &[u8]) {
+        let (room_id, is_bot) = self
+            .players
+            .lock()
+            .ok()
+            .and_then(|p| {
+                p.get(&sender_id)
+                    .map(|pl| (pl.room_id, pl.transport == Transport::Bot))
+            })
+            .unwrap_or((None, false));
+
+        // Authoritative client-side MC3 physics/gravity/road-AI sync for debug bots ("BOTS" 64-byte frame).
+        if !is_bot && payload.len() >= 64 && &payload[0..4] == BOTS_MAGIC {
+            if let Some(rid) = room_id {
+                let bot_pid = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                let mut mat34 = [0.0f32; 12];
+                let mut all_finite = true;
+                for i in 0..12 {
+                    let off = 12 + i * 4;
+                    let v = f32::from_le_bytes([
+                        payload[off],
+                        payload[off + 1],
+                        payload[off + 2],
+                        payload[off + 3],
+                    ]);
+                    if !v.is_finite() {
+                        all_finite = false;
+                        break;
+                    }
+                    mat34[i] = v;
+                }
+                let speed = f32::from_le_bytes([payload[60], payload[61], payload[62], payload[63]]);
+                if all_finite && speed.is_finite() {
+                    let mut updated = false;
+                    if let Ok(mut bots) = self.bots.lock() {
+                        if let Some(bot) = bots.iter_mut().find(|b| b.player_id == bot_pid && b.room_id == rid) {
+                            bot.mat34 = mat34;
+                            bot.x = mat34[9];
+                            bot.y = mat34[10];
+                            bot.z = mat34[11];
+                            let fx = -mat34[6];
+                            let fz = -mat34[8];
+                            if fx * fx + fz * fz > 1e-4 {
+                                bot.yaw = fx.atan2(fz);
+                            }
+                            bot.speed = if bot.autobot { speed } else { 0.0 };
+                            bot.has_real_mat = true;
+                            bot.last_client_sync = Some(Instant::now());
+                            updated = true;
+                        }
+                    }
+                    if updated {
+                        let mut fwd = [0u8; 64];
+                        fwd.copy_from_slice(&payload[0..64]);
+                        fwd[0..4].copy_from_slice(UDP_MAGIC);
+                        // Forward grounded MC3 physics bot state to all OTHER human clients in the room.
+                        let recipients: Vec<u32> = self
+                            .rooms
+                            .lock()
+                            .ok()
+                            .and_then(|rooms| {
+                                rooms.get(&rid).map(|r| {
+                                    r.members
+                                        .iter()
+                                        .copied()
+                                        .filter(|&id| id != sender_id && id != bot_pid)
+                                        .collect()
+                                })
+                            })
+                            .unwrap_or_default();
+                        if let Ok(mut players) = self.players.lock() {
+                            for pid in recipients {
+                                if let Some(p) = players.get_mut(&pid) {
+                                    p.write_binary(&fwd);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Record real-player world position so AI bots adapt to road elevation and nearby cruising.
+        if !is_bot && payload.len() >= 64 && &payload[0..4] == UDP_MAGIC {
+            if let Some(rid) = room_id {
+                let px = f32::from_le_bytes([payload[48], payload[49], payload[50], payload[51]]);
+                let py = f32::from_le_bytes([payload[52], payload[53], payload[54], payload[55]]);
+                let pz = f32::from_le_bytes([payload[56], payload[57], payload[58], payload[59]]);
+                if px.is_finite() && py.is_finite() && pz.is_finite() {
+                    if let Ok(mut anchors) = self.room_anchors.lock() {
+                        anchors.insert(
+                            rid,
+                            RoomAnchor {
+                                x: px,
+                                y: py,
+                                z: pz,
+                                updated_at: Instant::now(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let recipients: Vec<u32> = if let Some(rid) = room_id {
+            self.rooms
+                .lock()
+                .ok()
+                .and_then(|rooms| {
+                    rooms.get(&rid).map(|r| {
+                        r.members
+                            .iter()
+                            .copied()
+                            .filter(|&id| id != sender_id)
+                            .collect()
+                    })
+                })
+                .unwrap_or_default()
+        } else {
+            self.players
+                .lock()
+                .ok()
+                .map(|p| p.keys().copied().filter(|&id| id != sender_id).collect())
+                .unwrap_or_default()
+        };
+
+        if let Ok(mut players) = self.players.lock() {
+            for pid in recipients {
+                if let Some(p) = players.get_mut(&pid) {
+                    p.write_binary(payload);
+                }
+            }
+        }
+    }
+
+    fn broadcast_all(&self, exclude_id: Option<u32>, line: &str) {
+        if let Ok(mut players) = self.players.lock() {
+            for (pid, p) in players.iter_mut() {
+                if Some(*pid) == exclude_id {
+                    continue;
+                }
+                p.write_text(line);
+            }
+        }
+    }
+
+    fn broadcast_online_count(&self) {
+        let count = self.online_count();
+        self.broadcast_all(None, &format!("ONLINE_COUNT {count}"));
+        self.broadcast_city_counts();
+    }
+
+    fn city_counts_line(&self) -> String {
+        let total = self.online_count();
+        let (mut sd, mut atl, mut det, mut tok) = (0usize, 0usize, 0usize, 0usize);
+        if let Ok(rooms) = self.rooms.lock() {
+            for r in rooms.values() {
+                let n = r.members.len();
+                match r.city.to_ascii_lowercase().as_str() {
+                    "sandiego" | "san_diego" => sd += n,
+                    "atlanta" => atl += n,
+                    "detroit" => det += n,
+                    "tokyo" => tok += n,
+                    _ => {}
+                }
+            }
+        }
+        format!("CITY_COUNTS {total} {sd} {atl} {det} {tok}")
+    }
+
+    fn broadcast_city_counts(&self) {
+        let line = self.city_counts_line();
+        self.broadcast_all(None, &line);
+    }
+
+    fn leave_room(&self, player_id: u32) -> Option<u32> {
+        let room_id = {
+            let mut players = self.players.lock().ok()?;
+            players.get_mut(&player_id)?.room_id.take()
+        }?;
+
+        let (removed_room, new_host) = {
+            let mut rooms = self.rooms.lock().ok()?;
+            if let Some(room) = rooms.get_mut(&room_id) {
+                room.members.retain(|&id| id != player_id);
+                if room.members.is_empty() && !room.persistent_city {
+                    rooms.remove(&room_id);
+                    (true, None)
+                } else {
+                    let mut reassigned = None;
+                    if !room.members.is_empty() && room.host_id == player_id {
+                        room.host_id = room.members[0];
+                        reassigned = Some(room.host_id);
+                    }
+                    (false, reassigned)
+                }
+            } else {
+                (false, None)
+            }
+        };
+
+        if removed_room {
+            println!("[ROOM #{room_id}] Closed (empty)");
+        } else {
+            self.broadcast_room(room_id, Some(player_id), &format!("PLAYER_LEFT {player_id}"));
+            if let Some(host_id) = new_host {
+                self.broadcast_room(room_id, None, &format!("ROOM_HOST {room_id} {host_id}"));
+            }
+            self.refresh_bot_authority(room_id);
+        }
+        self.broadcast_city_counts();
+        Some(room_id)
+    }
+
+    fn join_city(&self, player_id: u32, args_raw: &str) {
+        let mut parts = args_raw.split_whitespace();
+        let city = sanitize_token(parts.next().unwrap_or("SanDiego"), "SanDiego", 24);
+        let room_tag = parts
+            .next()
+            .map(|r| sanitize_token(r, "", 24))
+            .unwrap_or_default();
+        let city_room_name = if room_tag.is_empty() {
+            format!("cruise_{}", city.to_ascii_lowercase())
+        } else {
+            format!("room_{}_{}", room_tag.to_ascii_lowercase(), city.to_ascii_lowercase())
+        };
+        let is_public = room_tag.is_empty();
+        self.leave_room(player_id);
+
+        let (room_id, existing_members) = {
+            let mut rooms = match self.rooms.lock() {
+                Ok(r) => r,
+                Err(_) => return,
+            };
+            let existing_id = rooms
+                .values()
+                .find(|r| r.name == city_room_name)
+                .map(|r| r.id);
+
+            let rid = match existing_id {
+                Some(id) => id,
+                None => {
+                    let id = self.next_room_id.fetch_add(1, Ordering::Relaxed);
+                    rooms.insert(
+                        id,
+                        Room {
+                            id,
+                            name: city_room_name.clone(),
+                            city: city.clone(),
+                            persistent_city: is_public,
+                            host_id: player_id,
+                            max_players: MAX_ROOM_PLAYERS,
+                            members: Vec::new(),
+                        },
+                    );
+                    id
+                }
+            };
+
+            let room = rooms.get_mut(&rid).unwrap();
+            if room.members.len() >= room.max_players {
+                drop(rooms);
+                self.send_to_player(player_id, "ERR city_full");
+                return;
+            }
+            let peers = room.members.clone();
+            if !room.members.contains(&player_id) {
+                room.members.push(player_id);
+            }
+            if room.members.len() == 1 {
+                room.host_id = player_id;
+            }
+            (rid, peers)
+        };
+
+        let (nick, peer_info): (String, Vec<(u32, String)>) = {
+            let mut players = match self.players.lock() {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            let nick = if let Some(p) = players.get_mut(&player_id) {
+                p.room_id = Some(room_id);
+                p.nickname.clone()
+            } else {
+                format!("Player{player_id}")
+            };
+            let info = existing_members
+                .iter()
+                .filter_map(|&pid| players.get(&pid).map(|pl| (pid, pl.nickname.clone())))
+                .collect();
+            (nick, info)
+        };
+
+        let count = peer_info.len() + 1;
+        let scope = if room_tag.is_empty() { "public" } else { room_tag.as_str() };
+        println!("[CRUISE:{city}/{scope}] Player #{player_id} ({nick}) joined room #{room_id} ({count} in room)");
+        self.send_to_player(player_id, &format!("CITY_JOINED {room_id} {city} {count}"));
+        for (pid, pnick) in peer_info {
+            self.send_to_player(player_id, &format!("PEER {pid} {pnick}"));
+        }
+        let room_bots: Vec<(u32, bool)> = self
+            .bots
+            .lock()
+            .map(|bots| {
+                bots.iter()
+                    .filter(|b| b.room_id == room_id && b.player_id != player_id)
+                    .map(|b| (b.player_id, b.autobot))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (bpid, is_auto) in room_bots {
+            self.send_to_player(player_id, &format!("BOT_MODE {bpid} {}", if is_auto { 1 } else { 0 }));
+        }
+        self.broadcast_room(
+            room_id,
+            Some(player_id),
+            &format!("PLAYER_JOINED {player_id} {nick}"),
+        );
+        self.refresh_bot_authority(room_id);
+        self.broadcast_city_counts();
+    }
+
+    fn remove_player(&self, player_id: u32) {
+        self.leave_room(player_id);
+        let removed = self.players.lock().ok().and_then(|mut p| p.remove(&player_id));
+        if let Some(p) = removed {
+            let tag = match p.transport {
+                Transport::WebSocket => "WS",
+                Transport::RawTcp => "TCP",
+                Transport::Bot => "BOT",
+            };
+            println!(
+                "[{tag}] Player #{} ({}) disconnected from {} (online={})",
+                p.id,
+                p.nickname,
+                p.addr,
+                self.online_count()
+            );
+            self.broadcast_online_count();
+        }
+    }
+
+    fn clear_bots(&self) {
+        let bot_ids: Vec<u32> = self
+            .bots
+            .lock()
+            .map(|mut list| list.drain(..).map(|b| b.player_id).collect())
+            .unwrap_or_default();
+        for pid in bot_ids {
+            self.remove_player(pid);
+        }
+    }
+
+    fn spawn_debug_bots(&self, per_city: usize, city_filter: &str, autobot: bool) {
+        self.clear_bots();
+        if per_city == 0 {
+            println!("[BOT] Debug bots disabled (0 per city)");
+            return;
+        }
+
+        let filter_low = city_filter.trim().to_ascii_lowercase();
+        let cities: Vec<(&str, u32, f32, f32, f32, f32, f32)> = match filter_low.as_str() {
+            "sandiego" | "san_diego" => vec![BOT_CITIES[0]],
+            "atlanta" => vec![BOT_CITIES[1]],
+            "detroit" => vec![BOT_CITIES[2]],
+            "tokyo" => vec![BOT_CITIES[3]],
+            _ => BOT_CITIES.to_vec(),
+        };
+
+        let mut master_rng = Rng::from_time();
+        let mut spawned = Vec::with_capacity(per_city * cities.len());
+        let mode_label = if autobot { "autobot" } else { "static" };
+        for (city_name, city_id, min_x, max_x, min_z, max_z, def_y) in cities {
+            for slot in 0..per_city {
+                let pid = self.next_player_id.fetch_add(1, Ordering::Relaxed);
+                let nick = format!("AI_{}_{}", city_name, slot + 1);
+                if let Ok(mut players) = self.players.lock() {
+                    players.insert(
+                        pid,
+                        Player {
+                            id: pid,
+                            nickname: nick.clone(),
+                            addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                            udp_addr: None,
+                            room_id: None,
+                            transport: Transport::Bot,
+                            writer: None,
+                        },
+                    );
+                }
+                self.join_city(pid, city_name);
+                let room_id = self
+                    .players
+                    .lock()
+                    .ok()
+                    .and_then(|p| p.get(&pid).and_then(|pl| pl.room_id))
+                    .unwrap_or(0);
+                if room_id != 0 {
+                    let mut bot_rng = Rng::from_seed(master_rng.next_u64() ^ (pid as u64).wrapping_mul(0x9E37_79B9));
+                    let sx = bot_rng.range(min_x * 0.85, max_x * 0.85);
+                    let sz = bot_rng.range(min_z * 0.85, max_z * 0.85);
+                    let syaw = bot_rng.range(-std::f32::consts::PI, std::f32::consts::PI);
+                    let sspeed = if autobot { bot_rng.range(16.0, 28.0) } else { 0.0 };
+                    let mut bot = BotInfo {
+                        player_id: pid,
+                        room_id,
+                        city_id,
+                        local_slot: slot,
+                        min_x,
+                        max_x,
+                        min_z,
+                        max_z,
+                        x: sx,
+                        y: def_y,
+                        z: sz,
+                        yaw: syaw,
+                        speed: sspeed,
+                        cruise_speed: sspeed,
+                        wp_x: sx,
+                        wp_z: sz,
+                        autobot,
+                        rng: bot_rng,
+                        seeded_near_player: false,
+                        mat34: [
+                            -syaw.cos(), 0.0, syaw.sin(),
+                            0.0, 1.0, 0.0,
+                            -syaw.sin(), 0.0, -syaw.cos(),
+                            sx, def_y, sz,
+                        ],
+                        has_real_mat: false,
+                        last_client_sync: None,
+                    };
+                    if autobot {
+                        bot.pick_next_waypoint();
+                    }
+                    println!(
+                        "[BOT:{mode_label}] #{pid} ({nick}) spawned at ({:.1}, {:.1}, {:.1}) heading {:.0}deg",
+                        bot.x,
+                        bot.y,
+                        bot.z,
+                        bot.yaw.to_degrees()
+                    );
+                    spawned.push(bot);
+                }
+            }
+        }
+        let total_spawned = spawned.len();
+        if let Ok(mut bots) = self.bots.lock() {
+            *bots = spawned;
+        }
+        self.broadcast_online_count();
+        println!(
+            "[BOT] Spawned {total_spawned} {mode_label} bot(s) ({per_city}/city, filter='{city_filter}') | {}",
+            self.city_counts_line()
+        );
+    }
+}
+
+fn build_bot_mat_packet(player_id: u32, city_id: u32, mat34: &[f32; 12], speed: f32) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0..4].copy_from_slice(UDP_MAGIC);
+    pkt[4..8].copy_from_slice(&player_id.to_le_bytes());
+    pkt[8..12].copy_from_slice(&city_id.to_le_bytes());
+    for (i, val) in mat34.iter().enumerate() {
+        let off = 12 + i * 4;
+        pkt[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+    pkt[60..64].copy_from_slice(&speed.to_le_bytes());
+    pkt
+}
+
+fn build_bot_packet(player_id: u32, city_id: u32, x: f32, y: f32, z: f32, yaw: f32, speed: f32) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0..4].copy_from_slice(UDP_MAGIC);
+    pkt[4..8].copy_from_slice(&player_id.to_le_bytes());
+    pkt[8..12].copy_from_slice(&city_id.to_le_bytes());
+
+    // Orthonormal AGE Matrix34: a=right(-cos(yaw),0,sin(yaw)), b=up(0,1,0),
+    // c=-forward(-sin(yaw),0,-cos(yaw)) so MC3 forward (-c) = (sin(yaw),0,cos(yaw)), d=pos(x,y,z)
+    let sy = yaw.sin();
+    let cy = yaw.cos();
+    let mat34: [f32; 12] = [
+        -cy, 0.0, sy,
+        0.0, 1.0, 0.0,
+        -sy, 0.0, -cy,
+        x, y, z,
+    ];
+    for (i, val) in mat34.iter().enumerate() {
+        let off = 12 + i * 4;
+        pkt[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+    pkt[60..64].copy_from_slice(&speed.to_le_bytes());
+    pkt
+}
+
+fn run_bot_simulator(state: Arc<ServerState>) {
+    let mut last_tick = Instant::now();
+    loop {
+        thread::sleep(Duration::from_millis(50)); // 20 Hz AI simulation & telemetry broadcast
+        let now = Instant::now();
+        let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.01, 0.15);
+        last_tick = now;
+
+        let anchors: HashMap<u32, RoomAnchor> = state
+            .room_anchors
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+
+        // Check which rooms currently have at least one non-bot real player so we only serialize packets when needed.
+        let rooms_with_humans: Vec<u32> = {
+            let players = match state.players.lock() {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            let mut active = Vec::new();
+            for p in players.values() {
+                if p.transport != Transport::Bot {
+                    if let Some(rid) = p.room_id {
+                        if !active.contains(&rid) {
+                            active.push(rid);
+                        }
+                    }
+                }
+            }
+            active
+        };
+
+        let mut packets_to_send: Vec<(u32, [u8; 64])> = Vec::new();
+        if let Ok(mut bots) = state.bots.lock() {
+            for bot in bots.iter_mut() {
+                let has_humans = rooms_with_humans.contains(&bot.room_id);
+                if bot.has_real_mat {
+                    let recently_synced = bot
+                        .last_client_sync
+                        .map(|t| t.elapsed() <= Duration::from_millis(400))
+                        .unwrap_or(false);
+                    if !recently_synced && has_humans && bot.autobot {
+                        // Solo host paused simulation (e.g. viewing fullscreen NavSystem map): gently
+                        // extrapolate forward along the bot's current road heading so map arrows stay live.
+                        let fx = -bot.mat34[6];
+                        let fz = -bot.mat34[8];
+                        let flen = (fx * fx + fz * fz).sqrt();
+                        if flen > 0.01 {
+                            let spd = bot.speed.clamp(6.0, 18.0);
+                            bot.mat34[9] = (bot.mat34[9] + (fx / flen) * spd * dt).clamp(bot.min_x, bot.max_x);
+                            bot.mat34[11] = (bot.mat34[11] + (fz / flen) * spd * dt).clamp(bot.min_z, bot.max_z);
+                            bot.x = bot.mat34[9];
+                            bot.z = bot.mat34[11];
+                        }
+                    } else if !has_humans {
+                        bot.has_real_mat = false;
+                        bot.last_client_sync = None;
+                    }
+                    if has_humans {
+                        let pkt = build_bot_mat_packet(bot.player_id, bot.city_id, &bot.mat34, bot.speed);
+                        packets_to_send.push((bot.player_id, pkt));
+                    }
+                } else {
+                    let live_anchor = anchors
+                        .get(&bot.room_id)
+                        .copied()
+                        .filter(|a| a.updated_at.elapsed() <= Duration::from_secs(12));
+                    bot.step_ai(dt, live_anchor);
+                    if has_humans {
+                        let pkt = build_bot_packet(
+                            bot.player_id,
+                            bot.city_id,
+                            bot.x,
+                            bot.y,
+                            bot.z,
+                            bot.yaw,
+                            bot.speed,
+                        );
+                        packets_to_send.push((bot.player_id, pkt));
+                    }
+                }
+            }
+        }
+
+        for (pid, pkt) in packets_to_send {
+            state.broadcast_room_binary(pid, &pkt);
+        }
+    }
+}
+
+fn sanitize_token(raw: &str, fallback: &str, max_len: usize) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_len)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &str, raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+    let arg = parts.next().unwrap_or("").trim();
+
+    match cmd.as_str() {
+        "HELLO" => {
+            let nick = sanitize_token(arg, &format!("Player{player_id}"), 24);
+            if let Ok(mut players) = state.players.lock() {
+                if let Some(p) = players.get_mut(&player_id) {
+                    p.nickname = nick.clone();
+                }
+            }
+            let online = state.online_count();
+            println!("[{tag}] Player #{player_id} identified as '{nick}' (online={online})");
+            state.send_to_player(
+                player_id,
+                &format!("WELCOME {player_id} {nick} {} {online}", state.udp_port),
+            );
+            state.broadcast_online_count();
+        }
+        "PING" => {
+            state.send_to_player(
+                player_id,
+                &format!("PONG {} {}", state.uptime_ms(), state.online_count()),
+            );
+        }
+        "LIST" => {
+            let player_count = state.online_count();
+            let room_lines: Vec<String> = state
+                .rooms
+                .lock()
+                .map(|rooms| {
+                    rooms
+                        .values()
+                        .filter(|r| !r.members.is_empty())
+                        .map(|r| {
+                            format!(
+                                "ROOM {} {} {} {}/{}",
+                                r.id,
+                                r.name,
+                                r.city,
+                                r.members.len(),
+                                r.max_players
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            state.send_to_player(
+                player_id,
+                &format!("LIST_BEGIN players={player_count} rooms={}", room_lines.len()),
+            );
+            for rline in room_lines {
+                state.send_to_player(player_id, &rline);
+            }
+            state.send_to_player(player_id, "LIST_END");
+        }
+        "JOIN_CITY" => {
+            state.join_city(player_id, arg);
+        }
+        "CITY_STATS" => {
+            let line = state.city_counts_line();
+            state.send_to_player(player_id, &line);
+        }
+        "BOTS" => {
+            let mut tokens = arg.split_whitespace();
+            let n = tokens
+                .next()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1)
+                .min(MAX_BOTS_PER_CITY);
+            let city_filter = tokens.next().unwrap_or("all");
+            let autobot = tokens
+                .next()
+                .map(|t| t.eq_ignore_ascii_case("autobot") || t == "1" || t.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            state.spawn_debug_bots(n, city_filter, autobot);
+            state.send_to_player(
+                player_id,
+                &format!("BOTS_SET {n} {city_filter} {}", if autobot { "autobot" } else { "static" }),
+            );
+        }
+        "CREATE" => {
+            state.leave_room(player_id);
+            let mut tokens = arg.split_whitespace();
+            let name = sanitize_token(tokens.next().unwrap_or("Lobby"), "Lobby", 32);
+            let city = sanitize_token(tokens.next().unwrap_or("SanDiego"), "SanDiego", 24);
+            let max_players = tokens
+                .next()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| n.clamp(2, MAX_ROOM_PLAYERS))
+                .unwrap_or(MAX_ROOM_PLAYERS);
+
+            let room_id = state.next_room_id.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut rooms) = state.rooms.lock() {
+                rooms.insert(
+                    room_id,
+                    Room {
+                        id: room_id,
+                        name: name.clone(),
+                        city: city.clone(),
+                        persistent_city: false,
+                        host_id: player_id,
+                        max_players,
+                        members: vec![player_id],
+                    },
+                );
+            }
+            if let Ok(mut players) = state.players.lock() {
+                if let Some(p) = players.get_mut(&player_id) {
+                    p.room_id = Some(room_id);
+                }
+            }
+            println!(
+                "[ROOM #{room_id}] Created '{name}' (city={city}, max={max_players}) by Player #{player_id}"
+            );
+            state.send_to_player(
+                player_id,
+                &format!("ROOM_CREATED {room_id} {name} {city} {max_players}"),
+            );
+        }
+        "JOIN" => {
+            let target_id = match arg.parse::<u32>() {
+                Ok(id) => id,
+                Err(_) => {
+                    state.send_to_player(player_id, "ERR invalid_room_id");
+                    return true;
+                }
+            };
+            state.leave_room(player_id);
+            let join_result = {
+                let mut rooms = match state.rooms.lock() {
+                    Ok(r) => r,
+                    Err(_) => return true,
+                };
+                match rooms.get_mut(&target_id) {
+                    Some(room) if room.members.len() < room.max_players => {
+                        if !room.members.contains(&player_id) {
+                            room.members.push(player_id);
+                        }
+                        Ok((room.name.clone(), room.city.clone(), room.members.len()))
+                    }
+                    Some(_) => Err("room_full"),
+                    None => Err("room_not_found"),
+                }
+            };
+            match join_result {
+                Ok((name, city, count)) => {
+                    let nick = {
+                        let mut players = match state.players.lock() {
+                            Ok(p) => p,
+                            Err(_) => return true,
+                        };
+                        if let Some(p) = players.get_mut(&player_id) {
+                            p.room_id = Some(target_id);
+                            p.nickname.clone()
+                        } else {
+                            format!("Player{player_id}")
+                        }
+                    };
+                    println!(
+                        "[ROOM #{target_id}] Player #{player_id} ({nick}) joined ({count} players)"
+                    );
+                    state.send_to_player(
+                        player_id,
+                        &format!("ROOM_JOINED {target_id} {name} {city} {count}"),
+                    );
+                    state.broadcast_room(
+                        target_id,
+                        Some(player_id),
+                        &format!("PLAYER_JOINED {player_id} {nick}"),
+                    );
+                }
+                Err(reason) => {
+                    state.send_to_player(player_id, &format!("ERR {reason}"));
+                }
+            }
+        }
+        "LEAVE" => {
+            if let Some(rid) = state.leave_room(player_id) {
+                state.send_to_player(player_id, &format!("ROOM_LEFT {rid}"));
+            } else {
+                state.send_to_player(player_id, "ERR not_in_room");
+            }
+        }
+        "CHAT" => {
+            let msg = sanitize_token(arg, "", 160);
+            if msg.is_empty() {
+                return true;
+            }
+            let (nick, room_id) = state
+                .players
+                .lock()
+                .ok()
+                .and_then(|p| p.get(&player_id).map(|pl| (pl.nickname.clone(), pl.room_id)))
+                .unwrap_or_else(|| (format!("Player{player_id}"), None));
+            let out = format!("CHAT {player_id} {nick} {msg}");
+            if let Some(rid) = room_id {
+                state.broadcast_room(rid, None, &out);
+            } else {
+                state.broadcast_all(None, &out);
+            }
+        }
+        "STATE" => {
+            let room_id = state
+                .players
+                .lock()
+                .ok()
+                .and_then(|p| p.get(&player_id).and_then(|pl| pl.room_id));
+            let out = format!("STATE {player_id} {arg}");
+            if let Some(rid) = room_id {
+                state.broadcast_room(rid, Some(player_id), &out);
+            } else {
+                state.broadcast_all(Some(player_id), &out);
+            }
+        }
+        "QUIT" => {
+            state.send_to_player(player_id, "BYE");
+            return false;
+        }
+        _ => {
+            state.send_to_player(player_id, &format!("ERR unknown_command {cmd}"));
+        }
+    }
+    true
+}
+
+fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+
+    let mut writer = match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[NET] Failed to clone stream for {addr}: {e}");
+            return;
+        }
+    };
+
+    let mut reader = BufReader::new(stream);
+    let mut first_line = String::new();
+    match reader.read_line(&mut first_line) {
+        Ok(0) | Err(_) => return,
+        Ok(_) => {}
+    }
+
+    let is_http_upgrade = first_line.starts_with("GET ") && first_line.contains("HTTP/");
+    let transport = if is_http_upgrade {
+        let mut ws_key = String::new();
+        let mut is_ws_upgrade = false;
+        let mut hdr_line = String::new();
+        loop {
+            hdr_line.clear();
+            match reader.read_line(&mut hdr_line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    let h = hdr_line.trim();
+                    if h.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        let key_low = k.trim().to_ascii_lowercase();
+                        let val = v.trim();
+                        if key_low == "sec-websocket-key" {
+                            ws_key = val.to_string();
+                        } else if key_low == "upgrade" && val.eq_ignore_ascii_case("websocket") {
+                            is_ws_upgrade = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !is_ws_upgrade || ws_key.is_empty() {
+            let body = format!(
+                "MC3D Remix Online Server (online={})\nConnect via WebSocket (ws:// or wss://).\n",
+                state.online_count()
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = writer.write_all(resp.as_bytes());
+            return;
+        }
+
+        let accept = ws_accept_key(&ws_key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        if writer.write_all(resp.as_bytes()).is_err() {
+            return;
+        }
+        Transport::WebSocket
+    } else {
+        Transport::RawTcp
+    };
+
+    let player_id = state.next_player_id.fetch_add(1, Ordering::Relaxed);
+    {
+        if let Ok(mut players) = state.players.lock() {
+            players.insert(
+                player_id,
+                Player {
+                    id: player_id,
+                    nickname: format!("Player{player_id}"),
+                    addr,
+                    udp_addr: None,
+                    room_id: None,
+                    transport,
+                    writer: Some(writer),
+                },
+            );
+        }
+    }
+
+    let tag = match transport {
+        Transport::WebSocket => "WS",
+        Transport::RawTcp => "TCP",
+        Transport::Bot => "BOT",
+    };
+    println!(
+        "[{tag}] Connection #{player_id} from {addr} (online={})",
+        state.online_count()
+    );
+    state.send_to_player(
+        player_id,
+        &format!(
+            "SERVER_READY mc3dr-server 0.2.0 udp={} online={}",
+            state.udp_port,
+            state.online_count()
+        ),
+    );
+
+    match transport {
+        Transport::RawTcp => {
+            if dispatch_text_command(&state, player_id, tag, &first_line) {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if !dispatch_text_command(&state, player_id, tag, &line) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Transport::WebSocket => {
+            loop {
+                match read_ws_frame(&mut reader) {
+                    Ok(WsFrame::Text(msg)) => {
+                        if !dispatch_text_command(&state, player_id, tag, &msg) {
+                            break;
+                        }
+                    }
+                    Ok(WsFrame::Binary(data)) => {
+                        state.broadcast_room_binary(player_id, &data);
+                    }
+                    Ok(WsFrame::Ping(data)) => {
+                        state.send_ws_pong(player_id, &data);
+                    }
+                    Ok(WsFrame::Pong) => {}
+                    Ok(WsFrame::Close) | Err(_) => break,
+                }
+            }
+        }
+        Transport::Bot => {}
+    }
+
+    state.remove_player(player_id);
+}
+
+fn run_udp_relay(bind_addr: String, state: Arc<ServerState>) {
+    let socket = match UdpSocket::bind(&bind_addr) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[UDP] Failed to bind {bind_addr}: {e}");
+            return;
+        }
+    };
+    println!("[UDP] Relay listening on {bind_addr}");
+
+    let mut buf = [0u8; 2048];
+    loop {
+        let (len, src) = match socket.recv_from(&mut buf) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+
+        if len >= 4 && &buf[..4] == b"PING" {
+            let _ = socket.send_to(b"PONG", src);
+            continue;
+        }
+
+        if len < 12 || &buf[..4] != UDP_MAGIC {
+            continue;
+        }
+        let room_id = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let player_id = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+
+        let targets: Vec<SocketAddr> = {
+            if let Ok(mut players) = state.players.lock() {
+                if let Some(p) = players.get_mut(&player_id) {
+                    p.udp_addr = Some(src);
+                }
+            }
+
+            let member_ids: Vec<u32> = if room_id != 0 {
+                state
+                    .rooms
+                    .lock()
+                    .ok()
+                    .and_then(|rooms| rooms.get(&room_id).map(|r| r.members.clone()))
+                    .unwrap_or_default()
+            } else {
+                state
+                    .players
+                    .lock()
+                    .ok()
+                    .map(|p| p.keys().copied().collect())
+                    .unwrap_or_default()
+            };
+
+            state
+                .players
+                .lock()
+                .ok()
+                .map(|players| {
+                    member_ids
+                        .into_iter()
+                        .filter(|&id| id != player_id)
+                        .filter_map(|id| players.get(&id).and_then(|p| p.udp_addr))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        for dst in targets {
+            let _ = socket.send_to(&buf[..len], dst);
+        }
+    }
+}
+
+fn main() {
+    let cfg = Config::from_args();
+    let listen_addr = format!("{}:{}", cfg.host, cfg.port);
+    let udp_addr = format!("{}:{}", cfg.host, cfg.udp_port);
+
+    let listener = match TcpListener::bind(&listen_addr) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[ERR] Failed to bind {listen_addr}: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let state = Arc::new(ServerState::new(cfg.udp_port));
+
+    let bot_mode = if cfg.autobot { "autobot (AI moving)" } else { "static (parked)" };
+    println!("================================================");
+    println!("  MC3D Remix Online Server (Rust Beta v0.3.0)");
+    println!("  WebSocket / TCP : ws://{listen_addr}");
+    println!("  UDP Relay       : {udp_addr}");
+    println!("  Debug Bots      : {} per city | mode={bot_mode} | city={}", cfg.bots_per_city, cfg.bot_city);
+    println!("================================================");
+
+    if cfg.bots_per_city > 0 {
+        state.spawn_debug_bots(cfg.bots_per_city, &cfg.bot_city, cfg.autobot);
+    }
+
+    {
+        let bot_state = Arc::clone(&state);
+        thread::spawn(move || run_bot_simulator(bot_state));
+    }
+
+    {
+        let udp_state = Arc::clone(&state);
+        thread::spawn(move || run_udp_relay(udp_addr, udp_state));
+    }
+
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(stream) => {
+                let addr = stream
+                    .peer_addr()
+                    .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+                let client_state = Arc::clone(&state);
+                thread::spawn(move || handle_client(stream, addr, client_state));
+            }
+            Err(e) => {
+                eprintln!("[NET] Accept error: {e}");
+            }
+        }
+    }
+}

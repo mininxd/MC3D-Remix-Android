@@ -6,6 +6,7 @@ local.properties
 third_party/
 *.apk
 out/
+server/target/
 
 # IDE & Editor files
 .idea/
