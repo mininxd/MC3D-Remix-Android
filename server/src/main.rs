@@ -1224,12 +1224,14 @@ impl ServerState {
             .unwrap_or((0, 0, 0));
 
         let (mut sd, mut atl, mut det, mut tok) = (0usize, 0usize, 0usize, 0usize);
-        let mut room_jsons: Vec<String> = Vec::new();
+        let mut rooms_active = 0usize;
         if let Ok(rooms) = self.rooms.lock() {
-            let mut sorted_rooms: Vec<&Room> = rooms.values().filter(|r| !r.members.is_empty()).collect();
-            sorted_rooms.sort_by_key(|r| r.id);
-            for r in sorted_rooms {
+            for r in rooms.values() {
                 let n = r.members.len();
+                if n == 0 {
+                    continue;
+                }
+                rooms_active += 1;
                 match r.city.to_ascii_lowercase().as_str() {
                     "sandiego" | "san_diego" => sd += n,
                     "atlanta" => atl += n,
@@ -1237,14 +1239,6 @@ impl ServerState {
                     "tokyo" => tok += n,
                     _ => {}
                 }
-                room_jsons.push(format!(
-                    "{{\"id\":{},\"name\":\"{}\",\"city\":\"{}\",\"players\":{},\"max_players\":{}}}",
-                    r.id,
-                    json_escape(&r.name),
-                    json_escape(&r.city),
-                    n,
-                    r.max_players
-                ));
             }
         }
         let recent_count = self
@@ -1254,10 +1248,8 @@ impl ServerState {
             .unwrap_or(0);
 
         format!(
-            "{{\"server\":\"mc3dr-server\",\"version\":\"0.3.0\",\"status\":\"online\",\"uptime_seconds\":{uptime_secs},\"uptime_human\":\"{}\",\"online_total\":{total},\"online_humans\":{humans},\"online_bots\":{bots},\"cities\":{{\"SanDiego\":{sd},\"Atlanta\":{atl},\"Detroit\":{det},\"Tokyo\":{tok}}},\"rooms_active\":{},\"rooms\":[{}],\"recent_players_count\":{recent_count},\"endpoints\":[\"/\",\"/players\",\"/players?id=<handle_or_user_id>\",\"/player/diagnostic/?id=<userid>\"]}}\n",
-            json_escape(&uptime_human),
-            room_jsons.len(),
-            room_jsons.join(",")
+            "{{\"server\":\"mc3dr-server\",\"version\":\"0.3.0\",\"status\":\"online\",\"uptime_seconds\":{uptime_secs},\"uptime_human\":\"{}\",\"online_total\":{total},\"online_humans\":{humans},\"online_bots\":{bots},\"cities\":{{\"SanDiego\":{sd},\"Atlanta\":{atl},\"Detroit\":{det},\"Tokyo\":{tok}}},\"rooms_active\":{rooms_active},\"recent_players_count\":{recent_count}}}\n",
+            json_escape(&uptime_human)
         )
     }
 
@@ -2637,11 +2629,7 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
                     }
                     state.build_http_players_json(id_param.as_deref())
                 }
-                _ => (
-                    404u16,
-                    "{\"error\":\"not_found\",\"endpoints\":[\"/\",\"/players\",\"/players?id=<handle_or_user_id>\",\"/player/diagnostic/?id=<userid>\"]}\n"
-                        .to_string(),
-                ),
+                _ => (404u16, "{\"error\":\"not_found\"}\n".to_string()),
             };
             let status_text = match status_code {
                 200 => "200 OK",
