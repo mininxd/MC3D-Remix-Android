@@ -11,6 +11,7 @@ const DEFAULT_HOST: &str = "0.0.0.0";
 const DEFAULT_PORT: u16 = 7777;
 const DEFAULT_BOTS_PER_CITY: usize = 0;
 const MAX_BOTS_PER_CITY: usize = 200;
+const MAX_STREAMED_BOTS_PER_ROOM: usize = 32;
 const MAX_ROOM_PLAYERS: usize = 256;
 const UDP_MAGIC: &[u8; 4] = b"MC3D";
 const BOTS_MAGIC: &[u8; 4] = b"BOTS";
@@ -1143,8 +1144,15 @@ fn run_bot_simulator(state: Arc<ServerState>) {
 
         let mut packets_to_send: Vec<(u32, [u8; 64])> = Vec::new();
         if let Ok(mut bots) = state.bots.lock() {
+            // Track per-room candidate packets with priority (host-synced first, then closest to room anchor)
+            // so even with 100-200 bots per city, each room only streams the 32 nearest bots at 20 Hz!
+            let mut per_room_pkts: HashMap<u32, Vec<(u8, f32, u32, [u8; 64])>> = HashMap::new();
             for bot in bots.iter_mut() {
                 let has_humans = rooms_with_humans.contains(&bot.room_id);
+                let live_anchor = anchors
+                    .get(&bot.room_id)
+                    .copied()
+                    .filter(|a| a.updated_at.elapsed() <= Duration::from_secs(12));
                 if bot.has_real_mat {
                     let recently_synced = bot
                         .last_client_sync
@@ -1168,16 +1176,29 @@ fn run_bot_simulator(state: Arc<ServerState>) {
                         bot.last_client_sync = None;
                     }
                     if has_humans {
+                        let dist_sq = live_anchor
+                            .map(|a| {
+                                let dx = bot.x - a.x;
+                                let dz = bot.z - a.z;
+                                dx * dx + dz * dz
+                            })
+                            .unwrap_or(0.0);
                         let pkt = build_bot_mat_packet(bot.player_id, bot.city_id, &bot.mat34, bot.speed);
-                        packets_to_send.push((bot.player_id, pkt));
+                        per_room_pkts
+                            .entry(bot.room_id)
+                            .or_default()
+                            .push((0, dist_sq, bot.player_id, pkt));
                     }
                 } else {
-                    let live_anchor = anchors
-                        .get(&bot.room_id)
-                        .copied()
-                        .filter(|a| a.updated_at.elapsed() <= Duration::from_secs(12));
                     bot.step_ai(dt, live_anchor);
                     if has_humans {
+                        let dist_sq = live_anchor
+                            .map(|a| {
+                                let dx = bot.x - a.x;
+                                let dz = bot.z - a.z;
+                                dx * dx + dz * dz
+                            })
+                            .unwrap_or(0.0);
                         let pkt = build_bot_packet(
                             bot.player_id,
                             bot.city_id,
@@ -1187,8 +1208,24 @@ fn run_bot_simulator(state: Arc<ServerState>) {
                             bot.yaw,
                             bot.speed,
                         );
-                        packets_to_send.push((bot.player_id, pkt));
+                        per_room_pkts
+                            .entry(bot.room_id)
+                            .or_default()
+                            .push((1, dist_sq, bot.player_id, pkt));
                     }
+                }
+            }
+            for (_rid, mut list) in per_room_pkts {
+                if list.len() > MAX_STREAMED_BOTS_PER_ROOM {
+                    list.sort_by(|a, b| {
+                        a.0.cmp(&b.0)
+                            .then_with(|| a.1.total_cmp(&b.1))
+                            .then_with(|| a.2.cmp(&b.2))
+                    });
+                    list.truncate(MAX_STREAMED_BOTS_PER_ROOM);
+                }
+                for (_prio, _d2, pid, pkt) in list {
+                    packets_to_send.push((pid, pkt));
                 }
             }
         }

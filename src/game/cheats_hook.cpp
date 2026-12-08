@@ -56,6 +56,7 @@ X86_EXTERN_FUNC(__imp__sub_00080C10);
 X86_EXTERN_FUNC(__imp__sub_00080D10);
 X86_EXTERN_FUNC(__imp__sub_000BFFB0);
 X86_EXTERN_FUNC(__imp__sub_00154B10);
+X86_EXTERN_FUNC(__imp__sub_001C11C0);
 X86_EXTERN_FUNC(__imp__sub_001E43C0);
 X86_EXTERN_FUNC(__imp__sub_001E4710);
 X86_EXTERN_FUNC(__imp__sub_001EE1A0);
@@ -1473,9 +1474,11 @@ struct OnlineCruiseRacerPatch {
     uint32_t orig_count = 0u;
     uint32_t total_count = 0u;
     uint32_t orig_opps_va = 0u;
+    uint32_t orig_stats_va = 0u;
     uint8_t orig_has_opp = 0u;
-    uint32_t alloc_opps_va = 0u;
+    uint32_t alloc_opps_raw_va = 0u;
     uint32_t alloc_vdata_va = 0u;
+    uint32_t alloc_stats_raw_va = 0u;
 };
 OnlineCruiseRacerPatch g_online_racer_patch{};
 
@@ -1509,15 +1512,17 @@ void CleanupOnlineCruiseRacerPatch(X86Context& ctx, uint8_t* base) {
     if (!g_online_racer_patch.active) return;
     const OnlineCruiseRacerPatch p = g_online_racer_patch;
     g_online_racer_patch = OnlineCruiseRacerPatch{};
-    if (p.ev_va != 0u && safe_mem::CanAccess(p.ev_va, 0x34u)) {
+    if (p.ev_va != 0u && safe_mem::CanAccess(p.ev_va, 0x660u)) {
         kernel::W32(p.ev_va + 0x18u, p.orig_count);
         kernel::W32(p.ev_va + 0x2Cu, p.orig_opps_va);
+        kernel::W32(p.ev_va + 0x658u, p.orig_stats_va);
     }
     if (p.cfg_va != 0u && safe_mem::CanAccess(p.cfg_va + 0x10Du, 1u)) {
         WriteByteFlag(p.cfg_va + 0x10Du, p.orig_has_opp);
     }
-    if (p.alloc_opps_va != 0u) GuestFree(ctx, base, p.alloc_opps_va);
+    if (p.alloc_opps_raw_va != 0u) GuestFree(ctx, base, p.alloc_opps_raw_va);
     if (p.alloc_vdata_va != 0u) GuestFree(ctx, base, p.alloc_vdata_va);
+    if (p.alloc_stats_raw_va != 0u) GuestFree(ctx, base, p.alloc_stats_raw_va);
 }
 
 bool IsOnlineExtraRacerPtr(uint32_t racer_va) {
@@ -1543,18 +1548,22 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     const uint32_t city_mgr = safe_mem::Read32(0x00533E24u, 0u);
     if (!cfg || !city_mgr || !safe_mem::CanAccess(cfg, 0x140u) || !safe_mem::CanAccess(city_mgr, 0x10u)) return;
     const uint32_t ev = safe_mem::Read32(city_mgr + 0x04u, 0u);
-    if (!ev || !safe_mem::CanAccess(ev, 0x38u)) return;
+    if (!ev || !safe_mem::CanAccess(ev, 0x660u)) return;
     if (safe_mem::Read32(ev + 0x10u, 0u) != 1u) return;  // Cruise mode only (never touch races!)
 
     const uint8_t orig_has_opp = safe_mem::Read8(cfg + 0x10Du, 0u);
     const uint32_t orig_count = safe_mem::Read32(ev + 0x18u, 0u);
     const uint32_t orig_opps = safe_mem::Read32(ev + 0x2Cu, 0u);
+    const uint32_t orig_stats = safe_mem::Read32(ev + 0x658u, 0u);
     if (orig_count > 16u) return;
 
-    // Guarantee at least 8 real tuned MC3 race cars loaded in Cruise (safely inside MC3's 16-Hookman cap)
-    constexpr uint32_t kTargetOnlineRacers = 8u;
-    if (orig_count >= kTargetOnlineRacers && orig_has_opp != 0u) return;
-    const uint32_t target_count = std::max(orig_count, kTargetOnlineRacers);
+    // Match the user's Player Limit setting for loaded tuned MC3 race cars, safely capped at 12
+    // (well inside MC3's 16-Hookman engine registry cap & guest heap budget).
+    constexpr uint32_t kMaxOnlineRaceCars = 12u;
+    const uint32_t player_limit = std::clamp<uint32_t>(game::Opt().online_player_limit, 2u, 32u);
+    const uint32_t desired_racers = std::min<uint32_t>(player_limit, kMaxOnlineRaceCars);
+    if (orig_count >= desired_racers && orig_has_opp != 0u) return;
+    const uint32_t target_count = std::max(orig_count, desired_racers);
     const uint32_t extra_count = target_count - orig_count;
 
     // Determine the player's current vehicle class & category (car vs bike)
@@ -1612,19 +1621,50 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     if (candidates.empty()) candidates = fallback_same_class;
     if (candidates.empty()) candidates.push_back(player_model);
 
-    const uint32_t new_opps_va = GuestMalloc(ctx, base, target_count * 0x88u);
+    // Allocate expanded [ev + 0x2C] (0x88-byte opponents) and [ev + 0x658] (0x60-byte mcRacerStats),
+    // both prefixed with MSVC new[] 4-byte element-count cookies to match MC3's native layout.
+    const uint32_t opps_bytes = 4u + target_count * 0x88u;
+    const uint32_t stats_bytes = 4u + target_count * 0x60u;
+    const uint32_t new_opps_raw_va = GuestMalloc(ctx, base, opps_bytes);
     const uint32_t new_vdata_va = (extra_count > 0u) ? GuestMalloc(ctx, base, extra_count * 0x108u) : 0u;
-    if (!new_opps_va || (extra_count > 0u && !new_vdata_va) ||
-        !safe_mem::CanAccess(new_opps_va, target_count * 0x88u) ||
+    const uint32_t new_stats_raw_va = GuestMalloc(ctx, base, stats_bytes);
+    if (!new_opps_raw_va || !new_stats_raw_va || (extra_count > 0u && !new_vdata_va) ||
+        !safe_mem::CanAccess(new_opps_raw_va, opps_bytes) ||
+        !safe_mem::CanAccess(new_stats_raw_va, stats_bytes) ||
         (extra_count > 0u && !safe_mem::CanAccess(new_vdata_va, extra_count * 0x108u))) {
-        if (new_opps_va) GuestFree(ctx, base, new_opps_va);
+        if (new_opps_raw_va) GuestFree(ctx, base, new_opps_raw_va);
         if (new_vdata_va) GuestFree(ctx, base, new_vdata_va);
+        if (new_stats_raw_va) GuestFree(ctx, base, new_stats_raw_va);
         return;
     }
 
+    kernel::W32(new_opps_raw_va, target_count);
+    const uint32_t new_opps_va = new_opps_raw_va + 4u;
     std::memset(base + new_opps_va, 0, target_count * 0x88u);
     if (orig_count > 0u && orig_opps != 0u && safe_mem::CanAccess(orig_opps, orig_count * 0x88u)) {
         std::memcpy(base + new_opps_va, base + orig_opps, orig_count * 0x88u);
+    }
+
+    // Expand ev->m_pRacerStats ([ev + 0x658], stride 0x60, vtable 0x004698F8) so sub_001D1870 (mcRace::Reset),
+    // sub_001CC6B9, and sub_001E02A4 stay strictly in-bounds across all roam_mgr->count (target_count) racers!
+    kernel::W32(new_stats_raw_va, target_count);
+    const uint32_t new_stats_va = new_stats_raw_va + 4u;
+    std::memset(base + new_stats_va, 0, target_count * 0x60u);
+    if (orig_count > 0u && orig_stats != 0u && safe_mem::CanAccess(orig_stats, orig_count * 0x60u)) {
+        std::memcpy(base + new_stats_va, base + orig_stats, orig_count * 0x60u);
+    }
+    const uint32_t neg_one_bits = safe_mem::Read32(0x00448DF4u, FloatToBits(-1.0f));
+    for (uint32_t slot = orig_count; slot < target_count; ++slot) {
+        const uint32_t st = new_stats_va + slot * 0x60u;
+        kernel::W32(st + 0x00u, 0x004698F8u);  // mcRacerStats vtable (verified from sub_001D2D90 @ 001D3704)
+        WriteByteFlag(st + 0x07u, 1u);
+        kernel::W32(st + 0x0Cu, neg_one_bits);
+        kernel::W32(st + 0x24u, neg_one_bits);
+        kernel::W32(st + 0x28u, neg_one_bits);
+        kernel::W32(st + 0x2Cu, neg_one_bits);
+        kernel::W16(st + 0x34u, 0xFFFFu);
+        kernel::W32(st + 0x3Cu, neg_one_bits);
+        kernel::W32(st + 0x40u, neg_one_bits);
     }
 
     // Construct clean same-class mcVehicleData + roaming Hookman/Cruise AI entries for extra slots
@@ -1706,6 +1746,7 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     WriteByteFlag(cfg + 0x10Du, 1u);
     kernel::W32(ev + 0x18u, target_count);
     kernel::W32(ev + 0x2Cu, new_opps_va);
+    kernel::W32(ev + 0x658u, new_stats_va);
 
     g_online_racer_patch.active = true;
     g_online_racer_patch.ev_va = ev;
@@ -1713,13 +1754,15 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     g_online_racer_patch.orig_count = orig_count;
     g_online_racer_patch.total_count = target_count;
     g_online_racer_patch.orig_opps_va = orig_opps;
+    g_online_racer_patch.orig_stats_va = orig_stats;
     g_online_racer_patch.orig_has_opp = orig_has_opp;
-    g_online_racer_patch.alloc_opps_va = new_opps_va;
+    g_online_racer_patch.alloc_opps_raw_va = new_opps_raw_va;
     g_online_racer_patch.alloc_vdata_va = new_vdata_va;
+    g_online_racer_patch.alloc_stats_raw_va = new_stats_raw_va;
 
     online::LogNet("INFO", "RACER",
-                   "Spawned %u extra same-class MC3 race cars (total=%u, orig=%u, player='%s', class=%u, bike=%d, pool=%zu)",
-                   extra_count, target_count, orig_count, player_model.c_str(), player_class,
+                   "Spawned %u extra same-class MC3 race cars (total=%u, orig=%u, limit=%u, player='%s', class=%u, bike=%d, pool=%zu)",
+                   extra_count, target_count, orig_count, player_limit, player_model.c_str(), player_class,
                    player_is_bike ? 1 : 0, candidates.size());
 }
 
@@ -3047,8 +3090,17 @@ X86_FUNC(sub_001E43C0) {
     game::cheats::PostInitOnlineCruiseRacers();
 }
 
+// mcCityManager::Shutdown (__cdecl void sub_001C11C0() [ret 0]):
+// Runs BEFORE mcRacerManager::Shutdown (00029712 vs 00029731) and destroys mcEventData (ev).
+// Restore original [ev + 0x2C] & [ev + 0x658] pointers and free our temporary guest allocations first!
+X86_FUNC(sub_001C11C0) {
+    game::cheats::ClearRemoteCarBindings();
+    game::cheats::CleanupOnlineCruiseRacerPatch(ctx, base);
+    __imp__sub_001C11C0(ctx, base);
+}
+
 // mcRacerManager::Shutdown (__cdecl void sub_001E4710() [ret 0]):
-// Restore original mcEventData opponent pointers and free our temporary guest allocations cleanly on city exit.
+// Fallback cleanup on city exit (idempotent if sub_001C11C0 already restored ev).
 X86_FUNC(sub_001E4710) {
     game::cheats::ClearRemoteCarBindings();
     __imp__sub_001E4710(ctx, base);
