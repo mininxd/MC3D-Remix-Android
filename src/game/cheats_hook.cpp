@@ -28,8 +28,17 @@
 
 X86_EXTERN_FUNC(sub_00326FE0);
 X86_EXTERN_FUNC(sub_00327A20);
+X86_EXTERN_FUNC(sub_000BB310);
+X86_EXTERN_FUNC(sub_002AA2A0);
+X86_EXTERN_FUNC(sub_001A5530);
+X86_EXTERN_FUNC(sub_002B74B0);
+X86_EXTERN_FUNC(sub_00073340);
 
 X86_EXTERN_FUNC(__imp__sub_000197C0);
+X86_EXTERN_FUNC(__imp__sub_0006CC90);
+X86_EXTERN_FUNC(__imp__sub_00080C10);
+X86_EXTERN_FUNC(__imp__sub_00080D10);
+X86_EXTERN_FUNC(__imp__sub_000BFFB0);
 X86_EXTERN_FUNC(__imp__sub_001923B0);
 X86_EXTERN_FUNC(__imp__sub_00292CD0);
 X86_EXTERN_FUNC(__imp__sub_00153510);
@@ -51,7 +60,6 @@ X86_EXTERN_FUNC(__imp__sub_00144C90);
 X86_EXTERN_FUNC(__imp__sub_001474A0);
 X86_EXTERN_FUNC(__imp__sub_0014E300);
 X86_EXTERN_FUNC(__imp__sub_000B2F80);
-X86_EXTERN_FUNC(__imp__sub_000FF320);
 X86_EXTERN_FUNC(__imp__sub_00269720);
 X86_EXTERN_FUNC(__imp__sub_0026BD10);
 X86_EXTERN_FUNC(__imp__sub_00065950);
@@ -1357,18 +1365,59 @@ void UpdateTouchTelemetry() {
     }
 }
 
-struct HijackedRemoteCar {
-    uint32_t player_id = 0u;
-    uint32_t slot_idx = 0u;
-    uint32_t veh_car_va = 0u;
-    uint32_t veh_mat_va = 0u;
-    float smoothed_mat34[12]{};
-    bool initialized = false;
+struct SavedGuestRegs {
+    uint32_t esp, eax, ebx, ecx, edx, esi, edi, ebp;
+    X86Xmm xmm[8];
+
+    static SavedGuestRegs Save(const X86Context& ctx) {
+        SavedGuestRegs s{ctx.esp, ctx.eax, ctx.ebx, ctx.ecx, ctx.edx, ctx.esi, ctx.edi, ctx.ebp, {}};
+        std::memcpy(s.xmm, ctx.xmm, sizeof(s.xmm));
+        return s;
+    }
+
+    void Restore(X86Context& ctx) const {
+        ctx.esp = esp;
+        ctx.eax = eax;
+        ctx.ebx = ebx;
+        ctx.ecx = ecx;
+        ctx.edx = edx;
+        ctx.esi = esi;
+        ctx.edi = edi;
+        ctx.ebp = ebp;
+        std::memcpy(ctx.xmm, xmm, sizeof(xmm));
+    }
 };
 
+struct HijackedAmbientCar {
+    uint32_t player_id = 0u;
+    uint32_t slot_idx = 0u;
+    uint32_t amb_va = 0u;
+    float smoothed_mat34[12]{};
+    bool initialized = false;
+    bool ground_valid = false;
+    float ground_y = 0.0f;
+    float ground_probe_x = 0.0f;
+    float ground_probe_z = 0.0f;
+    uint64_t last_ground_probe_ms = 0ull;
+    uint64_t crash_start_ms = 0ull;
+    uint64_t last_update_ms = 0ull;
+};
+
+constexpr uint32_t kAmbientStride = 0x21Cu;
+constexpr uint32_t kPhLevelGlobalPtr = 0x005580F0u;
+constexpr uint32_t kRenderVisGridPtr = 0x005587D8u;
+constexpr float kMaxArrowCullDistM = 120.0f;
+constexpr float kMaxArrowCullDistSq = kMaxArrowCullDistM * kMaxArrowCullDistM;
+
 std::mutex g_remote_cars_mu;
-std::unordered_map<uint32_t, HijackedRemoteCar> g_peer_cars;       // player_id -> hijacked roaming car
-std::unordered_map<uint32_t, uint32_t> g_veh_car_to_peer;          // veh_car_va -> player_id
+std::unordered_map<uint32_t, HijackedAmbientCar> g_peer_cars;  // player_id -> hijacked ambient traffic car
+std::unordered_map<uint32_t, uint32_t> g_amb_to_peer;          // amb_va -> player_id
+std::atomic<bool> g_has_hijacked_cars{false};
+std::atomic<bool> g_online_cruise_active{false};
+std::atomic<bool> g_local_car_valid{false};
+std::atomic<float> g_local_car_x{0.0f};
+std::atomic<float> g_local_car_y{0.0f};
+std::atomic<float> g_local_car_z{0.0f};
 
 void ReadMat34(uint32_t veh_mat_va, float out[12]) {
     for (uint32_t i = 0; i < 12u; ++i) {
@@ -1377,13 +1426,33 @@ void ReadMat34(uint32_t veh_mat_va, float out[12]) {
     }
 }
 
-void WriteMat34(uint32_t veh_mat_va, const float in[12]) {
-    if (!veh_mat_va || !safe_mem::CanAccess(veh_mat_va + 0x10u, 48u)) return;
+void ReadRawMat34(uint32_t raw_mat_va, float out[12]) {
+    for (uint32_t i = 0; i < 12u; ++i) {
+        const uint32_t bits = safe_mem::Read32(raw_mat_va + i * 4u, 0u);
+        std::memcpy(&out[i], &bits, sizeof(float));
+    }
+}
+
+void WriteRawMat34(uint32_t raw_mat_va, const float in[12]) {
+    if (!raw_mat_va || !safe_mem::CanAccess(raw_mat_va, 48u)) return;
     for (uint32_t i = 0; i < 12u; ++i) {
         uint32_t bits = 0u;
         std::memcpy(&bits, &in[i], sizeof(float));
-        kernel::W32(veh_mat_va + 0x10u + i * 4u, bits);
+        kernel::W32(raw_mat_va + i * 4u, bits);
     }
+}
+
+void WriteGuestFloat(uint32_t va, float v) {
+    if (!va || !safe_mem::CanAccess(va, 4u)) return;
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &v, sizeof(float));
+    kernel::W32(va, bits);
+}
+
+uint32_t FloatToBits(float v) {
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &v, sizeof(float));
+    return bits;
 }
 
 void OrthonormalizeBasis(float m[12]) {
@@ -1413,154 +1482,521 @@ void OrthonormalizeBasis(float m[12]) {
 void ClearRemoteCarBindings() {
     std::lock_guard<std::mutex> lock(g_remote_cars_mu);
     g_peer_cars.clear();
-    g_veh_car_to_peer.clear();
+    g_amb_to_peer.clear();
+    g_has_hijacked_cars.store(false, std::memory_order_relaxed);
 }
 
-void SyncRemoteCarsToRoamingPool(bool in_career_cruise) {
-    if (!in_career_cruise) {
-        ClearRemoteCarBindings();
+bool IsAmbientHijacked(uint32_t amb_va) {
+    if (!amb_va || !g_has_hijacked_cars.load(std::memory_order_relaxed)) return false;
+    std::lock_guard<std::mutex> lock(g_remote_cars_mu);
+    return g_amb_to_peer.find(amb_va) != g_amb_to_peer.end();
+}
+
+// Cast a static-world (FIXED buildings/roads only, stateIncludeFlags=0x04) probe via phLevelSimple::TestProbe.
+bool CastStaticWorldRay(X86Context& ctx, uint8_t* base,
+                        float ax, float ay, float az,
+                        float bx, float by, float bz,
+                        float* out_hit_y) {
+    if (!std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(az) ||
+        !std::isfinite(bx) || !std::isfinite(by) || !std::isfinite(bz)) {
+        return false;
+    }
+    const float dx = bx - ax, dy = by - ay, dz = bz - az;
+    if (dx * dx + dy * dy + dz * dz < 1e-4f) return false;
+
+    const uint32_t ph_level = safe_mem::Read32(kPhLevelGlobalPtr, 0u);
+    if (!ph_level || !safe_mem::CanAccess(ph_level, 0x30u)) return false;
+
+    const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+    const uint32_t scratch_va = (saved.esp - 256u) & ~0xFu;
+    if (scratch_va < 0x10000u || !safe_mem::CanAccess(scratch_va - 256u, 512u)) {
+        return false;
+    }
+
+    const uint32_t seg_va = scratch_va;
+    const uint32_t isect_va = out_hit_y ? (scratch_va + 0x20u) : 0u;
+    WriteGuestFloat(seg_va + 0x00u, ax);
+    WriteGuestFloat(seg_va + 0x04u, ay);
+    WriteGuestFloat(seg_va + 0x08u, az);
+    WriteGuestFloat(seg_va + 0x0Cu, bx);
+    WriteGuestFloat(seg_va + 0x10u, by);
+    WriteGuestFloat(seg_va + 0x14u, bz);
+
+    if (isect_va != 0u) {
+        ctx.esp = scratch_va;
+        ctx.ecx = isect_va;
+        X86_PUSH32(0u);
+        sub_001A5530(ctx, base);
+    }
+
+    ctx.esp = scratch_va;
+    X86_PUSH32(0x04u);        // stateIncludeFlags: state 2 (FIXED static buildings/roads only)
+    X86_PUSH32(0xFFFFFFFFu);  // typeFlags
+    X86_PUSH32(0xFFFFFFFFu);  // includeFlags
+    X86_PUSH32(0x00000000u);  // excludeInst
+    X86_PUSH32(isect_va);     // phIntersection* (NULL for fast boolean occlusion)
+    X86_PUSH32(seg_va);       // const phSegment*
+    ctx.ecx = ph_level;
+    X86_PUSH32(0u);
+    sub_002AA2A0(ctx, base);
+
+    bool hit = ((ctx.eax & 0xFFu) != 0u);
+    if (hit && out_hit_y && isect_va != 0u) {
+        const uint32_t y_bits = safe_mem::Read32(isect_va + 0x08u, 0u);
+        float hy = 0.0f;
+        std::memcpy(&hy, &y_bits, sizeof(float));
+        const float min_y = std::min(ay, by) - 1.0f;
+        const float max_y = std::max(ay, by) + 1.0f;
+        if (std::isfinite(hy) && hy >= min_y && hy <= max_y) {
+            *out_hit_y = hy;
+        } else {
+            hit = false;
+        }
+    }
+
+    saved.Restore(ctx);
+    return hit;
+}
+
+void UpdateAmbientCollisionAndVis(X86Context& ctx, uint8_t* base,
+                                  uint32_t ph_level, uint32_t vis_grid,
+                                  uint32_t amb_va, uint16_t level_idx) {
+    const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+    const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
+    if (scratch_va < 0x10000u || !safe_mem::CanAccess(scratch_va - 256u, 384u)) {
+        return;
+    }
+
+    // 1. Update PHLEVEL broadphase collision location so vehicle-vs-vehicle collisions work solidly
+    if (ph_level != 0u && level_idx != 0xFFFFu && safe_mem::CanAccess(ph_level, 4u)) {
+        const uint32_t vtbl = safe_mem::Read32(ph_level, 0u);
+        const uint32_t fn_update_obj = (vtbl && safe_mem::CanAccess(vtbl + 0x20u, 4u))
+                                           ? safe_mem::Read32(vtbl + 0x20u, 0u)
+                                           : 0u;
+        if (fn_update_obj != 0u) {
+            ctx.esp = scratch_va;
+            X86_PUSH32(static_cast<uint32_t>(level_idx));
+            ctx.ecx = ph_level;
+            X86_PUSH32(0u);
+            x86_icall(ctx, base, fn_update_obj);
+        }
+    }
+
+    // 2. Update MC3's spatial render visibility sector so the 3D car renders in any city block
+    if (vis_grid != 0u && safe_mem::CanAccess(vis_grid, 4u)) {
+        ctx.esp = scratch_va;
+        X86_PUSH32(amb_va);
+        ctx.ecx = vis_grid;
+        X86_PUSH32(0u);
+        sub_002B74B0(ctx, base);
+    }
+
+    saved.Restore(ctx);
+}
+
+void ReleaseAmbientCrashCollider(X86Context& ctx, uint8_t* base, uint32_t amb_va) {
+    const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+    const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
+    if (scratch_va < 0x10000u || !safe_mem::CanAccess(scratch_va - 256u, 384u)) {
+        return;
+    }
+    ctx.esp = scratch_va;
+    ctx.ecx = amb_va;
+    X86_PUSH32(0u);
+    sub_00073340(ctx, base);
+    saved.Restore(ctx);
+}
+
+void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mgr) {
+    if (!g_online_cruise_active.load(std::memory_order_relaxed) || !game::Opt().online_mode) {
+        if (g_has_hijacked_cars.load(std::memory_order_relaxed)) {
+            ClearRemoteCarBindings();
+        }
         return;
     }
 
     static thread_local std::vector<online::RemoteVehicleState> s_peers;
     online::CollectRemoteVehicles(s_peers);
     if (s_peers.empty()) {
-        ClearRemoteCarBindings();
+        if (g_has_hijacked_cars.load(std::memory_order_relaxed)) {
+            ClearRemoteCarBindings();
+        }
         return;
     }
 
-    const uint32_t roam_mgr = safe_mem::Read32(0x00534074u, 0u);
-    const int32_t roam_count_raw = roam_mgr ? static_cast<int32_t>(safe_mem::Read32(roam_mgr, 0u)) : 0;
-    const uint32_t roam_entries = roam_mgr ? safe_mem::Read32(roam_mgr + 0x08u, 0u) : 0u;
-    if (!roam_mgr || roam_count_raw <= 0 || !roam_entries) {
-        ClearRemoteCarBindings();
-        return;
-    }
-    const uint32_t roam_count = std::min<uint32_t>(static_cast<uint32_t>(roam_count_raw), 16u);
+    const int16_t amb_count_raw = amb_mgr ? static_cast<int16_t>(safe_mem::Read16(amb_mgr + 0x12Cu, 0u)) : 0;
+    const uint32_t amb_array = amb_mgr ? safe_mem::Read32(amb_mgr + 0x130u, 0u) : 0u;
+    const uint32_t ph_level = safe_mem::Read32(kPhLevelGlobalPtr, 0u);
+    const uint32_t ph_states = ph_level ? safe_mem::Read32(ph_level + 0x20u, 0u) : 0u;
+    const uint32_t vis_grid = safe_mem::Read32(kRenderVisGridPtr, 0u);
 
-    std::lock_guard<std::mutex> lock(g_remote_cars_mu);
+    const bool pool_ready = (amb_count_raw > 0 && amb_count_raw <= 128 && amb_array != 0u &&
+                             ph_level != 0u && ph_states != 0u);
+    const uint32_t amb_count = pool_ready ? static_cast<uint32_t>(amb_count_raw) : 0u;
+    const uint32_t amb_end = pool_ready ? (amb_array + amb_count * kAmbientStride) : 0u;
 
-    // Release slots whose remote peer is no longer present
-    for (auto it = g_peer_cars.begin(); it != g_peer_cars.end();) {
-        bool still_here = false;
-        for (const auto& p : s_peers) {
-            if (p.player_id == it->first) {
-                still_here = true;
-                break;
+    const bool have_local = g_local_car_valid.load(std::memory_order_relaxed);
+    const float lx = g_local_car_x.load(std::memory_order_relaxed);
+    const float ly = g_local_car_y.load(std::memory_order_relaxed);
+    const float lz = g_local_car_z.load(std::memory_order_relaxed);
+    float cam_eye[3]{};
+    const bool have_cam_eye = online::GetCameraEye(cam_eye);
+    const uint64_t now_ms = SteadyNowMs();
+
+    // 1. Prune stale bindings and allocate ambient traffic car slots under g_remote_cars_mu
+    if (pool_ready) {
+        std::lock_guard<std::mutex> lock(g_remote_cars_mu);
+
+        for (auto it = g_peer_cars.begin(); it != g_peer_cars.end();) {
+            bool still_here = false;
+            for (const auto& p : s_peers) {
+                if (p.player_id == it->first) {
+                    still_here = true;
+                    break;
+                }
+            }
+            const uint32_t a = it->second.amb_va;
+            const bool valid_ptr = (a >= amb_array && a < amb_end && ((a - amb_array) % kAmbientStride) == 0u);
+            if (!still_here || !valid_ptr) {
+                online::LogNet("INFO", "AMBIENT", "Released ambient slot #%u (0x%08X) from peer #%u",
+                               it->second.slot_idx, a, it->first);
+                g_amb_to_peer.erase(a);
+                it = g_peer_cars.erase(it);
+            } else {
+                ++it;
             }
         }
-        if (!still_here) {
-            online::LogNet("INFO", "PHASE2", "Released roaming slot #%u from peer #%u",
-                           it->second.slot_idx, it->first);
-            g_veh_car_to_peer.erase(it->second.veh_car_va);
-            it = g_peer_cars.erase(it);
-        } else {
-            ++it;
-        }
-    }
 
-    // Bind & smoothly drive each active remote player using an available roaming racer car
-    for (const auto& peer : s_peers) {
-        auto it = g_peer_cars.find(peer.player_id);
-        if (it == g_peer_cars.end()) {
-            // Pick first valid roaming slot not already bound to another remote player
-            for (uint32_t slot = 0; slot < roam_count; ++slot) {
-                bool used = false;
-                for (const auto& [other_pid, hc] : g_peer_cars) {
-                    if (hc.slot_idx == slot) {
-                        used = true;
-                        break;
-                    }
+        for (const auto& peer : s_peers) {
+            if (g_peer_cars.find(peer.player_id) != g_peer_cars.end()) continue;
+
+            // Choose an active regular ambient car (furthest from player so we don't yank nearby traffic)
+            uint32_t best_slot = 0xFFFFFFFFu;
+            uint32_t best_amb = 0u;
+            float best_score = -1.0f;
+
+            for (uint32_t slot = 0; slot < amb_count; ++slot) {
+                const uint32_t amb = amb_array + slot * kAmbientStride;
+                if (g_amb_to_peer.find(amb) != g_amb_to_peer.end()) continue;
+                if (!safe_mem::CanAccess(amb, kAmbientStride)) continue;
+
+                const uint16_t level_idx = safe_mem::Read16(amb + 0x2Cu, 0xFFFFu);
+                if (level_idx == 0xFFFFu) continue;
+                const uint32_t amb_type = safe_mem::Read32(amb + 0x138u, 0u);
+                if (!amb_type || !safe_mem::CanAccess(amb_type + 0x294u, 4u)) continue;
+                // Skip articulated vehicles / trains / trailers
+                if (safe_mem::Read32(amb_type + 0x294u, 0u) == 6u) continue;
+                if (safe_mem::Read32(amb + 0xECu, 0u) != 0u) continue;
+                // Skip cars currently bouncing from a player crash
+                if (safe_mem::Read32(amb + 0x13Cu, 0u) != 0u) continue;
+
+                const uint8_t ph_state = safe_mem::Read8(ph_states + level_idx, 0xFFu);
+                const uint32_t lane = safe_mem::Read32(amb + 0xFCu, 0u);
+                if (ph_state > 2u || lane == 0u) continue;
+
+                float score = 1.0f;
+                if (have_local) {
+                    float cur_mat[12]{};
+                    ReadRawMat34(amb + 0x34u, cur_mat);
+                    const float dx = cur_mat[9] - lx;
+                    const float dz = cur_mat[11] - lz;
+                    score = dx * dx + dz * dz;
                 }
-                if (used) continue;
+                if (score > best_score) {
+                    best_score = score;
+                    best_slot = slot;
+                    best_amb = amb;
+                }
+            }
 
-                const uint32_t entry = roam_entries + slot * 0x43Cu;
-                const uint32_t veh_car = safe_mem::Read32(entry + 0x20u, 0u);
-                const uint32_t veh_mat = veh_car ? safe_mem::Read32(veh_car + 0x1Cu, 0u) : 0u;
-                if (!veh_car || !veh_mat || !safe_mem::CanAccess(veh_mat + 0x10u, 48u)) continue;
-
-                HijackedRemoteCar hc{};
+            if (best_amb != 0u) {
+                HijackedAmbientCar hc{};
                 hc.player_id = peer.player_id;
-                hc.slot_idx = slot;
-                hc.veh_car_va = veh_car;
-                hc.veh_mat_va = veh_mat;
+                hc.slot_idx = best_slot;
+                hc.amb_va = best_amb;
                 std::memcpy(hc.smoothed_mat34, peer.mat34, sizeof(hc.smoothed_mat34));
                 hc.initialized = true;
-
-                auto [ins_it, ok] = g_peer_cars.emplace(peer.player_id, hc);
-                g_veh_car_to_peer[veh_car] = peer.player_id;
-                it = ins_it;
-                online::LogNet("INFO", "PHASE2",
-                               "Bound remote peer #%u -> roaming slot #%u (veh_car=0x%08X veh_mat=0x%08X pos=(%.1f,%.1f,%.1f))",
-                               peer.player_id, slot, veh_car, veh_mat,
+                hc.last_update_ms = now_ms;
+                g_peer_cars.emplace(peer.player_id, hc);
+                g_amb_to_peer[best_amb] = peer.player_id;
+                online::LogNet("INFO", "AMBIENT",
+                               "Bound peer #%u ('%s') -> ambient slot #%u (amb=0x%08X pos=(%.1f,%.1f,%.1f))",
+                               peer.player_id, peer.nickname.c_str(), best_slot, best_amb,
                                peer.mat34[9], peer.mat34[10], peer.mat34[11]);
-                break;
+            }
+        }
+        g_has_hijacked_cars.store(!g_peer_cars.empty(), std::memory_order_relaxed);
+    }
+
+    // 2. Drive each bound ambient car + run road ground-snap (bots) + building occlusion raycasts
+    for (const auto& peer : s_peers) {
+        HijackedAmbientCar hc{};
+        bool has_car = false;
+        {
+            std::lock_guard<std::mutex> lock(g_remote_cars_mu);
+            auto it = g_peer_cars.find(peer.player_id);
+            if (it != g_peer_cars.end()) {
+                hc = it->second;
+                has_car = true;
             }
         }
 
-        if (it == g_peer_cars.end()) continue;
-        HijackedRemoteCar& hc = it->second;
+        float render_x = peer.mat34[9];
+        float render_y = peer.mat34[10];
+        float render_z = peer.mat34[11];
 
-        // Refresh pointers in case MC3 recycled the slot
-        const uint32_t entry = roam_entries + hc.slot_idx * 0x43Cu;
-        const uint32_t veh_car = safe_mem::Read32(entry + 0x20u, 0u);
-        const uint32_t veh_mat = veh_car ? safe_mem::Read32(veh_car + 0x1Cu, 0u) : 0u;
-        if (!veh_car || !veh_mat || !safe_mem::CanAccess(veh_mat + 0x10u, 48u)) continue;
-        if (veh_car != hc.veh_car_va) {
-            g_veh_car_to_peer.erase(hc.veh_car_va);
-            hc.veh_car_va = veh_car;
-            g_veh_car_to_peer[veh_car] = peer.player_id;
-        }
-        hc.veh_mat_va = veh_mat;
+        if (has_car && hc.amb_va != 0u && safe_mem::CanAccess(hc.amb_va, kAmbientStride)) {
+            float target_mat[12]{};
+            std::memcpy(target_mat, peer.mat34, sizeof(target_mat));
 
-        const float dx = peer.mat34[9] - hc.smoothed_mat34[9];
-        const float dy = peer.mat34[10] - hc.smoothed_mat34[10];
-        const float dz = peer.mat34[11] - hc.smoothed_mat34[11];
-        const float dist_sq = dx * dx + dy * dy + dz * dz;
-        if (!hc.initialized || dist_sq > 625.0f) {  // > 25m -> snap cleanly
-            std::memcpy(hc.smoothed_mat34, peer.mat34, sizeof(hc.smoothed_mat34));
-            hc.initialized = true;
-        } else {
-            constexpr float kAlpha = 0.28f;
-            for (int k = 0; k < 12; ++k) {
-                hc.smoothed_mat34[k] += (peer.mat34[k] - hc.smoothed_mat34[k]) * kAlpha;
+            // For debug bots (AI_*), snap onto the real road geometry below so they never float or sink on hills
+            const bool is_bot = (peer.nickname.rfind("AI_", 0) == 0);
+            if (is_bot) {
+                const float move_dx = target_mat[9] - hc.ground_probe_x;
+                const float move_dz = target_mat[11] - hc.ground_probe_z;
+                const bool need_probe = !hc.ground_valid ||
+                                        (move_dx * move_dx + move_dz * move_dz > 2.25f) ||
+                                        (now_ms >= hc.last_ground_probe_ms + 150ull);
+                if (need_probe) {
+                    const float ref_y = hc.ground_valid ? hc.ground_y : target_mat[10];
+                    float hit_y = ref_y;
+                    if (CastStaticWorldRay(ctx, base,
+                                           target_mat[9], ref_y + 24.0f, target_mat[11],
+                                           target_mat[9], ref_y - 48.0f, target_mat[11],
+                                           &hit_y)) {
+                        hc.ground_y = hit_y;
+                        hc.ground_valid = true;
+                    }
+                    hc.ground_probe_x = target_mat[9];
+                    hc.ground_probe_z = target_mat[11];
+                    hc.last_ground_probe_ms = now_ms;
+                }
+                if (hc.ground_valid) {
+                    target_mat[10] = hc.ground_y + 0.05f;
+                }
             }
-            OrthonormalizeBasis(hc.smoothed_mat34);
+
+            const uint32_t collider = safe_mem::Read32(hc.amb_va + 0x13Cu, 0u);
+            if (collider != 0u) {
+                // Player collided with this car! Let native physics drive the bounce briefly for solid impact feel.
+                if (hc.crash_start_ms == 0ull) hc.crash_start_ms = now_ms;
+                float phys_mat[12]{};
+                ReadRawMat34(hc.amb_va + 0x34u, phys_mat);
+                render_x = phys_mat[9];
+                render_y = phys_mat[10];
+                render_z = phys_mat[11];
+                const float ddx = phys_mat[9] - target_mat[9];
+                const float ddz = phys_mat[11] - target_mat[11];
+                if (now_ms >= hc.crash_start_ms + 900ull || (ddx * ddx + ddz * ddz) > 324.0f) {
+                    ReleaseAmbientCrashCollider(ctx, base, hc.amb_va);
+                    std::memcpy(hc.smoothed_mat34, phys_mat, sizeof(phys_mat));
+                    hc.crash_start_ms = 0ull;
+                }
+            } else {
+                hc.crash_start_ms = 0ull;
+                const float dt = std::clamp(
+                    (now_ms > hc.last_update_ms) ? float(now_ms - hc.last_update_ms) * 0.001f : (1.0f / 60.0f),
+                    0.001f, 0.10f);
+                hc.last_update_ms = now_ms;
+
+                const float dx = target_mat[9] - hc.smoothed_mat34[9];
+                const float dy = target_mat[10] - hc.smoothed_mat34[10];
+                const float dz = target_mat[11] - hc.smoothed_mat34[11];
+                const float dist_sq = dx * dx + dy * dy + dz * dz;
+                if (!hc.initialized || dist_sq > 625.0f) {  // > 25m -> snap cleanly
+                    std::memcpy(hc.smoothed_mat34, target_mat, sizeof(hc.smoothed_mat34));
+                    hc.initialized = true;
+                } else {
+                    constexpr float kAlpha = 0.28f;
+                    for (int k = 0; k < 12; ++k) {
+                        hc.smoothed_mat34[k] += (target_mat[k] - hc.smoothed_mat34[k]) * kAlpha;
+                    }
+                    OrthonormalizeBasis(hc.smoothed_mat34);
+                }
+
+                // Write both physics matrix (+0x34) and render matrix (+0x74)
+                WriteRawMat34(hc.amb_va + 0x34u, hc.smoothed_mat34);
+                WriteRawMat34(hc.amb_va + 0x74u, hc.smoothed_mat34);
+
+                // Sync ambient AI pos (+0xC8), forward = -c (+0xD4), and speed (+0xE0)
+                WriteGuestFloat(hc.amb_va + 0xC8u, hc.smoothed_mat34[9]);
+                WriteGuestFloat(hc.amb_va + 0xCCu, hc.smoothed_mat34[10]);
+                WriteGuestFloat(hc.amb_va + 0xD0u, hc.smoothed_mat34[11]);
+                WriteGuestFloat(hc.amb_va + 0xD4u, -hc.smoothed_mat34[6]);
+                WriteGuestFloat(hc.amb_va + 0xD8u, -hc.smoothed_mat34[7]);
+                WriteGuestFloat(hc.amb_va + 0xDCu, -hc.smoothed_mat34[8]);
+                WriteGuestFloat(hc.amb_va + 0xE0u, peer.speed_mps);
+
+                // Spin wheels proportionally to forward speed
+                if (std::fabs(peer.speed_mps) > 0.2f) {
+                    const uint16_t cur_spin = safe_mem::Read16(hc.amb_va + 0x140u, 0u);
+                    const uint16_t delta_spin = static_cast<uint16_t>(
+                        std::lround(std::fabs(peer.speed_mps) * dt * 16.0f));
+                    kernel::W16(hc.amb_va + 0x140u, static_cast<uint16_t>((cur_spin + delta_spin) & 0x7Fu));
+                }
+
+                // Keep high-detail car model LOD active when nearby
+                float dist_player = 50.0f;
+                if (have_local) {
+                    const float pdx = hc.smoothed_mat34[9] - lx;
+                    const float pdy = hc.smoothed_mat34[10] - ly;
+                    const float pdz = hc.smoothed_mat34[11] - lz;
+                    dist_player = std::sqrt(pdx * pdx + pdy * pdy + pdz * pdz);
+                }
+                const uint8_t lod = (dist_player < 90.0f) ? 0u : ((dist_player < 220.0f) ? 1u : 2u);
+                WriteByteFlag(hc.amb_va + 0xB1u, lod);
+
+                // Update physics broadphase + render visibility sector
+                const uint16_t level_idx = safe_mem::Read16(hc.amb_va + 0x2Cu, 0xFFFFu);
+                UpdateAmbientCollisionAndVis(ctx, base, ph_level, vis_grid, hc.amb_va, level_idx);
+
+                render_x = hc.smoothed_mat34[9];
+                render_y = hc.smoothed_mat34[10];
+                render_z = hc.smoothed_mat34[11];
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(g_remote_cars_mu);
+                auto it = g_peer_cars.find(peer.player_id);
+                if (it != g_peer_cars.end() && it->second.amb_va == hc.amb_va) {
+                    it->second = hc;
+                }
+            }
         }
 
-        WriteMat34(hc.veh_mat_va, hc.smoothed_mat34);
-
-        // Keep roaming car marked visible/active
-        const uint32_t veh_ai = safe_mem::Read32(veh_car + 0x0Cu, 0u);
-        if (veh_ai && safe_mem::CanAccess(veh_ai + 0x12Du, 1u)) {
-            WriteByteFlag(veh_ai + 0x12Du, 1u);
+        // 3. Distance cull + building occlusion raycast for the 3D floating arrow & name tag
+        bool occluded = false;
+        const float ref_x = have_cam_eye ? cam_eye[0] : lx;
+        const float ref_y = have_cam_eye ? cam_eye[1] : ly;
+        const float ref_z = have_cam_eye ? cam_eye[2] : lz;
+        if (have_cam_eye || have_local) {
+            const float dx = render_x - ref_x;
+            const float dy = render_y - ref_y;
+            const float dz = render_z - ref_z;
+            if (dx * dx + dy * dy + dz * dz > kMaxArrowCullDistSq) {
+                // Beyond max render distance: cull immediately with zero raycast cost
+                occluded = true;
+            } else if (have_cam_eye) {
+                occluded = CastStaticWorldRay(ctx, base,
+                                              cam_eye[0], cam_eye[1], cam_eye[2],
+                                              render_x, render_y + 2.0f, render_z,
+                                              nullptr);
+            }
         }
+        online::SetPeerRenderState(peer.player_id, true, render_x, render_y, render_z, occluded);
     }
 }
 
-void ReapplyHijackedCarPostUpdate(uint32_t veh_car_va) {
-    if (!veh_car_va || !game::Opt().online_mode) return;
-    uint32_t mat_va = 0u;
-    float mat[12]{};
-    {
-        std::lock_guard<std::mutex> lock(g_remote_cars_mu);
-        auto map_it = g_veh_car_to_peer.find(veh_car_va);
-        if (map_it == g_veh_car_to_peer.end()) return;
-        auto car_it = g_peer_cars.find(map_it->second);
-        if (car_it == g_peer_cars.end() || !car_it->second.initialized) return;
-        mat_va = car_it->second.veh_mat_va;
-        std::memcpy(mat, car_it->second.smoothed_mat34, sizeof(mat));
+// Draw native directional yellow arrows for all active remote players/bots on BOTH
+// minimap (hudMapLocal) and fullscreen NavSystem map (hudMapGlobal) — no text labels on maps.
+void DrawOnlineArrowsOnMap(X86Context& ctx, uint8_t* base, uint32_t hud_map_va) {
+    if (!hud_map_va || !game::Opt().online_mode || !g_online_cruise_active.load(std::memory_order_relaxed)) {
+        return;
     }
-    WriteMat34(mat_va, mat);
+
+    static thread_local std::vector<online::RemoteVehicleState> s_peers;
+    online::CollectRemoteVehicles(s_peers);
+    if (s_peers.empty()) return;
+
+    if (!safe_mem::CanAccess(hud_map_va, 4u)) return;
+    const uint32_t vtbl = safe_mem::Read32(hud_map_va, 0u);
+    const uint32_t fn_get_scale = (vtbl && safe_mem::CanAccess(vtbl + 0x7Cu, 4u))
+                                      ? safe_mem::Read32(vtbl + 0x7Cu, 0u)
+                                      : 0u;
+    if (!fn_get_scale) return;
+
+    const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+    const uint32_t scratch_va = (saved.esp - 256u) & ~0xFu;
+    if (scratch_va < 0x10000u || !safe_mem::CanAccess(scratch_va - 256u, 512u)) {
+        return;
+    }
+
+    // Query this hudMap's native directional icon scale (minimap vs fullscreen NavSystem zoom)
+    ctx.esp = scratch_va;
+    ctx.ecx = hud_map_va;
+    X86_PUSH32(0u);
+    x86_icall(ctx, base, fn_get_scale);
+    float icon_scale = static_cast<float>(X87_ST(0));
+    x87_pop(ctx);
+    if (!std::isfinite(icon_scale) || icon_scale <= 0.0001f) {
+        saved.Restore(ctx);
+        return;
+    }
+
+    const uint32_t mat_va = scratch_va + 0x00u;         // 48 bytes (Matrix34)
+    const uint32_t black_rgba_va = scratch_va + 0x30u;  // 16 bytes (Vector4 RGBA outline)
+    const uint32_t yellow_rgba_va = scratch_va + 0x40u; // 16 bytes (Vector4 RGBA bright yellow)
+
+    WriteGuestFloat(black_rgba_va + 0x00u, 0.0f);
+    WriteGuestFloat(black_rgba_va + 0x04u, 0.0f);
+    WriteGuestFloat(black_rgba_va + 0x08u, 0.0f);
+    WriteGuestFloat(black_rgba_va + 0x0Cu, 1.0f);
+
+    WriteGuestFloat(yellow_rgba_va + 0x00u, 1.0f);
+    WriteGuestFloat(yellow_rgba_va + 0x04u, 0.90f);
+    WriteGuestFloat(yellow_rgba_va + 0x08u, 0.08f);
+    WriteGuestFloat(yellow_rgba_va + 0x0Cu, 1.0f);
+
+    const uint32_t outline_scale_bits = FloatToBits(icon_scale * 1.28f);
+    const uint32_t fill_scale_bits = FloatToBits(icon_scale);
+    const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
+    const uint64_t now_ms = SteadyNowMs();
+
+    for (const auto& peer : s_peers) {
+        float mat[12]{};
+        bool got_live_mat = false;
+        // While viewing fullscreen NavSystem map (in_city_map), simulation ticks are paused so always
+        // read live 20 Hz peer.mat34 directly; during active driving, follow the smoothed/physics car.
+        if (!in_city_map) {
+            std::lock_guard<std::mutex> lock(g_remote_cars_mu);
+            auto it = g_peer_cars.find(peer.player_id);
+            if (it != g_peer_cars.end() && it->second.initialized &&
+                now_ms <= it->second.last_update_ms + 180ull) {
+                std::memcpy(mat, it->second.smoothed_mat34, sizeof(mat));
+                got_live_mat = true;
+            }
+        }
+        if (!got_live_mat) {
+            std::memcpy(mat, peer.mat34, sizeof(mat));
+        }
+
+        WriteRawMat34(mat_va, mat);
+
+        // Pass 1: crisp black outline
+        ctx.esp = scratch_va;
+        X86_PUSH32(1u);
+        X86_PUSH32(outline_scale_bits);
+        X86_PUSH32(mat_va);
+        X86_PUSH32(black_rgba_va);
+        ctx.ecx = hud_map_va;
+        X86_PUSH32(0u);
+        sub_000BB310(ctx, base);
+
+        // Pass 2: vivid yellow directional arrow
+        ctx.esp = scratch_va;
+        X86_PUSH32(1u);
+        X86_PUSH32(fill_scale_bits);
+        X86_PUSH32(mat_va);
+        X86_PUSH32(yellow_rgba_va);
+        ctx.ecx = hud_map_va;
+        X86_PUSH32(0u);
+        sub_000BB310(ctx, base);
+    }
+
+    saved.Restore(ctx);
 }
 
 void TickOnlineCruise() {
     if (!BetaFeaturesActive()) {
         DisableOnlineIfBetaOff();
+        g_online_cruise_active.store(false, std::memory_order_relaxed);
+        g_local_car_valid.store(false, std::memory_order_relaxed);
         ClearRemoteCarBindings();
         return;
     }
     if (!game::Opt().online_mode) {
+        g_online_cruise_active.store(false, std::memory_order_relaxed);
+        g_local_car_valid.store(false, std::memory_order_relaxed);
         ClearRemoteCarBindings();
         return;
     }
@@ -1575,11 +2011,11 @@ void TickOnlineCruise() {
     }
 
     const bool in_career = (safe_mem::Read32(kGameStateAddr, 0u) == 2u);
-    const bool in_gameplay =
-        (static_cast<game::UiContext>(game::Telemetry().ui_context.load(std::memory_order_relaxed)) ==
-         game::UiContext::Gameplay) &&
-        !game::Telemetry().in_city_map.load(std::memory_order_relaxed) &&
-        !game::Telemetry().in_game_pause.load(std::memory_order_relaxed);
+    const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
+    const bool in_game_pause = game::Telemetry().in_game_pause.load(std::memory_order_relaxed);
+    const auto ui_ctx = static_cast<game::UiContext>(game::Telemetry().ui_context.load(std::memory_order_relaxed));
+    // Stay live in Career Cruise BOTH during active driving AND while viewing the NavSystem fullscreen map!
+    const bool in_cruise_or_map = ((ui_ctx == game::UiContext::Gameplay && !in_game_pause) || in_city_map);
 
     const uint32_t race_timer = safe_mem::Read32(0x00557EECu, 0u);
     const uint32_t race_state = race_timer ? safe_mem::Read32(race_timer + 0x04u, 0u) : 0u;
@@ -1608,16 +2044,23 @@ void TickOnlineCruise() {
         const float fz = -mat34[8];
         if (std::isfinite(px) && std::isfinite(py) && std::isfinite(pz)) {
             has_car = true;
+            g_local_car_x.store(px, std::memory_order_relaxed);
+            g_local_car_y.store(py, std::memory_order_relaxed);
+            g_local_car_z.store(pz, std::memory_order_relaxed);
             if (std::isfinite(fx) && std::isfinite(fz) && (fx * fx + fz * fz) > 1e-4f) {
                 yaw = std::atan2(fx, fz);
             }
         }
     }
+    g_local_car_valid.store(has_car, std::memory_order_relaxed);
 
-    const bool in_career_cruise = in_career && in_gameplay && not_in_race && has_car;
+    const bool in_career_cruise = in_career && in_cruise_or_map && not_in_race && has_car;
+    g_online_cruise_active.store(in_career_cruise, std::memory_order_relaxed);
     const float speed_mps = game::Telemetry().speed_kmh.load(std::memory_order_relaxed) / 3.6f;
     online::TickCruise(in_career_cruise, city_id, has_car, mat34, yaw, speed_mps);
-    SyncRemoteCarsToRoamingPool(in_career_cruise);
+    if (!in_career_cruise && g_has_hijacked_cars.load(std::memory_order_relaxed)) {
+        ClearRemoteCarBindings();
+    }
 }
 
 void OnFrameTick() {
@@ -1655,12 +2098,45 @@ void NotifyFmvFrame() {
 
 }  // namespace game
 
-// Roaming vehicle update hook (__thiscall void sub_000FF320() [ret 0]):
-// Re-apply interpolated Matrix34 right after vehCar::Update on any roaming slot hijacked by an online player.
-X86_FUNC(sub_000FF320) {
-    const uint32_t veh_car_va = ctx.ecx;
-    __imp__sub_000FF320(ctx, base);
-    game::cheats::ReapplyHijackedCarPostUpdate(veh_car_va);
+// Ambient traffic manager update hook (__thiscall void sub_0006CC90() [ret 0]):
+// Drives bound ambient cars with live online player/bot transforms, solid collision, ground snap, and occlusion rays.
+X86_FUNC(sub_0006CC90) {
+    const uint32_t amb_mgr = ctx.ecx;
+    __imp__sub_0006CC90(ctx, base);
+    game::cheats::SyncRemoteCarsToAmbientPool(ctx, base, amb_mgr);
+}
+
+// Ambient traffic despawn check (__thiscall bool sub_00080C10(aiVehicleAmbient* amb) [ret 0x04]):
+// Never despawn ambient cars currently representing online players or debug bots.
+X86_FUNC(sub_00080C10) {
+    const uint32_t amb_va = game::safe_mem::Read32(ctx.esp + 4u, 0u);
+    if (game::cheats::IsAmbientHijacked(amb_va)) {
+        ctx.eax = (ctx.eax & ~0xFFu);
+        ctx.esp += 8u;
+        return;
+    }
+    __imp__sub_00080C10(ctx, base);
+}
+
+// Ambient traffic single-vehicle update (__thiscall void sub_00080D10(aiVehicleAmbient* amb, float dt) [ret 0x08]):
+// Skip AI lane driving for hijacked ambient cars unless they currently have an active crash collider.
+X86_FUNC(sub_00080D10) {
+    const uint32_t amb_va = game::safe_mem::Read32(ctx.esp + 4u, 0u);
+    if (game::cheats::IsAmbientHijacked(amb_va) &&
+        game::safe_mem::Read32(amb_va + 0x13Cu, 0u) == 0u) {
+        ctx.esp += 12u;
+        return;
+    }
+    __imp__sub_00080D10(ctx, base);
+}
+
+// Native map racer icon drawer (__thiscall void sub_000BFFB0(arg0) [ret 0x04]):
+// Called by BOTH minimap (hudMapLocal) and fullscreen NavSystem map (hudMapGlobal).
+// Appends native directional yellow arrows for online players/bots with zero map text labels.
+X86_FUNC(sub_000BFFB0) {
+    const uint32_t hud_map_va = ctx.ecx;
+    __imp__sub_000BFFB0(ctx, base);
+    game::cheats::DrawOnlineArrowsOnMap(ctx, base, hud_map_va);
 }
 
 // Active savegame name setter: __thiscall void sub_000197C0(const char* name) [ret 0x04].

@@ -178,7 +178,7 @@ enum RowId { kRenderResolution, kMaxFps, kVsync, kFpsCounter, kAniso, kReloadBlu
              kAntiAliasing, kMotionBlur, kReflections, kVolumetric, kTouchStick, kDynamicRes, kDynamicTarget, kDynamicMin,
              kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kRadarOnTop, kAutoBurnout, kAutoWeightTransfer, kDisplayLogs, kResetHints, kDifficulty,
              kButtonStyle, kFrameskip, kOnlineMode, kOnlineNickname, kOnlineServer, kOnlineRoom,
-             kServerStatus, kOnlineReset, kStatConnection, kStatServer, kStatRoom, kStatTotal,
+             kOnlineShowNames, kServerStatus, kOnlineReset, kStatConnection, kStatServer, kStatRoom, kStatTotal,
              kStatSanDiego, kStatAtlanta, kStatDetroit, kStatTokyo };
 
 using rows::Kind;
@@ -216,6 +216,7 @@ constexpr Row kNetworkingRows[] = {
     {Kind::Action, kOnlineNickname, "Username"},
     {Kind::Action, kOnlineServer, "Server URL"},
     {Kind::Action, kOnlineRoom, "Room Name"},
+    {Kind::Value, kOnlineShowNames, "Show Player Name"},
     {Kind::Action, kServerStatus, "Server Status"},
     {Kind::Action, kOnlineReset, "Reset to Default"},
 };
@@ -338,6 +339,7 @@ bool* ToggleFlag(Settings& s, int id) {
         case kAutoBurnout: return &o.auto_burnout;
         case kAutoWeightTransfer: return &o.auto_weight_transfer;
         case kOnlineMode: return &o.online_mode;
+        case kOnlineShowNames: return &o.online_show_names;
         default: return nullptr;
     }
 }
@@ -621,6 +623,7 @@ void StepInputRow(int id, int step, char (&text)[64]) {
             if (step) {
                 o.online_room.clear();
                 o.online_server = "localhost:7777";
+                o.online_show_names = true;
             }
             text[0] = '\0';
             break;

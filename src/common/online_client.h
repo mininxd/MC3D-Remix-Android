@@ -28,6 +28,7 @@ struct RemoteArrow {
     float screen_y = 0.0f;
     float size_px = 18.0f;
     float distance_m = 0.0f;
+    std::string nickname;
 };
 
 struct RemoteVehicleState {
@@ -35,6 +36,7 @@ struct RemoteVehicleState {
     uint32_t city_id = 0;
     float mat34[12]{};  // AGE Matrix34: a[3], b[3], c[3], d[3] (pos = d)
     float speed_mps = 0.0f;
+    std::string nickname;
 };
 
 void SyncConfig(bool enabled, const std::string& server_url, const std::string& username,
@@ -48,6 +50,8 @@ void SendBinary(const uint8_t* data, size_t len);
 
 void LogNet(const char* level, const char* subsys, const char* fmt, ...);
 void SetCameraMatrices(const float view[16], const float proj[16]);
+bool GetCameraEye(float out[3]);
+void SetPeerRenderState(uint32_t player_id, bool has_pos, float wx, float wy, float wz, bool occluded);
 void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
                 const float mat34[12], float yaw, float speed_mps);
 void CollectRemoteArrows(float screen_w, float screen_h, std::vector<RemoteArrow>& out);

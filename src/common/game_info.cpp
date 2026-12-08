@@ -44,6 +44,7 @@ void Load(const void* table) {
     if (known) o.language = language;
     // Online Mode is a Beta feature: always start OFF on boot until "betaver" is active.
     o.online_mode = false;
+    o.online_show_names = t["online_show_names"].value_or(o.online_show_names);
     o.online_nickname = t["online_nickname"].value_or(o.online_nickname);
     o.online_server = t["online_server"].value_or(o.online_server);
     o.online_room = t["online_room"].value_or(o.online_room);
@@ -76,6 +77,7 @@ void Save(void* table) {
     t.insert("right_stick_sensitivity", double(o.right_sensitivity));
     t.insert("language", o.language);
     t.insert("online_mode", o.online_mode);
+    t.insert("online_show_names", o.online_show_names);
     t.insert("online_nickname", o.online_nickname);
     t.insert("online_server", o.online_server);
     t.insert("online_room", o.online_room);
