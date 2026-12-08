@@ -3072,7 +3072,8 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
     if (!editing) {
         if (g_skin_ready.load(std::memory_order_relaxed) && g_online_player_arrow_uv.valid &&
             game::Opt().online_mode &&
-            game::Telemetry().context.load(std::memory_order_relaxed) == game::UiContext::Gameplay &&
+            static_cast<game::UiContext>(game::Telemetry().ui_context.load(std::memory_order_relaxed)) ==
+                game::UiContext::Gameplay &&
             !game::Telemetry().in_city_map.load(std::memory_order_relaxed) &&
             !game::Telemetry().in_game_pause.load(std::memory_order_relaxed)) {
             static thread_local std::vector<online::RemoteArrow> s_arrows;

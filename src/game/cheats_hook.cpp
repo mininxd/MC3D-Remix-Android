@@ -1325,7 +1325,8 @@ void TickOnlineCruise() {
 
     const bool in_career = (safe_mem::Read32(kGameStateAddr, 0u) == 2u);
     const bool in_gameplay =
-        (game::Telemetry().context.load(std::memory_order_relaxed) == game::UiContext::Gameplay) &&
+        (static_cast<game::UiContext>(game::Telemetry().ui_context.load(std::memory_order_relaxed)) ==
+         game::UiContext::Gameplay) &&
         !game::Telemetry().in_city_map.load(std::memory_order_relaxed) &&
         !game::Telemetry().in_game_pause.load(std::memory_order_relaxed);
 
@@ -1367,7 +1368,8 @@ void TickOnlineCruise() {
     }
 
     const bool in_career_cruise = in_career && in_gameplay && not_in_race && has_car;
-    online::TickCruise(in_career_cruise, city_id, has_car, px, py, pz, yaw, 0.0f);
+    const float speed_mps = game::Telemetry().speed_kmh.load(std::memory_order_relaxed) / 3.6f;
+    online::TickCruise(in_career_cruise, city_id, has_car, px, py, pz, yaw, speed_mps);
 }
 
 void OnFrameTick() {
