@@ -1551,8 +1551,8 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     const uint32_t orig_opps = safe_mem::Read32(ev + 0x2Cu, 0u);
     if (orig_count > 16u) return;
 
-    // Guarantee at least 6 real tuned MC3 race cars loaded in Cruise (safely inside MC3's 8-car RAM budget)
-    constexpr uint32_t kTargetOnlineRacers = 6u;
+    // Guarantee at least 8 real tuned MC3 race cars loaded in Cruise (safely inside MC3's 16-Hookman cap)
+    constexpr uint32_t kTargetOnlineRacers = 8u;
     if (orig_count >= kTargetOnlineRacers && orig_has_opp != 0u) return;
     const uint32_t target_count = std::max(orig_count, kTargetOnlineRacers);
     const uint32_t extra_count = target_count - orig_count;
@@ -1721,6 +1721,32 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
                    "Spawned %u extra same-class MC3 race cars (total=%u, orig=%u, player='%s', class=%u, bike=%d, pool=%zu)",
                    extra_count, target_count, orig_count, player_model.c_str(), player_class,
                    player_is_bike ? 1 : 0, candidates.size());
+}
+
+void PostInitOnlineCruiseRacers() {
+    if (!g_online_racer_patch.active) return;
+    // Immediately restore ev->num_racers (orig_count) and cfg->bHasOpponents so mcRaceHookmen::Init (sub_001D7AB0)
+    // only indexes the real Career Hookmen races (0..orig_count-1) and NEVER aborts with "race doesn't exist"!
+    // Keep ev->opponents pointing at alloc_opps_va until sub_001E4710 so sub_001E4640 stays in-bounds.
+    if (g_online_racer_patch.ev_va != 0u && safe_mem::CanAccess(g_online_racer_patch.ev_va + 0x18u, 4u)) {
+        kernel::W32(g_online_racer_patch.ev_va + 0x18u, g_online_racer_patch.orig_count);
+    }
+    if (g_online_racer_patch.cfg_va != 0u && safe_mem::CanAccess(g_online_racer_patch.cfg_va + 0x10Du, 1u)) {
+        WriteByteFlag(g_online_racer_patch.cfg_va + 0x10Du, g_online_racer_patch.orig_has_opp);
+    }
+    // Put every extra online-spawned mcRacer's aiHookman into free-roam cruising mode ([ai + 0x1D8] = 0).
+    const uint32_t roam_mgr = safe_mem::Read32(kRacerMgrGlobalPtr, 0u);
+    if (!roam_mgr) return;
+    const int32_t count = static_cast<int32_t>(safe_mem::Read32(roam_mgr, 0u));
+    const uint32_t entries = safe_mem::Read32(roam_mgr + 0x08u, 0u);
+    if (count <= 0 || count > 32 || !entries) return;
+    for (uint32_t slot = g_online_racer_patch.orig_count; slot < static_cast<uint32_t>(count); ++slot) {
+        const uint32_t r = entries + slot * kRacerStride;
+        const uint32_t ai = safe_mem::Read32(r + 0x5Cu, 0u);
+        if (ai != 0u && safe_mem::CanAccess(ai + 0x1D8u, 4u)) {
+            kernel::W32(ai + 0x1D8u, 0u);
+        }
+    }
 }
 
 void ReadMat34(uint32_t veh_mat_va, float out[12]) {
@@ -3013,10 +3039,12 @@ X86_FUNC(sub_002C1520) {
 }
 
 // mcRacerManager::Init (__thiscall void sub_001E43C0(uint32_t arg) [ret 0x04]):
-// When Online Mode is ON in Career Cruise, ensure at least 6 same-class MC3 race cars (mcRacer / vehCar) are loaded!
+// When Online Mode is ON in Career Cruise, ensure at least 8 same-class MC3 race cars (mcRacer / vehCar) are loaded,
+// then immediately restore ev->num_racers so mcRaceHookmen::Init only iterates real Career Hookmen!
 X86_FUNC(sub_001E43C0) {
     game::cheats::PrepareOnlineCruiseRacers(ctx, base);
     __imp__sub_001E43C0(ctx, base);
+    game::cheats::PostInitOnlineCruiseRacers();
 }
 
 // mcRacerManager::Shutdown (__cdecl void sub_001E4710() [ret 0]):
