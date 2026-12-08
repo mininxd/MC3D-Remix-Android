@@ -25,13 +25,22 @@ extern "C" void __imp__sub_00163830(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00163C40(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_0018DD50(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_0018DB10(X86Context& ctx, uint8_t* base);
+extern "C" void __imp__sub_00183D30(X86Context& ctx, uint8_t* base);
+extern "C" void __imp__sub_00184160(X86Context& ctx, uint8_t* base);
+extern "C" void __imp__sub_00183360(X86Context& ctx, uint8_t* base);
+extern "C" void __imp__sub_00184080(X86Context& ctx, uint8_t* base);
+extern "C" void __imp__sub_00182960(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00348BE0(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00348D70(X86Context& ctx, uint8_t* base);
 
+extern "C" void sub_00139520(X86Context& ctx, uint8_t* base);
 extern "C" void sub_001395E0(X86Context& ctx, uint8_t* base);
+extern "C" void sub_00160050(X86Context& ctx, uint8_t* base);
+extern "C" void sub_001834A0(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00348950(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00348AF0(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00349A40(X86Context& ctx, uint8_t* base);
+extern "C" void sub_0034ADB0(X86Context& ctx, uint8_t* base);
 extern "C" void sub_0018D610(X86Context& ctx, uint8_t* base);
 
 namespace {
@@ -43,6 +52,7 @@ constexpr uint32_t kFlashVarSectionName = 0x0045772Cu;  // "sectionName"
 constexpr uint32_t kActionOptionsRoot = 0x07u;
 constexpr uint32_t kActionAudioOptions = 0x09u;
 constexpr uint32_t kActionControllerOptions = 0x0Cu;
+constexpr uint32_t kActionStatsDisplay = 0x39u;
 constexpr uint32_t kActionGameOptions = 0x41u;
 constexpr uint32_t kActionCredits = 0x42u;
 constexpr uint32_t kActionDisplayOptions = 0x7F4Bu;
@@ -87,6 +97,7 @@ thread_local uint32_t g_audio_handle = 0u;
 thread_local uint32_t g_audio_list_va = 0u;
 thread_local uint32_t g_audio_owner_va = 0u;
 thread_local bool g_rebuilding_options = false;
+thread_local bool g_backing_to_networking = false;
 
 struct ScopedMainMenuPopulate {
     ScopedMainMenuPopulate() {
@@ -210,18 +221,128 @@ void UpdateListRowText(X86Context& ctx, uint8_t* base, uint32_t list_va, uint32_
     saved.Restore(ctx);
 }
 
-void CallWidgetSetVisible(X86Context& ctx, uint8_t* base, uint32_t widget_va, uint32_t visible) {
+void CallWidgetVtblU32(X86Context& ctx, uint8_t* base, uint32_t widget_va, uint32_t vtbl_off, uint32_t arg) {
     if (!widget_va || !game::safe_mem::CanAccess(widget_va, 4u)) return;
     const uint32_t vtbl_va = game::safe_mem::Read32(widget_va, 0u);
-    if (!vtbl_va || !game::safe_mem::CanAccess(vtbl_va + 0xB0u, 4u)) return;
-    const uint32_t fn_va = game::safe_mem::Read32(vtbl_va + 0xB0u, 0u);
+    if (!vtbl_va || !game::safe_mem::CanAccess(vtbl_va + vtbl_off, 4u)) return;
+    const uint32_t fn_va = game::safe_mem::Read32(vtbl_va + vtbl_off, 0u);
     if (!fn_va) return;
 
     const SavedRegs saved = SavedRegs::Save(ctx);
-    X86_PUSH32(visible);
+    X86_PUSH32(arg);
     ctx.ecx = widget_va;
     X86_PUSH32(0u);
     x86_icall(ctx, base, fn_va);
+    saved.Restore(ctx);
+}
+
+// Note: CMenuList vtable slots (verified on 0x462C78): +0x9C = Show/Activate, +0xA0 = Hide/Deactivate, +0xB0 = Reset.
+void CallWidgetSetVisible(X86Context& ctx, uint8_t* base, uint32_t widget_va, uint32_t arg) {
+    CallWidgetVtblU32(ctx, base, widget_va, 0xB0u, arg);
+}
+
+void CallWidgetShow(X86Context& ctx, uint8_t* base, uint32_t widget_va) {
+    CallWidgetVtblU32(ctx, base, widget_va, 0x9Cu, 1u);
+}
+
+void CallWidgetHide(X86Context& ctx, uint8_t* base, uint32_t widget_va) {
+    CallWidgetVtblU32(ctx, base, widget_va, 0xA0u, 1u);
+}
+
+void PopulateServerStatusStatsTable(X86Context& ctx, uint8_t* base, uint32_t screen_va, bool preserve_selection) {
+    if (!screen_va || !game::safe_mem::CanAccess(screen_va + 0x200u, 4u)) return;
+    const uint32_t stats_list_va = game::safe_mem::Read32(screen_va + 0x1F8u, 0u);
+    const uint32_t headings_va = game::safe_mem::Read32(screen_va + 0x1FCu, 0u);
+    if (!stats_list_va || !game::safe_mem::CanAccess(stats_list_va, kListStructMinBytes)) return;
+    if (ctx.esp <= kScratchBytes * 2u + 128u) return;
+
+    uint32_t prev_sel = 0u;
+    if (preserve_selection) {
+        const uint32_t col = game::safe_mem::Read32(stats_list_va + 0x25Cu, 0u);
+        if (col < 4u) {
+            prev_sel = game::safe_mem::Read32(stats_list_va + (col << 4) + 0x268u, 0u);
+        }
+    }
+
+    const SavedRegs saved = SavedRegs::Save(ctx);
+
+    // Match sub_00182C20 (General Stats): clear StatsHeadings and StatsList before filling 2-column rows.
+    if (headings_va && game::safe_mem::CanAccess(headings_va, 4u)) {
+        CallWidgetSetVisible(ctx, base, headings_va, 1u);
+    }
+    CallWidgetSetVisible(ctx, base, stats_list_va, 1u);
+
+    size_t total = 0;
+    const app::rows::Row* rows = app::rows::Page(app::rows::kServerStatusPage, &total);
+    const uint32_t list_cap = std::min<uint32_t>(
+        kMaxListItems, std::max<uint32_t>(1u, game::safe_mem::Read32(stats_list_va + 0x230u, kMaxListItems)));
+    const uint32_t row_count = std::min<uint32_t>(static_cast<uint32_t>(total), list_cap);
+
+    const uint32_t label_va = saved.esp - kScratchBytes;
+    const uint32_t value_va = saved.esp - kScratchBytes * 2u;
+    if (game::safe_mem::CanAccess(value_va, kScratchBytes * 2u)) {
+        const uint32_t cb0 = game::safe_mem::Read32(0x00534E10u, 0u);
+        const uint32_t cb1 = game::safe_mem::Read32(0x00534E14u, 0u);
+        const uint32_t cb2 = game::safe_mem::Read32(0x00534E18u, 0u);
+        const uint32_t cb3 = game::safe_mem::Read32(0x00534E1Cu, 0u);
+
+        for (uint32_t r = 0; r < row_count; ++r) {
+            const char* label = rows[r].label ? rows[r].label : "";
+            const std::string val = app::rows::Value(rows[r], 0);
+            WriteGuestUtf16Ascii(label_va, label, kScratchBytes / 2u);
+            WriteGuestUtf16Ascii(value_va, val.c_str(), kScratchBytes / 2u);
+
+            // Column 0 (left label) via sub_00349A40 — identical to General Stats sub_00182C20.
+            ctx.esp = value_va;
+            X86_PUSH32(label_va);
+            X86_PUSH32(0u);
+            X86_PUSH32(cb3);
+            X86_PUSH32(cb2);
+            X86_PUSH32(cb1);
+            X86_PUSH32(cb0);
+            X86_PUSH32(0u);
+            X86_PUSH32(0u);
+            X86_PUSH32(r);
+            ctx.ecx = stats_list_va;
+            X86_PUSH32(0u);
+            sub_00349A40(ctx, base);
+
+            const uint32_t item_handle = ctx.eax;
+            if (item_handle != 0u && game::safe_mem::CanAccess(item_handle, 16u)) {
+                // Column 2 (right-aligned stat value) via CMenuList::SetItemText — identical to sub_00182C20.
+                ctx.esp = value_va;
+                X86_PUSH32(value_va);
+                X86_PUSH32(2u);
+                X86_PUSH32(item_handle);
+                ctx.ecx = stats_list_va;
+                X86_PUSH32(0u);
+                __imp__sub_00348D70(ctx, base);
+            }
+        }
+    }
+
+    const uint32_t sel = (row_count > 0u) ? std::min<uint32_t>(prev_sel, row_count - 1u) : 0u;
+    ctx.esp = value_va;
+    ctx.ecx = stats_list_va;
+    X86_PUSH32(0xFFFFFFFFu);
+    X86_PUSH32(sel);
+    X86_PUSH32(0u);
+    sub_00348AF0(ctx, base);
+
+    // Match sub_00184160 (loc_0018380E): activate StatsList & clear horizontal arrows.
+    ctx.esp = value_va;
+    ctx.ecx = screen_va;
+    X86_PUSH32(0u);
+    sub_001834A0(ctx, base);
+
+    if (game::safe_mem::CanAccess(stats_list_va + 0x30Du, 2u)) {
+        X86_MEM8(stats_list_va + 0x30Du) = 0u;
+        X86_MEM8(stats_list_va + 0x30Eu) = 0u;
+    }
+    if (game::safe_mem::CanAccess(stats_list_va + 0x331u, 1u)) {
+        X86_MEM8(stats_list_va + 0x331u) = 1u;
+    }
+
     saved.Restore(ctx);
 }
 
@@ -498,9 +619,6 @@ extern "C" void sub_00154E40(X86Context& ctx, uint8_t* base) {
     const auto page = static_cast<NativePage>(g_native_page.load());
     if (page != NativePage::None) {
         ApplyNativeScreenTitle(ctx, base, page);
-        if (page == NativePage::ServerStatus && online::ConsumeStatusChanged()) {
-            RefreshVisibleRows(ctx, base);
-        }
         ctx.esp += 4u;  // __cdecl ret 0
         return;
     }
@@ -532,6 +650,8 @@ extern "C" void sub_0018C5A0(X86Context& ctx, uint8_t* base) {
 extern "C" void sub_0018C770(X86Context& ctx, uint8_t* base) {
     g_native_page.store(static_cast<int>(NativePage::None), std::memory_order_relaxed);
     g_entering_networking.store(false, std::memory_order_relaxed);
+    g_last_mm_status_widget = 0u;
+    g_last_mm_status_text.clear();
     ScopedMainMenuPopulate guard;
     __imp__sub_0018C770(ctx, base);
 }
@@ -627,23 +747,42 @@ extern "C" void sub_00348D70(X86Context& ctx, uint8_t* base) {
 }
 
 // Main Menu Xbox Live sign-in status widget ([this + 0x1C0]):
-// Hide when Online Mode is OFF; when Online Mode is ON, display live online player count in that exact native slot.
+// Hide unless Beta Features AND Online Mode are both ON; when ON, display live online player count
+// persistently in that exact native slot without wiping it on subsequent frames.
 extern "C" void sub_0018CAD0(X86Context& ctx, uint8_t* base) {
     const uint32_t status_widget_va = game::safe_mem::Read32(ctx.ecx + 0x1C0u, 0u);
-    if (!game::Opt().online_mode || !status_widget_va) {
-        CallWidgetSetVisible(ctx, base, status_widget_va, 0u);
+    const bool show_online = game::cheats::BetaFeaturesActive() && game::Opt().online_mode;
+    if (!show_online || !status_widget_va) {
+        if (status_widget_va && game::safe_mem::CanAccess(status_widget_va, kListStructMinBytes)) {
+            const uint32_t cur_items = game::safe_mem::Read32(status_widget_va + 0x238u, 0u);
+            if (cur_items > 0u || g_last_mm_status_widget != 0u) {
+                CallWidgetSetVisible(ctx, base, status_widget_va, 1u);  // CMenuList::Reset(1) clears text
+                if (game::safe_mem::CanAccess(status_widget_va + 0x331u, 1u)) {
+                    X86_MEM8(status_widget_va + 0x331u) = 1u;
+                }
+            }
+        }
         g_last_mm_status_widget = 0u;
         g_last_mm_status_text.clear();
         ctx.esp += 4u;  // __thiscall ret 0
         return;
     }
 
-    CallWidgetSetVisible(ctx, base, status_widget_va, 1u);
+    if (game::safe_mem::CanAccess(status_widget_va + 0x44u, 1u) &&
+        (game::safe_mem::Read8(status_widget_va + 0x44u, 0u) & 0x01u) == 0u) {
+        CallWidgetShow(ctx, base, status_widget_va);
+    }
+
+    const uint32_t cur_items = game::safe_mem::CanAccess(status_widget_va, kListStructMinBytes)
+        ? game::safe_mem::Read32(status_widget_va + 0x238u, 0u)
+        : 0u;
     const std::string status = online::MainMenuStatusText();
-    if ((status_widget_va != g_last_mm_status_widget || status != g_last_mm_status_text) &&
+    if ((cur_items == 0u || status_widget_va != g_last_mm_status_widget || status != g_last_mm_status_text) &&
         ctx.esp > kScratchBytes + 64u) {
         g_last_mm_status_widget = status_widget_va;
         g_last_mm_status_text = status;
+        // Only Reset(1) right before re-adding item 0 (calling Reset every frame wiped the widget on frame 2!).
+        CallWidgetSetVisible(ctx, base, status_widget_va, 1u);
         const SavedRegs saved = SavedRegs::Save(ctx);
         const uint32_t scratch_va = saved.esp - kScratchBytes;
         if (game::safe_mem::CanAccess(scratch_va, kScratchBytes)) {
@@ -665,6 +804,9 @@ extern "C" void sub_0018CAD0(X86Context& ctx, uint8_t* base) {
             ctx.ecx = status_widget_va;
             X86_PUSH32(0u);
             sub_00349A40(ctx, base);
+            if (game::safe_mem::CanAccess(status_widget_va + 0x331u, 1u)) {
+                X86_MEM8(status_widget_va + 0x331u) = 1u;
+            }
         }
         saved.Restore(ctx);
     }
@@ -782,9 +924,9 @@ extern "C" void sub_00163830(X86Context& ctx, uint8_t* base) {
     } else if (action == kActionServerStatus) {
         g_native_page.store(static_cast<int>(NativePage::ServerStatus));
         online::RequestCityStats();
-        if (game::safe_mem::CanAccess(ctx.esp + 4u, 4u)) X86_MEM32(ctx.esp + 4u) = kActionGameOptions;
-        LOGI("[OK] options_menu: entering native Server Status screen");
-    } else if (action == kActionOptionsRoot || action == kActionGameOptions) {
+        if (game::safe_mem::CanAccess(ctx.esp + 4u, 4u)) X86_MEM32(ctx.esp + 4u) = kActionStatsDisplay;
+        LOGI("[OK] options_menu: entering native General Stats screen (0x39) for Server Status");
+    } else if ((action == kActionOptionsRoot || action == kActionGameOptions) && !g_backing_to_networking) {
         g_entering_networking.store(false, std::memory_order_relaxed);
         g_native_page.store(static_cast<int>(NativePage::None));
     }
@@ -797,11 +939,119 @@ extern "C" void sub_00163C40(X86Context& ctx, uint8_t* base) {
     if (cur == NativePage::ServerStatus) {
         g_entering_networking.store(true, std::memory_order_relaxed);
         g_native_page.store(static_cast<int>(NativePage::Networking), std::memory_order_relaxed);
-    } else {
-        g_entering_networking.store(false, std::memory_order_relaxed);
-        g_native_page.store(static_cast<int>(NativePage::None), std::memory_order_relaxed);
+        g_backing_to_networking = true;
+        __imp__sub_00163C40(ctx, base);
+        g_backing_to_networking = false;
+        return;
     }
+    g_entering_networking.store(false, std::memory_order_relaxed);
+    g_native_page.store(static_cast<int>(NativePage::None), std::memory_order_relaxed);
     __imp__sub_00163C40(ctx, base);
+}
+
+// Native General Stats screen (mcMenuStatsDisplay, action 0x39) overrides for Server Status:
+// OnEnter (__thiscall ret 0x04)
+extern "C" void sub_00183D30(X86Context& ctx, uint8_t* base) {
+    if (static_cast<NativePage>(g_native_page.load()) != NativePage::ServerStatus) {
+        __imp__sub_00183D30(ctx, base);
+        return;
+    }
+    const uint32_t screen_va = ctx.ecx;
+    const uint32_t enter_arg = game::safe_mem::Read32(ctx.esp + 4u, 0u);
+    if (!screen_va || !game::safe_mem::CanAccess(screen_va + 0x242u, 2u)) {
+        ctx.esp += 8u;
+        return;
+    }
+
+    const SavedRegs saved = SavedRegs::Save(ctx);
+    const uint32_t cat_list_va = game::safe_mem::Read32(screen_va + 0x1BCu, 0u);
+    const uint32_t stats_list_va = game::safe_mem::Read32(screen_va + 0x1F8u, 0u);
+    const uint32_t headings_va = game::safe_mem::Read32(screen_va + 0x1FCu, 0u);
+
+    if (stats_list_va && game::safe_mem::CanAccess(stats_list_va, 4u)) {
+        X86_PUSH32(screen_va + 0x50u);
+        ctx.ecx = stats_list_va;
+        X86_PUSH32(0u);
+        sub_0034ADB0(ctx, base);
+    }
+    if (cat_list_va && game::safe_mem::CanAccess(cat_list_va, 4u)) {
+        CallWidgetHide(ctx, base, cat_list_va);
+        CallWidgetSetVisible(ctx, base, cat_list_va, 1u);
+    }
+    if (headings_va && game::safe_mem::CanAccess(headings_va, 4u)) {
+        CallWidgetSetVisible(ctx, base, headings_va, 1u);
+    }
+
+    // Enter straight into General Stats table view (mode 1, category 0).
+    X86_MEM32(screen_va + 0x1E4u) = 0u;
+    X86_MEM32(screen_va + 0x1E8u) = 1u;
+    X86_MEM8(screen_va + 0x240u) = 0u;
+    X86_MEM8(screen_va + 0x241u) = 0u;
+
+    X86_PUSH32(enter_arg);
+    ctx.ecx = screen_va;
+    X86_PUSH32(0u);
+    sub_00160050(ctx, base);
+
+    saved.Restore(ctx);
+    PopulateServerStatusStatsTable(ctx, base, screen_va, false);
+    ApplyNativeScreenTitle(ctx, base, NativePage::ServerStatus);
+    ctx.esp += 8u;  // __thiscall ret 0x04
+}
+
+// mcMenuStatsDisplay::Populate (__thiscall ret 0)
+extern "C" void sub_00184160(X86Context& ctx, uint8_t* base) {
+    if (static_cast<NativePage>(g_native_page.load()) == NativePage::ServerStatus) {
+        PopulateServerStatusStatsTable(ctx, base, ctx.ecx, false);
+        ctx.esp += 4u;  // __thiscall ret 0
+        return;
+    }
+    __imp__sub_00184160(ctx, base);
+}
+
+// mcMenuStatsDisplay::Update (__thiscall ret 0): live-refresh city player counts while Server Status is open.
+extern "C" void sub_00183360(X86Context& ctx, uint8_t* base) {
+    const uint32_t screen_va = ctx.ecx;
+    __imp__sub_00183360(ctx, base);
+    if (static_cast<NativePage>(g_native_page.load()) == NativePage::ServerStatus &&
+        online::ConsumeStatusChanged()) {
+        PopulateServerStatusStatsTable(ctx, base, screen_va, true);
+    }
+}
+
+// mcMenuStatsDisplay::OnMessage (__thiscall ret 0x0C): Back (0xC0000BB9) exits straight back to Networking.
+extern "C" void sub_00184080(X86Context& ctx, uint8_t* base) {
+    if (static_cast<NativePage>(g_native_page.load()) == NativePage::ServerStatus) {
+        const uint32_t msg_id = game::safe_mem::Read32(ctx.esp + 8u, 0u);
+        if (msg_id == 0xC0000BB9u && ctx.ecx != 0u && game::safe_mem::CanAccess(ctx.ecx + 0x1E8u, 4u)) {
+            // Mode 0 makes sub_00184080 pop the screen cleanly via sub_00163C40(0) instead of going to category list.
+            X86_MEM32(ctx.ecx + 0x1E8u) = 0u;
+        }
+    }
+    __imp__sub_00184080(ctx, base);
+}
+
+// mcMenuStatsDisplay::OnExit (__thiscall ret 0x04): hide StatsHeadings and restore Flash showbar=1 when leaving Server Status.
+extern "C" void sub_00182960(X86Context& ctx, uint8_t* base) {
+    if (g_backing_to_networking ||
+        static_cast<NativePage>(g_native_page.load()) == NativePage::ServerStatus) {
+        const uint32_t headings_va = ctx.ecx ? game::safe_mem::Read32(ctx.ecx + 0x1FCu, 0u) : 0u;
+        if (headings_va && game::safe_mem::CanAccess(headings_va, 4u)) {
+            CallWidgetHide(ctx, base, headings_va);
+        }
+        const uint32_t flash_root = game::safe_mem::Read32(kFlashRootGlobalPtr, 0u);
+        const uint32_t flash_mc = flash_root ? game::safe_mem::Read32(flash_root + 0xFACu, 0u) : 0u;
+        if (flash_mc && game::safe_mem::CanAccess(flash_mc, 0x10u)) {
+            const SavedRegs saved = SavedRegs::Save(ctx);
+            X86_PUSH32(1u);
+            X86_PUSH32(0x00457B44u);  // "showbar"
+            ctx.ecx = flash_mc;
+            X86_PUSH32(0u);
+            sub_00139520(ctx, base);
+            saved.Restore(ctx);
+        }
+    }
+    __imp__sub_00182960(ctx, base);
 }
 
 // Populate mcMenuGameOptions with Display, Quality, or Touchscreen Options rows when active,

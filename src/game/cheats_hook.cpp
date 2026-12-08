@@ -503,6 +503,15 @@ void DeleteLegacyCheatDbOnce() {
     std::filesystem::remove(tmp_path, ec);
 }
 
+void DisableOnlineIfBetaOff() {
+    if (g_state.beta_ver.load(std::memory_order_relaxed)) return;
+    game::Options& o = game::Opt();
+    if (o.online_mode || online::IsConnected() || online::CurrentState() != online::State::Offline) {
+        o.online_mode = false;
+        online::SyncConfig(false, o.online_server, EffectiveOnlineNickname(), o.online_room);
+    }
+}
+
 void ClearAllSessionCheats() {
     g_state.full_throttle.store(false, std::memory_order_relaxed);
     g_state.secret_dealer.store(false, std::memory_order_relaxed);
@@ -519,6 +528,7 @@ void ClearAllSessionCheats() {
     WriteByteFlag(kNativeHyperAgroAddr, 0u);
     WriteByteFlag(kUnlockAllCitiesFlag1, 0u);
     WriteByteFlag(kUnlockAllCitiesFlag2, 0u);
+    DisableOnlineIfBetaOff();
 }
 
 std::string ReadGuestActiveSaveName() {
@@ -1018,8 +1028,13 @@ std::string FormatCollectionRowValue(int row_id, int step) {
             if (step != 0) SyncUnlockAllCitiesFlags();
             return res;
         }
-        case kRowBetaVer:
-            return StepAtomicToggle(g_state.beta_ver, step);
+        case kRowBetaVer: {
+            const char* res = StepAtomicToggle(g_state.beta_ver, step);
+            if (step != 0 && !g_state.beta_ver.load(std::memory_order_relaxed)) {
+                DisableOnlineIfBetaOff();
+            }
+            return res;
+        }
         case kRowRoadtrip: {
             bool on = g_state.native_roadtrip.load(std::memory_order_relaxed) ||
                       (safe_mem::Read8(kUnlockAllCitiesFlag1, 0u) != 0u &&
@@ -1050,6 +1065,26 @@ std::string FormatCollectionRowValue(int row_id, int step) {
 
 bool BetaFeaturesActive() {
     return g_state.beta_ver.load(std::memory_order_relaxed);
+}
+
+std::string ActiveSaveName() {
+    // 1) Career profile save name at 0x0053F308 + 0x2E8 = 0x0053F5F0 (set by sub_0026BE70 on both New and Load Save).
+    if (safe_mem::CanAccess(0x0053F5F0u, 16u)) {
+        const std::string prof_name = TrimString(safe_mem::ReadSanitizedCString(0x0053F5F0u, 16));
+        if (!prof_name.empty()) return prof_name;
+    }
+    // 2) Fallback: Save Manager active save name at [[0x004CB690] + 0x334B4].
+    const std::string mgr_name = ReadGuestActiveSaveName();
+    if (!mgr_name.empty()) return mgr_name;
+    return {};
+}
+
+std::string EffectiveOnlineNickname() {
+    const std::string& custom = game::Opt().online_nickname;
+    if (!custom.empty() && custom != "Player") return custom;
+    const std::string save_name = ActiveSaveName();
+    if (!save_name.empty()) return save_name;
+    return "Player";
 }
 
 uint64_t SteadyNowMs() {
@@ -1520,9 +1555,23 @@ void ReapplyHijackedCarPostUpdate(uint32_t veh_car_va) {
 }
 
 void TickOnlineCruise() {
+    if (!BetaFeaturesActive()) {
+        DisableOnlineIfBetaOff();
+        ClearRemoteCarBindings();
+        return;
+    }
     if (!game::Opt().online_mode) {
         ClearRemoteCarBindings();
         return;
+    }
+
+    // Keep default username synced when the active savefile name loads or switches.
+    static std::string s_last_effective_nick;
+    const std::string eff_nick = EffectiveOnlineNickname();
+    if (eff_nick != s_last_effective_nick) {
+        s_last_effective_nick = eff_nick;
+        const game::Options& o = game::Opt();
+        online::SyncConfig(true, o.online_server, eff_nick, o.online_room);
     }
 
     const bool in_career = (safe_mem::Read32(kGameStateAddr, 0u) == 2u);

@@ -60,7 +60,7 @@ struct Options {
     bool esp = false;
     bool aimbot = false;
     bool online_mode = false;
-    std::string online_nickname = "Player";
+    std::string online_nickname;  // empty = automatically use active savefile name
     std::string online_server = "localhost:7777";
     std::string online_room;
     std::map<std::string, std::string> keys;

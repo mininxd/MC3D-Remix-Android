@@ -161,9 +161,12 @@ void SyncDynamicResolutionBounds(game::Options& o, uint32_t fps_cap) {
 
 // applies and saves
 void Changed() {
-    const game::Options& o = game::Opt();
+    game::Options& o = game::Opt();
     audio::SetOutputMode(o.audio_output);
-    online::SyncConfig(o.online_mode, o.online_server, o.online_nickname, o.online_room);
+    if (!game::cheats::BetaFeaturesActive()) {
+        o.online_mode = false;
+    }
+    online::SyncConfig(o.online_mode, o.online_server, game::cheats::EffectiveOnlineNickname(), o.online_room);
     Save();
 }
 
@@ -175,7 +178,7 @@ enum RowId { kRenderResolution, kMaxFps, kVsync, kFpsCounter, kAniso, kReloadBlu
              kAntiAliasing, kMotionBlur, kReflections, kVolumetric, kTouchStick, kDynamicRes, kDynamicTarget, kDynamicMin,
              kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kRadarOnTop, kAutoBurnout, kAutoWeightTransfer, kDisplayLogs, kResetHints, kDifficulty,
              kButtonStyle, kFrameskip, kOnlineMode, kOnlineNickname, kOnlineServer, kOnlineRoom,
-             kServerStatus, kOnlineReset, kStatConnection, kStatRoom, kStatTotal,
+             kServerStatus, kOnlineReset, kStatConnection, kStatServer, kStatRoom, kStatTotal,
              kStatSanDiego, kStatAtlanta, kStatDetroit, kStatTokyo };
 
 using rows::Kind;
@@ -217,9 +220,10 @@ constexpr Row kNetworkingRows[] = {
     {Kind::Action, kOnlineReset, "Reset to Default"},
 };
 
-// Career-Stats-style Server Status rows showing total active players in each city
+// Career General-Stats-style Server Status rows showing total active players in each city
 constexpr Row kServerStatusRows[] = {
     {Kind::Action, kStatConnection, "Connection"},
+    {Kind::Action, kStatServer, "Server"},
     {Kind::Action, kStatRoom, "Room"},
     {Kind::Action, kStatTotal, "Total Online"},
     {Kind::Action, kStatSanDiego, "San Diego"},
@@ -596,10 +600,12 @@ void StepInputRow(int id, int step, char (&text)[64]) {
             if (step) host::SetStartupCheck(!host::StartupCheck());
             std::snprintf(text, sizeof(text), "%s", OnOff(host::StartupCheck()));
             break;
-        case kOnlineNickname:
-            if (step) host::PromptOnlineNickname(o.online_nickname);
-            std::snprintf(text, sizeof(text), "%s", o.online_nickname.empty() ? "Player" : o.online_nickname.c_str());
+        case kOnlineNickname: {
+            const std::string eff = game::cheats::EffectiveOnlineNickname();
+            if (step) host::PromptOnlineNickname(eff);
+            std::snprintf(text, sizeof(text), "%s", eff.c_str());
             break;
+        }
         case kOnlineServer:
             if (step) host::PromptOnlineServer(o.online_server);
             std::snprintf(text, sizeof(text), "%s", o.online_server.empty() ? "localhost:7777" : o.online_server.c_str());
@@ -622,6 +628,10 @@ void StepInputRow(int id, int step, char (&text)[64]) {
             if (step && o.online_mode) online::RequestCityStats();
             std::snprintf(text, sizeof(text), "%s", online::StatusText().c_str());
             break;
+        case kStatServer:
+            if (step && o.online_mode) online::RequestCityStats();
+            std::snprintf(text, sizeof(text), "%s", o.online_server.empty() ? "localhost:7777" : o.online_server.c_str());
+            break;
         case kStatRoom:
             if (step && o.online_mode) online::RequestCityStats();
             std::snprintf(text, sizeof(text), "%s", o.online_room.empty() ? "Public" : o.online_room.c_str());
@@ -639,7 +649,7 @@ void StepInputRow(int id, int step, char (&text)[64]) {
             else if (id == kStatAtlanta) n = st.atlanta;
             else if (id == kStatDetroit) n = st.detroit;
             else n = st.tokyo;
-            std::snprintf(text, sizeof(text), "%u %s", n, n == 1u ? "Player" : "Players");
+            std::snprintf(text, sizeof(text), "%u", n);
             break;
         }
     }
@@ -841,7 +851,14 @@ bool rows::SyncNetworkingEdits() {
         return false;
     }
     game::Options& o = game::Opt();
-    if (has_nick) o.online_nickname = nick.empty() ? "Player" : nick;
+    if (has_nick) {
+        const std::string save_name = game::cheats::ActiveSaveName();
+        if (nick.empty() || nick == "Player" || (!save_name.empty() && nick == save_name)) {
+            o.online_nickname.clear();
+        } else {
+            o.online_nickname = nick;
+        }
+    }
     if (has_server) o.online_server = server.empty() ? "localhost:7777" : server;
     if (has_room) o.online_room = room;
     Changed();
