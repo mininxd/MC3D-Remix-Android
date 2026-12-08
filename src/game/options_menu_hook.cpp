@@ -10,6 +10,7 @@
 #include "core/log.h"
 #include "cpu/x86_context.h"
 #include "cpu/x86_ops.h"
+#include "game/cheats_hook.h"
 #include "game/guest_mem_safe.h"
 #include "kernel/memory.h"
 
@@ -26,6 +27,7 @@ extern "C" void __imp__sub_00348BE0(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00348D70(X86Context& ctx, uint8_t* base);
 
 extern "C" void sub_001395E0(X86Context& ctx, uint8_t* base);
+extern "C" void sub_0018C530(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00348950(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00348AF0(X86Context& ctx, uint8_t* base);
 extern "C" void sub_0018D610(X86Context& ctx, uint8_t* base);
@@ -58,9 +60,11 @@ enum class NativePage : int {
     Quality = 2,
     Touch = 4,
     CheatCollections = 5,
+    Networking = 6,
 };
 
 std::atomic<int> g_native_page{static_cast<int>(NativePage::None)};
+std::atomic<bool> g_entering_networking{false};
 std::atomic<bool> g_options_populated_touch_active{false};
 std::atomic<int32_t> g_options_controller_idx{-1};
 
@@ -278,6 +282,7 @@ int ToAppPage(NativePage page) {
     if (page == NativePage::Quality) return app::rows::kQualityPage;
     if (page == NativePage::Touch) return app::rows::kTouchPage;
     if (page == NativePage::CheatCollections) return app::rows::kCheatCollectionsPage;
+    if (page == NativePage::Networking) return app::rows::kNetworkingPage;
     return app::rows::kDisplayPage;
 }
 
@@ -438,11 +443,13 @@ void ApplyNativeScreenTitle(X86Context& ctx, uint8_t* base, NativePage page) {
         if (page == NativePage::Display) title = "Display";
         else if (page == NativePage::Quality) title = "Quality";
         else if (page == NativePage::CheatCollections) title = "Cheats";
+        else if (page == NativePage::Networking) title = "Network";
         else title = "Touch";
     } else {
         if (page == NativePage::Display) title = "Display Options";
         else if (page == NativePage::Quality) title = "Quality Options";
         else if (page == NativePage::CheatCollections) title = "Cheat Collections";
+        else if (page == NativePage::Networking) title = "Networking";
         else title = "Touchscreen";
     }
 
@@ -484,20 +491,30 @@ extern "C" void sub_00154E40(X86Context& ctx, uint8_t* base) {
     __imp__sub_00154E40(ctx, base);
 }
 
-// Hide Networking item from Main Menu list while keeping remaining items contiguously indexed.
+// Intercept Main Menu "Networking" click: open our native Networking screen without Xbox Live login.
+extern "C" void sub_0018C5A0(X86Context& ctx, uint8_t* base) {
+    g_entering_networking.store(true, std::memory_order_relaxed);
+    g_native_page.store(static_cast<int>(NativePage::Networking), std::memory_order_relaxed);
+    LOGI("[OK] options_menu: entering native Networking screen (Beta)");
+    sub_0018C530(ctx, base);
+}
+
+// Hide Networking item from Main Menu list unless "betaver" beta features cheat is active.
 extern "C" void sub_0018C770(X86Context& ctx, uint8_t* base) {
+    g_native_page.store(static_cast<int>(NativePage::None), std::memory_order_relaxed);
+    g_entering_networking.store(false, std::memory_order_relaxed);
     ScopedMainMenuPopulate guard;
     __imp__sub_0018C770(ctx, base);
 }
 
 // Intercept CMenuList::AddItem (sub_00348BE0: __thiscall ret 0x1C):
-//  - Main Menu: filter Networking row and keep indices contiguous.
+//  - Main Menu: filter Networking row unless Beta features are active, keeping indices contiguous.
 //  - Options Menu: track Audio Options (0x09) and Cheat Codes (0x32) so custom submenus
 //    insert cleanly underneath them with contiguous row indices.
 extern "C" void sub_00348BE0(X86Context& ctx, uint8_t* base) {
     if (g_in_main_menu_populate) {
         const uint32_t cb_fn = game::safe_mem::Read32(ctx.esp + 20u, 0u);
-        if (cb_fn == kFnMainMenuNetworking) {
+        if (cb_fn == kFnMainMenuNetworking && !game::cheats::BetaFeaturesActive()) {
             g_skipped_networking = true;
             ctx.eax = 0u;
             ctx.esp += 32u;  // return address + 0x1C args
@@ -590,6 +607,14 @@ extern "C" void sub_0018CAD0(X86Context& ctx, uint8_t* base) {
 // Override Options menu populate: hide Control Options on touchscreen, show on external controller,
 // and insert Display/Quality/Touchscreen Options underneath Audio Options.
 extern "C" void sub_0018D610(X86Context& ctx, uint8_t* base) {
+    if (g_entering_networking.exchange(false, std::memory_order_relaxed)) {
+        g_native_page.store(static_cast<int>(NativePage::Networking), std::memory_order_relaxed);
+        (void)app::rows::SyncNetworkingEdits();
+        PopulateNativeOptionsList(ctx, base, ctx.ecx, NativePage::Networking);
+        ApplyNativeScreenTitle(ctx, base, NativePage::Networking);
+        ctx.esp += 4u;  // __thiscall ret 0
+        return;
+    }
     g_native_page.store(static_cast<int>(NativePage::None));
     g_options_populated_touch_active.store(input::TouchActive(), std::memory_order_relaxed);
     bool inserted_audio = false;
@@ -607,8 +632,13 @@ extern "C" void sub_0018D610(X86Context& ctx, uint8_t* base) {
     g_inserted_cheat_collections = false;
 }
 
-// Live-rebuild root Options list when switching between touchscreen and external controller while Options is open.
+// Live-rebuild root Options list when switching between touchscreen and external controller while Options is open,
+// and refresh native Networking rows when Android dialog text edits arrive.
 extern "C" void sub_0018D590(X86Context& ctx, uint8_t* base) {
+    if (g_native_page.load(std::memory_order_relaxed) == static_cast<int>(NativePage::Networking) &&
+        app::rows::SyncNetworkingEdits()) {
+        RefreshVisibleRows(ctx, base);
+    }
     if (!g_rebuilding_options &&
         g_native_page.load(std::memory_order_relaxed) == static_cast<int>(NativePage::None) &&
         ctx.ecx != 0u && (game::safe_mem::Read8(ctx.ecx + 0x44u, 0u) & 0x01u) != 0u) {

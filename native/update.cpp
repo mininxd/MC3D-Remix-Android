@@ -1,5 +1,8 @@
-// The options menu's update check: BlackActivity asks GitHub and shows the answer in a dialog of its own
+// The options menu's update check and native Android input dialogs
 #include <atomic>
+#include <cctype>
+#include <mutex>
+#include <string>
 
 #include <jni.h>
 
@@ -48,4 +51,81 @@ void SetStartupCheck(bool on) {
                  [&](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m, jboolean(on)); });
 }
 
+namespace {
+
+std::mutex g_online_edit_mutex;
+std::atomic<bool> g_online_edit_dirty{false};
+bool g_has_pending_nickname = false;
+bool g_has_pending_server = false;
+std::string g_pending_nickname;
+std::string g_pending_server;
+
+std::string TrimAscii(const std::string& raw) {
+    size_t a = 0;
+    while (a < raw.size() && std::isspace(static_cast<unsigned char>(raw[a]))) ++a;
+    size_t b = raw.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(raw[b - 1]))) --b;
+    return raw.substr(a, b - a);
+}
+
+void PromptOnlineField(int field, const char* title, const std::string& current, const char* hint, int max_len) {
+    WithActivity("promptOnlineField", "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V",
+                 [&](JNIEnv* env, jobject a, jmethodID m) {
+                     jstring jtitle = env->NewStringUTF(title);
+                     jstring jcur = env->NewStringUTF(current.c_str());
+                     jstring jhint = env->NewStringUTF(hint);
+                     env->CallVoidMethod(a, m, jint(field), jtitle, jcur, jhint, jint(max_len));
+                     env->DeleteLocalRef(jtitle);
+                     env->DeleteLocalRef(jcur);
+                     env->DeleteLocalRef(jhint);
+                 });
+}
+
+}  // namespace
+
+void PromptOnlineNickname(const std::string& current) {
+    PromptOnlineField(0, "Set Nickname", current, "Player", 24);
+}
+
+void PromptOnlineServer(const std::string& current) {
+    PromptOnlineField(1, "Set Online Server", current, "localhost", 128);
+}
+
+bool ConsumeOnlineSettingsChanged(std::string* out_nickname, bool* has_nickname,
+                                  std::string* out_server, bool* has_server) {
+    if (!g_online_edit_dirty.exchange(false, std::memory_order_acq_rel)) return false;
+    std::lock_guard<std::mutex> lock(g_online_edit_mutex);
+    if (has_nickname) *has_nickname = g_has_pending_nickname;
+    if (out_nickname && g_has_pending_nickname) *out_nickname = g_pending_nickname;
+    if (has_server) *has_server = g_has_pending_server;
+    if (out_server && g_has_pending_server) *out_server = g_pending_server;
+    g_has_pending_nickname = false;
+    g_has_pending_server = false;
+    return true;
+}
+
 }  // namespace host
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeOnOnlineFieldEdited(
+    JNIEnv* env, jclass, jint field, jstring value) {
+    std::string text;
+    if (value) {
+        const char* chars = env->GetStringUTFChars(value, nullptr);
+        if (chars) {
+            text = host::TrimAscii(chars);
+            env->ReleaseStringUTFChars(value, chars);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(host::g_online_edit_mutex);
+        if (field == 0) {
+            host::g_pending_nickname = text.empty() ? "Player" : text;
+            host::g_has_pending_nickname = true;
+        } else if (field == 1) {
+            host::g_pending_server = text.empty() ? "localhost" : text;
+            host::g_has_pending_server = true;
+        }
+    }
+    host::g_online_edit_dirty.store(true, std::memory_order_release);
+}

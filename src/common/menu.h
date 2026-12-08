@@ -25,8 +25,9 @@ inline constexpr int kTouchPage = 1;
 inline constexpr int kQualityPage = 4;
 inline constexpr int kCheatCollectionsPage = 6;
 inline constexpr int kGameOptionsPage = 7;
+inline constexpr int kNetworkingPage = 8;
 
-// 0 display, 1 touch controls, 2 general, 3 mouse and keyboard, 4 quality, 5 credits, 6 cheat collections, 7 game options
+// 0 display, 1 touch controls, 2 general, 3 mouse and keyboard, 4 quality, 5 credits, 6 cheat collections, 7 game options, 8 networking
 const Row* Page(int page, size_t* count);
 // the sticks' rows, on the game's control setup page
 const Row* Controller(size_t* count);
@@ -36,6 +37,7 @@ bool Restorable(int page);
 bool Enabled(const Row& row);
 bool Opens(const Row& row);
 bool SliderRatio(int id, float* out_ratio);  // true if id has a continuous range bar (0..1)
+bool SyncNetworkingEdits();                  // applies pending Android dialog edits on game thread; true if changed
 
 }  // namespace rows
 

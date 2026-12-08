@@ -62,6 +62,10 @@ namespace host {
 void CheckForUpdates();
 bool StartupCheck();  // whether each launch asks GitHub
 void SetStartupCheck(bool on);
+void PromptOnlineNickname(const std::string& current);
+void PromptOnlineServer(const std::string& current);
+bool ConsumeOnlineSettingsChanged(std::string* out_nickname, bool* has_nickname,
+                                  std::string* out_server, bool* has_server);
 }  // namespace host
 
 namespace app {
@@ -165,7 +169,7 @@ enum RowId { kRenderResolution, kMaxFps, kVsync, kFpsCounter, kAniso, kReloadBlu
              kScreenFilter, kGyroInvertX, kGyroInvertY, kTouchSkin, kCredit, kBloom,
              kAntiAliasing, kMotionBlur, kReflections, kVolumetric, kTouchStick, kDynamicRes, kDynamicTarget, kDynamicMin,
              kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kRadarOnTop, kAutoBurnout, kAutoWeightTransfer, kDisplayLogs, kResetHints, kDifficulty,
-             kButtonStyle, kFrameskip };
+             kButtonStyle, kFrameskip, kOnlineMode, kOnlineNickname, kOnlineServer };
 
 using rows::Kind;
 using rows::Row;
@@ -194,6 +198,13 @@ constexpr Row kQualityRows[] = {
 constexpr Row kGameOptionsRows[] = {
     {Kind::Value, kDifficulty, "Difficulty"},
     {Kind::Value, kButtonStyle, "Button Style"},
+};
+
+// native Networking menu rows (unlocked in Main Menu when "betaver" cheat is active)
+constexpr Row kNetworkingRows[] = {
+    {Kind::Value, kOnlineMode, "Online Mode"},
+    {Kind::Action, kOnlineNickname, "Nickname"},
+    {Kind::Action, kOnlineServer, "Online Server"},
 };
 
 // native Touchscreen Options rows (visibility is dynamic: 200ms auto fade-out on controller / fade-in on touch)
@@ -301,6 +312,7 @@ bool* ToggleFlag(Settings& s, int id) {
         case kRadarOnTop: return &o.radar_on_top;
         case kAutoBurnout: return &o.auto_burnout;
         case kAutoWeightTransfer: return &o.auto_weight_transfer;
+        case kOnlineMode: return &o.online_mode;
         default: return nullptr;
     }
 }
@@ -563,6 +575,14 @@ void StepInputRow(int id, int step, char (&text)[64]) {
             if (step) host::SetStartupCheck(!host::StartupCheck());
             std::snprintf(text, sizeof(text), "%s", OnOff(host::StartupCheck()));
             break;
+        case kOnlineNickname:
+            if (step) host::PromptOnlineNickname(o.online_nickname);
+            std::snprintf(text, sizeof(text), "%s", o.online_nickname.empty() ? "Player" : o.online_nickname.c_str());
+            break;
+        case kOnlineServer:
+            if (step) host::PromptOnlineServer(o.online_server);
+            std::snprintf(text, sizeof(text), "%s", o.online_server.empty() ? "localhost" : o.online_server.c_str());
+            break;
     }
 }
 
@@ -652,6 +672,10 @@ const rows::Row* rows::Page(int page, size_t* count) {
     if (page == rows::kGameOptionsPage) {
         *count = std::size(kGameOptionsRows);
         return kGameOptionsRows;
+    }
+    if (page == rows::kNetworkingPage) {
+        *count = std::size(kNetworkingRows);
+        return kNetworkingRows;
     }
     if (page == rows::kTouchPage) {
         if (game::Opt().tutorial_seen != 0u) {
@@ -744,6 +768,17 @@ bool rows::SliderRatio(int id, float* out_ratio) {
             return false;
     }
     *out_ratio = std::clamp(ratio, 0.0f, 1.0f);
+    return true;
+}
+
+bool rows::SyncNetworkingEdits() {
+    std::string nick, server;
+    bool has_nick = false, has_server = false;
+    if (!host::ConsumeOnlineSettingsChanged(&nick, &has_nick, &server, &has_server)) return false;
+    game::Options& o = game::Opt();
+    if (has_nick) o.online_nickname = nick.empty() ? "Player" : nick;
+    if (has_server) o.online_server = server.empty() ? "localhost" : server;
+    Changed();
     return true;
 }
 

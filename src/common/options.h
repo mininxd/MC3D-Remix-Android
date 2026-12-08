@@ -59,6 +59,9 @@ struct Options {
     bool unlock_levels = false;
     bool esp = false;
     bool aimbot = false;
+    bool online_mode = false;
+    std::string online_nickname = "Player";
+    std::string online_server = "localhost";
     std::map<std::string, std::string> keys;
 };
 

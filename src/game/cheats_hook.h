@@ -16,5 +16,6 @@ void SyncPromptVisibility(X86Context& ctx, uint8_t* base);
 bool IsCollectionRow(int row_id);
 const app::rows::Row* CollectionRows(size_t* count);
 std::string FormatCollectionRowValue(int row_id, int step);
+bool BetaFeaturesActive();
 
 }  // namespace game::cheats

@@ -132,7 +132,8 @@ enum class CheatId : int {
     ZeroCost = 4,
     Arcade = 5,
     Delivery = 6,
-    Count = 7,
+    BetaVer = 7,
+    Count = 8,
 };
 
 enum class CollectBit : int {
@@ -156,7 +157,8 @@ enum class CollectBit : int {
     HeadPumpkin = 17,
     HeadBunny = 18,
     HeadSnowman = 19,
-    Count = 20,
+    BetaVer = 20,
+    Count = 21,
 };
 
 struct CollectEntryDef {
@@ -185,6 +187,7 @@ constexpr CollectEntryDef kCollectEntries[] = {
     {CollectBit::HeadPumpkin, "getheadk"},
     {CollectBit::HeadBunny, "getheadl"},
     {CollectBit::HeadSnowman, "getheadm"},
+    {CollectBit::BetaVer, "betaver"},
 };
 
 struct CheatState {
@@ -194,6 +197,7 @@ struct CheatState {
     std::atomic<bool> zero_cost{false};
     std::atomic<bool> arcade_powerups{false};
     std::atomic<bool> delivery{false};
+    std::atomic<bool> beta_ver{false};
     std::atomic<bool> native_roadtrip{false};
 
     bool powerup_hud_loaded_by_cheat = false;
@@ -225,6 +229,7 @@ enum CollectionRowId : int {
     kRowZeroCost,
     kRowArcade,
     kRowDelivery,
+    kRowBetaVer,
     kRowRoadtrip,
     kRowNoDamage,
     kRowHyperAgro,
@@ -261,6 +266,7 @@ const char* GetCheatCodeName(CheatId id) {
         case CheatId::ZeroCost:     return "ZEROCOST";
         case CheatId::Arcade:       return "ARCADE";
         case CheatId::Delivery:     return "DELIVERY";
+        case CheatId::BetaVer:      return "BETAVER";
         default:                    return "UNKNOWN";
     }
 }
@@ -274,6 +280,7 @@ CollectBit BitForCustomCheat(CheatId id) {
         case CheatId::ZeroCost:     return CollectBit::ZeroCost;
         case CheatId::Arcade:       return CollectBit::Arcade;
         case CheatId::Delivery:     return CollectBit::Delivery;
+        case CheatId::BetaVer:      return CollectBit::BetaVer;
         default:                    return CollectBit::Cash5000;
     }
 }
@@ -475,6 +482,7 @@ bool ParseCheatName(const std::string& raw, CheatId* out_id) {
     if (code == "ZEROCOST") { *out_id = CheatId::ZeroCost; return true; }
     if (code == "ARCADE") { *out_id = CheatId::Arcade; return true; }
     if (code == "DELIVERY") { *out_id = CheatId::Delivery; return true; }
+    if (code == "BETAVER") { *out_id = CheatId::BetaVer; return true; }
     return false;
 }
 
@@ -498,6 +506,7 @@ void ClearAllSessionCheats() {
     g_state.zero_cost.store(false, std::memory_order_relaxed);
     g_state.arcade_powerups.store(false, std::memory_order_relaxed);
     g_state.delivery.store(false, std::memory_order_relaxed);
+    g_state.beta_ver.store(false, std::memory_order_relaxed);
     g_state.native_roadtrip.store(false, std::memory_order_relaxed);
     if (safe_mem::CanAccess(kNativeSpecialAddr, 4u)) kernel::W32(kNativeSpecialAddr, 0xFFFFFFFFu);
     if (safe_mem::CanAccess(kNativeHeadAddr, 4u)) kernel::W32(kNativeHeadAddr, 0xFFFFFFFFu);
@@ -744,6 +753,7 @@ std::atomic<bool>* FlagForCheat(CheatId id) {
         case CheatId::ZeroCost:     return &g_state.zero_cost;
         case CheatId::Arcade:       return &g_state.arcade_powerups;
         case CheatId::Delivery:     return &g_state.delivery;
+        case CheatId::BetaVer:      return &g_state.beta_ver;
         default:                    return nullptr;
     }
 }
@@ -818,6 +828,7 @@ constexpr SimpleRowDef kSimpleRowDefs[] = {
     {CollectBit::ZeroCost, app::rows::Kind::Value, kRowZeroCost, "Free Shop"},
     {CollectBit::Arcade, app::rows::Kind::Value, kRowArcade, "Career Powerups"},
     {CollectBit::Delivery, app::rows::Kind::Value, kRowDelivery, "Unlock All Cities"},
+    {CollectBit::BetaVer, app::rows::Kind::Value, kRowBetaVer, "Beta Features"},
     {CollectBit::Roadtrip, app::rows::Kind::Value, kRowRoadtrip, "Unlock All Cities & Events"},
     {CollectBit::NoDamage, app::rows::Kind::Value, kRowNoDamage, "No Damage"},
     {CollectBit::HyperAgro, app::rows::Kind::Value, kRowHyperAgro, "Hyper Agro Physics"},
@@ -1003,6 +1014,8 @@ std::string FormatCollectionRowValue(int row_id, int step) {
             if (step != 0) SyncUnlockAllCitiesFlags();
             return res;
         }
+        case kRowBetaVer:
+            return StepAtomicToggle(g_state.beta_ver, step);
         case kRowRoadtrip: {
             bool on = g_state.native_roadtrip.load(std::memory_order_relaxed) ||
                       (safe_mem::Read8(kUnlockAllCitiesFlag1, 0u) != 0u &&
@@ -1029,6 +1042,10 @@ std::string FormatCollectionRowValue(int row_id, int step) {
         default:
             return "";
     }
+}
+
+bool BetaFeaturesActive() {
+    return g_state.beta_ver.load(std::memory_order_relaxed);
 }
 
 uint64_t SteadyNowMs() {

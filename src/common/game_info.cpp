@@ -40,6 +40,11 @@ void Load(const void* table) {
     std::string language = t["language"].value_or(o.language);
     bool known = std::find(std::begin(kLanguages), std::end(kLanguages), language) != std::end(kLanguages);
     if (known) o.language = language;
+    o.online_mode = t["online_mode"].value_or(o.online_mode);
+    o.online_nickname = t["online_nickname"].value_or(o.online_nickname);
+    o.online_server = t["online_server"].value_or(o.online_server);
+    if (o.online_nickname.empty()) o.online_nickname = "Player";
+    if (o.online_server.empty()) o.online_server = "localhost";
     if (const toml::table* keys = t["keys"].as_table())
         for (auto&& [id, value] : *keys)
             if (auto v = value.value<std::string>()) o.keys[std::string(id.str())] = *v;
@@ -63,6 +68,9 @@ void Save(void* table) {
     t.insert("left_stick_sensitivity", double(o.left_sensitivity));
     t.insert("right_stick_sensitivity", double(o.right_sensitivity));
     t.insert("language", o.language);
+    t.insert("online_mode", o.online_mode);
+    t.insert("online_nickname", o.online_nickname);
+    t.insert("online_server", o.online_server);
     toml::table keys;
     for (const auto& [id, value] : o.keys) keys.insert(id, value);
     t.insert("keys", keys);

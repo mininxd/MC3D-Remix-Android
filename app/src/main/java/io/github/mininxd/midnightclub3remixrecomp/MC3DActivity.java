@@ -14,6 +14,8 @@ import android.os.Environment;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
 import android.provider.Settings;
+import android.text.InputFilter;
+import android.text.InputType;
 import android.view.InputDevice;
 import android.view.InputEvent;
 import android.view.KeyEvent;
@@ -23,6 +25,8 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import java.io.File;
@@ -59,6 +63,7 @@ public class MC3DActivity extends SDLActivity {
     }
 
     public static native void nativeRecordCrash(String category, String details);
+    public static native void nativeOnOnlineFieldEdited(int field, String value);
 
     private static void recordJavaCrash(Thread thread, Throwable throwable) {
         StringBuilder sb = new StringBuilder();
@@ -240,6 +245,49 @@ public class MC3DActivity extends SDLActivity {
                         .setPositiveButton("OK", null)
                         .show();
             });
+        });
+    }
+
+    // Native Networking menu text prompts (Nickname / Online Server), called from the game thread.
+    public void promptOnlineField(final int field, final String title, final String current,
+                                  final String hint, final int maxLen) {
+        runOnUiThread(() -> {
+            if (isFinishing()) return;
+            if (dialog != null && dialog.isShowing()) {
+                dialog.dismiss();
+            }
+            final EditText input = new EditText(this);
+            input.setSingleLine(true);
+            input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            input.setFilters(new InputFilter[] { new InputFilter.LengthFilter(Math.max(1, maxLen)) });
+            input.setHint(hint != null ? hint : "");
+            if (current != null) {
+                input.setText(current);
+                input.setSelection(current.length());
+            }
+
+            final float density = getResources().getDisplayMetrics().density;
+            final int padH = Math.round(20 * density);
+            final int padV = Math.round(8 * density);
+            final FrameLayout container = new FrameLayout(this);
+            container.setPadding(padH, padV, padH, padV);
+            container.addView(input);
+
+            dialog = new AlertDialog.Builder(this)
+                    .setTitle(title != null ? title : "")
+                    .setView(container)
+                    .setPositiveButton("Save", (d, w) -> {
+                        String val = input.getText() != null ? input.getText().toString() : "";
+                        nativeOnOnlineFieldEdited(field, val);
+                    })
+                    .setNegativeButton("Cancel", null)
+                    .setOnDismissListener(d -> hideSoftKeyboard())
+                    .create();
+            if (dialog.getWindow() != null) {
+                dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+            }
+            dialog.show();
+            input.requestFocus();
         });
     }
 
