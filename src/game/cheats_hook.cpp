@@ -1557,9 +1557,9 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     const uint32_t orig_stats = safe_mem::Read32(ev + 0x658u, 0u);
     if (orig_count > 16u) return;
 
-    // Match the user's Player Limit setting for loaded tuned MC3 race cars, safely capped at 12
-    // (well inside MC3's 16-Hookman engine registry cap & guest heap budget).
-    constexpr uint32_t kMaxOnlineRaceCars = 12u;
+    // Match the user's Player Limit setting for loaded tuned MC3 race cars, safely capped at 8
+    // (MC3's sub_0002FC80 physics stack buffer [esp+0x9C..0xC3] holds at most 10 total cars = 1 player + 9 racers).
+    constexpr uint32_t kMaxOnlineRaceCars = 8u;
     const uint32_t player_limit = std::clamp<uint32_t>(game::Opt().online_player_limit, 2u, 32u);
     const uint32_t desired_racers = std::min<uint32_t>(player_limit, kMaxOnlineRaceCars);
     if (orig_count >= desired_racers && orig_has_opp != 0u) return;
