@@ -430,6 +430,208 @@ fn url_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+// Build a standards-compliant PKZIP archive (STORED method 0, UTF-8 filenames, IEEE CRC-32)
+// using pure Rust stdlib so the server stays zero-dependency.
+fn build_zip_archive(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let crc = crc32_ieee(data);
+        let size = data.len() as u32;
+        let name_len = name_bytes.len() as u16;
+        let local_offset = out.len() as u32;
+
+        // Local file header (PK\x03\x04)
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed to extract (2.0)
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // general purpose bit flag (UTF-8)
+        out.extend_from_slice(&0u16.to_le_bytes()); // compression method (0 = stored)
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0x5C21u16.to_le_bytes()); // mod date (2026-01-01)
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra field length
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central directory file header (PK\x01\x02)
+        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
+        central.extend_from_slice(&0u16.to_le_bytes()); // compression method (stored)
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        central.extend_from_slice(&0x5C21u16.to_le_bytes()); // mod date
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk number start
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+
+    let central_offset = out.len() as u32;
+    let central_size = central.len() as u32;
+    let count = entries.len() as u16;
+    out.extend_from_slice(&central);
+
+    // End of central directory record (PK\x05\x06)
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u16.to_le_bytes()); // start disk
+    out.extend_from_slice(&count.to_le_bytes()); // entries on this disk
+    out.extend_from_slice(&count.to_le_bytes()); // total entries
+    out.extend_from_slice(&central_size.to_le_bytes());
+    out.extend_from_slice(&central_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment length
+    out
+}
+
+fn build_http_player_diagnostic_zip(
+    query_id: Option<&str>,
+) -> Result<(String, Vec<u8>), (u16, String)> {
+    const MAX_TOTAL_ZIP_BYTES: u64 = 64 * 1024 * 1024;
+    let raw_id = query_id.map(url_decode).unwrap_or_default();
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'))
+    {
+        return Err((
+            400,
+            "{\"error\":\"missing_or_invalid_id\",\"usage\":\"/player/diagnostic/?id=<userid>\"}\n"
+                .to_string(),
+        ));
+    }
+
+    let diag_root = std::path::Path::new("diagnostic_files");
+    let read_root = match std::fs::read_dir(diag_root) {
+        Ok(rd) => rd,
+        Err(_) => {
+            return Err((
+                404,
+                format!(
+                    "{{\"error\":\"diagnostic_files_not_found\",\"id\":\"{}\"}}\n",
+                    json_escape(trimmed)
+                ),
+            ));
+        }
+    };
+
+    let mut matched_folders: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for entry in read_root.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let folder_name = match entry.file_name().into_string() {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let exact_match = folder_name.eq_ignore_ascii_case(trimmed);
+        let userid_match = folder_name
+            .rsplit_once('@')
+            .map(|(_, uid)| uid.eq_ignore_ascii_case(trimmed))
+            .unwrap_or(false);
+        if exact_match || userid_match {
+            matched_folders.push((folder_name, path));
+        }
+    }
+    matched_folders.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut zip_entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for (folder_name, folder_path) in &matched_folders {
+        let Ok(files) = std::fs::read_dir(folder_path) else {
+            continue;
+        };
+        let mut txt_files: Vec<(String, std::path::PathBuf)> = Vec::new();
+        for fentry in files.flatten() {
+            let fpath = fentry.path();
+            if !fpath.is_file() {
+                continue;
+            }
+            let Ok(fname) = fentry.file_name().into_string() else {
+                continue;
+            };
+            if fname.to_ascii_lowercase().ends_with(".txt") {
+                txt_files.push((fname, fpath));
+            }
+        }
+        txt_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (fname, fpath) in txt_files {
+            let Ok(meta) = std::fs::metadata(&fpath) else {
+                continue;
+            };
+            let flen = meta.len();
+            if flen > MAX_DIAG_FILE_BYTES || total_bytes.saturating_add(flen) > MAX_TOTAL_ZIP_BYTES {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&fpath) {
+                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                let archive_name = format!("{folder_name}/{fname}");
+                zip_entries.push((archive_name, bytes));
+            }
+        }
+    }
+
+    if zip_entries.is_empty() {
+        return Err((
+            404,
+            format!(
+                "{{\"error\":\"diagnostic_files_not_found\",\"id\":\"{}\"}}\n",
+                json_escape(trimmed)
+            ),
+        ));
+    }
+
+    let raw_label = if matched_folders.len() == 1 {
+        matched_folders[0].0.as_str()
+    } else {
+        trimmed
+    };
+    let safe_zip_stem: String = raw_label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'))
+        .take(64)
+        .collect();
+    let zip_filename = if safe_zip_stem.is_empty() {
+        "diagnostic.zip".to_string()
+    } else {
+        format!("{safe_zip_stem}-diagnostic.zip")
+    };
+
+    Ok((zip_filename, build_zip_archive(&zip_entries)))
+}
+
 fn format_uptime_human(secs: u64) -> String {
     let days = secs / 86400;
     let hours = (secs % 86400) / 3600;
@@ -1052,7 +1254,7 @@ impl ServerState {
             .unwrap_or(0);
 
         format!(
-            "{{\"server\":\"mc3dr-server\",\"version\":\"0.3.0\",\"status\":\"online\",\"uptime_seconds\":{uptime_secs},\"uptime_human\":\"{}\",\"online_total\":{total},\"online_humans\":{humans},\"online_bots\":{bots},\"cities\":{{\"SanDiego\":{sd},\"Atlanta\":{atl},\"Detroit\":{det},\"Tokyo\":{tok}}},\"rooms_active\":{},\"rooms\":[{}],\"recent_players_count\":{recent_count},\"endpoints\":[\"/\",\"/players\",\"/players?id=<handle_or_user_id>\"]}}\n",
+            "{{\"server\":\"mc3dr-server\",\"version\":\"0.3.0\",\"status\":\"online\",\"uptime_seconds\":{uptime_secs},\"uptime_human\":\"{}\",\"online_total\":{total},\"online_humans\":{humans},\"online_bots\":{bots},\"cities\":{{\"SanDiego\":{sd},\"Atlanta\":{atl},\"Detroit\":{det},\"Tokyo\":{tok}}},\"rooms_active\":{},\"rooms\":[{}],\"recent_players_count\":{recent_count},\"endpoints\":[\"/\",\"/players\",\"/players?id=<handle_or_user_id>\",\"/player/diagnostic/?id=<userid>\"]}}\n",
             json_escape(&uptime_human),
             room_jsons.len(),
             room_jsons.join(",")
@@ -2376,6 +2578,49 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
                 return;
             }
 
+            if path == "/player/diagnostic" {
+                let mut id_param: Option<String> = None;
+                if let Some(qs) = raw_query {
+                    for pair in qs.split('&') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            if k.eq_ignore_ascii_case("id") {
+                                id_param = Some(v.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+                match build_http_player_diagnostic_zip(id_param.as_deref()) {
+                    Ok((zip_name, zip_bytes)) => {
+                        let resp_head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename=\"{zip_name}\"\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            zip_bytes.len()
+                        );
+                        let _ = writer.write_all(resp_head.as_bytes());
+                        if !method.eq_ignore_ascii_case("HEAD") {
+                            let _ = writer.write_all(&zip_bytes);
+                        }
+                        return;
+                    }
+                    Err((status_code, body)) => {
+                        let status_text = match status_code {
+                            400 => "400 Bad Request",
+                            404 => "404 Not Found",
+                            _ => "500 Internal Server Error",
+                        };
+                        let resp_head = format!(
+                            "HTTP/1.1 {status_text}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = writer.write_all(resp_head.as_bytes());
+                        if !method.eq_ignore_ascii_case("HEAD") {
+                            let _ = writer.write_all(body.as_bytes());
+                        }
+                        return;
+                    }
+                }
+            }
+
             let (status_code, body) = match path {
                 "/" | "/status" | "/info" => (200u16, state.build_http_server_info_json()),
                 "/players" => {
@@ -2394,7 +2639,7 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
                 }
                 _ => (
                     404u16,
-                    "{\"error\":\"not_found\",\"endpoints\":[\"/\",\"/players\",\"/players?id=<handle_or_user_id>\"]}\n"
+                    "{\"error\":\"not_found\",\"endpoints\":[\"/\",\"/players\",\"/players?id=<handle_or_user_id>\",\"/player/diagnostic/?id=<userid>\"]}\n"
                         .to_string(),
                 ),
             };
@@ -2635,5 +2880,29 @@ fn main() {
                 eprintln!("[NET] Accept error: {e}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc32_ieee_matches_standard_vector() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_ieee(b""), 0x0000_0000);
+    }
+
+    #[test]
+    fn zip_archive_contains_valid_headers_and_entries() {
+        let entries = vec![
+            ("mininxd@12345678/log.txt".to_string(), b"hello world\n".to_vec()),
+            ("mininxd@12345678/network_log.txt".to_string(), b"connected ok\n".to_vec()),
+        ];
+        let zip = build_zip_archive(&entries);
+        assert_eq!(&zip[0..4], b"PK\x03\x04");
+        let eocd = zip.len() - 22;
+        assert_eq!(&zip[eocd..eocd + 4], b"PK\x05\x06");
+        assert_eq!(u16::from_le_bytes([zip[eocd + 10], zip[eocd + 11]]), 2);
     }
 }
