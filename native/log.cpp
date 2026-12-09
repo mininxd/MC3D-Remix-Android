@@ -1,3 +1,4 @@
+#include "common/options.h"
 #include "core/log.h"
 #include "crash_log.h"
 
@@ -260,6 +261,24 @@ void InstallCrashHandlers() {
 }
 
 void SaveCrashReport(const char* category, const char* details, const void*) {
+    // Async-signal-safe auto-disable marker: if a crash occurs while Online Mode is enabled,
+    // drop a tiny flag file so the next launch automatically turns Online Mode OFF.
+    if (game::Opt().online_mode) {
+        const char* const kOnlineCrashFlags[] = {
+            "/storage/emulated/0/mc3dr/online_crash_disable.flag",
+            "/sdcard/mc3dr/online_crash_disable.flag",
+        };
+        for (const char* fp : kOnlineCrashFlags) {
+            const int fd = ::open(fp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd >= 0) {
+                const char msg[] = "online_crash\n";
+                (void)::write(fd, msg, sizeof(msg) - 1u);
+                ::close(fd);
+                break;
+            }
+        }
+    }
+
     // Collect UTC timestamp
     std::time_t now = std::time(nullptr);
     char time_str[64] = {};

@@ -61,6 +61,7 @@ struct Options {
     bool aimbot = false;
     bool online_mode = false;
     bool online_show_names = true;
+    bool online_show_mods = false;     // show other players' full visual modifications (paint/rims/wheels/bodykits; OFF by default)
     uint32_t online_name_size = 3;     // 1..10 (1=8px, 2=12px, ..., 10=44px; +4px per step, default 3=16px)
     uint32_t online_player_limit = 16; // 2..32 max remote players rendered during cruise
     bool online_dynamic_lod = false;   // beta feature: dynamically reduce distant remote player LOD when moving fast (OFF by default)

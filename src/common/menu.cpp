@@ -176,7 +176,7 @@ enum RowId { kRenderResolution, kMaxFps, kVsync, kFpsCounter, kAniso, kReloadBlu
              kAntiAliasing, kMotionBlur, kReflections, kVolumetric, kTouchStick, kDynamicRes, kDynamicTarget, kDynamicMin,
              kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kRadarOnTop, kAutoBurnout, kAutoWeightTransfer, kDisplayLogs, kResetHints, kDifficulty,
              kButtonStyle, kFrameskip, kOnlineMode, kOnlineNickname, kOnlineServer, kOnlineRoom,
-             kOnlineShowNames, kOnlineNameSize, kOnlinePlayerLimit, kOnlineDynamicLod, kOnlineGhostMode, kServerStatus, kOnlineReset, kStatConnection, kStatServer, kStatRoom, kStatTotal,
+             kOnlineShowNames, kOnlineShowMods, kOnlineNameSize, kOnlinePlayerLimit, kOnlineDynamicLod, kOnlineGhostMode, kServerStatus, kOnlineReset, kStatConnection, kStatServer, kStatRoom, kStatTotal,
              kStatSanDiego, kStatAtlanta, kStatDetroit, kStatTokyo };
 
 using rows::Kind;
@@ -215,6 +215,7 @@ constexpr Row kNetworkingRows[] = {
     {Kind::Action, kOnlineRoom, "Room Name"},
     {Kind::Value, kOnlinePlayerLimit, "Player Limit"},
     {Kind::Value, kOnlineShowNames, "Show Player Name"},
+    {Kind::Value, kOnlineShowMods, "Show player modifications"},
     {Kind::Value, kOnlineNameSize, "Player Name Size"},
     {Kind::Action, kServerStatus, "Server Status"},
     {Kind::Action, kOnlineReset, "Reset to Default"},
@@ -226,6 +227,7 @@ constexpr Row kNetworkingRowsBeta[] = {
     {Kind::Action, kOnlineRoom, "Room Name"},
     {Kind::Value, kOnlinePlayerLimit, "Player Limit"},
     {Kind::Value, kOnlineShowNames, "Show Player Name"},
+    {Kind::Value, kOnlineShowMods, "Show player modifications"},
     {Kind::Value, kOnlineNameSize, "Player Name Size"},
     {Kind::Value, kOnlineDynamicLod, "Dynamic Player LOD"},
     {Kind::Value, kOnlineGhostMode, "Ghost Mode"},
@@ -236,11 +238,13 @@ constexpr Row kNetworkingRowsBeta[] = {
 // In-game Pause -> Options -> Online Options rows
 constexpr Row kOnlineOptionsRows[] = {
     {Kind::Value, kOnlineShowNames, "Show Player Name"},
+    {Kind::Value, kOnlineShowMods, "Show player modifications"},
     {Kind::Value, kOnlineNameSize, "Player Name Size"},
 };
 
 constexpr Row kOnlineOptionsRowsBeta[] = {
     {Kind::Value, kOnlineShowNames, "Show Player Name"},
+    {Kind::Value, kOnlineShowMods, "Show player modifications"},
     {Kind::Value, kOnlineNameSize, "Player Name Size"},
     {Kind::Value, kOnlineDynamicLod, "Dynamic Player LOD"},
     {Kind::Value, kOnlineGhostMode, "Ghost Mode"},
@@ -364,6 +368,7 @@ bool* ToggleFlag(Settings& s, int id) {
         case kAutoWeightTransfer: return &o.auto_weight_transfer;
         case kOnlineMode: return &o.online_mode;
         case kOnlineShowNames: return &o.online_show_names;
+        case kOnlineShowMods: return &o.online_show_mods;
         case kOnlineDynamicLod: return &o.online_dynamic_lod;
         case kOnlineGhostMode: return &o.online_ghost_mode;
         default: return nullptr;
@@ -658,6 +663,7 @@ void StepInputRow(int id, int step, char (&text)[64]) {
                 o.online_room.clear();
                 o.online_server = "server-mc3dr.mininxd.tech";
                 o.online_show_names = true;
+                o.online_show_mods = false;
                 o.online_name_size = 3u;
                 o.online_player_limit = 16u;
                 o.online_dynamic_lod = false;

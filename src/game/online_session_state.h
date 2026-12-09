@@ -22,6 +22,7 @@ enum class Activity : uint8_t {
 struct StateSnapshot {
     Activity activity = Activity::Offline;
     bool allow_cruise_sync = false;
+    bool exited_garage = false;
     uint32_t game_mode = 0u;
     uint32_t app_state = 0u;
     uint32_t event_type = 0xFFFFFFFFu;

@@ -12,6 +12,7 @@
 #include "game/guest_mem_safe.h"
 #include "game/object_logger.h"
 #include "game/online_session_state.h"
+#include "game/online_vehicle_visuals.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 
@@ -1562,80 +1563,12 @@ struct OnlineCruiseRacerPatch {
 };
 OnlineCruiseRacerPatch g_online_racer_patch{};
 
-constexpr uint32_t kMcVehicleDataCustomOffset = 0x0Cu;
-constexpr uint32_t kMcVehicleDataCustomSize = 0xD7u;  // +0x0C..+0xE2 (215 pure-value customization bytes, zero pointers)
-
-std::string EncodeBase64Bytes(const uint8_t* data, size_t len) {
-    static constexpr char kTab[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(((len + 2u) / 3u) * 4u);
-    for (size_t i = 0; i < len; i += 3u) {
-        const uint32_t b0 = data[i];
-        const uint32_t b1 = (i + 1u < len) ? data[i + 1u] : 0u;
-        const uint32_t b2 = (i + 2u < len) ? data[i + 2u] : 0u;
-        const uint32_t tri = (b0 << 16) | (b1 << 8) | b2;
-        out.push_back(kTab[(tri >> 18) & 0x3Fu]);
-        out.push_back(kTab[(tri >> 12) & 0x3Fu]);
-        out.push_back((i + 1u < len) ? kTab[(tri >> 6) & 0x3Fu] : '=');
-        out.push_back((i + 2u < len) ? kTab[tri & 0x3Fu] : '=');
-    }
-    return out;
-}
-
-bool DecodeBase64Exact(const std::string& b64, uint8_t* out, size_t expected_len) {
-    if (b64.empty() || !out) return false;
-    auto val = [](unsigned char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+' || c == '-') return 62;
-        if (c == '/' || c == '_') return 63;
-        return -1;
-    };
-    size_t written = 0u;
-    uint32_t acc = 0u;
-    int bits = 0;
-    for (unsigned char c : b64) {
-        if (c == '=') break;
-        const int v = val(c);
-        if (v < 0) return false;
-        acc = (acc << 6) | static_cast<uint32_t>(v);
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            if (written >= expected_len) return false;
-            out[written++] = static_cast<uint8_t>((acc >> bits) & 0xFFu);
-        }
-    }
-    return written == expected_len;
-}
-
 float ReadGuestFloat(uint32_t va, float fallback = 0.0f) {
     if (!va || !safe_mem::CanAccess(va, 4u)) return fallback;
     const uint32_t bits = safe_mem::Read32(va, 0u);
     float v = fallback;
     std::memcpy(&v, &bits, sizeof(float));
     return std::isfinite(v) ? v : fallback;
-}
-
-bool ReadVehicleAppearanceFromVData(uint32_t vdata_va, online::VehicleAppearance& out) {
-    if (!vdata_va || !safe_mem::CanAccess(vdata_va, 0x108u)) return false;
-    const std::string model = safe_mem::ReadSanitizedCString(vdata_va + 0xE3u, 22);
-    if (model.empty()) return false;
-    out.model = model;
-    out.paint_finish = safe_mem::Read8(vdata_va + 0x3Fu, 0u);
-    out.paint_color = safe_mem::Read8(vdata_va + 0x40u, 0u);
-    out.rim_id = safe_mem::Read16(vdata_va + 0x78u, 0u);
-    uint8_t custom_raw[kMcVehicleDataCustomSize]{};
-    bool any_nonzero = false;
-    for (uint32_t i = 0u; i < kMcVehicleDataCustomSize; ++i) {
-        const uint8_t b = safe_mem::Read8(vdata_va + kMcVehicleDataCustomOffset + i, 0u);
-        custom_raw[i] = b;
-        if (b != 0u) any_nonzero = true;
-    }
-    out.custom_b64 = any_nonzero ? EncodeBase64Bytes(custom_raw, kMcVehicleDataCustomSize) : std::string{};
-    return true;
 }
 
 bool IsPlayableModelInTable(const std::string& model) {
@@ -1794,7 +1727,7 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     const uint32_t player_vdata = safe_mem::Read32(cfg + 0x120u, 0u);
     if (!player_vdata || !safe_mem::CanAccess(player_vdata, 0x108u)) return;
     online::VehicleAppearance local_veh{};
-    if (!ReadVehicleAppearanceFromVData(player_vdata, local_veh)) return;
+    if (!game::online_visuals::ReadAppearanceFromVData(player_vdata, local_veh)) return;
     const std::string& player_model = local_veh.model;
     online::SetLocalVehicleInfo(local_veh);
 
@@ -1976,14 +1909,13 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
         const size_t nlen = std::min<size_t>(model.size(), 21u);
         std::memcpy(base + vdata_va + 0xE3u, model.data(), nlen);
 
-        // Apply full mcVehicleData customization blob (+0x0C..+0xE2: bodykits, bumpers, hoods, spoilers,
-        // exhausts, rims, paint/pearl, vinyls, neon, window tint, hydraulics, license plate) when available,
-        // or fall back to MC3's native SetPart (paint finish, paint color, rims).
-        uint8_t decoded_custom[kMcVehicleDataCustomSize]{};
-        if (!custom_b64.empty() && DecodeBase64Exact(custom_b64, decoded_custom, kMcVehicleDataCustomSize)) {
-            std::memcpy(base + vdata_va + kMcVehicleDataCustomOffset, decoded_custom, kMcVehicleDataCustomSize);
-            kernel::W32(vdata_va + 0x08u, 0xFFFFFFFFu);
-        } else {
+        // Apply full mcVehicleData customization blob (+0x08..+0xE2 and +0xF9..+0x107: paint/pearl/brightness,
+        // rims/wheel size/tires/brakes, bodykits/bumpers/hoods/spoilers/exhausts, vinyls/decals, neon, tint,
+        // hydraulics, plate) when "Show player modifications" is ON; otherwise keep stock geometry + paint.
+        const bool show_mods = game::Opt().online_show_mods;
+        const bool applied_custom =
+            game::online_visuals::ApplyCustomBlobToVData(base, vdata_va, custom_b64);
+        if (!applied_custom) {
             const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
             const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
             if (scratch_va >= 0x10000u && safe_mem::CanAccess(scratch_va - 256u, 384u)) {
@@ -2005,7 +1937,7 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
                 X86_PUSH32(0u);
                 sub_00272020(ctx, base);
 
-                if (rim_id > 0u) {
+                if (show_mods && rim_id > 0u) {
                     for (uint32_t axle = 0u; axle < 2u; ++axle) {
                         ctx.esp = scratch_va;
                         X86_PUSH32(0u);
@@ -2025,7 +1957,7 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
             g_online_racer_patch.slot_is_suv[slot] = IsModelSuvOrHeavyLuxury(model);
             g_online_racer_patch.slot_paint_finish[slot] = static_cast<uint8_t>(paint_finish & 0xFFu);
             g_online_racer_patch.slot_paint_color[slot] = static_cast<uint8_t>(paint_color & 0xFFu);
-            g_online_racer_patch.slot_custom_b64[slot] = custom_b64;
+            g_online_racer_patch.slot_custom_b64[slot] = applied_custom ? custom_b64 : std::string{};
         }
 
         if (orig_count > 0u && orig_opps != 0u && safe_mem::CanAccess(orig_opps, 0x88u)) {
@@ -3375,6 +3307,18 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                 const float rdz = hc.smoothed_mat34[11] - r_ref_z;
                 const bool is_far = (have_cam_eye || have_local) &&
                                     ((rdx * rdx + rdy * rdy + rdz * rdz) > (220.0f * 220.0f));
+                if (game::Opt().online_show_mods && peer.bot_mode < 0 &&
+                    g_online_racer_patch.alloc_vdata_va != 0u &&
+                    hc.slot_idx >= g_online_racer_patch.orig_count &&
+                    hc.slot_idx < 32u) {
+                    const uint32_t slot_vdata_va =
+                        g_online_racer_patch.alloc_vdata_va +
+                        (hc.slot_idx - g_online_racer_patch.orig_count) * 0x108u;
+                    game::online_visuals::SyncLiveRemoteSlotVData(
+                        base, slot_vdata_va, peer.vehicle,
+                        g_online_racer_patch.slot_custom_b64[hc.slot_idx],
+                        peer.player_id);
+                }
                 ApplyRemoteVehCarVisuals(ctx, base, hc.veh_car_va, peer, hc.smoothed_vel, hc, is_far);
                 WriteRawMat34(hc.veh_mat_va + 0x10u, hc.smoothed_mat34);
                 const uint16_t level_idx = safe_mem::Read16(hc.veh_mat_va + 0x08u, 0xFFFFu);
@@ -3765,8 +3709,18 @@ void TickOnlineCruise() {
                                           ? safe_mem::Read32(cfg + 0x120u, 0u)
                                           : 0u;
         online::VehicleAppearance local_veh{};
-        if (ReadVehicleAppearanceFromVData(player_vdata, local_veh)) {
+        if (game::online_visuals::ReadAppearanceFromVData(player_vdata, local_veh)) {
             online::SetLocalVehicleInfo(local_veh);
+            if (session.exited_garage) {
+                game::objlog::LogOnlineEvent(
+                    "GARAGE_EXIT",
+                    "model=%s paint=%u/%u rim=%u custom_len=%zu",
+                    local_veh.model.c_str(),
+                    static_cast<unsigned>(local_veh.paint_finish),
+                    static_cast<unsigned>(local_veh.paint_color),
+                    static_cast<unsigned>(local_veh.rim_id),
+                    local_veh.custom_b64.size());
+            }
         }
     }
 

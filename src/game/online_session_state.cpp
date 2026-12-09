@@ -102,6 +102,9 @@ StateSnapshot Evaluate(uint32_t veh_phys_va, bool has_car, uint32_t city_id) {
 
     const uint8_t prev_raw = g_last_activity.exchange(static_cast<uint8_t>(st.activity), std::memory_order_relaxed);
     const auto prev = static_cast<Activity>(prev_raw);
+    if (prev == Activity::Garage && st.activity == Activity::CareerCruise) {
+        st.exited_garage = true;
+    }
     if (prev != st.activity) {
         const uint64_t dedup = (static_cast<uint64_t>(prev_raw) << 16) ^
                                (static_cast<uint64_t>(st.activity) << 8) ^

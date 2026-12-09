@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <filesystem>
 #include <iterator>
 
 #include <toml++/toml.hpp>
@@ -9,11 +10,14 @@
 #include "common/mouse_keyboard.h"
 #include "common/online_client.h"
 #include "common/options.h"
+#include "core/log.h"
 #include "game/cheats_hook.h"
 
 namespace game {
 
 namespace {
+
+bool g_online_auto_disabled_after_crash = false;
 
 void Pad(int port, input::Pad& pad) {
     input::SeenPad(pad);
@@ -44,6 +48,26 @@ void Load(const void* table) {
     if (known) o.language = language;
     o.online_mode = t["online_mode"].value_or(false);
     o.online_show_names = t["online_show_names"].value_or(o.online_show_names);
+    o.online_show_mods = t["online_show_mods"].value_or(o.online_show_mods);
+    // Auto-disable Online Mode if the previous session crashed while Online Mode was active.
+    {
+        const char* const kCrashFlags[] = {
+            "/storage/emulated/0/mc3dr/online_crash_disable.flag",
+            "/sdcard/mc3dr/online_crash_disable.flag",
+        };
+        bool crashed_online = false;
+        for (const char* p : kCrashFlags) {
+            std::error_code ec;
+            if (std::filesystem::exists(p, ec)) {
+                crashed_online = true;
+                std::filesystem::remove(p, ec);
+            }
+        }
+        if (crashed_online && o.online_mode) {
+            o.online_mode = false;
+            g_online_auto_disabled_after_crash = true;
+        }
+    }
     o.online_name_size = std::clamp<uint32_t>(
         static_cast<uint32_t>(t["online_name_size"].value_or(int64_t(o.online_name_size))), 1u, 10u);
     o.online_player_limit = std::clamp<uint32_t>(
@@ -63,6 +87,11 @@ void Init() {
     BootLanguage();
     input::LoadBindings();
     audio::SetOutputMode(Opt().audio_output);
+    if (g_online_auto_disabled_after_crash) {
+        g_online_auto_disabled_after_crash = false;
+        LOGW("online: automatically disabled Online Mode after previous crash");
+        app::Save();
+    }
     const bool online_enabled = Opt().online_mode;
     online::SetPlayerRenderLimit(Opt().online_player_limit);
     online::SyncConfig(online_enabled, Opt().online_server, cheats::EffectiveOnlineNickname(), Opt().online_room);
@@ -82,6 +111,7 @@ void Save(void* table) {
     t.insert("language", o.language);
     t.insert("online_mode", o.online_mode);
     t.insert("online_show_names", o.online_show_names);
+    t.insert("online_show_mods", o.online_show_mods);
     t.insert("online_name_size", int64_t(std::clamp<uint32_t>(o.online_name_size, 1u, 10u)));
     t.insert("online_player_limit", int64_t(std::clamp<uint32_t>(o.online_player_limit, 2u, 32u)));
     t.insert("online_dynamic_lod", o.online_dynamic_lod);
