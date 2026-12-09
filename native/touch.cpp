@@ -3151,6 +3151,26 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
     if (screen_w > 1.0f && screen_h > 1.0f) {
         host::SetWindowPixels(int(std::lround(screen_w)), int(std::lround(screen_h)));
     }
+    const float w_pre = (screen_w > 1.0f) ? screen_w : Width();
+    const float h_pre = (screen_h > 1.0f) ? screen_h : Height();
+
+    // Collect online player arrows OUTSIDE g_lock so the Vulkan render thread never blocks Android touch
+    // input (SDL_EVENT_FINGER_MOTION) or the game thread's ReadPad() while acquiring online_client's mutex!
+    static thread_local std::vector<online::RemoteArrow> s_arrows;
+    s_arrows.clear();
+    {
+        const auto ui_ctx = static_cast<game::UiContext>(game::Telemetry().ui_context.load(std::memory_order_relaxed));
+        const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
+        const bool in_game_pause = game::Telemetry().in_game_pause.load(std::memory_order_relaxed);
+        const bool in_save_screen = game::Telemetry().in_save_screen.load(std::memory_order_relaxed);
+        if (g_skin_ready.load(std::memory_order_relaxed) && g_online_player_arrow_uv.valid &&
+            game::Opt().online_mode &&
+            (ui_ctx == game::UiContext::Gameplay || in_game_pause) &&
+            !in_city_map && !in_save_screen) {
+            online::CollectRemoteArrows(w_pre, h_pre, s_arrows);
+        }
+    }
+
     std::lock_guard lock(g_lock);
     EnsureLayout();
     const uint64_t now = NowMs();
@@ -3161,21 +3181,12 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
 
     const bool editing = g_editing;
     const float fade_alpha = CurrentFadeAlphaLocked(now);
-    const float w = (screen_w > 1.0f) ? screen_w : Width();
-    const float h = (screen_h > 1.0f) ? screen_h : Height();
+    const float w = w_pre;
+    const float h = h_pre;
 
     // Always render Display Logs (Off / Minimal / Full) and Online Player yellow arrows even when touch controls are faded out
     if (!editing) {
-        const auto ui_ctx = static_cast<game::UiContext>(game::Telemetry().ui_context.load(std::memory_order_relaxed));
-        const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
-        const bool in_game_pause = game::Telemetry().in_game_pause.load(std::memory_order_relaxed);
-        const bool in_save_screen = game::Telemetry().in_save_screen.load(std::memory_order_relaxed);
-        if (g_skin_ready.load(std::memory_order_relaxed) && g_online_player_arrow_uv.valid &&
-            game::Opt().online_mode &&
-            (ui_ctx == game::UiContext::Gameplay || in_game_pause) &&
-            !in_city_map && !in_save_screen) {
-            static thread_local std::vector<online::RemoteArrow> s_arrows;
-            online::CollectRemoteArrows(w, h, s_arrows);
+        if (!s_arrows.empty()) {
             const bool show_names = game::Opt().online_show_names;
             const uint32_t name_step = std::clamp<uint32_t>(game::Opt().online_name_size, 1u, 10u);
             // Step 1 = 8px, +4px per step (2=12px, 3=16px, ..., 10=44px)
@@ -3210,7 +3221,13 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
         EmitDisplayLogsOverlay(out, w, h, fade_alpha > 0.05f);
     }
 
-    if (!editing && fade_alpha <= 0.004f) return;
+    if (!editing && fade_alpha <= 0.004f) {
+        // Batch all SDF backgrounds before Tex glyphs/arrows into at most 2 Vulkan draw calls.
+        if (out.size() > 1u) {
+            std::stable_partition(out.begin(), out.end(), [](const Quad& q) { return q.mode != 0u; });
+        }
+        return;
+    }
 
     const float th = std::max(2.0f, h / 360.0f);
     const uint32_t skin = std::min<uint32_t>(g_skin, kSkins - 1);
@@ -3939,6 +3956,10 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
                        0.196f, 0.094f, 0.106f, 0.88f,  0.941f, 0.376f, 0.420f, 0.67f,  0.980f, 0.560f, 0.580f, 1.00f);
         draw_nfsu2_btn(kEdSave, "SAVE", lbl_h,
                        0.094f, 0.188f, 0.110f, 0.88f,  0.533f, 0.878f, 0.376f, 0.67f,  0.784f, 0.941f, 0.533f, 1.00f);
+    } else if (out.size() > 1u) {
+        // Collapse alternating SDF/Tex button passes into at most 2 Vulkan draw calls (1 SDF + 1 Tex)
+        // while preserving exact relative draw order within each pass (cuts 20-35 pipeline switches/frame!).
+        std::stable_partition(out.begin(), out.end(), [](const Quad& q) { return q.mode != 0u; });
     }
 }
 

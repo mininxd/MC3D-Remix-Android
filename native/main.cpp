@@ -854,8 +854,38 @@ int main(int, char**) {
     for (;;) {
         SDL_Event e;
         if (SDL_WaitEventTimeout(&e, 100)) {
-            Dispatch(e);
-            while (SDL_PollEvent(&e)) Dispatch(e);
+            // Coalesce bursty 120-240Hz Android SDL_EVENT_FINGER_MOTION events per finger in each poll batch
+            // so rapid touch drags don't hammer touch::g_lock and stall the render/game threads.
+            SDL_Event pending_motion[8]{};
+            int pending_motion_count = 0;
+            auto flush_motion = [&]() {
+                for (int i = 0; i < pending_motion_count; ++i) {
+                    Dispatch(pending_motion[i]);
+                }
+                pending_motion_count = 0;
+            };
+            auto handle_ev = [&](const SDL_Event& ev) {
+                if (ev.type == SDL_EVENT_FINGER_MOTION) {
+                    for (int i = 0; i < pending_motion_count; ++i) {
+                        if (pending_motion[i].tfinger.fingerID == ev.tfinger.fingerID) {
+                            pending_motion[i] = ev;
+                            return;
+                        }
+                    }
+                    if (pending_motion_count < 8) {
+                        pending_motion[pending_motion_count++] = ev;
+                        return;
+                    }
+                    flush_motion();
+                    pending_motion[pending_motion_count++] = ev;
+                    return;
+                }
+                if (pending_motion_count > 0) flush_motion();
+                Dispatch(ev);
+            };
+            handle_ev(e);
+            while (SDL_PollEvent(&e)) handle_ev(e);
+            flush_motion();
         }
         const uint64_t now_ms = SDL_GetTicks();
         if (now_ms >= next_pump_ms) {

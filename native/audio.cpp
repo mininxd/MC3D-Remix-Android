@@ -182,6 +182,7 @@ bool TryOpenOboe(bool use_s16, oboe::SharingMode sharing,
         ->setFormat(use_s16 ? oboe::AudioFormat::I16 : oboe::AudioFormat::Float)
         ->setChannelCount(oboe::ChannelCount::Stereo)
         ->setSampleRate(static_cast<int32_t>(kRate))
+        ->setFramesPerDataCallback(static_cast<int32_t>(kBlock))
         ->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::Medium)
         ->setDataCallback(cb.get())
         ->setErrorCallback(cb.get());
@@ -216,10 +217,14 @@ bool OpenStreamLocked(const char* reason) {
         }
     }
 
-    // Start at 2 hardware bursts (~4-8ms) and let Oboe's LatencyTuner adapt upward only on real xruns.
+    // Use a 4-burst (~10-16ms, min 1024 frames) buffer with 512-frame callbacks (~93 Hz instead of 372 Hz)
+    // to cut audio RT thread wakeups and sound::g_lock contention by 3-4x while keeping low racing latency.
     const int32_t burst = stream->getFramesPerBurst();
+    const int32_t cap = stream->getBufferCapacityInFrames();
     if (burst > 0) {
-        stream->setBufferSizeInFrames(burst * 2);
+        int32_t target_buf = std::max<int32_t>(burst * 4, 1024);
+        if (cap > 0) target_buf = std::min<int32_t>(target_buf, cap);
+        stream->setBufferSizeInFrames(target_buf);
     }
     cb->AttachTuner(*stream);
 
