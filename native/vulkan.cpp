@@ -1147,6 +1147,7 @@ struct StaticBuf {
     bool has_aabb = false;
     bool has_unit_uv = false;
     bool unit_uv = false;
+    uint64_t aabb_sig = 0;
     uint32_t aabb_stride = 0;
     uint32_t aabb_offset = 0;
     uint32_t aabb_vcount = 0;
@@ -1798,14 +1799,29 @@ VsMeta AnalyzeVertexProgram(const std::vector<uint32_t>& prog) {
     auto is_ident_swizzle = [](uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3) -> bool {
         return s0 == 0u && s1 == 1u && s2 == 2u && s3 == 3u;
     };
+    auto is_xyz_ident = [](uint32_t s0, uint32_t s1, uint32_t s2) -> bool {
+        return s0 == 0u && s1 == 1u && s2 == 2u;
+    };
+    auto is_broadcast_lane = [](uint32_t s0, uint32_t s1, uint32_t s2, int lane) -> bool {
+        return lane >= 0 && int(s0) == lane && int(s1) == lane && int(s2) == lane;
+    };
+    auto first_lane = [](uint32_t mask) -> int {
+        if (mask & 8u) return 0;
+        if (mask & 4u) return 1;
+        if (mask & 2u) return 2;
+        if (mask & 1u) return 3;
+        return -1;
+    };
 
     uint16_t max_c = 1;
     bool has_relative = false;
     bool bad_c58 = false;
+    bool bad_opos = false;
     int dp4_reg = -1;
     int dp4_c[4] = {-1, -1, -1, -1};
     bool dp4_clobbered = false;
     int rcp_reg = -1;
+    int rcp_lane = -1;
     int scale_reg = -1;
     bool scale_applied_c58 = false;
     bool mad_opos_ok = false;
@@ -1841,6 +1857,18 @@ VsMeta AnalyzeVertexProgram(const std::vector<uint32_t>& prog) {
             const uint32_t mac_mask = (ilu && r == 1u) ? 0u : fld(t, 3, 24, 4);
             const uint32_t ilu_mask = fld(t, 3, 16, 4);
             const uint32_t ir = mac ? 1u : r;
+            const uint32_t omask = fld(t, 3, 12, 4);
+            const bool out_en = fld(t, 3, 11, 1) != 0u;
+            const bool use_ilu = fld(t, 3, 2, 1) == 1u;
+            const uint32_t o = fld(t, 3, 3, 8) & 0xFu;
+
+            // Compute exact oPos (R12 / o0) lanes written by MAC and ILU (matches shaders.cpp WrittenPosLanes).
+            uint32_t opos_mac_lanes = (mac && mac != 13u && r == 12u) ? mac_mask : 0u;
+            uint32_t opos_ilu_lanes = (ilu && ir == 12u) ? ilu_mask : 0u;
+            if (out_en && o == 0u && omask) {
+                if (use_ilu && ilu) opos_ilu_lanes |= omask;
+                else if (!use_ilu && mac && mac != 13u) opos_mac_lanes |= omask;
+            }
 
             // Detect DP4 (7) or DPH (6) of v0 with c[cr] into a single lane of temp reg <= 11
             bool matched_dp4 = false;
@@ -1866,12 +1894,15 @@ VsMeta AnalyzeVertexProgram(const std::vector<uint32_t>& prog) {
             const bool dp4_done = (dp4_reg >= 0 && dp4_c[0] >= 0 && dp4_c[1] >= 0 && dp4_c[2] >= 0 && dp4_c[3] >= 0);
 
             // Detect RCP(2) or RCC(3) on dp4_reg.w -> rcp_reg
+            bool matched_rcp = false;
             if (dp4_done && !dp4_clobbered && (ilu == 2u || ilu == 3u) && muxC == 1u && ilu_mask != 0u && ir < 12u) {
                 const uint32_t regC = (fld(t, 2, 0, 2) << 2) | fld(t, 3, 30, 2);
                 const uint32_t swC0 = fld(t, 2, 8, 2);
                 const uint32_t negC = fld(t, 2, 10, 1);
                 if (!negC && int(regC) == dp4_reg && swC0 == 3u) {
                     rcp_reg = int(ir);
+                    rcp_lane = first_lane(ilu_mask);
+                    matched_rcp = true;
                 }
             }
 
@@ -1885,38 +1916,58 @@ VsMeta AnalyzeVertexProgram(const std::vector<uint32_t>& prog) {
                 const uint32_t regB = fld(t, 2, 13, 4);
                 const uint32_t negA = fld(t, 1, 8, 1);
                 const uint32_t negB = fld(t, 2, 25, 1);
-                const bool idA = !negA && is_ident_swizzle(fld(t, 1, 6, 2), fld(t, 1, 4, 2), fld(t, 1, 2, 2), fld(t, 1, 0, 2));
-                const bool idB = !negB && is_ident_swizzle(fld(t, 2, 23, 2), fld(t, 2, 21, 2), fld(t, 2, 19, 2), fld(t, 2, 17, 2));
-                const bool rc_pair = (muxA == 1u && muxB == 3u && !negA && idB);
-                const bool cr_pair = (muxB == 1u && muxA == 3u && !negB && idA);
+                const uint32_t swA0 = fld(t, 1, 6, 2), swA1 = fld(t, 1, 4, 2), swA2 = fld(t, 1, 2, 2);
+                const uint32_t swB0 = fld(t, 2, 23, 2), swB1 = fld(t, 2, 21, 2), swB2 = fld(t, 2, 19, 2);
+                const bool xyzA = is_xyz_ident(swA0, swA1, swA2);
+                const bool xyzB = is_xyz_ident(swB0, swB1, swB2);
+                const bool rc_pair = (muxA == 1u && muxB == 3u && !negA && !negB && xyzB);
+                const bool cr_pair = (muxB == 1u && muxA == 3u && !negA && !negB && xyzA);
                 const int src_r = rc_pair ? int(regA) : (cr_pair ? int(regB) : -1);
-                if (src_r == rcp_reg || (src_r == dp4_reg && ((rc_pair && idA) || (cr_pair && idB)))) {
+                const bool src_is_rcp = (src_r == rcp_reg) &&
+                                        (rc_pair ? is_broadcast_lane(swA0, swA1, swA2, rcp_lane)
+                                                 : is_broadcast_lane(swB0, swB1, swB2, rcp_lane));
+                const bool src_is_dp4 = (src_r == dp4_reg) && (rc_pair ? xyzA : xyzB);
+                if (src_is_rcp || src_is_dp4) {
                     scale_reg = int(r);
-                    scale_applied_c58 = (src_r == dp4_reg);  // true: dp4*c58 -> expect rcp; false: rcp*c58 -> expect dp4
+                    scale_applied_c58 = src_is_dp4;
                     c58_consumed_cleanly = true;
                     matched_mul = true;
                 }
             }
 
-            // Detect MAD oPos.xyz, ... + c[59]
-            if (dp4_done && !dp4_clobbered && rcp_reg >= 0 && mac == 4u && !rel && cr == 59u) {
-                const uint32_t omask = fld(t, 3, 12, 4);
-                const bool out_en = fld(t, 3, 11, 1) != 0u;
-                const bool use_ilu = fld(t, 3, 2, 1) == 1u;
-                const uint32_t o = fld(t, 3, 3, 8) & 0xFu;
-                const bool writes_opos_xyz = out_en && !use_ilu && o == 0u && ((omask & 0xEu) == 0xEu);
-                if (writes_opos_xyz && muxA == 1u && muxB == 1u && muxC == 3u) {
+            // Detect MAD oPos.xyz, ... + c[59] (written via o0 or R12)
+            bool matched_mad_opos = false;
+            if (dp4_done && !dp4_clobbered && rcp_reg >= 0 && mac == 4u && !rel && cr == 59u &&
+                !mad_opos_ok && (opos_mac_lanes & 0xEu) == 0xEu && opos_ilu_lanes == 0u) {
+                const uint32_t negA = fld(t, 1, 8, 1);
+                const uint32_t negB = fld(t, 2, 25, 1);
+                const uint32_t negC = fld(t, 2, 10, 1);
+                const bool idC = !negC && is_xyz_ident(fld(t, 2, 8, 2), fld(t, 2, 6, 2), fld(t, 2, 4, 2));
+                if (!negA && !negB && idC && muxA == 1u && muxB == 1u && muxC == 3u) {
                     const uint32_t regA = fld(t, 2, 28, 4);
                     const uint32_t regB = fld(t, 2, 13, 4);
-                    auto matches_pair = [&](int p, int q) {
-                        return (int(regA) == p && int(regB) == q) || (int(regB) == p && int(regA) == q);
+                    const uint32_t swA0 = fld(t, 1, 6, 2), swA1 = fld(t, 1, 4, 2), swA2 = fld(t, 1, 2, 2);
+                    const uint32_t swB0 = fld(t, 2, 23, 2), swB1 = fld(t, 2, 21, 2), swB2 = fld(t, 2, 19, 2);
+                    auto check_pair = [&](int vec_r, int scalar_r, bool scalar_is_rcp) -> bool {
+                        const bool ab = (int(regA) == vec_r && int(regB) == scalar_r &&
+                                         is_xyz_ident(swA0, swA1, swA2) &&
+                                         (scalar_is_rcp ? is_broadcast_lane(swB0, swB1, swB2, rcp_lane)
+                                                        : is_xyz_ident(swB0, swB1, swB2)));
+                        const bool ba = (int(regB) == vec_r && int(regA) == scalar_r &&
+                                         is_xyz_ident(swB0, swB1, swB2) &&
+                                         (scalar_is_rcp ? is_broadcast_lane(swA0, swA1, swA2, rcp_lane)
+                                                        : is_xyz_ident(swA0, swA1, swA2)));
+                        return ab || ba;
                     };
-                    if (matches_pair(dp4_reg, rcp_reg)) {
+                    if (check_pair(dp4_reg, rcp_reg, true)) {
                         mad_opos_ok = true;
+                        matched_mad_opos = true;
                     } else if (scale_reg >= 0 &&
-                               matches_pair(scale_applied_c58 ? rcp_reg : dp4_reg, scale_reg)) {
+                               (scale_applied_c58 ? check_pair(scale_reg, rcp_reg, true)
+                                                  : check_pair(dp4_reg, scale_reg, false))) {
                         mad_opos_ok = true;
                         uses_c58 = true;
+                        matched_mad_opos = true;
                     }
                 }
             }
@@ -1925,13 +1976,20 @@ VsMeta AnalyzeVertexProgram(const std::vector<uint32_t>& prog) {
                 bad_c58 = true;
             }
 
-            // Disqualify if dp4_reg / scale_reg overwritten unexpectedly before MAD oPos
+            // Any write to oPos.xyz outside the matched MAD oPos invalidates static MVP prediction (e.g. skybox/offset).
+            if (((opos_mac_lanes & 0xEu) != 0u && !matched_mad_opos) || (opos_ilu_lanes & 0xEu) != 0u) {
+                bad_opos = true;
+            }
+
+            // Disqualify if dp4_reg / rcp_reg / scale_reg overwritten unexpectedly before MAD oPos
             if (!matched_dp4 && !mad_opos_ok && dp4_reg >= 0) {
                 const bool wmac = (mac && mac != 13u && mac_mask != 0u);
                 const bool wilu = (ilu && ilu_mask != 0u);
                 const bool in_place_scale = matched_mul && scale_applied_c58 && int(r) == dp4_reg;
                 if ((!in_place_scale && wmac && int(r) == dp4_reg) || (wilu && int(ir) == dp4_reg))
                     dp4_clobbered = true;
+                if (!matched_rcp && rcp_reg >= 0 && ((wmac && int(r) == rcp_reg) || (wilu && int(ir) == rcp_reg)))
+                    rcp_reg = -1;
                 if (!matched_mul && scale_reg >= 0 && ((wmac && int(r) == scale_reg) || (wilu && int(ir) == scale_reg)))
                     scale_reg = -1;
             }
@@ -1941,7 +1999,7 @@ VsMeta AnalyzeVertexProgram(const std::vector<uint32_t>& prog) {
     }
 
     m.max_vsc_regs = max_c;
-    if (!has_relative && !bad_c58 && mad_opos_ok && !dp4_clobbered &&
+    if (!has_relative && !bad_c58 && !bad_opos && mad_opos_ok && !dp4_clobbered &&
         dp4_c[0] >= 0 && dp4_c[1] == dp4_c[0] + 1 && dp4_c[2] == dp4_c[0] + 2 && dp4_c[3] == dp4_c[0] + 3 &&
         dp4_c[3] < 192) {
         m.mvp_cbase = int16_t(dp4_c[0]);
@@ -1974,10 +2032,13 @@ bool BuildProgProjScreen(const State& s, GuestExtent size, const VsMeta& meta, P
     return std::isfinite(out.w[3]) && std::isfinite(out.x[3]) && std::isfinite(out.y[3]) && std::isfinite(out.z[3]);
 }
 
-bool HasValidPosStream(const Assembled& a) {
+bool HasValidPosStream(const Assembled& a, bool allow_float4 = false) {
     if (a.vertex_count < 3u || !(a.regs & 1u)) return false;
     const VertexElement& e = a.elements[0];
-    if (e.format != DXGI_FORMAT_R32G32B32_FLOAT && e.format != DXGI_FORMAT_R32G32B32A32_FLOAT) return false;
+    if (e.format != DXGI_FORMAT_R32G32B32_FLOAT &&
+        (!allow_float4 || e.format != DXGI_FORMAT_R32G32B32A32_FLOAT)) {
+        return false;
+    }
     if (e.buffer >= a.buffer_count) return false;
     const VertexBuffer& vb = a.buffers[e.buffer];
     return vb.src && vb.stride && uint64_t(a.vertex_count) * vb.stride <= vb.bytes;
@@ -2106,8 +2167,13 @@ bool EvaluateDrawBoundsAndFrustumCull(const Assembled& a, const ProjScreen& proj
                 if (it != static_bufs.end() || static_bufs.size() < max_static_entries) {
                     StaticBuf& sb = (it != static_bufs.end()) ? it->second : static_bufs[key];
                     const uint64_t ep = DirtyEpoch(guest_va);
-                    if (!sb.has_aabb || sb.epoch != ep || sb.bytes != vb.bytes || sb.aabb_stride != vb.stride ||
-                        sb.aabb_offset != e.offset || sb.aabb_vcount != a.vertex_count) {
+                    const bool skip_sig_probe =
+                        sb.has_aabb && sb.promoted && sb.epoch == ep && sb.bytes == vb.bytes &&
+                        ((sb.last_frame == frame_now) ||
+                         (sb.stable_frames >= 8u && (((frame_now + (guest_va >> 6)) & 31u) != 0u)));
+                    const uint64_t cur_sig = skip_sig_probe ? sb.aabb_sig : FastBufSig(vb.src, vb.bytes);
+                    if (!sb.has_aabb || sb.epoch != ep || sb.bytes != vb.bytes || sb.aabb_sig != cur_sig ||
+                        sb.aabb_stride != vb.stride || sb.aabb_offset != e.offset || sb.aabb_vcount != a.vertex_count) {
                         float mn[3] = {1e30f, 1e30f, 1e30f};
                         float mx[3] = {-1e30f, -1e30f, -1e30f};
                         for (uint32_t v = 0; v < a.vertex_count; ++v) {
@@ -2123,6 +2189,7 @@ bool EvaluateDrawBoundsAndFrustumCull(const Assembled& a, const ProjScreen& proj
                         std::memcpy(sb.max_p, mx, sizeof(mx));
                         sb.epoch = ep;
                         sb.bytes = vb.bytes;
+                        sb.aabb_sig = cur_sig;
                         sb.aabb_stride = vb.stride;
                         sb.aabb_offset = e.offset;
                         sb.aabb_vcount = a.vertex_count;
@@ -2199,12 +2266,17 @@ bool CachedUnitTexcoords(const Assembled& a, uint64_t frame_now,
                             return sb.unit_uv;
                         }
                         const bool uv_unit = UnitTexcoords(a);
-                        if (!sb.promoted && (sb.bytes != vb0.bytes || sb.epoch != ep)) {
+                        if (!sb.promoted && ((sb.bytes != 0u && sb.bytes != vb0.bytes) || (sb.epoch != 0u && sb.epoch != ep))) {
                             sb.has_aabb = false;
                             sb.has_unit_uv = false;
                             sb.stable_frames = 0;
                             sb.queued = false;
                             sb.fast_sig = 0;
+                            sb.aabb_sig = 0;
+                            sb.bytes = vb0.bytes;
+                            sb.epoch = ep;
+                        }
+                        if (sb.bytes == 0u) {
                             sb.bytes = vb0.bytes;
                             sb.epoch = ep;
                         }
@@ -2286,9 +2358,8 @@ bool AreAllTrianglesBackfacing(const Assembled& a, const ProjScreen& proj, uint3
     return true;
 }
 
-// Conservative software hierarchical depth buffer (96x54 + 24x14 4x4 max pyramid) for early occlusion culling.
-// Conservative software hierarchical depth buffer (128x72 + 32x18 4x4 max pyramid) with per-draw
-// 4-corner coverage union so shared interior triangle-strip edges stitch without diagonal gaps.
+// Conservative software hierarchical depth buffer (128x72 + 32x18 4x4 max pyramid) with
+// persistent cross-draw 4-corner coverage union so multi-draw world geometry stitches seamlessly.
 struct CoarseHiZ {
     static constexpr int kW = 128;
     static constexpr int kH = 72;
@@ -2301,8 +2372,11 @@ struct CoarseHiZ {
     float clear_z_ = 1.0f;
     float l0[kW * kH] = {};
     float l1[kTW * kTH] = {};
+    uint8_t partial_mask_[kW * kH] = {};
+    float partial_z_[kW * kH] = {};
     uint8_t occ_mask_[kW * kH] = {};
     float occ_z_[kW * kH] = {};
+    std::vector<float> gx_, gy_, gz_, gw_;
 
     void Invalidate() {
         valid = false;
@@ -2318,7 +2392,7 @@ struct CoarseHiZ {
             grid_dirty = true;
             return;
         }
-        // Defer 39 KB l0/l1 fill until an occluder actually rasterizes into this pass.
+        // Defer l0/l1/partial fill until an occluder actually rasterizes into this pass.
         clear_z_ = z;
         grid_dirty = true;
         valid = true;
@@ -2339,67 +2413,81 @@ struct CoarseHiZ {
 
         const int tx0 = x0 >> 2, tx1 = x1 >> 2;
         const int ty0 = y0 >> 2, ty1 = y1 >> 2;
-        bool l1_clear = true;
+        // Hierarchical tile descent: skip whole 4x4 L1 tiles when occluded; only inspect partial boundary tiles in L0.
         for (int ty = ty0; ty <= ty1; ++ty) {
-            const int row = ty * kTW;
+            const int row_t = ty * kTW;
+            const int cell_y0 = std::max(y0, ty * 4);
+            const int cell_y1 = std::min(y1, std::min(kH - 1, ty * 4 + 3));
             for (int tx = tx0; tx <= tx1; ++tx) {
-                if (l1[row + tx] >= test_z) {
-                    l1_clear = false;
-                    break;
+                if (l1[row_t + tx] < test_z) continue;
+                const int cell_x0 = std::max(x0, tx * 4);
+                const int cell_x1 = std::min(x1, std::min(kW - 1, tx * 4 + 3));
+                for (int y = cell_y0; y <= cell_y1; ++y) {
+                    const float* l0_row = &l0[y * kW];
+                    for (int x = cell_x0; x <= cell_x1; ++x) {
+                        if (l0_row[x] >= test_z) return false;
+                    }
                 }
-            }
-            if (!l1_clear) break;
-        }
-        if (l1_clear) return true;
-
-        const int area = (x1 - x0 + 1) * (y1 - y0 + 1);
-        if (area > 512) return false;
-        for (int y = y0; y <= y1; ++y) {
-            const int row = y * kW;
-            for (int x = x0; x <= x1; ++x) {
-                if (l0[row + x] >= test_z) return false;
             }
         }
         return true;
     }
 
-    uint32_t RasterizeOccluderDraw(const Assembled& a, const ProjScreen& proj, uint32_t cull_mode) {
-        if (!valid || !HasValidPosStream(a) || a.vertex_count > 4096u) return 0u;
+    uint32_t RasterizeOccluderDraw(const Assembled& a, const ProjScreen& proj, uint32_t cull_mode,
+                                   int sc_x0 = 0, int sc_y0 = 0, int sc_x1 = kW - 1, int sc_y1 = kH - 1) {
+        if (!valid || !HasValidPosStream(a) || a.vertex_count > 8192u) return 0u;
+        if (sc_x1 < sc_x0 || sc_y1 < sc_y0) return 0u;
         if (a.index_count && !a.index_src) return 0u;
         const uint32_t tri_count = DrawTriCount(a);
-        if (tri_count == 0u || tri_count > 1536u) return 0u;
+        if (tri_count == 0u || tri_count > 4096u) return 0u;
         if (grid_dirty) {
             std::fill(std::begin(l0), std::end(l0), clear_z_);
             std::fill(std::begin(l1), std::end(l1), clear_z_);
+            std::memset(partial_mask_, 0, sizeof(partial_mask_));
+            std::memset(partial_z_, 0, sizeof(partial_z_));
             grid_dirty = false;
         }
+        if (gx_.size() < a.vertex_count) {
+            gx_.resize(a.vertex_count);
+            gy_.resize(a.vertex_count);
+            gz_.resize(a.vertex_count);
+            gw_.resize(a.vertex_count);
+        }
+        float* gx = gx_.data();
+        float* gy = gy_.data();
+        float* gz = gz_.data();
+        float* gw = gw_.data();
 
         const bool cull_cw = (cull_mode == 0x900u);
-        float gx[4096], gy[4096], gz[4096], gw[4096];
         float f_minx = float(kW), f_maxx = -1.0f, f_miny = float(kH), f_maxy = -1.0f;
         for (uint32_t v = 0; v < a.vertex_count; ++v) {
             float p[3];
             ReadDrawPos(a, v, p);
             const float w = p[0] * proj.w[0] + p[1] * proj.w[1] + p[2] * proj.w[2] + proj.w[3];
             gw[v] = w;
-            if (w > 1e-4f) {
+            if (w > 1e-3f) {
                 const float inv_w = 1.0f / w;
                 const float vx = (p[0] * proj.x[0] + p[1] * proj.x[1] + p[2] * proj.x[2] + proj.x[3]) * inv_w * float(kW);
                 const float vy = (p[0] * proj.y[0] + p[1] * proj.y[1] + p[2] * proj.y[2] + proj.y[3]) * inv_w * float(kH);
+                const float vz = (p[0] * proj.z[0] + p[1] * proj.z[1] + p[2] * proj.z[2] + proj.z[3]) * inv_w;
                 gx[v] = vx;
                 gy[v] = vy;
-                gz[v] = (p[0] * proj.z[0] + p[1] * proj.z[1] + p[2] * proj.z[2] + proj.z[3]) * inv_w;
-                if (vx < f_minx) f_minx = vx;
-                if (vx > f_maxx) f_maxx = vx;
-                if (vy < f_miny) f_miny = vy;
-                if (vy > f_maxy) f_maxy = vy;
+                gz[v] = vz;
+                if (vz >= 0.0f) {
+                    if (vx < f_minx) f_minx = vx;
+                    if (vx > f_maxx) f_maxx = vx;
+                    if (vy < f_miny) f_miny = vy;
+                    if (vy > f_maxy) f_maxy = vy;
+                }
+            } else {
+                gz[v] = -1.0f;
             }
         }
 
-        const int draw_x0 = std::max(0, int(std::floor(f_minx)));
-        const int draw_x1 = std::min(kW - 1, int(std::floor(f_maxx)));
-        const int draw_y0 = std::max(0, int(std::floor(f_miny)));
-        const int draw_y1 = std::min(kH - 1, int(std::floor(f_maxy)));
+        const int draw_x0 = std::max(sc_x0, int(std::floor(f_minx)));
+        const int draw_x1 = std::min(sc_x1, int(std::floor(f_maxx)));
+        const int draw_y0 = std::max(sc_y0, int(std::floor(f_miny)));
+        const int draw_y1 = std::min(sc_y1, int(std::floor(f_maxy)));
         if (draw_x1 < draw_x0 || draw_y1 < draw_y0) return 0u;
 
         for (int cy = draw_y0; cy <= draw_y1; ++cy) {
@@ -2411,11 +2499,15 @@ struct CoarseHiZ {
         for (uint32_t t = 0; t < tri_count; ++t) {
             uint32_t idx[3];
             if (!ReadDrawTriIndices(a, t, idx)) continue;
-            if (gw[idx[0]] <= 1e-4f || gw[idx[1]] <= 1e-4f || gw[idx[2]] <= 1e-4f) continue;
+            // Require all vertices strictly in front of both w=0 and the near clip plane z=0 so
+            // near-clipped occluders never clamp negative z to 0.0f and falsely block whole tiles.
+            if (gw[idx[0]] <= 1e-3f || gw[idx[1]] <= 1e-3f || gw[idx[2]] <= 1e-3f) continue;
+            const float z0_raw = gz[idx[0]], z1_raw = gz[idx[1]], z2_raw = gz[idx[2]];
+            if (z0_raw < 0.0f || z1_raw < 0.0f || z2_raw < 0.0f) continue;
 
-            float x0 = gx[idx[0]], y0 = gy[idx[0]], z0 = gz[idx[0]];
-            float x1 = gx[idx[1]], y1 = gy[idx[1]], z1 = gz[idx[1]];
-            float x2 = gx[idx[2]], y2 = gy[idx[2]], z2 = gz[idx[2]];
+            float x0 = gx[idx[0]], y0 = gy[idx[0]], z0 = z0_raw;
+            float x1 = gx[idx[1]], y1 = gy[idx[1]], z1 = z1_raw;
+            float x2 = gx[idx[2]], y2 = gy[idx[2]], z2 = z2_raw;
 
             // Backface reject, then orient front triangles so CW in grid space has area2 > 0.
             float area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
@@ -2428,7 +2520,7 @@ struct CoarseHiZ {
             } else {
                 if (area2 <= 0.0f) continue;
             }
-            if (area2 < 0.25f) continue;
+            if (area2 < 1e-3f) continue;
 
             const float min_x = std::min({x0, x1, x2}), max_x = std::max({x0, x1, x2});
             const float min_y = std::min({y0, y1, y2}), max_y = std::max({y0, y1, y2});
@@ -2438,6 +2530,7 @@ struct CoarseHiZ {
             const int cy1 = std::min(draw_y1, int(std::floor(max_y)));
             if (cx1 < cx0 || cy1 < cy0) continue;
 
+            const float min_tri_z = std::clamp(std::min({z0, z1, z2}), 0.0f, 1.0f);
             const float inv_area = 1.0f / area2;
             const float dzdx = ((z1 - z0) * (y2 - y0) - (z2 - z0) * (y1 - y0)) * inv_area;
             const float dzdy = ((x1 - x0) * (z2 - z0) - (x2 - x0) * (z1 - z0)) * inv_area;
@@ -2474,7 +2567,7 @@ struct CoarseHiZ {
                     if (bits) {
                         const int idx_cell = row + cx;
                         occ_mask_[idx_cell] |= bits;
-                        const float write_z = std::clamp(cz, 0.0f, 1.0f);
+                        const float write_z = std::clamp(cz, min_tri_z, 1.0f);
                         if (write_z > occ_z_[idx_cell]) occ_z_[idx_cell] = write_z;
                     }
                     e0 += e0_dx;
@@ -2495,8 +2588,23 @@ struct CoarseHiZ {
             const int row = cy * kW;
             for (int cx = draw_x0; cx <= draw_x1; ++cx) {
                 const int i = row + cx;
-                if (occ_mask_[i] == 0xFu && occ_z_[i] < l0[i]) {
-                    l0[i] = occ_z_[i];
+                const uint8_t m = occ_mask_[i];
+                if (m == 0u) continue;
+                bool wrote = false;
+                float cand_z = 1.0f;
+                if (m == 0xFu) {
+                    cand_z = occ_z_[i];
+                    wrote = (cand_z < l0[i]);
+                } else {
+                    partial_mask_[i] |= m;
+                    if (occ_z_[i] > partial_z_[i]) partial_z_[i] = occ_z_[i];
+                    if (partial_mask_[i] == 0xFu) {
+                        cand_z = partial_z_[i];
+                        wrote = (cand_z < l0[i]);
+                    }
+                }
+                if (wrote) {
+                    l0[i] = cand_z;
                     ++cells_written;
                     if (cx < d_x0) d_x0 = cx;
                     if (cx > d_x1) d_x1 = cx;
@@ -3918,7 +4026,8 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
                 }
                 if (!sb.promoted) {
                     const uint64_t cur_sig = get_sig();
-                    if (sb.bytes == bytes && sb.epoch == ep && sb.fast_sig == cur_sig) {
+                    if (sb.bytes == bytes && sb.epoch == ep && (sb.fast_sig == cur_sig || sb.fast_sig == 0u)) {
+                        sb.fast_sig = cur_sig;
                         if (sb.last_frame != presents_ + 1) ++sb.stable_frames;
                     } else {
                         sb.bytes = bytes;
@@ -3928,6 +4037,7 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
                         sb.queued = false;
                         sb.has_aabb = false;
                         sb.has_unit_uv = false;
+                        sb.aabb_sig = 0;
                     }
                     sb.last_frame = presents_ + 1;
                     if (sb.stable_frames >= 4u && !sb.queued && bytes <= (8u << 20) &&
@@ -5381,6 +5491,10 @@ bool VulkanBackend::DepthCopy(const State& s) {
     SetScissor(0, 0, int32_t(dst.w), int32_t(dst.h));
     vkCmdDraw(Cb(), 3, 1, 0, 0);
     dst.drawn = true;
+    if (dst.data == hiz_ds_data_) {
+        hiz_.Invalidate();
+        hiz_ds_data_ = 0u;
+    }
     return true;
 }
 
@@ -6017,7 +6131,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             return;
         }
         if (a.pretransformed && !s.rs[kRsVertexBlend] && a.topology != Topology::Points &&
-            HasValidPosStream(a) && a.vertex_count <= 256u && sc > 0.0f) {
+            HasValidPosStream(a, true) && a.vertex_count <= 256u && sc > 0.0f) {
             const uint8_t fmt = a.elements[0].format;
             if (fmt == DXGI_FORMAT_R32G32B32_FLOAT || fmt == DXGI_FORMAT_R32G32B32A32_FLOAT) {
                 float mn_x = 1e30f, mx_x = -1e30f, mn_y = 1e30f, mx_y = -1e30f;
@@ -6041,13 +6155,23 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         }
     }
 
+    // Any depth-buffer overwrite (ALWAYS / GREATER / GREATEREQUAL / NOTEQUAL) can make the GPU
+    // depth buffer farther than CoarseHiZ, so invalidate immediately before skipping rasterization.
+    if (hiz_.valid && draw_ds_ && draw_ds_->data == hiz_ds_data_ && SimpleState(s, kMZWriteEnable)) {
+        const uint32_t zf = SimpleState(s, kMZFunc);
+        if (!s.rs[kRsZEnable] || (zf != 0x201u && zf != 0x202u && zf != 0x203u)) {
+            hiz_.Invalidate();
+            hiz_ds_data_ = 0u;
+        }
+    }
+
     DrawShaders sh = ClassifyShaders(s, a);
     float fixed_wv[16], fixed_full[16];
     ProjScreen proj{};
     bool has_proj = false;
     if (sh.fixed_transform) {
         ComputeFixedMatrices(s, size, fixed_wv, fixed_full);
-        if (!a.pretransformed && s.rs[kRsVertexBlend] == 0 && a.topology != Topology::Points && !s.scissor_count) {
+        if (!a.pretransformed && s.rs[kRsVertexBlend] == 0 && a.topology != Topology::Points) {
             has_proj = BuildFixedProjScreen(fixed_full, proj);
         }
     }
@@ -6062,7 +6186,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             vs_meta = mit->second;
         }
         if (vs_meta.mvp_cbase >= 0 && !a.pretransformed && s.rs[kRsVertexBlend] == 0 &&
-            a.topology != Topology::Points && !s.scissor_count) {
+            a.topology != Topology::Points) {
             has_proj = BuildProgProjScreen(s, size, vs_meta, proj);
         }
     }
@@ -6075,8 +6199,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             draw_rt_->gw < guest_w_ || draw_rt_->gh < guest_h_ ||
             draw_rt_->w != draw_ds_->w || draw_rt_->h != draw_ds_->h) {
             ++perf_hiz_fail_ds_;
-        } else if (s.viewport.x != 0u || s.viewport.y != 0u || s.viewport.w < size.w || s.viewport.h < size.h ||
-                   s.scissor_count) {
+        } else if (s.viewport.w < (size.w * 3u) / 4u || s.viewport.h < (size.h * 3u) / 4u) {
             ++perf_hiz_fail_vp_;
         } else {
             ++perf_hiz_fail_st_;
@@ -6097,12 +6220,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             ++frame_culled_;
             return;
         }
-        if (main_scene_3d && hiz_.has_occluders && bounds.valid && bounds.all_front_w) {
+        if (main_scene_3d && hiz_.has_occluders && bounds.valid && bounds.all_front_w &&
+            !SimpleState(s, kMSolidOffsetEnable)) {
             ++perf_hiz_tested_;
-            const float occ_z = SimpleState(s, kMSolidOffsetEnable)
-                                    ? std::max(0.0f, bounds.min_nz - 2.5e-4f)
-                                    : bounds.min_nz;
-            if (hiz_.IsOccluded(bounds.min_nx, bounds.max_nx, bounds.min_ny, bounds.max_ny, occ_z)) {
+            if (hiz_.IsOccluded(bounds.min_nx, bounds.max_nx, bounds.min_ny, bounds.max_ny, bounds.min_nz)) {
                 ++perf_occlusion_culled_;
                 ++frame_culled_;
                 return;
@@ -6176,7 +6297,21 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         ++map_draws_;
     }
     if (main_scene_3d && IsHiZOccluderDraw(s, a, bounds)) {
-        if (hiz_.RasterizeOccluderDraw(a, proj, s.rs[kRsCullMode]) > 0u) {
+        float fx0 = float(s.viewport.x), fy0 = float(s.viewport.y);
+        float fx1 = float(s.viewport.x) + float(s.viewport.w);
+        float fy1 = float(s.viewport.y) + float(s.viewport.h);
+        if (s.scissor_count) {
+            fx0 = std::max(fx0, float(s.scissors[0]));
+            fy0 = std::max(fy0, float(s.scissors[1]));
+            fx1 = std::min(fx1, float(s.scissors[2]));
+            fy1 = std::min(fy1, float(s.scissors[3]));
+        }
+        const float gw = float(std::max(1u, size.w)), gh = float(std::max(1u, size.h));
+        const int gx0 = std::max(0, int(std::ceil((fx0 / gw) * float(CoarseHiZ::kW) - 1e-4f)));
+        const int gy0 = std::max(0, int(std::ceil((fy0 / gh) * float(CoarseHiZ::kH) - 1e-4f)));
+        const int gx1 = std::min(CoarseHiZ::kW - 1, int(std::floor((fx1 / gw) * float(CoarseHiZ::kW) + 1e-4f)) - 1);
+        const int gy1 = std::min(CoarseHiZ::kH - 1, int(std::floor((fy1 / gh) * float(CoarseHiZ::kH) + 1e-4f)) - 1);
+        if (hiz_.RasterizeOccluderDraw(a, proj, s.rs[kRsCullMode], gx0, gy0, gx1, gy1) > 0u) {
             ++perf_hiz_occ_draws_;
         }
     }
@@ -6420,9 +6555,8 @@ bool VulkanBackend::IsMainScene3dPass(const State& s, const Assembled& a, GuestE
     if (!hiz_.valid || !draw_rt_ || !draw_ds_ || draw_ds_->data != hiz_ds_data_) return false;
     if (draw_rt_->gw < guest_w_ || draw_rt_->gh < guest_h_) return false;
     if (draw_rt_->w != draw_ds_->w || draw_rt_->h != draw_ds_->h) return false;
-    if (s.viewport.x != 0u || s.viewport.y != 0u || s.viewport.w < size.w || s.viewport.h < size.h) return false;
-    if (a.pretransformed || s.rs[kRsVertexBlend] != 0u || s.scissor_count || a.topology != Topology::Triangles)
-        return false;
+    if (s.viewport.w < (size.w * 3u) / 4u || s.viewport.h < (size.h * 3u) / 4u) return false;
+    if (a.pretransformed || s.rs[kRsVertexBlend] != 0u || a.topology != Topology::Triangles) return false;
     if (!s.rs[kRsZEnable]) return false;
     const uint32_t zfunc = SimpleState(s, kMZFunc);
     return zfunc == 0x201u || zfunc == 0x203u;  // D3DCMP_LESS or D3DCMP_LESSEQUAL
@@ -6430,7 +6564,8 @@ bool VulkanBackend::IsMainScene3dPass(const State& s, const Assembled& a, GuestE
 
 bool VulkanBackend::IsHiZOccluderDraw(const State& s, const Assembled& a, const DrawScreenBounds& b) const {
     if (!b.valid || !SimpleState(s, kMZWriteEnable)) return false;
-    if (s.rs[kRsStencilEnable] || SimpleState(s, kMSolidOffsetEnable)) return false;
+    if (SimpleState(s, kMSolidOffsetEnable)) return false;
+    if (s.rs[kRsStencilEnable] && SimpleState(s, kMStencilFunc) != 0x207u) return false;
     const uint32_t cull = s.rs[kRsCullMode];
     if (cull != 0x900u && cull != 0x901u) return false;
     if ((SimpleState(s, kMColorWriteEnable) & 0x00FFFFFFu) == 0u) return false;
@@ -6448,7 +6583,7 @@ bool VulkanBackend::IsHiZOccluderDraw(const State& s, const Assembled& a, const 
         if (s.tss[size_t(st)][kTssAlphaKill] == 4u) return false;
     }
     const uint32_t tri_count = DrawTriCount(a);
-    if (tri_count == 0u || tri_count > 1536u || a.vertex_count > 4096u) return false;
+    if (tri_count == 0u || tri_count > 4096u || a.vertex_count > 8192u) return false;
     if (!b.all_front_w) return tri_count >= 4u;
 
     const int x0 = std::clamp(int(std::floor(b.min_nx * float(CoarseHiZ::kW))), 0, CoarseHiZ::kW - 1);
