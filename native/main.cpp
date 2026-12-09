@@ -65,14 +65,41 @@ std::string Property(const char* name) {
 }
 
 void SetForeground(bool on) {
+    bool changed = false;
     {
         std::lock_guard lock(g_foreground_lock);
+        changed = (g_foreground.load(std::memory_order_relaxed) != on);
         if (on && !g_foreground) g_surface_epoch++;
         g_foreground = on;
     }
+    if (!on) {
+        audio::SetPaused(true);
+    }
     surface_sync::OnForeground(on);
     g_foreground_cv.notify_all();
-    LOGI("app: %s", on ? "in front" : "in the background");
+    if (on) {
+        audio::SetPaused(false);
+    }
+    if (changed) {
+        LOGI("app: %s", on ? "in front" : "in the background");
+    }
+}
+
+bool SDLCALL AppLifecycleWatch(void*, SDL_Event* e) {
+    if (!e) return true;
+    switch (e->type) {
+        case SDL_EVENT_WILL_ENTER_BACKGROUND:
+        case SDL_EVENT_DID_ENTER_BACKGROUND:
+        case SDL_EVENT_TERMINATING:
+            SetForeground(false);
+            break;
+        case SDL_EVENT_DID_ENTER_FOREGROUND:
+            SetForeground(true);
+            break;
+        default:
+            break;
+    }
+    return true;
 }
 
 // SDL's display mode in landscape: the window is not up yet when the settings load
@@ -788,6 +815,7 @@ int main(int, char**) {
         logx::SaveCrashReport("Fatal Startup Error", err);
         return 1;
     }
+    SDL_AddEventWatch(AppLifecycleWatch, nullptr);
     logx::Init((app::ExeDir() / "logs").string(), app::kGame.log);
     app::Load();
     if (app::kGame.init) app::kGame.init();

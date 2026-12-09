@@ -65,6 +65,7 @@ public class MC3DActivity extends SDLActivity {
 
     public static native void nativeRecordCrash(String category, String details);
     public static native void nativeOnOnlineFieldEdited(int field, String value);
+    private static native void nativeSetAudioPaused(boolean paused);
 
     private static void recordJavaCrash(Thread thread, Throwable throwable) {
         StringBuilder sb = new StringBuilder();
@@ -297,6 +298,12 @@ public class MC3DActivity extends SDLActivity {
         super.onResume();
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         resumed = true;
+        if (!mBrokenLibraries) {
+            try {
+                nativeSetAudioPaused(false);
+            } catch (UnsatisfiedLinkError ignored) {
+            }
+        }
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
                 | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
         hideSoftKeyboard();
@@ -337,7 +344,24 @@ public class MC3DActivity extends SDLActivity {
     @Override
     protected void onPause() {
         resumed = false;
+        if (!mBrokenLibraries) {
+            try {
+                nativeSetAudioPaused(true);
+            } catch (UnsatisfiedLinkError ignored) {
+            }
+        }
         super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        if (!mBrokenLibraries) {
+            try {
+                nativeSetAudioPaused(true);
+            } catch (UnsatisfiedLinkError ignored) {
+            }
+        }
+        super.onStop();
     }
 
     // SDL's older immersive flags don't always come back after a dialog (MIUI on Android 11 kept the status bar):

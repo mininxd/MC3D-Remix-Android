@@ -2,6 +2,7 @@
 // Folds the 5.1 Xbox mixer output to stereo/mono with zero-allocation real-time callbacks,
 // LatencyTuner dynamic buffer sizing, and automatic disconnect/route-change recovery.
 #include <SDL3/SDL_events.h>
+#include <jni.h>
 #include <oboe/Oboe.h>
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -110,8 +112,14 @@ public:
     }
 
     oboe::DataCallbackResult onAudioReady(oboe::AudioStream*, void* audioData, int32_t numFrames) override {
-        g_last_feed_ms.store(NowMs(), std::memory_order_relaxed);
         if (numFrames <= 0 || !audioData) return oboe::DataCallbackResult::Continue;
+        if (g_paused.load(std::memory_order_acquire)) {
+            const size_t bytes =
+                static_cast<size_t>(numFrames) * 2u * (use_s16_ ? sizeof(int16_t) : sizeof(float));
+            std::memset(audioData, 0, bytes);
+            return oboe::DataCallbackResult::Stop;
+        }
+        g_last_feed_ms.store(NowMs(), std::memory_order_relaxed);
 
         if (tuner_) tuner_->tune();
 
@@ -134,6 +142,7 @@ public:
 
     void onErrorAfterClose(oboe::AudioStream*, oboe::Result error) override {
         g_stream_open.store(false, std::memory_order_release);
+        if (g_paused.load(std::memory_order_acquire)) return;
         LOGW("audio(oboe): stream closed (%s), scheduling reopen", oboe::convertToText(error));
         g_reopen_requested.store(true, std::memory_order_release);
     }
@@ -259,16 +268,19 @@ void SetOutputMode(uint32_t mode) {
 }
 
 void SetPaused(bool paused) {
-    std::lock_guard<std::mutex> lock(g_stream_mu);
-    const bool prev = g_paused.exchange(paused, std::memory_order_acq_rel);
-    if (prev == paused && (paused || (g_stream && g_stream_open.load(std::memory_order_acquire)))) return;
     if (paused) {
+        g_paused.store(true, std::memory_order_release);
+        g_reopen_requested.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(g_stream_mu);
         if (g_stream) {
-            g_stream->requestPause();
-            g_stream->requestFlush();
+            LOGI("audio(oboe): pausing and closing output stream");
+            CloseStreamLocked();
         }
         return;
     }
+    std::lock_guard<std::mutex> lock(g_stream_mu);
+    const bool prev = g_paused.exchange(false, std::memory_order_acq_rel);
+    if (!prev && g_stream && g_stream_open.load(std::memory_order_acquire)) return;
     const int64_t now = NowMs();
     g_unpaused_ms.store(now, std::memory_order_relaxed);
     g_last_feed_ms.store(now, std::memory_order_relaxed);
@@ -289,7 +301,7 @@ void SetPaused(bool paused) {
 }
 
 void OnDeviceEvent(uint32_t event_type) {
-    if (!g_started.load(std::memory_order_acquire)) return;
+    if (!g_started.load(std::memory_order_acquire) || g_paused.load(std::memory_order_acquire)) return;
     if (event_type == SDL_EVENT_AUDIO_DEVICE_REMOVED ||
         event_type == SDL_EVENT_AUDIO_DEVICE_FORMAT_CHANGED) {
         g_reopen_requested.store(true, std::memory_order_release);
@@ -330,7 +342,14 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
     std::lock_guard<std::mutex> lock(g_stream_mu);
     g_render = std::move(render);
     g_started.store(true, std::memory_order_release);
-    OpenStreamLocked("startup");
+    if (!g_paused.load(std::memory_order_acquire)) {
+        OpenStreamLocked("startup");
+    }
 }
 
 }  // namespace audio
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeSetAudioPaused(JNIEnv*, jclass, jboolean paused) {
+    audio::SetPaused(paused != JNI_FALSE);
+}
