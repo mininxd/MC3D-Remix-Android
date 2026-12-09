@@ -11,6 +11,7 @@
 #include "cpu/x86_ops.h"
 #include "game/guest_mem_safe.h"
 #include "game/object_logger.h"
+#include "game/online_session_state.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 
@@ -3720,25 +3721,11 @@ void TickOnlineCruise() {
         online::SyncConfig(true, o.online_server, eff_nick, o.online_room);
     }
 
-    const bool in_career = (safe_mem::Read32(kGameStateAddr, 0u) == 2u);
-    const uint32_t state_mgr = safe_mem::Read32(0x00557ED0u, 0u);
-    const uint32_t app_state = state_mgr ? safe_mem::Read32(state_mgr + 0x04u, 0u) : 0u;
-    const bool in_save_screen = game::Telemetry().in_save_screen.load(std::memory_order_relaxed);
-    // In Online Mode, stay live in Career Cruise during driving, Pause Menu, AND NavSystem fullscreen map
-    // (never send LEAVE or freeze bots just because the player opened Pause or Map!).
-    const bool in_cruise_or_map = (app_state == 0x02u || app_state == 0x03u) && !in_save_screen;
-
-    const uint32_t race_timer = safe_mem::Read32(0x00557EECu, 0u);
-    const uint32_t race_state = race_timer ? safe_mem::Read32(race_timer + 0x04u, 0u) : 0u;
     const uint32_t car_mgr = safe_mem::Read32(0x00558814u, 0u);
     const uint32_t player_car = car_mgr ? safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
     const uint32_t veh_p14 = player_car ? safe_mem::Read32(player_car + 0x14u, 0u) : 0u;
     const uint32_t veh_phys = veh_p14 ? safe_mem::Read32(veh_p14 + 0x08u, 0u) : 0u;
     const uint32_t veh_mat = veh_p14 ? safe_mem::Read32(veh_p14 + 0x1Cu, 0u) : 0u;
-
-    const bool not_in_race = (veh_phys != 0u) &&
-                             ((safe_mem::Read8(veh_phys + 0x15Cu, 0u) & 0x02u) == 0u) &&
-                             (race_state != 2u) && (race_state != 4u) && (race_state < 7u);
 
     const uint32_t rs = safe_mem::Read32(kRaceSettingsPtrAddr, 0u);
     const uint32_t city_id = rs ? safe_mem::Read32(rs, 0u) : 0u;
@@ -3765,7 +3752,9 @@ void TickOnlineCruise() {
     }
     g_local_car_valid.store(has_car, std::memory_order_relaxed);
 
-    const bool in_career_cruise = in_career && in_cruise_or_map && not_in_race && has_car;
+    const game::online_session::StateSnapshot session =
+        game::online_session::Evaluate(veh_phys, has_car, city_id);
+    const bool in_career_cruise = session.allow_cruise_sync;
     g_online_cruise_active.store(in_career_cruise, std::memory_order_relaxed);
     const float speed_mps = game::Telemetry().speed_kmh.load(std::memory_order_relaxed) / 3.6f;
 
