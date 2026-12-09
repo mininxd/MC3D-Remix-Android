@@ -64,6 +64,7 @@ struct Options {
     uint32_t online_name_size = 3;     // 1..10 (1=8px, 2=12px, ..., 10=44px; +4px per step, default 3=16px)
     uint32_t online_player_limit = 16; // 2..32 max remote players rendered during cruise
     bool online_dynamic_lod = false;   // beta feature: dynamically reduce distant remote player LOD when moving fast (OFF by default)
+    bool online_ghost_mode = false;    // beta feature: disable car-vs-car collisions with online players/bots (OFF by default)
     std::string online_nickname;  // empty = automatically use active savefile name
     std::string online_server = "server-mc3dr.mininxd.tech";
     std::string online_room;

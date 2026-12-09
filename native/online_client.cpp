@@ -275,6 +275,34 @@ std::string SanitizeModelToken(const std::string& raw) {
     return out;
 }
 
+std::string SanitizeCustomB64Token(const std::string& raw) {
+    std::string out;
+    out.reserve(std::min<size_t>(raw.size(), 320u));
+    for (char c : raw) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=' || c == '-' || c == '_') {
+            out.push_back(c);
+            if (out.size() >= 320u) break;
+        }
+    }
+    return out;
+}
+
+std::string FormatVehInfoCommand(const VehicleAppearance& info) {
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "VEH_INFO %s %u %u %u",
+                  info.model.c_str(),
+                  static_cast<unsigned>(info.paint_finish),
+                  static_cast<unsigned>(info.paint_color),
+                  static_cast<unsigned>(info.rim_id));
+    std::string cmd(buf);
+    if (!info.custom_b64.empty()) {
+        cmd.push_back(' ');
+        cmd.append(info.custom_b64);
+    }
+    return cmd;
+}
+
 float YawFromMat34(const float mat34[12]) {
     const float fx = -mat34[6];
     const float fz = -mat34[8];
@@ -596,6 +624,7 @@ void SetPlayerRenderLimit(uint32_t limit) {
 void SetLocalVehicleInfo(const VehicleAppearance& info) {
     const std::string clean_model = SanitizeModelToken(info.model);
     if (clean_model.empty()) return;
+    const std::string clean_custom = SanitizeCustomB64Token(info.custom_b64);
 
     std::string veh_cmd;
     {
@@ -603,19 +632,15 @@ void SetLocalVehicleInfo(const VehicleAppearance& info) {
         const bool changed = (g_local_vehicle.model != clean_model ||
                               g_local_vehicle.paint_finish != info.paint_finish ||
                               g_local_vehicle.paint_color != info.paint_color ||
-                              g_local_vehicle.rim_id != info.rim_id);
+                              g_local_vehicle.rim_id != info.rim_id ||
+                              g_local_vehicle.custom_b64 != clean_custom);
         g_local_vehicle.model = clean_model;
         g_local_vehicle.paint_finish = info.paint_finish;
         g_local_vehicle.paint_color = info.paint_color;
         g_local_vehicle.rim_id = info.rim_id;
+        g_local_vehicle.custom_b64 = clean_custom;
         if ((changed || !g_local_vehicle_sent_in_room) && g_online_enabled.load(std::memory_order_relaxed) && IsConnected()) {
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), "VEH_INFO %s %u %u %u",
-                          clean_model.c_str(),
-                          static_cast<unsigned>(info.paint_finish),
-                          static_cast<unsigned>(info.paint_color),
-                          static_cast<unsigned>(info.rim_id));
-            veh_cmd = buf;
+            veh_cmd = FormatVehInfoCommand(g_local_vehicle);
             if (g_in_cruise_room) g_local_vehicle_sent_in_room = true;
         }
     }
@@ -720,13 +745,7 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
                 do_join = true;
                 join_city_name = CityNameForId(city_id);
                 if (!g_local_vehicle.model.empty()) {
-                    char buf[96];
-                    std::snprintf(buf, sizeof(buf), "VEH_INFO %s %u %u %u",
-                                  g_local_vehicle.model.c_str(),
-                                  static_cast<unsigned>(g_local_vehicle.paint_finish),
-                                  static_cast<unsigned>(g_local_vehicle.paint_color),
-                                  static_cast<unsigned>(g_local_vehicle.rim_id));
-                    send_veh_cmd = buf;
+                    send_veh_cmd = FormatVehInfoCommand(g_local_vehicle);
                     g_local_vehicle_sent_in_room = true;
                 }
             }
@@ -1245,8 +1264,10 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
     } else if (msg.rfind("PEER_VEH ", 0) == 0) {
         unsigned vpid = 0, pfin = 0, pcol = 0, prim = 0;
         char model_buf[32]{};
-        if (std::sscanf(msg.c_str() + 9, "%u %21s %u %u %u", &vpid, model_buf, &pfin, &pcol, &prim) >= 2 &&
-            vpid != 0u) {
+        char custom_buf[336]{};
+        const int matched = std::sscanf(msg.c_str() + 9, "%u %21s %u %u %u %320s",
+                                        &vpid, model_buf, &pfin, &pcol, &prim, custom_buf);
+        if (matched >= 2 && vpid != 0u) {
             const std::string clean_model = online::SanitizeModelToken(model_buf);
             if (!clean_model.empty()) {
                 std::lock_guard<std::mutex> lock(online::g_cruise_mu);
@@ -1255,6 +1276,9 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                 va.paint_finish = static_cast<uint8_t>(pfin & 0xFFu);
                 va.paint_color = static_cast<uint8_t>(pcol & 0xFFu);
                 va.rim_id = static_cast<uint16_t>(prim & 0xFFFFu);
+                if (matched >= 6) {
+                    va.custom_b64 = online::SanitizeCustomB64Token(custom_buf);
+                }
                 online::g_peer_vehicles[static_cast<uint32_t>(vpid)] = std::move(va);
             }
         }

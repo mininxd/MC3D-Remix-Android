@@ -176,7 +176,7 @@ enum RowId { kRenderResolution, kMaxFps, kVsync, kFpsCounter, kAniso, kReloadBlu
              kAntiAliasing, kMotionBlur, kReflections, kVolumetric, kTouchStick, kDynamicRes, kDynamicTarget, kDynamicMin,
              kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kRadarOnTop, kAutoBurnout, kAutoWeightTransfer, kDisplayLogs, kResetHints, kDifficulty,
              kButtonStyle, kFrameskip, kOnlineMode, kOnlineNickname, kOnlineServer, kOnlineRoom,
-             kOnlineShowNames, kOnlineNameSize, kOnlinePlayerLimit, kOnlineDynamicLod, kServerStatus, kOnlineReset, kStatConnection, kStatServer, kStatRoom, kStatTotal,
+             kOnlineShowNames, kOnlineNameSize, kOnlinePlayerLimit, kOnlineDynamicLod, kOnlineGhostMode, kServerStatus, kOnlineReset, kStatConnection, kStatServer, kStatRoom, kStatTotal,
              kStatSanDiego, kStatAtlanta, kStatDetroit, kStatTokyo };
 
 using rows::Kind;
@@ -208,7 +208,7 @@ constexpr Row kGameOptionsRows[] = {
     {Kind::Value, kButtonStyle, "Button Style"},
 };
 
-// native Networking menu rows (Dynamic Player LOD is shown only when Beta Features cheat "betaver" is active)
+// native Networking menu rows (Dynamic Player LOD & Ghost Mode are shown only when Beta Features cheat "betaver" is active)
 constexpr Row kNetworkingRows[] = {
     {Kind::Value, kOnlineMode, "Online Mode"},
     {Kind::Action, kOnlineNickname, "Username"},
@@ -228,6 +228,7 @@ constexpr Row kNetworkingRowsBeta[] = {
     {Kind::Value, kOnlineShowNames, "Show Player Name"},
     {Kind::Value, kOnlineNameSize, "Player Name Size"},
     {Kind::Value, kOnlineDynamicLod, "Dynamic Player LOD"},
+    {Kind::Value, kOnlineGhostMode, "Ghost Mode"},
     {Kind::Action, kServerStatus, "Server Status"},
     {Kind::Action, kOnlineReset, "Reset to Default"},
 };
@@ -242,6 +243,7 @@ constexpr Row kOnlineOptionsRowsBeta[] = {
     {Kind::Value, kOnlineShowNames, "Show Player Name"},
     {Kind::Value, kOnlineNameSize, "Player Name Size"},
     {Kind::Value, kOnlineDynamicLod, "Dynamic Player LOD"},
+    {Kind::Value, kOnlineGhostMode, "Ghost Mode"},
 };
 
 // Career General-Stats-style Server Status rows showing total active players in each city
@@ -363,6 +365,7 @@ bool* ToggleFlag(Settings& s, int id) {
         case kOnlineMode: return &o.online_mode;
         case kOnlineShowNames: return &o.online_show_names;
         case kOnlineDynamicLod: return &o.online_dynamic_lod;
+        case kOnlineGhostMode: return &o.online_ghost_mode;
         default: return nullptr;
     }
 }
@@ -658,6 +661,7 @@ void StepInputRow(int id, int step, char (&text)[64]) {
                 o.online_name_size = 3u;
                 o.online_player_limit = 16u;
                 o.online_dynamic_lod = false;
+                o.online_ghost_mode = false;
             }
             text[0] = '\0';
             break;

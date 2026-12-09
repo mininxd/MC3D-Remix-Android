@@ -342,6 +342,10 @@ struct Player {
     paint_finish: u8,
     paint_color: u8,
     rim_id: u16,
+    veh_custom: String,
+    pos: [f32; 3],
+    has_pos: bool,
+    last_visual_flags: u32,
     connected_at: Instant,
     top_speed_kmh: f32,
     last_speed_kmh: f32,
@@ -378,6 +382,53 @@ fn unix_now_secs() -> u64 {
 
 fn is_valid_user_id(s: &str) -> bool {
     s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+const SPATIAL_NEAR_RADIUS_M: f32 = 420.0;
+const SPATIAL_NEAR_RADIUS_SQ: f32 = SPATIAL_NEAR_RADIUS_M * SPATIAL_NEAR_RADIUS_M;
+const SPATIAL_FAR_INTERVAL_MS: u128 = 500;
+const SPATIAL_DISCRETE_FX_MASK: u32 =
+    (1u32 << 5) | (1u32 << 6) | (1u32 << 7) | (1u32 << 24) | (1u32 << 25) | (1u32 << 26) | (1u32 << 27);
+
+fn sanitize_custom_b64(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '+' | '/' | '=' | '-' | '_'))
+        .take(320)
+        .collect()
+}
+
+fn format_peer_veh(pid: u32, model: &str, fin: u8, col: u8, rim: u16, custom: &str) -> String {
+    if custom.is_empty() {
+        format!("PEER_VEH {pid} {model} {fin} {col} {rim}")
+    } else {
+        format!("PEER_VEH {pid} {model} {fin} {col} {rim} {custom}")
+    }
+}
+
+fn should_forward_spatial(
+    sender_pos: Option<[f32; 3]>,
+    recv_pos: Option<[f32; 3]>,
+    fx_changed: bool,
+    last_far_sent: Option<Instant>,
+    now: Instant,
+) -> (bool, bool) {
+    if fx_changed {
+        return (true, false);
+    }
+    let (Some(sp), Some(rp)) = (sender_pos, recv_pos) else {
+        return (true, false);
+    };
+    let dx = sp[0] - rp[0];
+    let dy = sp[1] - rp[1];
+    let dz = sp[2] - rp[2];
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if !dist_sq.is_finite() || dist_sq <= SPATIAL_NEAR_RADIUS_SQ {
+        return (true, false);
+    }
+    let allow = last_far_sent
+        .map(|prev| now.duration_since(prev).as_millis() >= SPATIAL_FAR_INTERVAL_MS)
+        .unwrap_or(true);
+    (allow, true)
 }
 
 fn slug_alnum_lower(s: &str) -> String {
@@ -923,6 +974,7 @@ struct ServerState {
     players: Mutex<HashMap<u32, Player>>,
     rooms: Mutex<HashMap<u32, Room>>,
     room_anchors: Mutex<HashMap<u32, RoomAnchor>>,
+    spatial_far_sent: Mutex<HashMap<(u32, u32), Instant>>,
     bots: Mutex<Vec<BotInfo>>,
     player_history: Mutex<HashMap<String, PlayerRecord>>,
 }
@@ -937,6 +989,7 @@ impl ServerState {
             players: Mutex::new(HashMap::new()),
             rooms: Mutex::new(HashMap::new()),
             room_anchors: Mutex::new(HashMap::new()),
+            spatial_far_sent: Mutex::new(HashMap::new()),
             bots: Mutex::new(Vec::new()),
             player_history: Mutex::new(HashMap::new()),
         }
@@ -1562,10 +1615,30 @@ impl ServerState {
                                 })
                             })
                             .unwrap_or_default();
+                        let bot_pos = Some([mat34[9], mat34[10], mat34[11]]);
+                        let now = Instant::now();
                         if let Ok(mut players) = self.players.lock() {
+                            if let Some(bp) = players.get_mut(&bot_pid) {
+                                bp.pos = [mat34[9], mat34[10], mat34[11]];
+                                bp.has_pos = true;
+                            }
+                            let mut far_map = self.spatial_far_sent.lock().ok();
                             for pid in recipients {
                                 if let Some(p) = players.get_mut(&pid) {
-                                    p.write_binary(&fwd);
+                                    let recv_pos = if p.has_pos { Some(p.pos) } else { None };
+                                    let prev = far_map
+                                        .as_ref()
+                                        .and_then(|m| m.get(&(bot_pid, pid)).copied());
+                                    let (allow, is_far) =
+                                        should_forward_spatial(bot_pos, recv_pos, false, prev, now);
+                                    if allow {
+                                        p.write_binary(&fwd);
+                                        if is_far {
+                                            if let Some(m) = far_map.as_mut() {
+                                                m.insert((bot_pid, pid), now);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1575,13 +1648,37 @@ impl ServerState {
             return;
         }
 
-        // Record real-player world position & live speed telemetry for AI bots and public /players stats API.
-        if !is_bot && payload.len() >= 64 && &payload[0..4] == UDP_MAGIC {
+        // Record sender world position, live speed telemetry, and discrete FX edges for Spatial Interest Management.
+        let mut sender_pos: Option<[f32; 3]> = None;
+        let mut fx_changed = false;
+        if payload.len() >= 64 && &payload[0..4] == UDP_MAGIC {
+            let px = f32::from_le_bytes([payload[48], payload[49], payload[50], payload[51]]);
+            let py = f32::from_le_bytes([payload[52], payload[53], payload[54], payload[55]]);
+            let pz = f32::from_le_bytes([payload[56], payload[57], payload[58], payload[59]]);
+            let pos_ok = px.is_finite() && py.is_finite() && pz.is_finite();
+            if pos_ok {
+                sender_pos = Some([px, py, pz]);
+            }
             let spd_mps = f32::from_le_bytes([payload[60], payload[61], payload[62], payload[63]]);
-            if spd_mps.is_finite() {
-                let kmh = (spd_mps.abs() * 3.6).clamp(0.0, 650.0);
-                if let Ok(mut players) = self.players.lock() {
-                    if let Some(p) = players.get_mut(&sender_id) {
+            let vflags = if payload.len() >= 88 {
+                Some(u32::from_le_bytes([payload[84], payload[85], payload[86], payload[87]]))
+            } else {
+                None
+            };
+            if let Ok(mut players) = self.players.lock() {
+                if let Some(p) = players.get_mut(&sender_id) {
+                    if pos_ok {
+                        p.pos = [px, py, pz];
+                        p.has_pos = true;
+                    }
+                    if let Some(vf) = vflags {
+                        if (vf & SPATIAL_DISCRETE_FX_MASK) != (p.last_visual_flags & SPATIAL_DISCRETE_FX_MASK) {
+                            fx_changed = true;
+                        }
+                        p.last_visual_flags = vf;
+                    }
+                    if !is_bot && spd_mps.is_finite() {
+                        let kmh = (spd_mps.abs() * 3.6).clamp(0.0, 650.0);
                         p.packets_sent = p.packets_sent.saturating_add(1);
                         p.last_speed_kmh = kmh;
                         if kmh > p.top_speed_kmh {
@@ -1590,11 +1687,8 @@ impl ServerState {
                     }
                 }
             }
-            if let Some(rid) = room_id {
-                let px = f32::from_le_bytes([payload[48], payload[49], payload[50], payload[51]]);
-                let py = f32::from_le_bytes([payload[52], payload[53], payload[54], payload[55]]);
-                let pz = f32::from_le_bytes([payload[56], payload[57], payload[58], payload[59]]);
-                if px.is_finite() && py.is_finite() && pz.is_finite() {
+            if !is_bot && pos_ok {
+                if let Some(rid) = room_id {
                     if let Ok(mut anchors) = self.room_anchors.lock() {
                         anchors.insert(
                             rid,
@@ -1632,10 +1726,25 @@ impl ServerState {
                 .unwrap_or_default()
         };
 
+        let now = Instant::now();
         if let Ok(mut players) = self.players.lock() {
+            let mut far_map = self.spatial_far_sent.lock().ok();
             for pid in recipients {
                 if let Some(p) = players.get_mut(&pid) {
-                    p.write_binary(payload);
+                    let recv_pos = if p.has_pos { Some(p.pos) } else { None };
+                    let prev = far_map
+                        .as_ref()
+                        .and_then(|m| m.get(&(sender_id, pid)).copied());
+                    let (allow, is_far) =
+                        should_forward_spatial(sender_pos, recv_pos, fx_changed, prev, now);
+                    if allow {
+                        p.write_binary(payload);
+                        if is_far {
+                            if let Some(m) = far_map.as_mut() {
+                                m.insert((sender_id, pid), now);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1684,8 +1793,13 @@ impl ServerState {
     fn leave_room(&self, player_id: u32) -> Option<u32> {
         let room_id = {
             let mut players = self.players.lock().ok()?;
-            players.get_mut(&player_id)?.room_id.take()
+            let pl = players.get_mut(&player_id)?;
+            pl.has_pos = false;
+            pl.room_id.take()
         }?;
+        if let Ok(mut far_map) = self.spatial_far_sent.lock() {
+            far_map.retain(|&(s, r), _| s != player_id && r != player_id);
+        }
 
         let (removed_room, new_host) = {
             let mut rooms = self.rooms.lock().ok()?;
@@ -1784,8 +1898,8 @@ impl ServerState {
         let (nick, self_uid, self_veh, peer_info): (
             String,
             String,
-            Option<(String, u8, u8, u16)>,
-            Vec<(u32, String, String, String, u8, u8, u16)>,
+            Option<(String, u8, u8, u16, String)>,
+            Vec<(u32, String, String, String, u8, u8, u16, String)>,
         ) = {
             let mut players = match self.players.lock() {
                 Ok(p) => p,
@@ -1794,7 +1908,13 @@ impl ServerState {
             let (nick, self_uid, self_veh) = if let Some(p) = players.get_mut(&player_id) {
                 p.room_id = Some(room_id);
                 let sv = if !p.veh_model.is_empty() {
-                    Some((p.veh_model.clone(), p.paint_finish, p.paint_color, p.rim_id))
+                    Some((
+                        p.veh_model.clone(),
+                        p.paint_finish,
+                        p.paint_color,
+                        p.rim_id,
+                        p.veh_custom.clone(),
+                    ))
                 } else {
                     None
                 };
@@ -1814,6 +1934,7 @@ impl ServerState {
                             pl.paint_finish,
                             pl.paint_color,
                             pl.rim_id,
+                            pl.veh_custom.clone(),
                         )
                     })
                 })
@@ -1825,7 +1946,7 @@ impl ServerState {
         let scope = if room_tag.is_empty() { "public" } else { room_tag.as_str() };
         println!("[CRUISE:{city}/{scope}] Player #{player_id} ({nick}) joined room #{room_id} ({count} in room)");
         self.send_to_player(player_id, &format!("CITY_JOINED {room_id} {city} {count}"));
-        for (pid, pnick, puid, pmodel, pfin, pcol, prim) in peer_info {
+        for (pid, pnick, puid, pmodel, pfin, pcol, prim, pcustom) in peer_info {
             self.send_to_player(player_id, &format!("PEER {pid} {pnick}"));
             if is_valid_user_id(&puid) {
                 self.send_to_player(player_id, &format!("PEER_UID {pid} {puid}"));
@@ -1833,7 +1954,7 @@ impl ServerState {
             if !pmodel.is_empty() {
                 self.send_to_player(
                     player_id,
-                    &format!("PEER_VEH {pid} {pmodel} {pfin} {pcol} {prim}"),
+                    &format_peer_veh(pid, &pmodel, pfin, pcol, prim, &pcustom),
                 );
             }
         }
@@ -1862,11 +1983,11 @@ impl ServerState {
                 &format!("PEER_UID {player_id} {self_uid}"),
             );
         }
-        if let Some((model, fin, col, rim)) = self_veh {
+        if let Some((model, fin, col, rim, custom)) = self_veh {
             self.broadcast_room(
                 room_id,
                 Some(player_id),
-                &format!("PEER_VEH {player_id} {model} {fin} {col} {rim}"),
+                &format_peer_veh(player_id, &model, fin, col, rim, &custom),
             );
         }
         self.upsert_player_history(player_id, false);
@@ -1876,6 +1997,9 @@ impl ServerState {
 
     fn remove_player(&self, player_id: u32) {
         self.leave_room(player_id);
+        if let Ok(mut far_map) = self.spatial_far_sent.lock() {
+            far_map.retain(|&(s, r), _| s != player_id && r != player_id);
+        }
         let removed = self.players.lock().ok().and_then(|mut p| p.remove(&player_id));
         if let Some(p) = removed {
             self.finalize_player_history(&p);
@@ -1945,6 +2069,10 @@ impl ServerState {
                             paint_finish: 0,
                             paint_color: 0,
                             rim_id: 0,
+                            veh_custom: String::new(),
+                            pos: [0.0; 3],
+                            has_pos: false,
+                            last_visual_flags: 0,
                             connected_at: Instant::now(),
                             top_speed_kmh: 0.0,
                             last_speed_kmh: 0.0,
@@ -2312,12 +2440,17 @@ fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &str, raw: &s
                 .next()
                 .and_then(|v| v.parse::<u16>().ok())
                 .unwrap_or(0);
+            let custom_b64 = tokens
+                .next()
+                .map(sanitize_custom_b64)
+                .unwrap_or_default();
             let room_id = if let Ok(mut players) = state.players.lock() {
                 if let Some(p) = players.get_mut(&player_id) {
                     p.veh_model = model.clone();
                     p.paint_finish = paint_finish;
                     p.paint_color = paint_color;
                     p.rim_id = rim_id;
+                    p.veh_custom = custom_b64.clone();
                     p.room_id
                 } else {
                     None
@@ -2329,7 +2462,7 @@ fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &str, raw: &s
                 state.broadcast_room(
                     rid,
                     Some(player_id),
-                    &format!("PEER_VEH {player_id} {model} {paint_finish} {paint_color} {rim_id}"),
+                    &format_peer_veh(player_id, &model, paint_finish, paint_color, rim_id, &custom_b64),
                 );
             }
             state.upsert_player_history(player_id, false);
@@ -2678,6 +2811,10 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
                     paint_finish: 0,
                     paint_color: 0,
                     rim_id: 0,
+                    veh_custom: String::new(),
+                    pos: [0.0; 3],
+                    has_pos: false,
+                    last_visual_flags: 0,
                     connected_at: Instant::now(),
                     top_speed_kmh: 0.0,
                     last_speed_kmh: 0.0,
@@ -2892,5 +3029,57 @@ mod tests {
         let eocd = zip.len() - 22;
         assert_eq!(&zip[eocd..eocd + 4], b"PK\x05\x06");
         assert_eq!(u16::from_le_bytes([zip[eocd + 10], zip[eocd + 11]]), 2);
+    }
+
+    #[test]
+    fn spatial_interest_management_filters_far_peers_and_keeps_fx_edges() {
+        let now = Instant::now();
+        // Near peers (< 420m) always forward immediately
+        let (allow, far) = should_forward_spatial(Some([0.0, 0.0, 0.0]), Some([100.0, 0.0, 50.0]), false, Some(now), now);
+        assert!(allow && !far);
+
+        // Far peers (> 420m) throttle inside 500ms window
+        let (allow_first, far_first) = should_forward_spatial(Some([0.0, 0.0, 0.0]), Some([900.0, 0.0, 0.0]), false, None, now);
+        assert!(allow_first && far_first);
+        let (allow_mid, far_mid) = should_forward_spatial(
+            Some([0.0, 0.0, 0.0]),
+            Some([900.0, 0.0, 0.0]),
+            false,
+            Some(now),
+            now + Duration::from_millis(120),
+        );
+        assert!(!allow_mid && far_mid);
+        let (allow_after, far_after) = should_forward_spatial(
+            Some([0.0, 0.0, 0.0]),
+            Some([900.0, 0.0, 0.0]),
+            false,
+            Some(now),
+            now + Duration::from_millis(550),
+        );
+        assert!(allow_after && far_after);
+
+        // Discrete FX edge (e.g., Ghost Mode / siren / horn) bypasses far throttle immediately
+        let (allow_fx, _) = should_forward_spatial(
+            Some([0.0, 0.0, 0.0]),
+            Some([900.0, 0.0, 0.0]),
+            true,
+            Some(now),
+            now + Duration::from_millis(20),
+        );
+        assert!(allow_fx);
+    }
+
+    #[test]
+    fn peer_veh_preserves_optional_custom_blob() {
+        assert_eq!(
+            format_peer_veh(7, "vp_is300_04", 2, 11, 45, ""),
+            "PEER_VEH 7 vp_is300_04 2 11 45"
+        );
+        let clean = sanitize_custom_b64("QUJD+/01=!\n ");
+        assert_eq!(clean, "QUJD+/01=");
+        assert_eq!(
+            format_peer_veh(7, "vp_is300_04", 2, 11, 45, &clean),
+            "PEER_VEH 7 vp_is300_04 2 11 45 QUJD+/01="
+        );
     }
 }

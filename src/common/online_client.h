@@ -31,18 +31,36 @@ struct RemoteArrow {
     std::string nickname;
 };
 
-constexpr uint32_t kVehFlagBraking   = 1u << 0;
-constexpr uint32_t kVehFlagHandbrake = 1u << 1;
-constexpr uint32_t kVehFlagNosActive = 1u << 2;
-constexpr uint32_t kVehFlagReverse   = 1u << 3;
-constexpr uint32_t kVehFlagThrottle  = 1u << 4;
+constexpr uint32_t kVehFlagBraking    = 1u << 0;
+constexpr uint32_t kVehFlagHandbrake  = 1u << 1;
+constexpr uint32_t kVehFlagNosActive  = 1u << 2;
+constexpr uint32_t kVehFlagReverse    = 1u << 3;
+constexpr uint32_t kVehFlagThrottle   = 1u << 4;
+constexpr uint32_t kVehFlagGhost      = 1u << 5;
+constexpr uint32_t kVehFlagHorn       = 1u << 6;
+constexpr uint32_t kVehFlagHeadlights = 1u << 7;
+constexpr uint32_t kVehFlagSiren      = 1u << 24;
+constexpr uint32_t kVehFlagHydraulics = 1u << 25;
+constexpr uint32_t kVehFlagBurnout    = 1u << 26;
+constexpr uint32_t kVehFlagWrecked    = 1u << 27;
+constexpr uint32_t kVehDamageShift    = 28u;
+constexpr uint32_t kVehDamageMask     = 0xFu << kVehDamageShift;
 
 inline uint32_t PackVehicleVisualFlags(bool braking, bool handbrake, bool nos_active,
-                                       bool reverse_gear, float brake_amt, float throttle_amt) {
+                                       bool reverse_gear, float brake_amt, float throttle_amt,
+                                       bool ghost_mode = false, bool horn = false,
+                                       bool headlights = false, bool siren = false,
+                                       bool hydraulics = false, bool burnout = false,
+                                       bool wrecked = false, float damage_norm = 0.0f) {
     auto to_u8 = [](float v) -> uint32_t {
         if (!(v > 0.0f)) return 0u;
         if (v >= 1.0f) return 255u;
         return static_cast<uint32_t>(v * 255.0f + 0.5f);
+    };
+    auto to_u4 = [](float v) -> uint32_t {
+        if (!(v > 0.0f)) return 0u;
+        if (v >= 1.0f) return 15u;
+        return static_cast<uint32_t>(v * 15.0f + 0.5f);
     };
     uint32_t flags = 0u;
     if (braking || brake_amt > 0.08f) flags |= kVehFlagBraking;
@@ -50,8 +68,16 @@ inline uint32_t PackVehicleVisualFlags(bool braking, bool handbrake, bool nos_ac
     if (nos_active) flags |= kVehFlagNosActive;
     if (reverse_gear) flags |= kVehFlagReverse;
     if (throttle_amt > 0.08f) flags |= kVehFlagThrottle;
+    if (ghost_mode) flags |= kVehFlagGhost;
+    if (horn) flags |= kVehFlagHorn;
+    if (headlights) flags |= kVehFlagHeadlights;
+    if (siren) flags |= kVehFlagSiren;
+    if (hydraulics) flags |= kVehFlagHydraulics;
+    if (burnout) flags |= kVehFlagBurnout;
+    if (wrecked) flags |= kVehFlagWrecked;
     flags |= (to_u8(brake_amt) & 0xFFu) << 8;
     flags |= (to_u8(throttle_amt) & 0xFFu) << 16;
+    flags |= (to_u4(damage_norm) & 0xFu) << kVehDamageShift;
     return flags;
 }
 
@@ -63,11 +89,16 @@ inline float UnpackThrottleAmount(uint32_t visual_flags) {
     return static_cast<float>((visual_flags >> 16) & 0xFFu) * (1.0f / 255.0f);
 }
 
+inline float UnpackDamageNormalized(uint32_t visual_flags) {
+    return static_cast<float>((visual_flags >> kVehDamageShift) & 0xFu) * (1.0f / 15.0f);
+}
+
 struct VehicleAppearance {
     std::string model;          // MC3 vehicle name (e.g. "vp_is300_04")
     uint8_t paint_finish = 0;   // mcVehicleData + 0x3F (SetPart type 4)
     uint8_t paint_color = 0;    // mcVehicleData + 0x40 (SetPart type 5)
     uint16_t rim_id = 0;        // mcVehicleData + 0x78 (SetPart type 1)
+    std::string custom_b64;     // Base64 of mcVehicleData + 0x0C..+0xE2 (215 bytes: bodykits, spoilers, vinyls, neon, tint, plate)
 };
 
 struct LocalVehicleKinematics {
