@@ -2488,9 +2488,13 @@ void ApplyRemoteVehCarVisuals(X86Context& ctx, uint8_t* base, uint32_t veh_car_v
 }
 
 // Velocity-extrapolated dead reckoning + frame-rate-independent critically-damped blending
-// for butter-smooth 200+ MPH cruising with zero rubber-banding or velocity lag.
+// tuned for tight 30 Hz lane/corner/jump accuracy with minimal braking overshoot.
 void ExtrapolateAndBlendRemoteMat34(HijackedAmbientCar& hc, const online::RemoteVehicleState& peer, float dt) {
-    const float lead_s = std::clamp(static_cast<float>(peer.rx_age_ms) * 0.001f, 0.0f, 0.22f);
+    const float raw_age_s = std::max(0.0f, static_cast<float>(peer.rx_age_ms) * 0.001f);
+    // Extrapolate accurately up to 80ms, then gently taper up to 120ms so sudden braking/wall-hits never overshoot.
+    const float lead_s = (raw_age_s <= 0.08f)
+                             ? raw_age_s
+                             : (0.08f + std::min(raw_age_s - 0.08f, 0.08f) * 0.5f);
     const float vx = std::isfinite(peer.vel[0]) ? peer.vel[0] : 0.0f;
     const float vy = std::isfinite(peer.vel[1]) ? peer.vel[1] : 0.0f;
     const float vz = std::isfinite(peer.vel[2]) ? peer.vel[2] : 0.0f;
@@ -2502,7 +2506,7 @@ void ExtrapolateAndBlendRemoteMat34(HijackedAmbientCar& hc, const online::Remote
     pred_mat[11] += vz * lead_s;
 
     if (std::isfinite(peer.yaw_rate) && std::fabs(peer.yaw_rate) > 0.01f && lead_s > 0.001f) {
-        const float dyaw = std::clamp(peer.yaw_rate * lead_s, -0.45f, 0.45f);
+        const float dyaw = std::clamp(peer.yaw_rate * lead_s, -0.28f, 0.28f);
         const float cy = std::cos(dyaw);
         const float sy = std::sin(dyaw);
         const float ax = pred_mat[0], ay = pred_mat[1], az = pred_mat[2];
@@ -2520,7 +2524,7 @@ void ExtrapolateAndBlendRemoteMat34(HijackedAmbientCar& hc, const online::Remote
     const float dz = pred_mat[11] - hc.smoothed_mat34[11];
     const float dist_sq = dx * dx + dy * dy + dz * dz;
 
-    if (!hc.initialized || dist_sq > 784.0f) {  // > 28m -> clean snap
+    if (!hc.initialized || dist_sq > 625.0f) {  // > 25m -> clean snap
         std::memcpy(hc.smoothed_mat34, pred_mat, sizeof(hc.smoothed_mat34));
         OrthonormalizeBasis(hc.smoothed_mat34);
         hc.smoothed_vel[0] = vx;
@@ -2532,7 +2536,7 @@ void ExtrapolateAndBlendRemoteMat34(HijackedAmbientCar& hc, const online::Remote
         return;
     }
 
-    const float alpha_vel = 1.0f - std::exp(-18.0f * dt);
+    const float alpha_vel = 1.0f - std::exp(-26.0f * dt);
     hc.smoothed_vel[0] += (vx - hc.smoothed_vel[0]) * alpha_vel;
     hc.smoothed_vel[1] += (vy - hc.smoothed_vel[1]) * alpha_vel;
     hc.smoothed_vel[2] += (vz - hc.smoothed_vel[2]) * alpha_vel;
@@ -2546,15 +2550,16 @@ void ExtrapolateAndBlendRemoteMat34(HijackedAmbientCar& hc, const online::Remote
     const float ey = pred_mat[10] - hc.smoothed_mat34[10];
     const float ez = pred_mat[11] - hc.smoothed_mat34[11];
     const float err = std::sqrt(ex * ex + ey * ey + ez * ez);
-    const float k_pos = (err > 1.5f) ? std::min(20.0f, 10.0f + (err - 1.5f) * 1.8f) : 10.0f;
+    const float k_pos = (err > 1.0f) ? std::min(28.0f, 16.0f + (err - 1.0f) * 2.5f) : 16.0f;
     const float alpha_pos = 1.0f - std::exp(-k_pos * dt);
-    const float alpha_rot = 1.0f - std::exp(-14.0f * dt);
+    const float alpha_y = 1.0f - std::exp(-24.0f * dt);
+    const float alpha_rot = 1.0f - std::exp(-22.0f * dt);
 
     for (int k = 0; k < 9; ++k) {
         hc.smoothed_mat34[k] += (pred_mat[k] - hc.smoothed_mat34[k]) * alpha_rot;
     }
     hc.smoothed_mat34[9]  += ex * alpha_pos;
-    hc.smoothed_mat34[10] += ey * alpha_pos;
+    hc.smoothed_mat34[10] += ey * alpha_y;
     hc.smoothed_mat34[11] += ez * alpha_pos;
     OrthonormalizeBasis(hc.smoothed_mat34);
 }

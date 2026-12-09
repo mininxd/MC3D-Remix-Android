@@ -34,7 +34,7 @@ constexpr uint8_t kBotPacketMagic[4] = {'B', 'O', 'T', 'S'};
 constexpr size_t kVehiclePacketV1Bytes = 64u;       // 4 magic + 4 pid + 4 city + 48 mat34 + 4 speed
 constexpr size_t kVehiclePacketV2Bytes = 88u;       // v1 + 12 vel[3] + 4 yaw_rate + 4 steer + 4 visual_flags
 constexpr uint64_t kPeerStaleTimeoutMs = 5000ull;
-constexpr uint64_t kSendIntervalMs = 50ull;         // 20 Hz Career Cruise state sync
+constexpr uint64_t kSendIntervalMs = 33ull;         // 30 Hz Career Cruise state sync for tighter player tracking
 constexpr uint64_t kTelemetrySummaryMs = 5000ull;   // 5s complex telemetry dump in network_log.txt
 
 struct RemotePeer {
