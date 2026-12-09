@@ -1153,7 +1153,11 @@ bool ButtonShown(size_t i) {
     if (g_editing) {
         g_burnout_fast_hidden = false;
         if (b.when == When::AlwaysActive) return true;
-        if (g_edit_menu_tab) return !IsGameplayButton(b.when);
+        if (g_edit_menu_tab) {
+            if (i == kIdxSteerStick) return g_analog_stick;
+            if (i >= kIdxDpadUp && i <= kIdxDpadRight) return !g_analog_stick;
+            return !IsGameplayButton(b.when);
+        }
         if (b.when == When::PlaySteerBtn) return !g_analog_stick;
         if (b.when == When::PlayStick) return g_analog_stick;
         return IsGameplayButton(b.when);
@@ -1180,6 +1184,7 @@ bool ButtonShown(size_t i) {
         case When::MainMenuOnly:
             return ctx == game::UiContext::MainMenu;
         case When::MenusAndGarage:
+            if (i >= kIdxDpadUp && i <= kIdxDpadRight && analog) return false;
             return ctx == game::UiContext::MainMenu || ctx == game::UiContext::Garage;
         case When::SaveDelete:
             return ctx == game::UiContext::MainMenu &&
@@ -1199,7 +1204,7 @@ bool ButtonShown(size_t i) {
         case When::PlaySteerBtn:
             return ctx == game::UiContext::Gameplay && !analog;
         case When::PlayStick:
-            return ctx == game::UiContext::Gameplay && analog;
+            return (ctx == game::UiContext::Gameplay || IsMenuLike(ctx)) && analog;
         case When::PlayNos:
             return ctx == game::UiContext::Gameplay &&
                    (game::Telemetry().has_nos.load(std::memory_order_relaxed) ||
@@ -1708,7 +1713,8 @@ void FingerDown(SDL_FingerID id, float x, float y) {
     }
 
     const size_t b = HitButton(x, y);
-    if (b == kIdxSteerStick && EffectiveAnalogMode() && ctx == game::UiContext::Gameplay) {
+    if (b == kIdxSteerStick && EffectiveAnalogMode() &&
+        (ctx == game::UiContext::Gameplay || IsMenuLike(ctx))) {
         f.role = Role::AnalogStick;
         f.button = kIdxSteerStick;
         UpdateAnalogStickLocked(x, y);
@@ -2056,8 +2062,13 @@ void FingerUp(SDL_FingerID id) {
         g_analog_stick = next_analog;
         SaveLayout();
         g_stick_raw_x = g_stick_raw_y = g_stick_x = g_stick_y = 0.0f;
-        std::snprintf(g_mode_toast, sizeof(g_mode_toast),
-                      next_analog ? "Steering: Analog Stick" : "Steering: Arrow Buttons");
+        if (IsMenuLike(ctx)) {
+            std::snprintf(g_mode_toast, sizeof(g_mode_toast),
+                          next_analog ? "Menu Controls: Analog Stick" : "Menu Controls: D-Pad");
+        } else {
+            std::snprintf(g_mode_toast, sizeof(g_mode_toast),
+                          next_analog ? "Steering: Analog Stick" : "Steering: Arrow Buttons");
+        }
         g_mode_toast_until = NowMs() + 1100u;
     }
     Recount();
@@ -3077,16 +3088,30 @@ void Apply(int port, input::Pad& pad) {
         ApplyRemappedAction(pad, game::GameAction::Handbrake, 0, kAnalogA);
     }
 
-    // Steering: digital Left/Right buttons OR proportional NFSU2-style analog thumbstick
-    const float steer_f = (steer != 0) ? float(steer) : (analog ? g_stick_x : 0.0f);
-    if (std::fabs(steer_f) >= 0.02f) {
-        ApplyRemappedSteer(pad, steer_f);
-        used = true;
-    }
-    if (analog && ctx == game::UiContext::Gameplay && std::fabs(g_stick_y) >= 0.06f) {
-        // Thumbstick up/down smoothly controls bike tuck forward / wheelie back!
-        pad.ly = int16_t(std::lround(std::clamp(-g_stick_y, -1.0f, 1.0f) * 32767.0f));
-        used = true;
+    // Steering in Gameplay, OR full 2D Left-Stick navigation in Menus & Garage when Analog Stick is active!
+    float steer_f = 0.0f;
+    if (IsMenuLike(ctx)) {
+        if (analog) {
+            if (std::fabs(g_stick_x) >= 0.12f) {
+                pad.lx = int16_t(std::lround(std::clamp(g_stick_x, -1.0f, 1.0f) * 32767.0f));
+                used = true;
+            }
+            if (std::fabs(g_stick_y) >= 0.12f) {
+                pad.ly = int16_t(std::lround(std::clamp(-g_stick_y, -1.0f, 1.0f) * 32767.0f));
+                used = true;
+            }
+        }
+    } else {
+        steer_f = (steer != 0) ? float(steer) : (analog ? g_stick_x : 0.0f);
+        if (std::fabs(steer_f) >= 0.02f) {
+            ApplyRemappedSteer(pad, steer_f);
+            used = true;
+        }
+        if (analog && ctx == game::UiContext::Gameplay && std::fabs(g_stick_y) >= 0.06f) {
+            // Thumbstick up/down smoothly controls bike tuck forward / wheelie back!
+            pad.ly = int16_t(std::lround(std::clamp(-g_stick_y, -1.0f, 1.0f) * 32767.0f));
+            used = true;
+        }
     }
 
     // Motorcycles auto-combine Weight Transfer when turning/wheelie/tucking if Auto Weight Transfer is ON.
@@ -3340,7 +3365,7 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
             const float chev_a = 0.50f * eff_vis;
             EmitTextCentered(out, cx - rad * 0.68f, cy, rad * 0.34f, 1.0f, 1.0f, 1.0f, chev_a, "<");
             EmitTextCentered(out, cx + rad * 0.68f, cy, rad * 0.34f, 1.0f, 1.0f, 1.0f, chev_a, ">");
-            if (is_bike) {
+            if (is_bike || IsMenuLike(ctx)) {
                 EmitTextCentered(out, cx, cy - rad * 0.66f, rad * 0.30f, 1.0f, 1.0f, 1.0f, chev_a, "^");
                 EmitTextCentered(out, cx, cy + rad * 0.66f, rad * 0.30f, 1.0f, 1.0f, 1.0f, chev_a, "v");
             }
