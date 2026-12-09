@@ -725,8 +725,11 @@ fn build_http_player_diagnostic_zip(
     Ok((zip_filename, build_zip_archive(&zip_entries)))
 }
 
-fn parse_log_filter_tokens(query_filter: Option<&str>) -> Result<Vec<String>, (u16, String)> {
-    let Some(raw) = query_filter else {
+fn parse_csv_query_tokens(
+    raw_param: Option<&str>,
+    err_code: &str,
+) -> Result<Vec<String>, (u16, String)> {
+    let Some(raw) = raw_param else {
         return Ok(Vec::new());
     };
     let decoded = url_decode(raw);
@@ -743,8 +746,9 @@ fn parse_log_filter_tokens(query_filter: Option<&str>) -> Result<Vec<String>, (u
         {
             return Err((
                 400,
-                "{\"error\":\"invalid_filter\",\"usage\":\"/download_log?filter=warn,error\"}\n"
-                    .to_string(),
+                format!(
+                    "{{\"error\":\"{err_code}\",\"usage\":\"/download_log?type=crash,object,app&filter=warn,error\"}}\n"
+                ),
             ));
         }
         if !tokens.contains(&tok) {
@@ -752,12 +756,33 @@ fn parse_log_filter_tokens(query_filter: Option<&str>) -> Result<Vec<String>, (u
             if tokens.len() > 16 {
                 return Err((
                     400,
-                    "{\"error\":\"too_many_filters\",\"max\":16}\n".to_string(),
+                    "{\"error\":\"too_many_query_tokens\",\"max\":16}\n".to_string(),
                 ));
             }
         }
     }
     Ok(tokens)
+}
+
+fn matches_diagnostic_log_type(fname: &str, types: &[String]) -> bool {
+    if types.is_empty() {
+        return true;
+    }
+    let low = fname.to_ascii_lowercase();
+    for t in types {
+        let matched = match t.as_str() {
+            "all" => true,
+            "app" => low == "log.txt" || low == "logs.txt" || low.contains("app"),
+            "crash" => low.contains("crash"),
+            "object" | "objects" => low.contains("object"),
+            "network" | "net" | "online" => low.contains("network") || low.contains("online"),
+            other => low.contains(other),
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 fn filter_diagnostic_log_bytes(bytes: &[u8], filters: &[String]) -> Vec<u8> {
@@ -778,10 +803,12 @@ fn filter_diagnostic_log_bytes(bytes: &[u8], filters: &[String]) -> Vec<u8> {
 
 fn build_http_all_diagnostics_zip_from_dir(
     diag_root: &std::path::Path,
+    query_type: Option<&str>,
     query_filter: Option<&str>,
 ) -> Result<(String, Vec<u8>), (u16, String)> {
     const MAX_TOTAL_ZIP_BYTES: u64 = 128 * 1024 * 1024;
-    let filters = parse_log_filter_tokens(query_filter)?;
+    let types = parse_csv_query_tokens(query_type, "invalid_type")?;
+    let filters = parse_csv_query_tokens(query_filter, "invalid_filter")?;
 
     let read_root = match std::fs::read_dir(diag_root) {
         Ok(rd) => rd,
@@ -822,7 +849,9 @@ fn build_http_all_diagnostics_zip_from_dir(
             let Ok(fname) = fentry.file_name().into_string() else {
                 continue;
             };
-            if fname.to_ascii_lowercase().ends_with(".txt") {
+            if fname.to_ascii_lowercase().ends_with(".txt")
+                && matches_diagnostic_log_type(&fname, &types)
+            {
                 txt_files.push((fname, fpath));
             }
         }
@@ -852,39 +881,55 @@ fn build_http_all_diagnostics_zip_from_dir(
     }
 
     if zip_entries.is_empty() {
+        let type_label = types.join(",");
         let filter_label = filters.join(",");
         return Err((
             404,
             format!(
-                "{{\"error\":\"no_matching_diagnostic_logs\",\"filter\":\"{}\"}}\n",
+                "{{\"error\":\"no_matching_diagnostic_logs\",\"type\":\"{}\",\"filter\":\"{}\"}}\n",
+                json_escape(&type_label),
                 json_escape(&filter_label)
             ),
         ));
     }
 
-    let zip_filename = if filters.is_empty() {
-        "all-player-logs.zip".to_string()
-    } else {
-        let stem: String = filters
+    let sanitize_stem = |parts: &[String]| -> String {
+        parts
             .join("_")
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-            .take(48)
-            .collect();
-        if stem.is_empty() {
-            "all-player-logs-filtered.zip".to_string()
-        } else {
-            format!("all-player-logs-{stem}.zip")
-        }
+            .take(32)
+            .collect()
     };
+    let mut zip_name = "all-player-logs".to_string();
+    if !types.is_empty() {
+        let st = sanitize_stem(&types);
+        if !st.is_empty() {
+            zip_name.push('-');
+            zip_name.push_str(&st);
+        }
+    }
+    if !filters.is_empty() {
+        let sf = sanitize_stem(&filters);
+        if !sf.is_empty() {
+            zip_name.push('-');
+            zip_name.push_str(&sf);
+        }
+    }
+    zip_name.push_str(".zip");
 
-    Ok((zip_filename, build_zip_archive(&zip_entries)))
+    Ok((zip_name, build_zip_archive(&zip_entries)))
 }
 
 fn build_http_all_diagnostics_zip(
+    query_type: Option<&str>,
     query_filter: Option<&str>,
 ) -> Result<(String, Vec<u8>), (u16, String)> {
-    build_http_all_diagnostics_zip_from_dir(std::path::Path::new("diagnostic_files"), query_filter)
+    build_http_all_diagnostics_zip_from_dir(
+        std::path::Path::new("diagnostic_files"),
+        query_type,
+        query_filter,
+    )
 }
 
 fn format_uptime_human(secs: u64) -> String {
@@ -3214,18 +3259,20 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
             }
 
             if path == "/download_log" {
+                let mut type_param: Option<String> = None;
                 let mut filter_param: Option<String> = None;
                 if let Some(qs) = raw_query {
                     for pair in qs.split('&') {
                         if let Some((k, v)) = pair.split_once('=') {
-                            if k.eq_ignore_ascii_case("filter") {
+                            if k.eq_ignore_ascii_case("type") {
+                                type_param = Some(v.to_string());
+                            } else if k.eq_ignore_ascii_case("filter") {
                                 filter_param = Some(v.to_string());
-                                break;
                             }
                         }
                     }
                 }
-                match build_http_all_diagnostics_zip(filter_param.as_deref()) {
+                match build_http_all_diagnostics_zip(type_param.as_deref(), filter_param.as_deref()) {
                     Ok((zip_name, zip_bytes)) => {
                         let resp_head = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename=\"{zip_name}\"\r\n{rate_headers}Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -3720,30 +3767,50 @@ mod tests {
             "[  1.0] [INFO ] normal\n[  2.0] [WARN ] [AUDIO_SUMMARY] underrun=1\n[  3.0] [ERROR] fatal\n",
         )
         .unwrap();
+        std::fs::write(p1.join("crash_log.txt"), "Signal: 6\n[ERROR] guest trap\n").unwrap();
+        std::fs::write(p1.join("log.txt"), "[  1.0] [WARN ] app warning\n").unwrap();
+        std::fs::write(p1.join("network_log.txt"), "[  1.0] [ERROR] ws closed\n").unwrap();
         std::fs::write(p2.join("object_logs.txt"), "[  1.0] [INFO ] all good\n").unwrap();
 
-        // Filtered download keeps only matching lines and skips players/files with 0 matches
-        let (fname, zip) =
-            build_http_all_diagnostics_zip_from_dir(&tmp, Some("warn,error")).unwrap();
-        assert_eq!(fname, "all-player-logs-warn_error.zip");
+        // Filtered by type=crash,object,app + filter=warn,error (excludes network_log.txt and bob's info-only log)
+        let (fname, zip) = build_http_all_diagnostics_zip_from_dir(
+            &tmp,
+            Some("crash,object,app"),
+            Some("warn,error"),
+        )
+        .unwrap();
+        assert_eq!(fname, "all-player-logs-crash_object_app-warn_error.zip");
         assert_eq!(&zip[0..4], b"PK\x03\x04");
         let eocd = zip.len() - 22;
-        assert_eq!(u16::from_le_bytes([zip[eocd + 10], zip[eocd + 11]]), 1);
+        assert_eq!(u16::from_le_bytes([zip[eocd + 10], zip[eocd + 11]]), 3);
         let zip_text = String::from_utf8_lossy(&zip);
         assert!(zip_text.contains("[WARN ] [AUDIO_SUMMARY]"));
-        assert!(zip_text.contains("[ERROR] fatal"));
+        assert!(zip_text.contains("[ERROR] guest trap"));
+        assert!(zip_text.contains("[WARN ] app warning"));
+        assert!(!zip_text.contains("network_log.txt"));
         assert!(!zip_text.contains("[INFO ] normal"));
         assert!(!zip_text.contains("bob@22222222"));
 
-        // Unfiltered download includes both players
-        let (all_name, all_zip) = build_http_all_diagnostics_zip_from_dir(&tmp, None).unwrap();
+        // Filtered by type=crash only (unfiltered lines)
+        let (crash_name, crash_zip) =
+            build_http_all_diagnostics_zip_from_dir(&tmp, Some("crash"), None).unwrap();
+        assert_eq!(crash_name, "all-player-logs-crash.zip");
+        let crash_eocd = crash_zip.len() - 22;
+        assert_eq!(u16::from_le_bytes([crash_zip[crash_eocd + 10], crash_zip[crash_eocd + 11]]), 1);
+        assert!(String::from_utf8_lossy(&crash_zip).contains("Signal: 6"));
+
+        // Unfiltered download includes all 5 files across both players
+        let (all_name, all_zip) =
+            build_http_all_diagnostics_zip_from_dir(&tmp, None, None).unwrap();
         assert_eq!(all_name, "all-player-logs.zip");
         let all_eocd = all_zip.len() - 22;
-        assert_eq!(u16::from_le_bytes([all_zip[all_eocd + 10], all_zip[all_eocd + 11]]), 2);
+        assert_eq!(u16::from_le_bytes([all_zip[all_eocd + 10], all_zip[all_eocd + 11]]), 5);
 
-        // Invalid filter returns 400
-        let err = build_http_all_diagnostics_zip_from_dir(&tmp, Some("warn;rm -rf")).unwrap_err();
+        // Invalid filter / type returns 400
+        let err = build_http_all_diagnostics_zip_from_dir(&tmp, None, Some("warn;rm -rf")).unwrap_err();
         assert_eq!(err.0, 400);
+        let err2 = build_http_all_diagnostics_zip_from_dir(&tmp, Some("../etc"), None).unwrap_err();
+        assert_eq!(err2.0, 400);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
