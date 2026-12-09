@@ -745,13 +745,13 @@ fn parse_csv_query_tokens(
                 return Err((
                     400,
                     format!(
-                        "{{\"error\":\"{err_code}\",\"usage\":\"/download_log?type=crash,object,app&filter=warn,error\"}}\n"
+                        "{{\"error\":\"{err_code}\",\"usage\":\"/download_log?type=crash,object,app&filter=warn,error&b=9ec3167\"}}\n"
                     ),
                 ));
             }
             tok = format!("[{trimmed_inner}]");
         }
-        if tok.len() > 32
+        if tok.len() > 64
             || !tok
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'))
@@ -759,7 +759,7 @@ fn parse_csv_query_tokens(
             return Err((
                 400,
                 format!(
-                    "{{\"error\":\"{err_code}\",\"usage\":\"/download_log?type=crash,object,app&filter=warn,error\"}}\n"
+                    "{{\"error\":\"{err_code}\",\"usage\":\"/download_log?type=crash,object,app&filter=warn,error&b=9ec3167\"}}\n"
                 ),
             ));
         }
@@ -880,14 +880,52 @@ fn filter_diagnostic_log_bytes(bytes: &[u8], filters: &[String]) -> Vec<u8> {
     out.into_bytes()
 }
 
+fn extract_build_commit_from_file(path: &std::path::Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 4096];
+    let n = file.read(&mut buf).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let header = String::from_utf8_lossy(&buf[..n]);
+    for line in header.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("build commit") {
+                let commit = v.trim().to_ascii_lowercase();
+                if !commit.is_empty() {
+                    return Some(commit);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn folder_matches_build_branch(folder_path: &std::path::Path, branches: &[String]) -> bool {
+    if branches.is_empty() {
+        return true;
+    }
+    let commit = extract_build_commit_from_file(&folder_path.join("app_logs.txt"))
+        .or_else(|| extract_build_commit_from_file(&folder_path.join("crash_log.txt")));
+    let Some(commit) = commit else {
+        return false;
+    };
+    branches
+        .iter()
+        .any(|b| commit == b.as_str() || commit.starts_with(b.as_str()))
+}
+
 fn build_http_all_diagnostics_zip_from_dir(
     diag_root: &std::path::Path,
     query_type: Option<&str>,
     query_filter: Option<&str>,
+    query_branch: Option<&str>,
 ) -> Result<(String, Vec<u8>), (u16, String)> {
     const MAX_TOTAL_ZIP_BYTES: u64 = 128 * 1024 * 1024;
     let types = parse_csv_query_tokens(query_type, "invalid_type")?;
     let filters = parse_csv_query_tokens(query_filter, "invalid_filter")?;
+    let branches = parse_csv_query_tokens(query_branch, "invalid_branch")?;
 
     let read_root = match std::fs::read_dir(diag_root) {
         Ok(rd) => rd,
@@ -916,6 +954,9 @@ fn build_http_all_diagnostics_zip_from_dir(
     let mut total_bytes: u64 = 0;
 
     for (folder_name, folder_path) in &folders {
+        if !folder_matches_build_branch(folder_path, &branches) {
+            continue;
+        }
         let Ok(files) = std::fs::read_dir(folder_path) else {
             continue;
         };
@@ -962,12 +1003,14 @@ fn build_http_all_diagnostics_zip_from_dir(
     if zip_entries.is_empty() {
         let type_label = types.join(",");
         let filter_label = filters.join(",");
+        let branch_label = branches.join(",");
         return Err((
             404,
             format!(
-                "{{\"error\":\"no_matching_diagnostic_logs\",\"type\":\"{}\",\"filter\":\"{}\"}}\n",
+                "{{\"error\":\"no_matching_diagnostic_logs\",\"type\":\"{}\",\"filter\":\"{}\",\"b\":\"{}\"}}\n",
                 json_escape(&type_label),
-                json_escape(&filter_label)
+                json_escape(&filter_label),
+                json_escape(&branch_label)
             ),
         ));
     }
@@ -995,6 +1038,13 @@ fn build_http_all_diagnostics_zip_from_dir(
             zip_name.push_str(&sf);
         }
     }
+    if !branches.is_empty() {
+        let sb = sanitize_stem(&branches);
+        if !sb.is_empty() {
+            zip_name.push_str("-b_");
+            zip_name.push_str(&sb);
+        }
+    }
     zip_name.push_str(".zip");
 
     Ok((zip_name, build_zip_archive(&zip_entries)))
@@ -1003,11 +1053,13 @@ fn build_http_all_diagnostics_zip_from_dir(
 fn build_http_all_diagnostics_zip(
     query_type: Option<&str>,
     query_filter: Option<&str>,
+    query_branch: Option<&str>,
 ) -> Result<(String, Vec<u8>), (u16, String)> {
     build_http_all_diagnostics_zip_from_dir(
         std::path::Path::new("diagnostic_files"),
         query_type,
         query_filter,
+        query_branch,
     )
 }
 
@@ -3340,6 +3392,7 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
             if path == "/download_log" {
                 let mut type_param: Option<String> = None;
                 let mut filter_param: Option<String> = None;
+                let mut branch_param: Option<String> = None;
                 if let Some(qs) = raw_query {
                     for pair in qs.split('&') {
                         if let Some((k, v)) = pair.split_once('=') {
@@ -3359,11 +3412,24 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
                                     }
                                     None => filter_param = Some(v.to_string()),
                                 }
+                            } else if k.eq_ignore_ascii_case("b") || k.eq_ignore_ascii_case("branch")
+                            {
+                                match &mut branch_param {
+                                    Some(existing) => {
+                                        existing.push(',');
+                                        existing.push_str(v);
+                                    }
+                                    None => branch_param = Some(v.to_string()),
+                                }
                             }
                         }
                     }
                 }
-                match build_http_all_diagnostics_zip(type_param.as_deref(), filter_param.as_deref()) {
+                match build_http_all_diagnostics_zip(
+                    type_param.as_deref(),
+                    filter_param.as_deref(),
+                    branch_param.as_deref(),
+                ) {
                     Ok((zip_name, zip_bytes)) => {
                         let resp_head = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename=\"{zip_name}\"\r\n{rate_headers}Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -3868,6 +3934,7 @@ mod tests {
             &tmp,
             Some("crash,object,app"),
             Some("warn,error"),
+            None,
         )
         .unwrap();
         assert_eq!(fname, "all-player-logs-crash_object_app-warn_error.zip");
@@ -3884,7 +3951,7 @@ mod tests {
 
         // Filtered by type=crash only (unfiltered lines)
         let (crash_name, crash_zip) =
-            build_http_all_diagnostics_zip_from_dir(&tmp, Some("crash"), None).unwrap();
+            build_http_all_diagnostics_zip_from_dir(&tmp, Some("crash"), None, None).unwrap();
         assert_eq!(crash_name, "all-player-logs-crash.zip");
         let crash_eocd = crash_zip.len() - 22;
         assert_eq!(u16::from_le_bytes([crash_zip[crash_eocd + 10], crash_zip[crash_eocd + 11]]), 1);
@@ -3892,16 +3959,78 @@ mod tests {
 
         // Unfiltered download includes all 5 files across both players
         let (all_name, all_zip) =
-            build_http_all_diagnostics_zip_from_dir(&tmp, None, None).unwrap();
+            build_http_all_diagnostics_zip_from_dir(&tmp, None, None, None).unwrap();
         assert_eq!(all_name, "all-player-logs.zip");
         let all_eocd = all_zip.len() - 22;
         assert_eq!(u16::from_le_bytes([all_zip[all_eocd + 10], all_zip[all_eocd + 11]]), 5);
 
-        // Invalid filter / type returns 400
-        let err = build_http_all_diagnostics_zip_from_dir(&tmp, None, Some("warn;rm -rf")).unwrap_err();
+        // Invalid filter / type / branch returns 400
+        let err = build_http_all_diagnostics_zip_from_dir(&tmp, None, Some("warn;rm -rf"), None).unwrap_err();
         assert_eq!(err.0, 400);
-        let err2 = build_http_all_diagnostics_zip_from_dir(&tmp, Some("../etc"), None).unwrap_err();
+        let err2 = build_http_all_diagnostics_zip_from_dir(&tmp, Some("../etc"), None, None).unwrap_err();
         assert_eq!(err2.0, 400);
+        let err3 = build_http_all_diagnostics_zip_from_dir(&tmp, None, None, Some("9ec3167;id")).unwrap_err();
+        assert_eq!(err3.0, 400);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn download_log_branch_query_filters_by_app_logs_build_commit() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mc3dr_diag_branch_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let p1 = tmp.join("alice@11111111");
+        let p2 = tmp.join("bob@22222222");
+        let p3 = tmp.join("charlie@33333333");
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+        std::fs::create_dir_all(&p3).unwrap();
+
+        std::fs::write(
+            p1.join("app_logs.txt"),
+            "Session Started: 2026-12-09 16:00:00 UTC\nBuild Commit:    9ec3167\n[    1.000] [warn  ] [t0001] alice warn\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p1.join("object_logs.txt"),
+            "[    2.000] [WARN  ] [OBJ3D] alice obj warn\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p2.join("app_logs.txt"),
+            "Session Started: 2026-12-09 16:00:00 UTC\nBuild Commit:    ede9d85\n[    1.000] [warn  ] [t0002] bob warn\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p3.join("crash_log.txt"),
+            "Build Commit: 9ec3167-dirty\n[    3.000] [error ] [t0003] charlie crash\n",
+        )
+        .unwrap();
+
+        // ?b=9ec3167 includes alice (exact match via app_logs.txt) + charlie (prefix match via crash_log.txt), excludes bob
+        let (fname, zip) = build_http_all_diagnostics_zip_from_dir(
+            &tmp,
+            None,
+            Some("warn,error"),
+            Some("9ec3167"),
+        )
+        .unwrap();
+        assert_eq!(fname, "all-player-logs-warn_error-b_9ec3167.zip");
+        let eocd = zip.len() - 22;
+        assert_eq!(u16::from_le_bytes([zip[eocd + 10], zip[eocd + 11]]), 3);
+        let zip_text = String::from_utf8_lossy(&zip);
+        assert!(zip_text.contains("alice@11111111/app_logs.txt"));
+        assert!(zip_text.contains("alice@11111111/object_logs.txt"));
+        assert!(zip_text.contains("charlie@33333333/crash_log.txt"));
+        assert!(!zip_text.contains("bob@22222222"));
+
+        // Non-matching branch returns 404
+        let not_found = build_http_all_diagnostics_zip_from_dir(&tmp, None, None, Some("deadbeef"))
+            .unwrap_err();
+        assert_eq!(not_found.0, 404);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
