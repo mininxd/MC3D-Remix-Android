@@ -17,6 +17,7 @@ bool IsCollectionRow(int row_id);
 const app::rows::Row* CollectionRows(size_t* count);
 std::string FormatCollectionRowValue(int row_id, int step);
 bool BetaFeaturesActive();
+bool IsOnlineCruiseActive();
 std::string ActiveSaveName();
 std::string EffectiveOnlineNickname();
 

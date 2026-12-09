@@ -2022,7 +2022,10 @@ X86_FUNC(sub_00332EF0) {
     }
     const uint32_t frame = g_envmap_frame++;
     const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
-    g_envmap_run_pass = !in_city_map && (enabled || (frame < 2u));
+    // In Online Cruise ONLY, throttle the expensive 256x256 6-face cubemap re-render to 1/4 rate
+    // (offline singleplayer remains every-frame) to cut geometry/GPU overhead on chrome-heavy SUVs.
+    const bool online_throttle = game::cheats::IsOnlineCruiseActive() && frame >= 2u && ((frame & 3u) != 0u);
+    g_envmap_run_pass = !in_city_map && !online_throttle && (enabled || (frame < 2u));
     if (!g_envmap_run_pass) {
         ctx.esp += 4u;  // __thiscall ret 0
         return;
@@ -2033,7 +2036,8 @@ X86_FUNC(sub_00332EF0) {
 X86_EXTERN_FUNC(__imp__sub_00332460);
 X86_FUNC(sub_00332460) {
     if (game::Telemetry().in_city_map.load(std::memory_order_relaxed) ||
-        (game::Opt().reflections == 0u && ctx.ecx == g_envmap_last_mgr && !g_envmap_run_pass)) {
+        (ctx.ecx == g_envmap_last_mgr && !g_envmap_run_pass &&
+         (game::Opt().reflections == 0u || game::cheats::IsOnlineCruiseActive()))) {
         ctx.esp += 4u;  // __thiscall ret 0
         return;
     }

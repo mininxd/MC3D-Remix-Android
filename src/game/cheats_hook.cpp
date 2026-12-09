@@ -61,7 +61,9 @@ X86_EXTERN_FUNC(__imp__sub_0006CC90);
 X86_EXTERN_FUNC(__imp__sub_00080C10);
 X86_EXTERN_FUNC(__imp__sub_00080D10);
 X86_EXTERN_FUNC(__imp__sub_000BFFB0);
+X86_EXTERN_FUNC(__imp__sub_000FA5A0);
 X86_EXTERN_FUNC(__imp__sub_000FDC60);
+X86_EXTERN_FUNC(__imp__sub_00122A80);
 X86_EXTERN_FUNC(__imp__sub_00124FF0);
 X86_EXTERN_FUNC(__imp__sub_0012C6B0);
 X86_EXTERN_FUNC(__imp__sub_00154B10);
@@ -69,11 +71,17 @@ X86_EXTERN_FUNC(__imp__sub_001C11C0);
 X86_EXTERN_FUNC(__imp__sub_001E43C0);
 X86_EXTERN_FUNC(__imp__sub_001E4710);
 X86_EXTERN_FUNC(__imp__sub_001EE1A0);
+X86_EXTERN_FUNC(__imp__sub_00297CB0);
 X86_EXTERN_FUNC(__imp__sub_002A0F90);
 X86_EXTERN_FUNC(__imp__sub_002A39B0);
 X86_EXTERN_FUNC(__imp__sub_002A4410);
 X86_EXTERN_FUNC(__imp__sub_002A45C0);
+X86_EXTERN_FUNC(__imp__sub_002A7700);
+X86_EXTERN_FUNC(__imp__sub_002A7A30);
+X86_EXTERN_FUNC(__imp__sub_002AA2A0);
+X86_EXTERN_FUNC(__imp__sub_002AAA60);
 X86_EXTERN_FUNC(__imp__sub_002C0C60);
+X86_EXTERN_FUNC(__imp__sub_002C1040);
 X86_EXTERN_FUNC(__imp__sub_002C1520);
 X86_EXTERN_FUNC(__imp__sub_002C79E0);
 X86_EXTERN_FUNC(__imp__sub_00344720);
@@ -1513,6 +1521,10 @@ std::unordered_map<uint32_t, uint32_t> g_amb_to_peer;          // amb_va -> play
 std::unordered_map<uint32_t, uint32_t> g_racer_to_peer;        // racer_va -> player_id (mcRacer race cars)
 std::atomic<bool> g_has_hijacked_cars{false};
 std::atomic<bool> g_online_cruise_active{false};
+
+bool IsOnlineCruiseActive() {
+    return game::Opt().online_mode && g_online_cruise_active.load(std::memory_order_relaxed);
+}
 std::atomic<float> g_online_local_zone_scale_atomic{1.0f};
 std::atomic<bool> g_local_car_valid{false};
 std::atomic<float> g_local_car_x{0.0f};
@@ -3437,6 +3449,30 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
         }
         online::SetPeerRenderState(peer.player_id, true, render_x, render_y, render_z, eff_occluded);
     }
+
+    // Online-only geometry reduction for non-hijacked civilian NPC ambient traffic beyond 32 m:
+    // lowers background traffic mesh density without touching online player cars or offline singleplayer.
+    if (have_local && pool_ready && amb_array != 0u && amb_count > 0u) {
+        std::lock_guard<std::mutex> lock(g_remote_cars_mu);
+        for (uint32_t i = 0u; i < amb_count; ++i) {
+            const uint32_t amb_va = amb_array + i * kAmbientStride;
+            if (g_amb_to_peer.find(amb_va) != g_amb_to_peer.end()) continue;
+            if (!safe_mem::CanAccess(amb_va, kAmbientStride)) continue;
+            const float ax = ReadGuestFloat(amb_va + 0x58u, lx);
+            const float ay = ReadGuestFloat(amb_va + 0x5Cu, ly);
+            const float az = ReadGuestFloat(amb_va + 0x60u, lz);
+            const float adx = ax - lx;
+            const float ady = ay - ly;
+            const float adz = az - lz;
+            if ((adx * adx + ady * ady + adz * adz) >= (32.0f * 32.0f)) {
+                const uint8_t cur_lod = safe_mem::Read8(amb_va + 0xB1u, 0u);
+                if (cur_lod == 0u) {
+                    WriteByteFlag(amb_va + 0xB1u, 1u);
+                }
+            }
+        }
+    }
+
     RefreshOnlineExtraSlotTable();
 }
 
@@ -3749,10 +3785,12 @@ thread_local uint32_t g_temp_unpaused_state_mgr = 0u;
 // vehBikePhysics sub_0012C6B0, phCollider substep sub_002A39B0) by the player's own Zone timescale.
 thread_local float g_online_local_zone_scale = 1.0f;
 thread_local bool g_local_zone_dt_applied = false;
+thread_local uint32_t g_online_local_player_va = 0u;
 thread_local uint32_t g_online_local_player_veh_va = 0u;
 thread_local uint32_t g_online_local_player_veh_phys_va = 0u;
 thread_local uint32_t g_online_local_player_collider_va = 0u;
 thread_local uint32_t g_online_local_player_inst_va = 0u;
+thread_local uint32_t g_online_local_player_col_inst_va = 0u;
 thread_local uint32_t g_online_local_player_ics_va = 0u;
 
 // Automatic FPS-driven + crowd-driven dynamic remote-car geometry/LOD & slot sleep (zero new UI settings):
@@ -3766,8 +3804,10 @@ struct OnlineExtraSlotInfo {
     uint32_t veh_phys_va = 0u;
     uint32_t collider_va = 0u;
     uint32_t inst_va = 0u;
+    uint32_t col_inst_va = 0u;
     float speed_kmh = 0.0f;
     float dist_player = 9999.0f;
+    uint32_t dist_rank = 99u;
     bool bound = false;
     bool native_ai_driven = false;
     bool culled_far = false;
@@ -3776,6 +3816,7 @@ struct OnlineExtraSlotInfo {
 
 struct OnlineAmbientGhostEntry {
     uint32_t inst_va = 0u;
+    uint32_t col_inst_va = 0u;
     uint32_t collider_va = 0u;
     bool ghost = false;
 };
@@ -3786,6 +3827,10 @@ thread_local uint32_t g_online_extra_slot_count = 0u;
 thread_local OnlineAmbientGhostEntry g_online_ambient_ghosts[kMaxTrackedOnlineSlots]{};
 thread_local uint32_t g_online_ambient_ghost_count = 0u;
 thread_local uint32_t g_remote_lod_tier = 0u;  // 0..3 effective dynamic LOD pressure
+thread_local uint32_t g_active_ghost_probe_exclude_inst = 0u;
+thread_local bool g_in_online_remote_car_draw = false;
+thread_local float g_cur_remote_draw_dist = 0.0f;
+thread_local uint32_t g_cur_remote_draw_rank = 0u;
 
 struct DynamicRemoteLodController {
     using Clock = std::chrono::steady_clock;
@@ -3929,15 +3974,21 @@ void RefreshOnlineExtraSlotTable() {
 
     const uint32_t car_mgr = safe_mem::Read32(0x00558814u, 0u);
     const uint32_t local_player = car_mgr ? safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
+    g_online_local_player_va = local_player;
     g_online_local_player_veh_va = local_player ? safe_mem::Read32(local_player + 0x14u, 0u) : 0u;
     g_online_local_player_inst_va =
         (g_online_local_player_veh_va && safe_mem::CanAccess(g_online_local_player_veh_va + 0x1Cu, 4u))
             ? safe_mem::Read32(g_online_local_player_veh_va + 0x1Cu, 0u)
             : 0u;
+    g_online_local_player_col_inst_va = 0u;
     if (g_online_local_player_veh_va && safe_mem::CanAccess(g_online_local_player_veh_va + 0x0Cu, 4u)) {
         const uint32_t lp_phys = safe_mem::Read32(g_online_local_player_veh_va + 0x08u, 0u);
         if (lp_phys && safe_mem::CanAccess(lp_phys + 0x6Cu, 4u)) {
             g_online_local_player_collider_va = safe_mem::Read32(lp_phys + 0x68u, 0u);
+            if (g_online_local_player_collider_va &&
+                safe_mem::CanAccess(g_online_local_player_collider_va + 0x04u, 4u)) {
+                g_online_local_player_col_inst_va = safe_mem::Read32(g_online_local_player_collider_va + 0x04u, 0u);
+            }
         }
     }
 
@@ -3951,6 +4002,9 @@ void RefreshOnlineExtraSlotTable() {
                 e.inst_va = hc.amb_va + 0x24u;
                 e.collider_va = safe_mem::CanAccess(hc.amb_va + 0x13Cu, 4u)
                                     ? safe_mem::Read32(hc.amb_va + 0x13Cu, 0u)
+                                    : 0u;
+                e.col_inst_va = (e.collider_va && safe_mem::CanAccess(e.collider_va + 0x04u, 4u))
+                                    ? safe_mem::Read32(e.collider_va + 0x04u, 0u)
                                     : 0u;
                 e.ghost = hc.ghost_active;
                 g_online_ambient_ghosts[amb_ghost_count++] = e;
@@ -4017,6 +4071,9 @@ void RefreshOnlineExtraSlotTable() {
             const uint32_t inst_va = safe_mem::CanAccess(veh_va + 0x20u, 4u)
                                          ? safe_mem::Read32(veh_va + 0x1Cu, 0u)
                                          : 0u;
+            const uint32_t col_inst_va = (collider && safe_mem::CanAccess(collider + 0x04u, 4u))
+                                             ? safe_mem::Read32(collider + 0x04u, 0u)
+                                             : 0u;
 
             OnlineExtraSlotInfo info{};
             info.racer_va = racer_va;
@@ -4024,6 +4081,7 @@ void RefreshOnlineExtraSlotTable() {
             info.veh_phys_va = veh_phys;
             info.collider_va = collider;
             info.inst_va = inst_va;
+            info.col_inst_va = col_inst_va;
 
             auto mit = g_racer_to_peer.find(racer_va);
             if (mit != g_racer_to_peer.end()) {
@@ -4070,6 +4128,18 @@ void RefreshOnlineExtraSlotTable() {
         }
     }
     g_online_extra_slot_count = out_count;
+    // Compute nearest-first distance rank across bound online remote cars for Online-only pass budgeting
+    for (uint32_t i = 0u; i < out_count; ++i) {
+        if (!g_online_extra_slots[i].bound) continue;
+        uint32_t rank = 0u;
+        const float di = g_online_extra_slots[i].dist_player;
+        for (uint32_t j = 0u; j < out_count; ++j) {
+            if (j == i || !g_online_extra_slots[j].bound) continue;
+            const float dj = g_online_extra_slots[j].dist_player;
+            if (dj < di || (dj == di && j < i)) ++rank;
+        }
+        g_online_extra_slots[i].dist_rank = rank;
+    }
     g_remote_lod_tier = dynamic_lod_on ? g_dynamic_remote_lod.Tick(nearby_bound) : 0u;
 }
 
@@ -4105,12 +4175,21 @@ const OnlineExtraSlotInfo* FindOnlineSlotByCollider(uint32_t collider_va) {
     return nullptr;
 }
 
+bool IsLocalPlayerCollisionSide(uint32_t collider_va, uint32_t inst_va) {
+    if (collider_va != 0u && collider_va == g_online_local_player_collider_va) return true;
+    if (inst_va != 0u &&
+        (inst_va == g_online_local_player_inst_va || inst_va == g_online_local_player_col_inst_va)) {
+        return true;
+    }
+    return false;
+}
+
 bool ClassifyRemoteOnlineCollisionSide(uint32_t collider_va, uint32_t inst_va, bool& out_is_ghost) {
     for (uint32_t i = 0u; i < g_online_extra_slot_count; ++i) {
         const auto& s = g_online_extra_slots[i];
         if (!s.bound) continue;
         if ((collider_va != 0u && s.collider_va == collider_va) ||
-            (inst_va != 0u && s.inst_va == inst_va)) {
+            (inst_va != 0u && (s.inst_va == inst_va || s.col_inst_va == inst_va))) {
             out_is_ghost = s.ghost;
             return true;
         }
@@ -4118,13 +4197,45 @@ bool ClassifyRemoteOnlineCollisionSide(uint32_t collider_va, uint32_t inst_va, b
     for (uint32_t i = 0u; i < g_online_ambient_ghost_count; ++i) {
         const auto& a = g_online_ambient_ghosts[i];
         if ((collider_va != 0u && a.collider_va == collider_va) ||
-            (inst_va != 0u && a.inst_va == inst_va)) {
+            (inst_va != 0u && (a.inst_va == inst_va || a.col_inst_va == inst_va))) {
             out_is_ghost = a.ghost;
             return true;
         }
     }
     return false;
 }
+
+bool ShouldSkipOnlineGhostInstPair(uint32_t inst_a, uint32_t inst_b) {
+    if (!inst_a || !inst_b || !game::Opt().online_mode ||
+        !g_online_cruise_active.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (g_online_extra_slot_count == 0u && g_online_ambient_ghost_count == 0u) return false;
+
+    const bool local_a = IsLocalPlayerCollisionSide(0u, inst_a);
+    const bool local_b = IsLocalPlayerCollisionSide(0u, inst_b);
+    bool ghost_a = false;
+    bool ghost_b = false;
+    const bool remote_a = !local_a && ClassifyRemoteOnlineCollisionSide(0u, inst_a, ghost_a);
+    const bool remote_b = !local_b && ClassifyRemoteOnlineCollisionSide(0u, inst_b, ghost_b);
+
+    const bool local_ghost_on = BetaFeaturesActive() && game::Opt().online_ghost_mode;
+    if ((local_a && remote_b) && (local_ghost_on || ghost_b)) return true;
+    if ((local_b && remote_a) && (local_ghost_on || ghost_a)) return true;
+    if ((remote_a && remote_b) && (ghost_a || ghost_b)) return true;
+    return false;
+}
+
+struct ScopedGhostProbeContext {
+    uint32_t prev_exclude = 0u;
+    explicit ScopedGhostProbeContext(uint32_t exclude_inst_va) {
+        prev_exclude = g_active_ghost_probe_exclude_inst;
+        g_active_ghost_probe_exclude_inst = exclude_inst_va;
+    }
+    ~ScopedGhostProbeContext() {
+        g_active_ghost_probe_exclude_inst = prev_exclude;
+    }
+};
 
 bool ShouldSkipOnlineGhostCollision(uint32_t impact_va) {
     if (!impact_va || !game::Opt().online_mode ||
@@ -4139,12 +4250,8 @@ bool ShouldSkipOnlineGhostCollision(uint32_t impact_va) {
     const uint32_t inst_a = safe_mem::Read32(impact_va + 0x20B4u, 0u);
     const uint32_t inst_b = safe_mem::Read32(impact_va + 0x20B8u, 0u);
 
-    const bool local_a =
-        (col_a != 0u && col_a == g_online_local_player_collider_va) ||
-        (inst_a != 0u && inst_a == g_online_local_player_inst_va);
-    const bool local_b =
-        (col_b != 0u && col_b == g_online_local_player_collider_va) ||
-        (inst_b != 0u && inst_b == g_online_local_player_inst_va);
+    const bool local_a = IsLocalPlayerCollisionSide(col_a, inst_a);
+    const bool local_b = IsLocalPlayerCollisionSide(col_b, inst_b);
 
     bool ghost_a = false;
     bool ghost_b = false;
@@ -4164,12 +4271,24 @@ bool ShouldSleepOnlineSlotSim(const OnlineExtraSlotInfo* slot) {
     return (!slot->native_ai_driven && slot->culled_far);
 }
 
+bool ShouldSkipOnlineRemoteGlowDraw() {
+    if (!g_in_online_remote_car_draw) return false;
+    return (g_cur_remote_draw_dist >= 28.0f || g_cur_remote_draw_rank >= 3u);
+}
+
 struct ScopedDynamicRemoteCarDraw {
     bool skip_draw = false;
     uint32_t lod_byte_va = 0u;
     uint8_t saved_lod_byte = 0u;
+    bool prev_in_remote = false;
+    float prev_dist = 0.0f;
+    uint32_t prev_rank = 0u;
 
     ScopedDynamicRemoteCarDraw(uint32_t veh_model_va, uint32_t pass_flags) {
+        prev_in_remote = g_in_online_remote_car_draw;
+        prev_dist = g_cur_remote_draw_dist;
+        prev_rank = g_cur_remote_draw_rank;
+
         if (!veh_model_va || g_online_extra_slot_count == 0u ||
             !safe_mem::CanAccess(veh_model_va - 4u, 0xCCu)) {
             return;
@@ -4184,14 +4303,6 @@ struct ScopedDynamicRemoteCarDraw {
             return;
         }
 
-        // Dynamic Player LOD (Beta Feature, OFF by default): keep full native High LOD unless Beta Features + toggle are ON.
-        if (!BetaFeaturesActive() || !game::Opt().online_dynamic_lod) return;
-
-        // Only engage Dynamic Player LOD when moving fast (keep full High LOD when parked or cruising slow).
-        const float local_speed_kmh = std::fabs(game::Telemetry().speed_kmh.load(std::memory_order_relaxed));
-        const float eff_speed_kmh = std::max(local_speed_kmh, slot->speed_kmh);
-        if (eff_speed_kmh < kDynamicLodMinSpeedKmh) return;
-
         const float cx = ReadGuestFloat(veh_model_va + 0xBCu, 0.0f);
         const float cy = ReadGuestFloat(veh_model_va + 0xC0u, 0.0f);
         const float cz = ReadGuestFloat(veh_model_va + 0xC4u, 0.0f);
@@ -4202,6 +4313,36 @@ struct ScopedDynamicRemoteCarDraw {
         const float dy = cy - cam_y;
         const float dz = cz - cam_z;
         const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+        g_in_online_remote_car_draw = true;
+        g_cur_remote_draw_dist = dist;
+        g_cur_remote_draw_rank = slot->dist_rank;
+
+        // Online-only geometry & multi-pass overdraw reduction (active ONLY in Online Cruise, keeps 100% High-LOD
+        // exterior body meshes so cars NEVER disappear, while eliminating heavy cabin/driver/shadow/neon overdraw
+        // on large SUVs like 300C & Escalade EXT):
+        // - Driver & interior cabin geometry (0x80): only draw for the closest 2 remote cars within 18m.
+        // - Projected shadow (0x400) & underglow/neon (0x04): only draw for the closest 3 remote cars within 30m.
+        if (pass_flags == 0x80u && (dist >= 18.0f || slot->dist_rank >= 2u)) {
+            skip_draw = true;
+            return;
+        }
+        if (pass_flags == 0x400u && (dist >= 30.0f || slot->dist_rank >= 3u)) {
+            skip_draw = true;
+            return;
+        }
+        if (pass_flags == 0x04u && (dist >= 30.0f || slot->dist_rank >= 3u)) {
+            skip_draw = true;
+            return;
+        }
+
+        // Dynamic Player LOD (Beta Feature, OFF by default): keep full native High LOD unless Beta Features + toggle are ON.
+        if (!BetaFeaturesActive() || !game::Opt().online_dynamic_lod) return;
+
+        // Only engage Dynamic Player LOD when moving fast (keep full High LOD when parked or cruising slow).
+        const float local_speed_kmh = std::fabs(game::Telemetry().speed_kmh.load(std::memory_order_relaxed));
+        const float eff_speed_kmh = std::max(local_speed_kmh, slot->speed_kmh);
+        if (eff_speed_kmh < kDynamicLodMinSpeedKmh) return;
 
         // Disable Dynamic Player LOD completely whenever the remote car is close to the player or camera.
         float dist_player = slot->dist_player;
@@ -4218,9 +4359,6 @@ struct ScopedDynamicRemoteCarDraw {
         const uint32_t speed_tier = (eff_speed_kmh >= 190.0f) ? 3u : ((eff_speed_kmh >= 125.0f) ? 2u : 1u);
         const uint32_t tier = std::min<uint32_t>(3u, std::max(g_remote_lod_tier, speed_tier));
 
-        // Never distance-cull the main car body (0x100) and NEVER shrink [md + 0x386C..0x3878] thresholds
-        // (shrinking rmcLodGroup distance thresholds causes distant custom parts/cars to cull invisible!).
-        // Only skip non-essential secondary passes (driver, shadow, underglow) at distance.
         if (pass_flags == 0x80u && dist >= kRemoteDriverDistByTier[tier]) {
             skip_draw = true;
             return;
@@ -4266,6 +4404,9 @@ struct ScopedDynamicRemoteCarDraw {
     }
 
     ~ScopedDynamicRemoteCarDraw() {
+        g_in_online_remote_car_draw = prev_in_remote;
+        g_cur_remote_draw_dist = prev_dist;
+        g_cur_remote_draw_rank = prev_rank;
         if (lod_byte_va != 0u) {
             WriteByteFlag(lod_byte_va, saved_lod_byte);
         }
@@ -4274,6 +4415,22 @@ struct ScopedDynamicRemoteCarDraw {
 
 bool IsOnlineLivePauseActive() {
     return g_temp_unpaused_for_online;
+}
+
+void DisableOnlineJumpAndCameraSlowMo(uint32_t player_car_va) {
+    if (!player_car_va || !safe_mem::CanAccess(player_car_va + 0x260u, 0x60u)) return;
+    // MC3 mcPlayer has two camera/stunt slow-motion timers separate from real Zone (+0xFC / +0x110):
+    //   +0x260 (scale at +0x274): Jump / Stunt Camera slow-motion
+    //   +0x2A4 (scale at +0x2B8): Look-Back / Crash / Secondary Camera slow-motion
+    // Disable both in Online Cruise so jumping or looking back never slows down your car or the world!
+    for (uint32_t off : {0x260u, 0x2A4u}) {
+        const uint32_t base_va = player_car_va + off;
+        kernel::W32(base_va + 0x00u, 2u);       // state = idle
+        WriteByteFlag(base_va + 0x04u, 0u);     // active = false
+        WriteGuestFloat(base_va + 0x0Cu, 1.0f); // start scale = 1.0
+        WriteGuestFloat(base_va + 0x10u, 1.0f); // end scale = 1.0
+        WriteGuestFloat(base_va + 0x14u, 1.0f); // current scale (+0x274 / +0x2B8) = 1.0
+    }
 }
 
 void PrepareOnlineCruiseZoneBeforePlayerUpdate(uint32_t player_car_va) {
@@ -4285,6 +4442,8 @@ void PrepareOnlineCruiseZoneBeforePlayerUpdate(uint32_t player_car_va) {
     const uint32_t local_player = car_mgr ? safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
     if (local_player == 0u || player_car_va != local_player) return;
 
+    g_online_local_player_va = local_player;
+    DisableOnlineJumpAndCameraSlowMo(player_car_va);
     // Feed the true previous local Zone scale into [0x004AD838] during mcPlayer::Update so MC3's native
     // Zone controller (sub_002C1040 / sub_002CB150) ramps in and out smoothly just like singleplayer.
     WriteGuestFloat(0x004AD838u, std::clamp(g_online_local_zone_scale, 0.25f, 1.0f));
@@ -4294,10 +4453,12 @@ void UpdateOnlineCruiseZoneIsolation(uint32_t player_car_va) {
     if (!game::Opt().online_mode ||
         !g_online_cruise_active.load(std::memory_order_relaxed) || !player_car_va) {
         g_online_local_zone_scale = 1.0f;
+        g_online_local_player_va = 0u;
         g_online_local_player_veh_va = 0u;
         g_online_local_player_veh_phys_va = 0u;
         g_online_local_player_collider_va = 0u;
         g_online_local_player_inst_va = 0u;
+        g_online_local_player_col_inst_va = 0u;
         g_online_local_player_ics_va = 0u;
         g_online_local_zone_scale_atomic.store(1.0f, std::memory_order_relaxed);
         return;
@@ -4308,13 +4469,9 @@ void UpdateOnlineCruiseZoneIsolation(uint32_t player_car_va) {
     const uint32_t local_player = car_mgr ? safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
     if (local_player == 0u || player_car_va != local_player) return;
 
-    // Capture the exact slow-motion scale MC3 just computed in sub_002C1520:
-    // min([player+0x110], [player+0x274], [player+0x2B8]) -> [0x004AD838]
-    float zone_scale = ReadGuestFloat(0x004AD838u, 1.0f);
-    const float s110 = ReadGuestFloat(player_car_va + 0x110u, 1.0f);
-    const float s274 = ReadGuestFloat(player_car_va + 0x274u, 1.0f);
-    const float s2b8 = ReadGuestFloat(player_car_va + 0x2B8u, 1.0f);
-    zone_scale = std::min({zone_scale, s110, s274, s2b8});
+    // Force Jump & Look-Back Camera slow-motion OFF and capture ONLY real Zone ([player + 0x110])!
+    DisableOnlineJumpAndCameraSlowMo(player_car_va);
+    float zone_scale = ReadGuestFloat(player_car_va + 0x110u, 1.0f);
     if (!std::isfinite(zone_scale)) zone_scale = 1.0f;
     zone_scale = std::clamp(zone_scale, 0.25f, 1.0f);
 
@@ -4326,19 +4483,45 @@ void UpdateOnlineCruiseZoneIsolation(uint32_t player_car_va) {
     const uint32_t collider = (veh_phys && safe_mem::CanAccess(veh_phys + 0x68u, 4u))
                                   ? safe_mem::Read32(veh_phys + 0x68u, 0u)
                                   : 0u;
+    const uint32_t col_inst = (collider && safe_mem::CanAccess(collider + 0x04u, 4u))
+                                  ? safe_mem::Read32(collider + 0x04u, 0u)
+                                  : 0u;
     const uint32_t ics = (collider && safe_mem::CanAccess(collider + 0x10u, 4u))
                              ? safe_mem::Read32(collider + 0x10u, 0u)
                              : 0u;
 
     g_online_local_zone_scale = zone_scale;
+    g_online_local_player_va = local_player;
     g_online_local_player_veh_va = veh_p14;
     g_online_local_player_veh_phys_va = veh_phys;
     g_online_local_player_collider_va = collider;
     g_online_local_player_inst_va = veh_inst;
+    g_online_local_player_col_inst_va = col_inst;
     g_online_local_player_ics_va = ics;
     g_online_local_zone_scale_atomic.store(zone_scale, std::memory_order_relaxed);
 
     // Keep global world clock at 1.0x real speed so traffic, AI, and other online players never slow down
+    WriteGuestFloat(0x004AD838u, 1.0f);
+}
+
+void ScaleLocalZoneSpecialDt(X86Context& ctx) {
+    if (!game::Opt().online_mode || !g_online_cruise_active.load(std::memory_order_relaxed)) return;
+    if (g_online_local_player_va == 0u || ctx.ecx != (g_online_local_player_va + 0xC8u)) return;
+    const float s = g_online_local_zone_scale;
+    if (s >= 0.999f) return;
+    const uint32_t dt_va = ctx.esp + 4u;
+    if (!safe_mem::CanAccess(dt_va, 4u)) return;
+    const float dt = ReadGuestFloat(dt_va, 0.0f);
+    if (std::isfinite(dt) && dt > 1e-6f && dt < 0.5f) {
+        WriteGuestFloat(dt_va, dt * s);
+    }
+}
+
+void SuppressOnlineJumpSlowMoAroundCamera() {
+    if (!game::Opt().online_mode || !g_online_cruise_active.load(std::memory_order_relaxed)) return;
+    if (g_online_local_player_va != 0u) {
+        DisableOnlineJumpAndCameraSlowMo(g_online_local_player_va);
+    }
     WriteGuestFloat(0x004AD838u, 1.0f);
 }
 
@@ -4387,6 +4570,10 @@ struct ScopedLocalZoneTimescale {
 bool IsLocalPlayerVehSim(uint32_t veh_sim_va) {
     if (!veh_sim_va || g_online_local_player_veh_phys_va == 0u) return false;
     return safe_mem::Read32(veh_sim_va + 0x08u, 0u) == g_online_local_player_veh_phys_va;
+}
+
+bool IsLocalPlayerVehPhys(uint32_t veh_phys_va) {
+    return (veh_phys_va != 0u && veh_phys_va == g_online_local_player_veh_phys_va);
 }
 
 bool IsLocalPlayerCollider(uint32_t collider_va) {
@@ -4612,10 +4799,18 @@ X86_FUNC(sub_002C0C60) {
     }
 }
 
+// mcPlayerSpecial::Update (__thiscall void sub_002C1040(float dt) [ret 0x04]):
+// In Online Cruise, scale the Zone meter's dt argument by the local Zone timescale so Zone duration/timing
+// matches singleplayer slow-motion instead of draining at 1.0x world speed.
+X86_FUNC(sub_002C1040) {
+    game::cheats::ScaleLocalZoneSpecialDt(ctx);
+    __imp__sub_002C1040(ctx, base);
+}
+
 // mcPlayer::Update (__thiscall void sub_002C1520() [ret 0]):
-// 1. In Online Cruise, feed previous local Zone scale into [0x004AD838] during mcPlayer::Update so Zone ramps
-//    smoothly, capture the resulting local Zone slow-motion scale, and immediately restore [0x004AD838] = 1.0f
-//    so the world, traffic, AI, and other online players stay at real 1.0x speed.
+// 1. In Online Cruise, disable Jump/Look-Back Camera slow-motion (+0x260/+0x2A4), feed previous local Zone
+//    scale into [0x004AD838] during mcPlayer::Update so Zone ramps smoothly, capture ONLY real Zone (+0x110),
+//    and immediately restore [0x004AD838] = 1.0f so the world, traffic, AI, and other players stay at 1.0x.
 // 2. While paused in Online Mode, immediately brake-lock player driving controls after mcPlayer::Update so Pause Menu
 //    buttons never rev or steer the player car while it smoothly coasts/brakes live on screen.
 X86_FUNC(sub_002C1520) {
@@ -4627,9 +4822,10 @@ X86_FUNC(sub_002C1520) {
 }
 
 // mcPlayerCamera::Update (__thiscall void sub_002C79E0() [ret 0]):
-// During Online Live Pause (when [state_mgr+0x09] is temporarily cleared so the world runs live), route player
-// camera update to mcPlayerCamera::UpdatePaused (sub_002C8370 -> sub_002C5C80) with [state_mgr+0x09] = 1 so
-// Pause Camera Mode (screen 0x25, touch orbit/pinch & analog stick camera) works 100% natively!
+// 1. During Online Live Pause (when [state_mgr+0x09] is temporarily cleared so the world runs live), route player
+//    camera update to mcPlayerCamera::UpdatePaused (sub_002C8370 -> sub_002C5C80) with [state_mgr+0x09] = 1 so
+//    Pause Camera Mode (screen 0x25, touch orbit/pinch & analog stick camera) works 100% natively!
+// 2. In Online Cruise, suppress Jump / Look-Back Camera slow-motion triggers (+0x260 / +0x2A4) around camera update.
 X86_FUNC(sub_002C79E0) {
     if (game::cheats::IsOnlineLivePauseActive()) {
         const bool was_live = game::cheats::BeforePlayerStartInputOnlinePause();
@@ -4639,7 +4835,49 @@ X86_FUNC(sub_002C79E0) {
         }
         return;
     }
+    game::cheats::SuppressOnlineJumpSlowMoAroundCamera();
     __imp__sub_002C79E0(ctx, base);
+    game::cheats::SuppressOnlineJumpSlowMoAroundCamera();
+}
+
+// phLevel::GetCulledInstance (__thiscall phInst* sub_00297CB0(int idx, int bucket) [ret 0x08]):
+// Beta Ghost Mode: filter ghosted online car instances out of wheel suspension raycasts (TestProbe)
+// and center-car sphere/capsule sweeps (TestSphere/TestCapsule) so passing through the center of a
+// ghost car never causes wheel bumps or center collisions, while roads/walls/traffic stay 100% solid.
+X86_FUNC(sub_00297CB0) {
+    __imp__sub_00297CB0(ctx, base);
+    if (ctx.eax != 0u && game::cheats::g_active_ghost_probe_exclude_inst != 0u &&
+        game::cheats::ShouldSkipOnlineGhostInstPair(game::cheats::g_active_ghost_probe_exclude_inst, ctx.eax)) {
+        ctx.eax = 0u;
+    }
+}
+
+// phLevel::TestProbe (__thiscall bool sub_002AA2A0(seg, isect, excludeInst, ...) [ret 0x18]):
+X86_FUNC(sub_002AA2A0) {
+    const uint32_t exclude_inst = game::safe_mem::Read32(ctx.esp + 0x0Cu, 0u);
+    game::cheats::ScopedGhostProbeContext scoped(exclude_inst);
+    __imp__sub_002AA2A0(ctx, base);
+}
+
+// phLevel::TestProbeMulti (__thiscall int sub_002A7700(seg, isects, max, excludeInst, ...) [ret 0x28]):
+X86_FUNC(sub_002A7700) {
+    const uint32_t exclude_inst = game::safe_mem::Read32(ctx.esp + 0x10u, 0u);
+    game::cheats::ScopedGhostProbeContext scoped(exclude_inst);
+    __imp__sub_002A7700(ctx, base);
+}
+
+// phLevel::TestSphere (__thiscall bool sub_002A7A30(center, radius, isect, excludeInst, ...) [ret 0x1C]):
+X86_FUNC(sub_002A7A30) {
+    const uint32_t exclude_inst = game::safe_mem::Read32(ctx.esp + 0x10u, 0u);
+    game::cheats::ScopedGhostProbeContext scoped(exclude_inst);
+    __imp__sub_002A7A30(ctx, base);
+}
+
+// phLevel::TestCapsule (__thiscall bool sub_002AAA60(seg, radius, isect, excludeInst, ...) [ret 0x24]):
+X86_FUNC(sub_002AAA60) {
+    const uint32_t exclude_inst = game::safe_mem::Read32(ctx.esp + 0x10u, 0u);
+    game::cheats::ScopedGhostProbeContext scoped(exclude_inst);
+    __imp__sub_002AAA60(ctx, base);
 }
 
 // phImpact::TestPair (__thiscall bool sub_002A0F90(bool) [ret 0x04]):
@@ -4653,6 +4891,19 @@ X86_FUNC(sub_002A0F90) {
         return;
     }
     __imp__sub_002A0F90(ctx, base);
+}
+
+// vehCarSim::Update (__thiscall void sub_00122A80() [ret 0]):
+// 1. Skip simulation on sleeping unbound/far online extra mcRacer slots.
+// 2. During Online Cruise Zone, apply local Zone timescale across engine/drivetrain/steering/braking
+//    (sub_00122A80 reads [0x004B2D48] 8 times per frame) so Zone timing matches true slow-motion!
+X86_FUNC(sub_00122A80) {
+    if (game::cheats::ShouldSleepOnlineSlotSim(game::cheats::FindOnlineSlotByVehPhys(ctx.ecx))) {
+        ctx.esp += 4u;
+        return;
+    }
+    game::cheats::ScopedLocalZoneTimescale scoped(game::cheats::IsLocalPlayerVehPhys(ctx.ecx));
+    __imp__sub_00122A80(ctx, base);
 }
 
 // phCollider::Update (__thiscall void sub_002A45C0() [ret 0]):
@@ -4714,6 +4965,16 @@ X86_FUNC(sub_0012C6B0) {
     }
     game::cheats::ScopedLocalZoneTimescale scoped(game::cheats::IsLocalPlayerVehSim(ctx.ecx));
     __imp__sub_0012C6B0(ctx, base);
+}
+
+// vehCarLightGlow::Draw (__thiscall void sub_000FA5A0(uint32_t mode, void* mtx, uint32_t arg) [ret 0x0C]):
+// Online-only overdraw reduction: skip headlight-cone & glow quads on distant/crowd remote online cars.
+X86_FUNC(sub_000FA5A0) {
+    if (game::cheats::ShouldSkipOnlineRemoteGlowDraw()) {
+        ctx.esp += 16u;  // __thiscall ret 0x0C
+        return;
+    }
+    __imp__sub_000FA5A0(ctx, base);
 }
 
 // vehCarModel::Draw (__thiscall void sub_000FDC60(uint32_t pass_flags) [ret 0x04]):
