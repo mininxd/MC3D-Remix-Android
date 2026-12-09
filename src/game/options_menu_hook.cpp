@@ -151,10 +151,16 @@ void ClearNativeEntries() {
 
 bool IsValidMenuItemHandle(uint32_t handle) {
     if (!handle || handle == 0xCDCDCDCDu || handle == 0xDDDDDDDDu || handle == 0xFEEEFEEEu) return false;
-    if (!game::safe_mem::CanAccess(handle, 16u)) return false;
-    const uint32_t p0 = game::safe_mem::Read32(handle, 0u);
-    if (p0 == 0xCDCDCDCDu || p0 == 0xDDDDDDDDu || p0 == 0xFEEEFEEEu) return false;
-    if (p0 != 0u && !game::safe_mem::CanAccess(p0, 0x18u)) return false;
+    if (!game::safe_mem::CanAccess(handle, 0x10u)) return false;
+    // __imp__sub_00348D70 (CMenuList::SetItemText) reads [handle + 0x08] -> column array,
+    // then [cols_ptr + col_idx * 8] (col_idx = 2 -> +0x10) -> UTF-16 destination buffer.
+    // Note: [handle + 0x00] is the row index integer (0, 1, 2...), NOT a pointer!
+    const uint32_t cols_ptr = game::safe_mem::Read32(handle + 0x08u, 0u);
+    if (!cols_ptr || cols_ptr == 0xCDCDCDCDu || cols_ptr == 0xDDDDDDDDu || cols_ptr == 0xFEEEFEEEu) return false;
+    if (!game::safe_mem::CanAccess(cols_ptr + 0x10u, 4u)) return false;
+    const uint32_t str_buf = game::safe_mem::Read32(cols_ptr + 0x10u, 0u);
+    if (!str_buf || str_buf == 0xCDCDCDCDu || str_buf == 0xDDDDDDDDu || str_buf == 0xFEEEFEEEu) return false;
+    if (!game::safe_mem::CanAccess(str_buf, 4u)) return false;
     return true;
 }
 
@@ -221,7 +227,9 @@ std::string FormatEntryLabel(const NativeEntry& e) {
 }
 
 void UpdateListRowText(X86Context& ctx, uint8_t* base, uint32_t list_va, uint32_t handle, const std::string& text) {
-    if (!list_va || !IsValidMenuItemHandle(handle)) return;
+    if (!list_va || !game::safe_mem::CanAccess(list_va + 0x244u, 4u) || !IsValidMenuItemHandle(handle)) return;
+    const uint32_t col_defs = game::safe_mem::Read32(list_va + 0x244u, 0u);
+    if (!col_defs || !game::safe_mem::CanAccess(col_defs + 0x1Cu, 4u)) return;
     if (ctx.esp <= kScratchBytes + 64u) return;
 
     const SavedRegs saved = SavedRegs::Save(ctx);

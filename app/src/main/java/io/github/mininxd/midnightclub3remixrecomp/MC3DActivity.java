@@ -540,7 +540,6 @@ public class MC3DActivity extends SDLActivity {
         if (!installed.isEmpty()) msg.append(" (you have ").append(installed).append(")");
         msg.append('.');
         if (!r.changes.isEmpty()) msg.append("\n\nWhat's new:\n").append(r.changes);
-        msg.append("\n\nInstall it over this one: your settings and saves stay.");
         dialog = new AlertDialog.Builder(this)
                 .setTitle("Update available " + r.tag)
                 .setMessage(msg)
