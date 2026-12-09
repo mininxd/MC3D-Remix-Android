@@ -1,4 +1,5 @@
 #include "game/aspect_fix.h"
+#include "game/cheats_hook.h"
 #include "game/deferred_tss_guard.h"
 #include "game/effect_probe.h"
 #include "game/guest_mem_safe.h"
@@ -25,7 +26,16 @@
     }
 
 // High-level MC3D effect emitters (all X86_WEAK_FUNC in generated/game):
-WRAP_EFFECT_SCOPE(sub_000FA5A0, "NEON_GLOW", 16u)
+extern "C" void __imp__sub_000FA5A0(X86Context& ctx, uint8_t* base);
+extern "C" void sub_000FA5A0(X86Context& ctx, uint8_t* base) {
+    if (game::aspect_fix::ShouldSkipWorldForCityMap() ||
+        game::cheats::ShouldSkipOnlineRemoteGlowDraw()) {
+        ctx.esp += 16u;
+        return;
+    }
+    game::objlog::ScopedEffectContext eff_guard("NEON_GLOW");
+    __imp__sub_000FA5A0(ctx, base);
+}
 WRAP_EFFECT_SCOPE(sub_00099BB0, "CAR_LIGHT_FX", 4u)
 WRAP_EFFECT_SCOPE(sub_000992C0, "LIGHT_QUAD_FX", 28u)
 WRAP_EFFECT_SCOPE(sub_00039500, "PARTICLE_FX", 4u)

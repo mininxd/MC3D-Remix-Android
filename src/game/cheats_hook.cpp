@@ -61,7 +61,6 @@ X86_EXTERN_FUNC(__imp__sub_0006CC90);
 X86_EXTERN_FUNC(__imp__sub_00080C10);
 X86_EXTERN_FUNC(__imp__sub_00080D10);
 X86_EXTERN_FUNC(__imp__sub_000BFFB0);
-X86_EXTERN_FUNC(__imp__sub_000FA5A0);
 X86_EXTERN_FUNC(__imp__sub_000FDC60);
 X86_EXTERN_FUNC(__imp__sub_00122A80);
 X86_EXTERN_FUNC(__imp__sub_00124FF0);
@@ -4965,16 +4964,6 @@ X86_FUNC(sub_0012C6B0) {
     }
     game::cheats::ScopedLocalZoneTimescale scoped(game::cheats::IsLocalPlayerVehSim(ctx.ecx));
     __imp__sub_0012C6B0(ctx, base);
-}
-
-// vehCarLightGlow::Draw (__thiscall void sub_000FA5A0(uint32_t mode, void* mtx, uint32_t arg) [ret 0x0C]):
-// Online-only overdraw reduction: skip headlight-cone & glow quads on distant/crowd remote online cars.
-X86_FUNC(sub_000FA5A0) {
-    if (game::cheats::ShouldSkipOnlineRemoteGlowDraw()) {
-        ctx.esp += 16u;  // __thiscall ret 0x0C
-        return;
-    }
-    __imp__sub_000FA5A0(ctx, base);
 }
 
 // vehCarModel::Draw (__thiscall void sub_000FDC60(uint32_t pass_flags) [ret 0x04]):
