@@ -1725,6 +1725,12 @@ void FingerDown(SDL_FingerID id, float x, float y) {
         f.role = Role::Button;
         f.button = b;
         f.from_gas = (b == kIdxGas);
+        if (IsMenuDpad(b)) {
+            const int bit = kButtons[b].press - kBit;
+            if (bit >= 0 && bit < 4) {
+                g_pulse_until[bit] = std::max(g_pulse_until[bit], now + 45u);
+            }
+        }
         if ((b == kIdxCityLeft || b == kIdxCityRight) && !(game::Opt().tutorial_seen & kTutBitCityMap)) {
             game::Opt().tutorial_seen |= kTutBitCityMap;
             g_tut_save_pending.store(true, std::memory_order_relaxed);

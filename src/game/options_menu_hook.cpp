@@ -455,10 +455,13 @@ void RefreshVisibleRows(X86Context& ctx, uint8_t* base) {
     const uint32_t list_va = GetOptionScreenList(&active_owner);
     if (!list_va || list_va != g_entries_list_va) return;
     if (g_entries_owner_va != 0u && active_owner != g_entries_owner_va) return;
-    const uint32_t active_list = game::safe_mem::Read32(list_va + 0x258u, 0xFFFFFFFFu);
-    if (active_list >= 4u) return;
-    const uint32_t live_count = game::safe_mem::Read32(list_va + active_list * 4u + 0x238u, 0u);
-    if (live_count < g_entry_count) return;
+    // CMenuList double-buffers its columns: +0x258 is the back/populate buffer and +0x25C is the visible
+    // front buffer (they swap when the screen transition finishes, leaving +0x258 at 0 items!).
+    const uint32_t front_list = game::safe_mem::Read32(list_va + 0x25Cu, 0xFFFFFFFFu);
+    const uint32_t back_list = game::safe_mem::Read32(list_va + 0x258u, 0xFFFFFFFFu);
+    const uint32_t front_count = (front_list < 4u) ? game::safe_mem::Read32(list_va + front_list * 4u + 0x238u, 0u) : 0u;
+    const uint32_t back_count = (back_list < 4u) ? game::safe_mem::Read32(list_va + back_list * 4u + 0x238u, 0u) : 0u;
+    if (std::max(front_count, back_count) < g_entry_count) return;
     for (uint32_t i = 0; i < g_entry_count; ++i) {
         if (IsValidMenuItemHandle(g_entries[i].handle)) {
             UpdateListRowText(ctx, base, list_va, g_entries[i].handle, FormatEntryLabel(g_entries[i]));
