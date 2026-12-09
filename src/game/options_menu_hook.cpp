@@ -140,6 +140,23 @@ struct NativeEntry {
 
 NativeEntry g_entries[kMaxListItems]{};
 uint32_t g_entry_count = 0u;
+uint32_t g_entries_list_va = 0u;
+uint32_t g_entries_owner_va = 0u;
+
+void ClearNativeEntries() {
+    g_entry_count = 0u;
+    g_entries_list_va = 0u;
+    g_entries_owner_va = 0u;
+}
+
+bool IsValidMenuItemHandle(uint32_t handle) {
+    if (!handle || handle == 0xCDCDCDCDu || handle == 0xDDDDDDDDu || handle == 0xFEEEFEEEu) return false;
+    if (!game::safe_mem::CanAccess(handle, 16u)) return false;
+    const uint32_t p0 = game::safe_mem::Read32(handle, 0u);
+    if (p0 == 0xCDCDCDCDu || p0 == 0xDDDDDDDDu || p0 == 0xFEEEFEEEu) return false;
+    if (p0 != 0u && !game::safe_mem::CanAccess(p0, 0x18u)) return false;
+    return true;
+}
 
 constexpr uint32_t kStockGameOptionBaseIdx = 3u;
 NativeEntry g_stock_game_entries[kMaxListItems]{};
@@ -204,7 +221,7 @@ std::string FormatEntryLabel(const NativeEntry& e) {
 }
 
 void UpdateListRowText(X86Context& ctx, uint8_t* base, uint32_t list_va, uint32_t handle, const std::string& text) {
-    if (!handle || !game::safe_mem::CanAccess(handle, 16u)) return;
+    if (!list_va || !IsValidMenuItemHandle(handle)) return;
     if (ctx.esp <= kScratchBytes + 64u) return;
 
     const SavedRegs saved = SavedRegs::Save(ctx);
@@ -373,6 +390,8 @@ void PopulateNativeOptionsList(X86Context& ctx, uint8_t* base, uint32_t screen_v
         kMaxListItems, std::max<uint32_t>(1u, game::safe_mem::Read32(list_va + 0x230u, kMaxListItems)));
 
     g_entry_count = 0u;
+    g_entries_list_va = list_va;
+    g_entries_owner_va = owner_va;
     size_t total = 0;
     const app::rows::Row* rows = app::rows::Page(ToAppPage(page), &total);
     for (size_t i = 0; i < total && g_entry_count < list_cap; ++i) {
@@ -423,10 +442,17 @@ void PopulateNativeOptionsList(X86Context& ctx, uint8_t* base, uint32_t screen_v
 }
 
 void RefreshVisibleRows(X86Context& ctx, uint8_t* base) {
-    const uint32_t list_va = GetOptionScreenList();
-    if (!list_va) return;
+    if (g_entry_count == 0u) return;
+    uint32_t active_owner = 0u;
+    const uint32_t list_va = GetOptionScreenList(&active_owner);
+    if (!list_va || list_va != g_entries_list_va) return;
+    if (g_entries_owner_va != 0u && active_owner != g_entries_owner_va) return;
+    const uint32_t active_list = game::safe_mem::Read32(list_va + 0x258u, 0xFFFFFFFFu);
+    if (active_list >= 4u) return;
+    const uint32_t live_count = game::safe_mem::Read32(list_va + active_list * 4u + 0x238u, 0u);
+    if (live_count < g_entry_count) return;
     for (uint32_t i = 0; i < g_entry_count; ++i) {
-        if (g_entries[i].handle) {
+        if (IsValidMenuItemHandle(g_entries[i].handle)) {
             UpdateListRowText(ctx, base, list_va, g_entries[i].handle, FormatEntryLabel(g_entries[i]));
         }
     }
@@ -570,6 +596,7 @@ extern "C" void sub_0018C5A0(X86Context& ctx, uint8_t* base) {
         ctx.esp += 4u;
         return;
     }
+    ClearNativeEntries();
     g_entering_networking.store(true, std::memory_order_relaxed);
     g_native_page.store(static_cast<int>(NativePage::Networking), std::memory_order_relaxed);
     LOGI("[OK] options_menu: entering native Networking screen via Options (0x07)");
@@ -584,6 +611,7 @@ extern "C" void sub_0018C5A0(X86Context& ctx, uint8_t* base) {
 
 // Hide Networking item from Main Menu list unless "betaver" beta features cheat is active.
 extern "C" void sub_0018C770(X86Context& ctx, uint8_t* base) {
+    ClearNativeEntries();
     g_native_page.store(static_cast<int>(NativePage::None), std::memory_order_relaxed);
     g_entering_networking.store(false, std::memory_order_relaxed);
     g_server_status_credits_active = false;
@@ -753,6 +781,7 @@ extern "C" void sub_0018D610(X86Context& ctx, uint8_t* base) {
         ctx.esp += 4u;  // __thiscall ret 0
         return;
     }
+    ClearNativeEntries();
     g_native_page.store(static_cast<int>(NativePage::None));
     g_options_populated_touch_active.store(input::TouchActive(), std::memory_order_relaxed);
     bool inserted_audio = false;
@@ -773,11 +802,17 @@ extern "C" void sub_0018D610(X86Context& ctx, uint8_t* base) {
 // Live-rebuild root Options list when switching between touchscreen and external controller while Options is open,
 // and refresh native Networking rows when Android dialog text edits arrive.
 extern "C" void sub_0018D590(X86Context& ctx, uint8_t* base) {
-    if (g_native_page.load(std::memory_order_relaxed) == static_cast<int>(NativePage::Networking)) {
-        const bool edits_changed = app::rows::SyncNetworkingEdits();
-        const bool status_changed = online::ConsumeStatusChanged();
-        if (edits_changed || status_changed) {
-            RefreshVisibleRows(ctx, base);
+    if (g_native_page.load(std::memory_order_relaxed) == static_cast<int>(NativePage::Networking) &&
+        g_entry_count > 0u && ctx.ecx != 0u &&
+        (game::safe_mem::Read8(ctx.ecx + 0x44u, 0u) & 0x01u) != 0u) {
+        uint32_t active_owner = 0u;
+        const uint32_t list_va = GetOptionScreenList(&active_owner);
+        if (list_va != 0u && list_va == g_entries_list_va && active_owner == ctx.ecx) {
+            const bool edits_changed = app::rows::SyncNetworkingEdits();
+            const bool status_changed = online::ConsumeStatusChanged();
+            if (edits_changed || status_changed) {
+                RefreshVisibleRows(ctx, base);
+            }
         }
     }
     if (!g_rebuilding_options &&
@@ -862,7 +897,8 @@ extern "C" void sub_00163830(X86Context& ctx, uint8_t* base) {
     } else if ((action == kActionOptionsRoot || action == kActionGameOptions || action == kActionCredits) &&
                !g_backing_to_networking) {
         g_entering_networking.store(false, std::memory_order_relaxed);
-        g_native_page.store(static_cast<int>(NativePage::None));
+        ClearNativeEntries();
+    g_native_page.store(static_cast<int>(NativePage::None));
         online::SetServerStatusScreenOpen(false);
     }
     __imp__sub_00163830(ctx, base);
@@ -872,6 +908,7 @@ extern "C" void sub_00163830(X86Context& ctx, uint8_t* base) {
 extern "C" void sub_00163C40(X86Context& ctx, uint8_t* base) {
     const auto cur = static_cast<NativePage>(g_native_page.load(std::memory_order_relaxed));
     if (cur == NativePage::ServerStatus) {
+        ClearNativeEntries();
         online::SetServerStatusScreenOpen(false);
         g_entering_networking.store(true, std::memory_order_relaxed);
         g_native_page.store(static_cast<int>(NativePage::Networking), std::memory_order_relaxed);
@@ -880,6 +917,7 @@ extern "C" void sub_00163C40(X86Context& ctx, uint8_t* base) {
         g_backing_to_networking = false;
         return;
     }
+    ClearNativeEntries();
     online::SetServerStatusScreenOpen(false);
     g_entering_networking.store(false, std::memory_order_relaxed);
     g_native_page.store(static_cast<int>(NativePage::None), std::memory_order_relaxed);
