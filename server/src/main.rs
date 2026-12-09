@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const DEFAULT_HOST: &str = "0.0.0.0";
 const DEFAULT_PORT: u16 = 7777;
 const DEFAULT_BOTS_PER_CITY: usize = 0;
+const DEFAULT_AUTOBOTS_PER_CITY: usize = 5;
 const MAX_BOTS_PER_CITY: usize = 200;
 const MAX_STREAMED_BOTS_PER_ROOM: usize = 32;
 const MAX_ROOM_PLAYERS: usize = 256;
@@ -74,29 +75,47 @@ struct Config {
 }
 
 impl Config {
-    fn from_args() -> Self {
-        let mut host = env::var("MC3DR_HOST").unwrap_or_else(|_| DEFAULT_HOST.to_string());
-        let mut port = env::var("MC3DR_PORT")
-            .ok()
+    fn from_args_with_env(
+        args: &[String],
+        env_host: Option<String>,
+        env_port: Option<String>,
+        env_udp_port: Option<String>,
+        env_bots: Option<String>,
+        env_bot_city: Option<String>,
+        env_autobot: Option<String>,
+    ) -> Self {
+        let mut host = env_host.unwrap_or_else(|| DEFAULT_HOST.to_string());
+        let mut port = env_port
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(DEFAULT_PORT);
-        let mut udp_port: Option<u16> = env::var("MC3DR_UDP_PORT")
-            .ok()
-            .and_then(|v| v.parse::<u16>().ok());
-        let mut bots_per_city = env::var("MC3DR_BOTS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
+        let mut udp_port: Option<u16> = env_udp_port.and_then(|v| v.parse::<u16>().ok());
+        let env_bots_parsed = env_bots.and_then(|v| v.trim().parse::<usize>().ok());
+        let mut bot_count_explicit = env_bots_parsed.is_some();
+        let mut bots_per_city = env_bots_parsed
             .unwrap_or(DEFAULT_BOTS_PER_CITY)
             .min(MAX_BOTS_PER_CITY);
-        let mut bot_city = env::var("MC3DR_BOT_CITY").unwrap_or_else(|_| "all".to_string());
-        let mut autobot = env::var("MC3DR_AUTOBOT")
+        let mut bot_city = env_bot_city.unwrap_or_else(|| "all".to_string());
+        let mut autobot = env_autobot
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
             .unwrap_or(false);
 
-        let args: Vec<String> = env::args().collect();
         let mut i = 1;
         while i < args.len() {
-            match args[i].as_str() {
+            let arg = args[i].as_str();
+            if let Some(val) = arg.strip_prefix("--bot=").or_else(|| arg.strip_prefix("--bots=")) {
+                if let Ok(n) = val.parse::<usize>() {
+                    bots_per_city = n.min(MAX_BOTS_PER_CITY);
+                    bot_count_explicit = true;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix("--autobot=") {
+                autobot = matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+                i += 1;
+                continue;
+            }
+            match arg {
                 "-h" | "--help" => {
                     println!("MC3D Remix Online Server (Rust WebSocket + TCP + UDP)");
                     println!("Usage: mc3dr-server [OPTIONS]");
@@ -104,7 +123,7 @@ impl Config {
                     println!("  --port <PORT>      WebSocket/TCP port (default: {DEFAULT_PORT}, env: MC3DR_PORT)");
                     println!("  --udp-port <PORT>  UDP relay port (default: same as port, env: MC3DR_UDP_PORT)");
                     println!("  --bot <N>          Spawn N stationary debug bots in EACH city (alias: --bots, env: MC3DR_BOTS)");
-                    println!("  --autobot          Make spawned bots auto-move like AI drivers (env: MC3DR_AUTOBOT=1)");
+                    println!("  --autobot          Enable AI-moving bots (defaults to {DEFAULT_AUTOBOTS_PER_CITY}/city if --bot omitted, env: MC3DR_AUTOBOT=1)");
                     println!("  --bot-city <CITY>  all | SanDiego | Atlanta | Detroit | Tokyo (default: all, env: MC3DR_BOT_CITY)");
                     std::process::exit(0);
                 }
@@ -127,6 +146,7 @@ impl Config {
                 "--bot" | "--bots" if i + 1 < args.len() => {
                     if let Ok(n) = args[i + 1].parse::<usize>() {
                         bots_per_city = n.min(MAX_BOTS_PER_CITY);
+                        bot_count_explicit = true;
                     }
                     i += 1;
                 }
@@ -142,6 +162,12 @@ impl Config {
             i += 1;
         }
 
+        // Passing --autobot standalone without --bot <N> spawns DEFAULT_AUTOBOTS_PER_CITY per city
+        // (while still honoring explicit --bot 0 --autobot).
+        if autobot && !bot_count_explicit && bots_per_city == 0 {
+            bots_per_city = DEFAULT_AUTOBOTS_PER_CITY;
+        }
+
         Self {
             host,
             port,
@@ -150,6 +176,19 @@ impl Config {
             bot_city,
             autobot,
         }
+    }
+
+    fn from_args() -> Self {
+        let args: Vec<String> = env::args().collect();
+        Self::from_args_with_env(
+            &args,
+            env::var("MC3DR_HOST").ok(),
+            env::var("MC3DR_PORT").ok(),
+            env::var("MC3DR_UDP_PORT").ok(),
+            env::var("MC3DR_BOTS").ok(),
+            env::var("MC3DR_BOT_CITY").ok(),
+            env::var("MC3DR_AUTOBOT").ok(),
+        )
     }
 }
 
@@ -852,6 +891,7 @@ struct BotInfo {
     mat34: [f32; 12],
     has_real_mat: bool,
     last_client_sync: Option<Instant>,
+    last_moving_sync: Option<Instant>,
 }
 
 impl BotInfo {
@@ -953,6 +993,115 @@ impl BotInfo {
 
         self.x += self.yaw.sin() * self.speed * dt;
         self.z += self.yaw.cos() * self.speed * dt;
+    }
+
+    fn sync_from_client(&mut self, mat34: [f32; 12], speed: f32, now: Instant) {
+        let prev_x = self.x;
+        let prev_z = self.z;
+        self.mat34 = mat34;
+        self.x = mat34[9];
+        self.y = mat34[10];
+        self.z = mat34[11];
+        let fx = -mat34[6];
+        let fz = -mat34[8];
+        if fx * fx + fz * fz > 1e-4 {
+            self.yaw = fx.atan2(fz);
+        }
+        self.speed = if self.autobot { speed } else { 0.0 };
+        let moved_sq = (self.x - prev_x) * (self.x - prev_x) + (self.z - prev_z) * (self.z - prev_z);
+        if !self.autobot || !self.has_real_mat || speed.abs() > 0.5 || moved_sq > 0.0025 {
+            self.last_moving_sync = Some(now);
+        }
+        self.has_real_mat = true;
+        self.last_client_sync = Some(now);
+    }
+
+    fn tick_broadcast(&mut self, dt: f32, has_humans: bool, anchor: Option<RoomAnchor>, now: Instant) -> Option<(u8, [u8; 64])> {
+        if self.has_real_mat {
+            if !has_humans {
+                self.has_real_mat = false;
+                self.last_client_sync = None;
+                self.last_moving_sync = None;
+            } else if self.autobot {
+                let sync_age = self
+                    .last_client_sync
+                    .map(|t| now.saturating_duration_since(t))
+                    .unwrap_or(Duration::MAX);
+                let moving_age = self
+                    .last_moving_sync
+                    .map(|t| now.saturating_duration_since(t))
+                    .unwrap_or(Duration::MAX);
+                if sync_age <= Duration::from_millis(400) && moving_age <= Duration::from_millis(2500) {
+                    // Live BOTS relay in handle_binary already forwards MC3D frames to other humans cleanly.
+                    return None;
+                }
+                if sync_age > Duration::from_millis(1800) || moving_age > Duration::from_millis(2500) {
+                    // Host stalled, paused, or stuck at 0 speed: seamlessly resume server-side road-grid AI.
+                    self.has_real_mat = false;
+                    self.last_client_sync = None;
+                    self.last_moving_sync = None;
+                } else {
+                    // Brief sync gap (400..1800ms): smoothly extrapolate heading and reflect off city bounds.
+                    let fx = -self.mat34[6];
+                    let fz = -self.mat34[8];
+                    let flen = (fx * fx + fz * fz).sqrt();
+                    if flen > 0.01 {
+                        let spd = self.speed.clamp(6.0, 22.0);
+                        let mut nx = self.mat34[9] + (fx / flen) * spd * dt;
+                        let mut nz = self.mat34[11] + (fz / flen) * spd * dt;
+                        let mut rfx = fx / flen;
+                        let mut rfz = fz / flen;
+                        if nx < self.min_x || nx > self.max_x {
+                            nx = nx.clamp(self.min_x, self.max_x);
+                            rfx = -rfx;
+                        }
+                        if nz < self.min_z || nz > self.max_z {
+                            nz = nz.clamp(self.min_z, self.max_z);
+                            rfz = -rfz;
+                        }
+                        self.yaw = rfx.atan2(rfz);
+                        let sy = self.yaw.sin();
+                        let cy = self.yaw.cos();
+                        self.mat34[0] = -cy;
+                        self.mat34[2] = sy;
+                        self.mat34[6] = -sy;
+                        self.mat34[8] = -cy;
+                        self.mat34[9] = nx;
+                        self.mat34[11] = nz;
+                        self.x = nx;
+                        self.z = nz;
+                        self.speed = spd;
+                    }
+                    return Some((0, build_bot_mat_packet(self.player_id, self.city_id, &self.mat34, self.speed)));
+                }
+            } else {
+                let recently_synced = self
+                    .last_client_sync
+                    .map(|t| now.saturating_duration_since(t) <= Duration::from_millis(400))
+                    .unwrap_or(false);
+                if recently_synced {
+                    return None;
+                }
+                return Some((0, build_bot_mat_packet(self.player_id, self.city_id, &self.mat34, 0.0)));
+            }
+        }
+
+        self.step_ai(dt, anchor);
+        if !has_humans {
+            return None;
+        }
+        Some((
+            1,
+            build_bot_packet(
+                self.player_id,
+                self.city_id,
+                self.x,
+                self.y,
+                self.z,
+                self.yaw,
+                self.speed,
+            ),
+        ))
     }
 }
 
@@ -1577,21 +1726,11 @@ impl ServerState {
                 }
                 let speed = f32::from_le_bytes([payload[60], payload[61], payload[62], payload[63]]);
                 if all_finite && speed.is_finite() {
+                    let now = Instant::now();
                     let mut updated = false;
                     if let Ok(mut bots) = self.bots.lock() {
                         if let Some(bot) = bots.iter_mut().find(|b| b.player_id == bot_pid && b.room_id == rid) {
-                            bot.mat34 = mat34;
-                            bot.x = mat34[9];
-                            bot.y = mat34[10];
-                            bot.z = mat34[11];
-                            let fx = -mat34[6];
-                            let fz = -mat34[8];
-                            if fx * fx + fz * fz > 1e-4 {
-                                bot.yaw = fx.atan2(fz);
-                            }
-                            bot.speed = if bot.autobot { speed } else { 0.0 };
-                            bot.has_real_mat = true;
-                            bot.last_client_sync = Some(Instant::now());
+                            bot.sync_from_client(mat34, speed, now);
                             updated = true;
                         }
                     }
@@ -2121,6 +2260,7 @@ impl ServerState {
                         ],
                         has_real_mat: false,
                         last_client_sync: None,
+                        last_moving_sync: None,
                     };
                     if autobot {
                         bot.pick_next_waypoint();
@@ -2137,8 +2277,28 @@ impl ServerState {
             }
         }
         let total_spawned = spawned.len();
+        let notify_bots: Vec<(u32, u32, bool)> = spawned
+            .iter()
+            .map(|b| (b.room_id, b.player_id, b.autobot))
+            .collect();
+        let mut affected_rooms: Vec<u32> = Vec::new();
+        for &(rid, _, _) in &notify_bots {
+            if !affected_rooms.contains(&rid) {
+                affected_rooms.push(rid);
+            }
+        }
         if let Ok(mut bots) = self.bots.lock() {
             *bots = spawned;
+        }
+        for (rid, bpid, is_auto) in notify_bots {
+            self.broadcast_room(
+                rid,
+                Some(bpid),
+                &format!("BOT_MODE {bpid} {}", if is_auto { 1 } else { 0 }),
+            );
+        }
+        for rid in affected_rooms {
+            self.refresh_bot_authority(rid);
         }
         self.broadcast_online_count();
         println!(
@@ -2229,66 +2389,18 @@ fn run_bot_simulator(state: Arc<ServerState>) {
                     .get(&bot.room_id)
                     .copied()
                     .filter(|a| a.updated_at.elapsed() <= Duration::from_secs(12));
-                if bot.has_real_mat {
-                    let recently_synced = bot
-                        .last_client_sync
-                        .map(|t| t.elapsed() <= Duration::from_millis(400))
-                        .unwrap_or(false);
-                    if !recently_synced && has_humans && bot.autobot {
-                        // Solo host paused simulation (e.g. viewing fullscreen NavSystem map): gently
-                        // extrapolate forward along the bot's current road heading so map arrows stay live.
-                        let fx = -bot.mat34[6];
-                        let fz = -bot.mat34[8];
-                        let flen = (fx * fx + fz * fz).sqrt();
-                        if flen > 0.01 {
-                            let spd = bot.speed.clamp(6.0, 18.0);
-                            bot.mat34[9] = (bot.mat34[9] + (fx / flen) * spd * dt).clamp(bot.min_x, bot.max_x);
-                            bot.mat34[11] = (bot.mat34[11] + (fz / flen) * spd * dt).clamp(bot.min_z, bot.max_z);
-                            bot.x = bot.mat34[9];
-                            bot.z = bot.mat34[11];
-                        }
-                    } else if !has_humans {
-                        bot.has_real_mat = false;
-                        bot.last_client_sync = None;
-                    }
-                    if has_humans {
-                        let dist_sq = live_anchor
-                            .map(|a| {
-                                let dx = bot.x - a.x;
-                                let dz = bot.z - a.z;
-                                dx * dx + dz * dz
-                            })
-                            .unwrap_or(0.0);
-                        let pkt = build_bot_mat_packet(bot.player_id, bot.city_id, &bot.mat34, bot.speed);
-                        per_room_pkts
-                            .entry(bot.room_id)
-                            .or_default()
-                            .push((0, dist_sq, bot.player_id, pkt));
-                    }
-                } else {
-                    bot.step_ai(dt, live_anchor);
-                    if has_humans {
-                        let dist_sq = live_anchor
-                            .map(|a| {
-                                let dx = bot.x - a.x;
-                                let dz = bot.z - a.z;
-                                dx * dx + dz * dz
-                            })
-                            .unwrap_or(0.0);
-                        let pkt = build_bot_packet(
-                            bot.player_id,
-                            bot.city_id,
-                            bot.x,
-                            bot.y,
-                            bot.z,
-                            bot.yaw,
-                            bot.speed,
-                        );
-                        per_room_pkts
-                            .entry(bot.room_id)
-                            .or_default()
-                            .push((1, dist_sq, bot.player_id, pkt));
-                    }
+                if let Some((prio, pkt)) = bot.tick_broadcast(dt, has_humans, live_anchor, now) {
+                    let dist_sq = live_anchor
+                        .map(|a| {
+                            let dx = bot.x - a.x;
+                            let dz = bot.z - a.z;
+                            dx * dx + dz * dz
+                        })
+                        .unwrap_or(0.0);
+                    per_room_pkts
+                        .entry(bot.room_id)
+                        .or_default()
+                        .push((prio, dist_sq, bot.player_id, pkt));
                 }
             }
             for (_rid, mut list) in per_room_pkts {
@@ -3081,5 +3193,58 @@ mod tests {
             format_peer_veh(7, "vp_is300_04", 2, 11, 45, &clean),
             "PEER_VEH 7 vp_is300_04 2 11 45 QUJD+/01="
         );
+    }
+
+    #[test]
+    fn autobot_flag_defaults_bots_when_count_omitted_and_moves_ai() {
+        let standalone = Config::from_args_with_env(
+            &["mc3dr-server".into(), "--autobot".into()],
+            None, None, None, None, None, None,
+        );
+        assert!(standalone.autobot);
+        assert_eq!(standalone.bots_per_city, DEFAULT_AUTOBOTS_PER_CITY);
+
+        let zero_override = Config::from_args_with_env(
+            &["mc3dr-server".into(), "--bot".into(), "0".into(), "--autobot".into()],
+            None, None, None, None, None, None,
+        );
+        assert!(zero_override.autobot);
+        assert_eq!(zero_override.bots_per_city, 0);
+
+        let mut bot = BotInfo {
+            player_id: 42,
+            room_id: 1,
+            city_id: 0,
+            local_slot: 0,
+            min_x: -750.0,
+            max_x: 750.0,
+            min_z: -750.0,
+            max_z: 750.0,
+            x: 0.0,
+            y: 2.0,
+            z: 0.0,
+            yaw: 0.0,
+            speed: 20.0,
+            cruise_speed: 24.0,
+            wp_x: 150.0,
+            wp_z: 150.0,
+            autobot: true,
+            rng: Rng::from_seed(12345),
+            seeded_near_player: true,
+            mat34: [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 2.0, 0.0],
+            has_real_mat: false,
+            last_client_sync: None,
+            last_moving_sync: None,
+        };
+        let t0 = Instant::now();
+        // Stalled client BOTS packets at 0 speed must suppress duplicate broadcasts while recent,
+        // then automatically recover back to server road-grid AI once stalled > 2.5s.
+        bot.sync_from_client(bot.mat34, 0.0, t0);
+        assert!(bot.tick_broadcast(0.05, true, None, t0 + Duration::from_millis(100)).is_none());
+        let recovered = bot.tick_broadcast(0.05, true, None, t0 + Duration::from_secs(3));
+        assert!(recovered.is_some());
+        assert!(!bot.has_real_mat);
+        assert!(bot.speed >= 4.0);
+        assert!(bot.x != 0.0 || bot.z != 0.0);
     }
 }
