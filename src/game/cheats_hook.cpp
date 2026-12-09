@@ -3713,7 +3713,8 @@ void TickOnlineCruise() {
             online::SetLocalVehicleInfo(local_veh);
             if (session.exited_garage) {
                 game::objlog::LogOnlineEvent(
-                    "GARAGE_EXIT",
+                    false, "GARAGE_EXIT",
+                    static_cast<uint64_t>(local_veh.rim_id) ^ (static_cast<uint64_t>(local_veh.paint_color) << 16),
                     "model=%s paint=%u/%u rim=%u custom_len=%zu",
                     local_veh.model.c_str(),
                     static_cast<unsigned>(local_veh.paint_finish),
