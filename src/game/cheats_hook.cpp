@@ -62,6 +62,7 @@ X86_EXTERN_FUNC(__imp__sub_00080C10);
 X86_EXTERN_FUNC(__imp__sub_00080D10);
 X86_EXTERN_FUNC(__imp__sub_000BFFB0);
 X86_EXTERN_FUNC(__imp__sub_000FDC60);
+X86_EXTERN_FUNC(__imp__sub_00113500);
 X86_EXTERN_FUNC(__imp__sub_00122A80);
 X86_EXTERN_FUNC(__imp__sub_00124FF0);
 X86_EXTERN_FUNC(__imp__sub_0012C6B0);
@@ -3811,6 +3812,7 @@ struct OnlineExtraSlotInfo {
     bool native_ai_driven = false;
     bool culled_far = false;
     bool ghost = false;
+    bool is_suv = false;
 };
 
 struct OnlineAmbientGhostEntry {
@@ -3830,6 +3832,7 @@ thread_local uint32_t g_active_ghost_probe_exclude_inst = 0u;
 thread_local bool g_in_online_remote_car_draw = false;
 thread_local float g_cur_remote_draw_dist = 0.0f;
 thread_local uint32_t g_cur_remote_draw_rank = 0u;
+thread_local bool g_cur_remote_draw_disable_reflections = false;
 
 struct DynamicRemoteLodController {
     using Clock = std::chrono::steady_clock;
@@ -3963,6 +3966,37 @@ void ResetOnlineExtraSlotTable() {
     g_dynamic_remote_lod.Reset();
 }
 
+bool IsModelSuvOrHeavyLuxury(const std::string& model) {
+    if (model.empty()) return false;
+    // Match Chrysler 300C ("vp_d_lux_05" / "300c") which sits in Luxury_Sedan (vtype 3), plus any SUV/Truck
+    // (Escalade, Escalade EXT, Hummer H2, G55 AMG, Silverado SS, Ram SRT-10 -> vtype 1 SUV_Truck in veh_table).
+    std::string lower;
+    lower.reserve(model.size());
+    for (unsigned char c : model) {
+        lower.push_back(static_cast<char>(std::tolower(c)));
+    }
+    if (lower.find("300c") != std::string::npos ||
+        lower.find("d_lux") != std::string::npos ||
+        lower.find("escalade") != std::string::npos) {
+        return true;
+    }
+    const uint32_t veh_table = safe_mem::Read32(0x00557EB0u, 0u);
+    const uint16_t veh_total = safe_mem::Read16(0x00557EB4u, 0u);
+    if (veh_table && veh_total > 0u && veh_total <= 512u) {
+        for (uint16_t i = 0; i < veh_total; ++i) {
+            const uint32_t info = veh_table + static_cast<uint32_t>(i) * 0x28u;
+            if (!safe_mem::CanAccess(info, 0x28u)) break;
+            const uint32_t name_va = safe_mem::Read32(info, 0u);
+            if (!name_va) continue;
+            if (safe_mem::ReadSanitizedCString(name_va, 22) == model) {
+                const uint32_t vtype = safe_mem::Read32(info + 0x08u, 0u);
+                return (vtype == 1u);  // MC3 vtype 1 = SUV_Truck
+            }
+        }
+    }
+    return false;
+}
+
 void RefreshOnlineExtraSlotTable() {
     if (!game::Opt().online_mode || !g_online_cruise_active.load(std::memory_order_relaxed)) {
         g_online_extra_slot_count = 0u;
@@ -4089,6 +4123,9 @@ void RefreshOnlineExtraSlotTable() {
                     info.bound = true;
                     info.native_ai_driven = cit->second.native_ai_driven;
                     info.ghost = cit->second.ghost_active;
+                    const std::string& slot_model =
+                        (i < 32u) ? g_online_racer_patch.slot_models[i] : std::string{};
+                    info.is_suv = IsModelSuvOrHeavyLuxury(slot_model);
                     const float rx = cit->second.smoothed_mat34[9];
                     const float ry = cit->second.smoothed_mat34[10];
                     const float rz = cit->second.smoothed_mat34[11];
@@ -4282,11 +4319,13 @@ struct ScopedDynamicRemoteCarDraw {
     bool prev_in_remote = false;
     float prev_dist = 0.0f;
     uint32_t prev_rank = 0u;
+    bool prev_disable_refl = false;
 
     ScopedDynamicRemoteCarDraw(uint32_t veh_model_va, uint32_t pass_flags) {
         prev_in_remote = g_in_online_remote_car_draw;
         prev_dist = g_cur_remote_draw_dist;
         prev_rank = g_cur_remote_draw_rank;
+        prev_disable_refl = g_cur_remote_draw_disable_reflections;
 
         if (!veh_model_va || g_online_extra_slot_count == 0u ||
             !safe_mem::CanAccess(veh_model_va - 4u, 0xCCu)) {
@@ -4316,21 +4355,20 @@ struct ScopedDynamicRemoteCarDraw {
         g_in_online_remote_car_draw = true;
         g_cur_remote_draw_dist = dist;
         g_cur_remote_draw_rank = slot->dist_rank;
+        // Disable car-paint/chrome reflections EXCLUSIVELY on remote SUVs (SUV_Truck + 300C vp_d_lux_05),
+        // keeping other remote players' reflections and the local player's own car reflections per Quality Options!
+        g_cur_remote_draw_disable_reflections = slot->is_suv;
 
         // Online-only geometry & multi-pass overdraw reduction (active ONLY in Online Cruise, keeps 100% High-LOD
-        // exterior body meshes so cars NEVER disappear, while eliminating heavy cabin/driver/shadow/neon overdraw
-        // on large SUVs like 300C & Escalade EXT):
-        // - Driver & interior cabin geometry (0x80): only draw for the closest 2 remote cars within 18m.
-        // - Projected shadow (0x400) & underglow/neon (0x04): only draw for the closest 3 remote cars within 30m.
-        if (pass_flags == 0x80u && (dist >= 18.0f || slot->dist_rank >= 2u)) {
+        // exterior body meshes so cars NEVER disappear):
+        // - For heavy SUVs/300C ridden by another player: skip cabin/driver pass beyond 10m and shadow/neon beyond 18m.
+        // - For other remote cars: budget cabin/driver (0x80) at >=18m / rank >=2 and shadow/glow at >=30m / rank >=3.
+        if (pass_flags == 0x80u && ((slot->is_suv && dist >= 10.0f) || dist >= 18.0f || slot->dist_rank >= 2u)) {
             skip_draw = true;
             return;
         }
-        if (pass_flags == 0x400u && (dist >= 30.0f || slot->dist_rank >= 3u)) {
-            skip_draw = true;
-            return;
-        }
-        if (pass_flags == 0x04u && (dist >= 30.0f || slot->dist_rank >= 3u)) {
+        if ((pass_flags == 0x400u || pass_flags == 0x04u) &&
+            ((slot->is_suv && dist >= 18.0f) || dist >= 30.0f || slot->dist_rank >= 3u)) {
             skip_draw = true;
             return;
         }
@@ -4406,6 +4444,7 @@ struct ScopedDynamicRemoteCarDraw {
         g_in_online_remote_car_draw = prev_in_remote;
         g_cur_remote_draw_dist = prev_dist;
         g_cur_remote_draw_rank = prev_rank;
+        g_cur_remote_draw_disable_reflections = prev_disable_refl;
         if (lod_byte_va != 0u) {
             WriteByteFlag(lod_byte_va, saved_lod_byte);
         }
@@ -4503,18 +4542,43 @@ void UpdateOnlineCruiseZoneIsolation(uint32_t player_car_va) {
     WriteGuestFloat(0x004AD838u, 1.0f);
 }
 
-void ScaleLocalZoneSpecialDt(X86Context& ctx) {
-    if (!game::Opt().online_mode || !g_online_cruise_active.load(std::memory_order_relaxed)) return;
-    if (g_online_local_player_va == 0u || ctx.ecx != (g_online_local_player_va + 0xC8u)) return;
-    const float s = g_online_local_zone_scale;
-    if (s >= 0.999f) return;
-    const uint32_t dt_va = ctx.esp + 4u;
-    if (!safe_mem::CanAccess(dt_va, 4u)) return;
-    const float dt = ReadGuestFloat(dt_va, 0.0f);
-    if (std::isfinite(dt) && dt > 1e-6f && dt < 0.5f) {
-        WriteGuestFloat(dt_va, dt * s);
+struct ScopedLocalZoneSpecialDt {
+    bool active = false;
+    uint32_t saved_raw_dt_bits = 0u;
+
+    explicit ScopedLocalZoneSpecialDt(X86Context& ctx) {
+        if (!game::Opt().online_mode || !g_online_cruise_active.load(std::memory_order_relaxed)) return;
+        if (g_online_local_player_va == 0u || ctx.ecx != (g_online_local_player_va + 0xC8u)) return;
+        const float s = g_online_local_zone_scale;
+        if (s >= 0.999f) return;
+
+        // Scale the Zone dt arg AND [0x004B2D70] (unscaled frame delta read at 002C1041 & 002C1189 in sub_002C1040)
+        // strictly during mcPlayerSpecial::Update so active Zone usage time/bar drains at slowed Zone speed
+        // instead of draining at 1.0x world speed!
+        const uint32_t dt_va = ctx.esp + 4u;
+        if (safe_mem::CanAccess(dt_va, 4u)) {
+            const float dt = ReadGuestFloat(dt_va, 0.0f);
+            if (std::isfinite(dt) && dt > 1e-6f && dt < 0.5f) {
+                WriteGuestFloat(dt_va, dt * s);
+            }
+        }
+        if (safe_mem::CanAccess(0x004B2D70u, 4u)) {
+            saved_raw_dt_bits = safe_mem::Read32(0x004B2D70u, 0u);
+            float raw_dt = 0.0f;
+            std::memcpy(&raw_dt, &saved_raw_dt_bits, sizeof(float));
+            if (std::isfinite(raw_dt) && raw_dt > 1e-6f && raw_dt < 0.5f) {
+                WriteGuestFloat(0x004B2D70u, raw_dt * s);
+                active = true;
+            }
+        }
     }
-}
+
+    ~ScopedLocalZoneSpecialDt() {
+        if (active) {
+            kernel::W32(0x004B2D70u, saved_raw_dt_bits);
+        }
+    }
+};
 
 void SuppressOnlineJumpSlowMoAroundCamera() {
     if (!game::Opt().online_mode || !g_online_cruise_active.load(std::memory_order_relaxed)) return;
@@ -4799,10 +4863,10 @@ X86_FUNC(sub_002C0C60) {
 }
 
 // mcPlayerSpecial::Update (__thiscall void sub_002C1040(float dt) [ret 0x04]):
-// In Online Cruise, scale the Zone meter's dt argument by the local Zone timescale so Zone duration/timing
-// matches singleplayer slow-motion instead of draining at 1.0x world speed.
+// In Online Cruise, temporarily scale [0x004B2D70] (and dt arg) by the local Zone timescale so Zone
+// usage duration/meter drain slows with the player's car instead of draining at 1.0x world speed.
 X86_FUNC(sub_002C1040) {
-    game::cheats::ScaleLocalZoneSpecialDt(ctx);
+    game::cheats::ScopedLocalZoneSpecialDt scoped(ctx);
     __imp__sub_002C1040(ctx, base);
 }
 
@@ -4964,6 +5028,17 @@ X86_FUNC(sub_0012C6B0) {
     }
     game::cheats::ScopedLocalZoneTimescale scoped(game::cheats::IsLocalPlayerVehSim(ctx.ecx));
     __imp__sub_0012C6B0(ctx, base);
+}
+
+// vehModel::Render (__thiscall void sub_00113500(...) [ret 0x0C]):
+// Turn off car-paint/chrome reflections ([ecx+0x419] = 0) EXCLUSIVELY for remote SUVs (and Chrysler 300C),
+// leaving all other remote cars and the local player's own car following Quality Options cleanly.
+X86_FUNC(sub_00113500) {
+    if (game::cheats::g_cur_remote_draw_disable_reflections && ctx.ecx != 0u &&
+        game::safe_mem::CanAccess(ctx.ecx + 0x41Au, 1u)) {
+        game::cheats::WriteByteFlag(ctx.ecx + 0x419u, 0u);
+    }
+    __imp__sub_00113500(ctx, base);
 }
 
 // vehCarModel::Draw (__thiscall void sub_000FDC60(uint32_t pass_flags) [ret 0x04]):
