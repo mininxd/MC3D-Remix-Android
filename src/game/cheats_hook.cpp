@@ -108,6 +108,8 @@ X86_EXTERN_FUNC(__imp__sub_0014E300);
 X86_EXTERN_FUNC(__imp__sub_000B2F80);
 X86_EXTERN_FUNC(__imp__sub_00269720);
 X86_EXTERN_FUNC(__imp__sub_0026BD10);
+X86_EXTERN_FUNC(__imp__sub_0026BD30);
+X86_EXTERN_FUNC(__imp__sub_0026C0C0);
 X86_EXTERN_FUNC(__imp__sub_00065950);
 X86_EXTERN_FUNC(__imp__sub_000659D0);
 X86_EXTERN_FUNC(__imp__sub_00209000);
@@ -5800,6 +5802,96 @@ bool ShouldMigrateToPs2Default(uint32_t slot_va) {
     return is_stock_xbox || is_prev_inverted_ps2;
 }
 
+constexpr uint32_t kCtrlMapMagic = 0x4D433343u;  // "MC3C"
+constexpr uint32_t kCtrlMapVersion = 1u;
+constexpr uint32_t kCtrlMapSlotDwords = 0x140u / 4u;  // 80 dwords = 40 {dev, key} pairs
+
+struct SavedControllerMap {
+    uint32_t magic = kCtrlMapMagic;
+    uint32_t version = kCtrlMapVersion;
+    uint32_t slots[2][kCtrlMapSlotDwords]{};
+};
+
+std::mutex g_ctrl_map_mu;
+
+std::filesystem::path ControllerMapPath() {
+    return app::ExeDir() / "controller_map.bin";
+}
+
+bool LoadSavedControllerMap(SavedControllerMap& out) {
+    std::lock_guard<std::mutex> lock(g_ctrl_map_mu);
+    std::error_code ec;
+    const auto path = ControllerMapPath();
+    if (!std::filesystem::exists(path, ec)) return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    SavedControllerMap tmp{};
+    in.read(reinterpret_cast<char*>(&tmp), sizeof(tmp));
+    if (in.gcount() != static_cast<std::streamsize>(sizeof(tmp))) return false;
+    if (tmp.magic != kCtrlMapMagic || tmp.version != kCtrlMapVersion) return false;
+    bool has_any_binding = false;
+    for (uint32_t i = 0u; i < kCtrlMapSlotDwords; i += 2u) {
+        if (tmp.slots[0][i] != 0u) {
+            has_any_binding = true;
+            break;
+        }
+    }
+    if (!has_any_binding) return false;
+    out = tmp;
+    return true;
+}
+
+bool SaveControllerMapFromGuest(uint32_t profile_va) {
+    if (profile_va == 0u || !game::safe_mem::CanAccess(profile_va, 0x280u)) return false;
+    SavedControllerMap data{};
+    for (uint32_t slot = 0u; slot < 2u; ++slot) {
+        const uint32_t slot_va = profile_va + slot * 0x140u;
+        for (uint32_t i = 0u; i < kCtrlMapSlotDwords; ++i) {
+            data.slots[slot][i] = kernel::R32(slot_va + i * 4u);
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_ctrl_map_mu);
+    const auto path = ControllerMapPath();
+    const auto tmp_path = path.string() + ".tmp";
+    {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(reinterpret_cast<const char*>(&data), sizeof(data));
+        out.flush();
+        if (!out.good()) return false;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp_path, path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_path, ec);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(reinterpret_cast<const char*>(&data), sizeof(data));
+        out.flush();
+        return out.good();
+    }
+    return true;
+}
+
+bool ApplySavedControllerMapToGuest(uint32_t profile_va) {
+    if (profile_va == 0u || !game::safe_mem::CanAccess(profile_va, 0x280u)) return false;
+    SavedControllerMap data{};
+    if (!LoadSavedControllerMap(data)) return false;
+    const bool sync_working =
+        game::safe_mem::Read8(0x00558840u, 0u) != 0u && game::safe_mem::CanAccess(0x00558848u, 0x280u);
+    for (uint32_t slot = 0u; slot < 2u; ++slot) {
+        const uint32_t slot_va = profile_va + slot * 0x140u;
+        const uint32_t work_va = 0x00558848u + slot * 0x140u;
+        for (uint32_t i = 0u; i < kCtrlMapSlotDwords; ++i) {
+            kernel::W32(slot_va + i * 4u, data.slots[slot][i]);
+            if (sync_working) {
+                kernel::W32(work_va + i * 4u, data.slots[slot][i]);
+            }
+        }
+    }
+    return true;
+}
+
 thread_local uint32_t t_hi_fps_swf_tick = 0u;
 thread_local bool t_in_swf_frame_update = false;
 
@@ -5839,13 +5931,45 @@ X86_FUNC(sub_00269720) {
     }
 }
 
+// Profile Init: __thiscall void sub_0026BD30() [ret 0].
+// After initializing slots 0..1 from Preset 0 (PS2 Default), restore any user-saved custom
+// controller mapping from controller_map.bin so remaps persist even without a career save.
+X86_FUNC(sub_0026BD30) {
+    const uint32_t dst = ctx.ecx;
+    __imp__sub_0026BD30(ctx, base);
+    if (dst == 0x0053F308u) {
+        if (ApplySavedControllerMapToGuest(dst)) {
+            LOGR("[OK] controls: restored custom controller mapping from controller_map.bin");
+        }
+    }
+}
+
+// Controller Config Commit: __thiscall void sub_0026C0C0(uint32_t slot, const void* src) [ret 0x08].
+// Called whenever the user exits Controller Configuration or chooses a preset; immediately
+// persist the custom controller mapping to controller_map.bin so it survives restarts and is
+// never overwritten by PS2 Default migration.
+X86_FUNC(sub_0026C0C0) {
+    const uint32_t dst = ctx.ecx;
+    const uint32_t slot = game::safe_mem::Read32(ctx.esp + 0x04u, 0xFFFFFFFFu);
+    __imp__sub_0026C0C0(ctx, base);
+    if (dst == 0x0053F308u && slot < 2u) {
+        if (SaveControllerMapFromGuest(dst)) {
+            LOGR("[OK] controls: saved custom controller mapping (slot %u) to controller_map.bin", slot);
+        }
+    }
+}
+
 // Profile Load: __thiscall void sub_0026BD10(const void* src) [ret 0x04].
-// If an existing save file still holds the untouched stock Xbox Default controls, migrate it
-// automatically to the PS2 Default layout (leaving custom user remaps untouched).
+// If the user has saved a custom controller mapping (controller_map.bin), always preserve it
+// instead of migrating back to PS2 Default. Otherwise migrate untouched stock Xbox saves to PS2.
 X86_FUNC(sub_0026BD10) {
     const uint32_t dst = ctx.ecx;
     __imp__sub_0026BD10(ctx, base);
     if (dst == 0x0053F308u) {
+        if (ApplySavedControllerMapToGuest(dst)) {
+            LOGR("[OK] controls: preserved custom controller mapping from controller_map.bin on profile load");
+            return;
+        }
         for (uint32_t slot = 0u; slot < 2u; ++slot) {
             const uint32_t slot_va = dst + slot * 0x140u;
             if (ShouldMigrateToPs2Default(slot_va)) {
