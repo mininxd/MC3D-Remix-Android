@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -20,6 +20,9 @@ const DIAG_MAGIC: &[u8; 4] = b"DIAG";
 const MAX_DIAG_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_PAYLOAD: usize = 65536;
+const HTTP_RATE_LIMIT_MAX_REQUESTS: usize = 30;
+const HTTP_RATE_LIMIT_WINDOW_SECS: u64 = 60;
+const HTTP_RATE_LIMIT_MAX_TRACKED_IPS: usize = 16384;
 const BOT_CITIES: [(&str, u32, f32, f32, f32, f32, f32); 4] = [
     // (name, city_id, min_x, max_x, min_z, max_z, default_y)
     ("SanDiego", 0, -750.0, 750.0, -750.0, 750.0, 2.0),
@@ -1115,6 +1118,134 @@ struct Room {
     members: Vec<u32>,
 }
 
+struct HttpRateLimitDecision {
+    allowed: bool,
+    limit: usize,
+    remaining: usize,
+    reset_secs: u64,
+    retry_after_secs: u64,
+}
+
+struct HttpRateLimiter {
+    limit: usize,
+    window: Duration,
+    max_ips: usize,
+    buckets: HashMap<IpAddr, VecDeque<Instant>>,
+    last_prune: Instant,
+}
+
+impl HttpRateLimiter {
+    fn new(limit: usize, window: Duration, max_ips: usize, now: Instant) -> Self {
+        Self {
+            limit,
+            window,
+            max_ips: max_ips.max(1),
+            buckets: HashMap::new(),
+            last_prune: now,
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.buckets.retain(|_, q| {
+            while q
+                .front()
+                .is_some_and(|&t| now.saturating_duration_since(t) >= self.window)
+            {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+        self.last_prune = now;
+    }
+
+    fn check_at(&mut self, ip: IpAddr, now: Instant) -> HttpRateLimitDecision {
+        if now.saturating_duration_since(self.last_prune) >= self.window
+            || self.buckets.len() >= self.max_ips
+        {
+            self.prune(now);
+        }
+
+        if !self.buckets.contains_key(&ip) && self.buckets.len() >= self.max_ips {
+            if let Some(oldest_ip) = self
+                .buckets
+                .iter()
+                .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+                .map(|(&k, _)| k)
+            {
+                self.buckets.remove(&oldest_ip);
+            }
+        }
+
+        let queue = self.buckets.entry(ip).or_default();
+        while queue
+            .front()
+            .is_some_and(|&t| now.saturating_duration_since(t) >= self.window)
+        {
+            queue.pop_front();
+        }
+
+        if queue.len() >= self.limit {
+            let oldest = *queue.front().unwrap_or(&now);
+            let wait_dur = self
+                .window
+                .saturating_sub(now.saturating_duration_since(oldest));
+            let retry_after_secs = ((wait_dur.as_millis() + 999) / 1000).max(1) as u64;
+            return HttpRateLimitDecision {
+                allowed: false,
+                limit: self.limit,
+                remaining: 0,
+                reset_secs: retry_after_secs,
+                retry_after_secs,
+            };
+        }
+
+        queue.push_back(now);
+        let remaining = self.limit.saturating_sub(queue.len());
+        let oldest = *queue.front().unwrap_or(&now);
+        let reset_dur = self
+            .window
+            .saturating_sub(now.saturating_duration_since(oldest));
+        let reset_secs = ((reset_dur.as_millis() + 999) / 1000).max(1) as u64;
+        HttpRateLimitDecision {
+            allowed: true,
+            limit: self.limit,
+            remaining,
+            reset_secs,
+            retry_after_secs: 0,
+        }
+    }
+}
+
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+fn extract_http_client_ip(
+    peer_ip: IpAddr,
+    cf_connecting_ip: Option<&str>,
+    x_real_ip: Option<&str>,
+    x_forwarded_for: Option<&str>,
+) -> IpAddr {
+    let canon_peer = canonicalize_ip(peer_ip);
+    if !canon_peer.is_loopback() {
+        return canon_peer;
+    }
+    let candidates = [
+        cf_connecting_ip,
+        x_real_ip,
+        x_forwarded_for.and_then(|s| s.split(',').next()),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        if let Ok(parsed) = cand.trim().parse::<IpAddr>() {
+            return canonicalize_ip(parsed);
+        }
+    }
+    canon_peer
+}
+
 struct ServerState {
     started_at: Instant,
     udp_port: u16,
@@ -1126,12 +1257,14 @@ struct ServerState {
     spatial_far_sent: Mutex<HashMap<(u32, u32), Instant>>,
     bots: Mutex<Vec<BotInfo>>,
     player_history: Mutex<HashMap<String, PlayerRecord>>,
+    http_rate_limiter: Mutex<HttpRateLimiter>,
 }
 
 impl ServerState {
     fn new(udp_port: u16) -> Self {
+        let now = Instant::now();
         Self {
-            started_at: Instant::now(),
+            started_at: now,
             udp_port,
             next_player_id: AtomicU32::new(1),
             next_room_id: AtomicU32::new(1),
@@ -1141,6 +1274,26 @@ impl ServerState {
             spatial_far_sent: Mutex::new(HashMap::new()),
             bots: Mutex::new(Vec::new()),
             player_history: Mutex::new(HashMap::new()),
+            http_rate_limiter: Mutex::new(HttpRateLimiter::new(
+                HTTP_RATE_LIMIT_MAX_REQUESTS,
+                Duration::from_secs(HTTP_RATE_LIMIT_WINDOW_SECS),
+                HTTP_RATE_LIMIT_MAX_TRACKED_IPS,
+                now,
+            )),
+        }
+    }
+
+    fn check_http_rate_limit(&self, client_ip: IpAddr) -> HttpRateLimitDecision {
+        if let Ok(mut rl) = self.http_rate_limiter.lock() {
+            rl.check_at(client_ip, Instant::now())
+        } else {
+            HttpRateLimitDecision {
+                allowed: true,
+                limit: HTTP_RATE_LIMIT_MAX_REQUESTS,
+                remaining: HTTP_RATE_LIMIT_MAX_REQUESTS.saturating_sub(1),
+                reset_secs: HTTP_RATE_LIMIT_WINDOW_SECS,
+                retry_after_secs: 0,
+            }
         }
     }
 
@@ -2772,6 +2925,9 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
     let transport = if is_http_req {
         let mut ws_key = String::new();
         let mut is_ws_upgrade = false;
+        let mut cf_connecting_ip: Option<String> = None;
+        let mut x_real_ip: Option<String> = None;
+        let mut x_forwarded_for: Option<String> = None;
         let mut hdr_line = String::new();
         loop {
             hdr_line.clear();
@@ -2789,6 +2945,12 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
                             ws_key = val.to_string();
                         } else if key_low == "upgrade" && val.eq_ignore_ascii_case("websocket") {
                             is_ws_upgrade = true;
+                        } else if key_low == "cf-connecting-ip" {
+                            cf_connecting_ip = Some(val.to_string());
+                        } else if key_low == "x-real-ip" {
+                            x_real_ip = Some(val.to_string());
+                        } else if key_low == "x-forwarded-for" {
+                            x_forwarded_for = Some(val.to_string());
                         }
                     }
                 }
@@ -2809,8 +2971,39 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
                 raw_path
             };
 
+            let client_ip = extract_http_client_ip(
+                addr.ip(),
+                cf_connecting_ip.as_deref(),
+                x_real_ip.as_deref(),
+                x_forwarded_for.as_deref(),
+            );
+            let rl = state.check_http_rate_limit(client_ip);
+            let rate_headers = format!(
+                "X-RateLimit-Limit: {}\r\nX-RateLimit-Remaining: {}\r\nX-RateLimit-Reset: {}\r\n",
+                rl.limit, rl.remaining, rl.reset_secs
+            );
+            if !rl.allowed {
+                let body = format!(
+                    "{{\"error\":\"rate_limit_exceeded\",\"limit\":{},\"window_seconds\":{},\"retry_after\":{}}}\n",
+                    rl.limit, HTTP_RATE_LIMIT_WINDOW_SECS, rl.retry_after_secs
+                );
+                let resp_head = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json; charset=utf-8\r\nRetry-After: {}\r\n{}Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    rl.retry_after_secs,
+                    rate_headers,
+                    body.len()
+                );
+                let _ = writer.write_all(resp_head.as_bytes());
+                if !method.eq_ignore_ascii_case("HEAD") {
+                    let _ = writer.write_all(body.as_bytes());
+                }
+                return;
+            }
+
             if method.eq_ignore_ascii_case("OPTIONS") {
-                let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n";
+                let resp = format!(
+                    "HTTP/1.1 204 No Content\r\n{rate_headers}Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n"
+                );
                 let _ = writer.write_all(resp.as_bytes());
                 return;
             }
@@ -2830,7 +3023,7 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
                 match build_http_player_diagnostic_zip(id_param.as_deref()) {
                     Ok((zip_name, zip_bytes)) => {
                         let resp_head = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename=\"{zip_name}\"\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename=\"{zip_name}\"\r\n{rate_headers}Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             zip_bytes.len()
                         );
                         let _ = writer.write_all(resp_head.as_bytes());
@@ -2846,7 +3039,7 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
                             _ => "500 Internal Server Error",
                         };
                         let resp_head = format!(
-                            "HTTP/1.1 {status_text}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 {status_text}\r\nContent-Type: application/json; charset=utf-8\r\n{rate_headers}Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
                         );
                         let _ = writer.write_all(resp_head.as_bytes());
@@ -2883,7 +3076,7 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
                 _ => "200 OK",
             };
             let resp_head = format!(
-                "HTTP/1.1 {status_text}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {status_text}\r\nContent-Type: application/json; charset=utf-8\r\n{rate_headers}Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             let _ = writer.write_all(resp_head.as_bytes());
@@ -3246,5 +3439,63 @@ mod tests {
         assert!(!bot.has_real_mat);
         assert!(bot.speed >= 4.0);
         assert!(bot.x != 0.0 || bot.z != 0.0);
+    }
+
+    #[test]
+    fn http_rate_limiter_enforces_30_req_per_minute_per_ip() {
+        let t0 = Instant::now();
+        let mut limiter = HttpRateLimiter::new(
+            HTTP_RATE_LIMIT_MAX_REQUESTS,
+            Duration::from_secs(HTTP_RATE_LIMIT_WINDOW_SECS),
+            16,
+            t0,
+        );
+        let ip_a: IpAddr = "203.0.113.10".parse().unwrap();
+        let ip_b: IpAddr = "203.0.113.11".parse().unwrap();
+
+        for i in 0..HTTP_RATE_LIMIT_MAX_REQUESTS {
+            let d = limiter.check_at(ip_a, t0 + Duration::from_millis(i as u64 * 100));
+            assert!(d.allowed);
+            assert_eq!(d.limit, 30);
+            assert_eq!(d.remaining, HTTP_RATE_LIMIT_MAX_REQUESTS - 1 - i);
+        }
+
+        // 31st request within 60s from the same IP is rejected with 429 retry_after
+        let blocked = limiter.check_at(ip_a, t0 + Duration::from_secs(5));
+        assert!(!blocked.allowed);
+        assert_eq!(blocked.remaining, 0);
+        assert!(blocked.retry_after_secs >= 1 && blocked.retry_after_secs <= 60);
+
+        // Separate client IP keeps its own independent 30 req/min quota
+        let other = limiter.check_at(ip_b, t0 + Duration::from_secs(5));
+        assert!(other.allowed);
+        assert_eq!(other.remaining, 29);
+
+        // Once the oldest timestamp expires at 60s, exactly 1 slot opens (the newer 29 remain active)
+        let one_slot = limiter.check_at(ip_a, t0 + Duration::from_secs(60));
+        assert!(one_slot.allowed);
+        assert_eq!(one_slot.remaining, 0);
+        assert!(!limiter.check_at(ip_a, t0 + Duration::from_secs(60)).allowed);
+
+        // Once the full window past the initial burst (2.9s + 60s) elapses, only one_slot (at 60s) remains active
+        let recovered = limiter.check_at(ip_a, t0 + Duration::from_secs(63));
+        assert!(recovered.allowed);
+        assert_eq!(recovered.remaining, 28);
+
+        // Once 60s passes past all previous requests, a fresh request starts at full quota (29 remaining)
+        let fresh = limiter.check_at(ip_a, t0 + Duration::from_secs(124));
+        assert!(fresh.allowed);
+        assert_eq!(fresh.remaining, 29);
+
+        // Loopback proxies honor forwarded headers, while direct public peers cannot spoof them
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            extract_http_client_ip(loopback, Some("198.51.100.7"), None, Some("1.1.1.1")),
+            "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            extract_http_client_ip(ip_a, Some("198.51.100.7"), None, Some("1.1.1.1")),
+            ip_a
+        );
     }
 }
