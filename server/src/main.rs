@@ -725,6 +725,168 @@ fn build_http_player_diagnostic_zip(
     Ok((zip_filename, build_zip_archive(&zip_entries)))
 }
 
+fn parse_log_filter_tokens(query_filter: Option<&str>) -> Result<Vec<String>, (u16, String)> {
+    let Some(raw) = query_filter else {
+        return Ok(Vec::new());
+    };
+    let decoded = url_decode(raw);
+    let mut tokens: Vec<String> = Vec::new();
+    for part in decoded.split(',') {
+        let tok = part.trim().to_ascii_lowercase();
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.len() > 32
+            || !tok
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'))
+        {
+            return Err((
+                400,
+                "{\"error\":\"invalid_filter\",\"usage\":\"/download_log?filter=warn,error\"}\n"
+                    .to_string(),
+            ));
+        }
+        if !tokens.contains(&tok) {
+            tokens.push(tok);
+            if tokens.len() > 16 {
+                return Err((
+                    400,
+                    "{\"error\":\"too_many_filters\",\"max\":16}\n".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+fn filter_diagnostic_log_bytes(bytes: &[u8], filters: &[String]) -> Vec<u8> {
+    if filters.is_empty() {
+        return bytes.to_vec();
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::new();
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if filters.iter().any(|tok| lower.contains(tok.as_str())) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.into_bytes()
+}
+
+fn build_http_all_diagnostics_zip_from_dir(
+    diag_root: &std::path::Path,
+    query_filter: Option<&str>,
+) -> Result<(String, Vec<u8>), (u16, String)> {
+    const MAX_TOTAL_ZIP_BYTES: u64 = 128 * 1024 * 1024;
+    let filters = parse_log_filter_tokens(query_filter)?;
+
+    let read_root = match std::fs::read_dir(diag_root) {
+        Ok(rd) => rd,
+        Err(_) => {
+            return Err((
+                404,
+                "{\"error\":\"diagnostic_files_not_found\"}\n".to_string(),
+            ));
+        }
+    };
+
+    let mut folders: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for entry in read_root.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Ok(folder_name) = entry.file_name().into_string() else {
+            continue;
+        };
+        folders.push((folder_name, path));
+    }
+    folders.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut zip_entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for (folder_name, folder_path) in &folders {
+        let Ok(files) = std::fs::read_dir(folder_path) else {
+            continue;
+        };
+        let mut txt_files: Vec<(String, std::path::PathBuf)> = Vec::new();
+        for fentry in files.flatten() {
+            let fpath = fentry.path();
+            if !fpath.is_file() {
+                continue;
+            }
+            let Ok(fname) = fentry.file_name().into_string() else {
+                continue;
+            };
+            if fname.to_ascii_lowercase().ends_with(".txt") {
+                txt_files.push((fname, fpath));
+            }
+        }
+        txt_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (fname, fpath) in txt_files {
+            let Ok(meta) = std::fs::metadata(&fpath) else {
+                continue;
+            };
+            if meta.len() > MAX_DIAG_FILE_BYTES {
+                continue;
+            }
+            let Ok(raw_bytes) = std::fs::read(&fpath) else {
+                continue;
+            };
+            let filtered = filter_diagnostic_log_bytes(&raw_bytes, &filters);
+            if !filters.is_empty() && filtered.is_empty() {
+                continue;
+            }
+            let flen = filtered.len() as u64;
+            if total_bytes.saturating_add(flen) > MAX_TOTAL_ZIP_BYTES {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(flen);
+            zip_entries.push((format!("{folder_name}/{fname}"), filtered));
+        }
+    }
+
+    if zip_entries.is_empty() {
+        let filter_label = filters.join(",");
+        return Err((
+            404,
+            format!(
+                "{{\"error\":\"no_matching_diagnostic_logs\",\"filter\":\"{}\"}}\n",
+                json_escape(&filter_label)
+            ),
+        ));
+    }
+
+    let zip_filename = if filters.is_empty() {
+        "all-player-logs.zip".to_string()
+    } else {
+        let stem: String = filters
+            .join("_")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .take(48)
+            .collect();
+        if stem.is_empty() {
+            "all-player-logs-filtered.zip".to_string()
+        } else {
+            format!("all-player-logs-{stem}.zip")
+        }
+    };
+
+    Ok((zip_filename, build_zip_archive(&zip_entries)))
+}
+
+fn build_http_all_diagnostics_zip(
+    query_filter: Option<&str>,
+) -> Result<(String, Vec<u8>), (u16, String)> {
+    build_http_all_diagnostics_zip_from_dir(std::path::Path::new("diagnostic_files"), query_filter)
+}
+
 fn format_uptime_human(secs: u64) -> String {
     let days = secs / 86400;
     let hours = (secs % 86400) / 3600;
@@ -3051,6 +3213,49 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
                 }
             }
 
+            if path == "/download_log" {
+                let mut filter_param: Option<String> = None;
+                if let Some(qs) = raw_query {
+                    for pair in qs.split('&') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            if k.eq_ignore_ascii_case("filter") {
+                                filter_param = Some(v.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+                match build_http_all_diagnostics_zip(filter_param.as_deref()) {
+                    Ok((zip_name, zip_bytes)) => {
+                        let resp_head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename=\"{zip_name}\"\r\n{rate_headers}Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            zip_bytes.len()
+                        );
+                        let _ = writer.write_all(resp_head.as_bytes());
+                        if !method.eq_ignore_ascii_case("HEAD") {
+                            let _ = writer.write_all(&zip_bytes);
+                        }
+                        return;
+                    }
+                    Err((status_code, body)) => {
+                        let status_text = match status_code {
+                            400 => "400 Bad Request",
+                            404 => "404 Not Found",
+                            _ => "500 Internal Server Error",
+                        };
+                        let resp_head = format!(
+                            "HTTP/1.1 {status_text}\r\nContent-Type: application/json; charset=utf-8\r\n{rate_headers}Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = writer.write_all(resp_head.as_bytes());
+                        if !method.eq_ignore_ascii_case("HEAD") {
+                            let _ = writer.write_all(body.as_bytes());
+                        }
+                        return;
+                    }
+                }
+            }
+
             let (status_code, body) = match path {
                 "/" | "/status" | "/info" => (200u16, state.build_http_server_info_json()),
                 "/players" => {
@@ -3497,5 +3702,49 @@ mod tests {
             extract_http_client_ip(ip_a, Some("198.51.100.7"), None, Some("1.1.1.1")),
             ip_a
         );
+    }
+
+    #[test]
+    fn download_log_filters_and_zips_all_players() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mc3dr_diag_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let p1 = tmp.join("alice@11111111");
+        let p2 = tmp.join("bob@22222222");
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+        std::fs::write(
+            p1.join("object_logs.txt"),
+            "[  1.0] [INFO ] normal\n[  2.0] [WARN ] [AUDIO_SUMMARY] underrun=1\n[  3.0] [ERROR] fatal\n",
+        )
+        .unwrap();
+        std::fs::write(p2.join("object_logs.txt"), "[  1.0] [INFO ] all good\n").unwrap();
+
+        // Filtered download keeps only matching lines and skips players/files with 0 matches
+        let (fname, zip) =
+            build_http_all_diagnostics_zip_from_dir(&tmp, Some("warn,error")).unwrap();
+        assert_eq!(fname, "all-player-logs-warn_error.zip");
+        assert_eq!(&zip[0..4], b"PK\x03\x04");
+        let eocd = zip.len() - 22;
+        assert_eq!(u16::from_le_bytes([zip[eocd + 10], zip[eocd + 11]]), 1);
+        let zip_text = String::from_utf8_lossy(&zip);
+        assert!(zip_text.contains("[WARN ] [AUDIO_SUMMARY]"));
+        assert!(zip_text.contains("[ERROR] fatal"));
+        assert!(!zip_text.contains("[INFO ] normal"));
+        assert!(!zip_text.contains("bob@22222222"));
+
+        // Unfiltered download includes both players
+        let (all_name, all_zip) = build_http_all_diagnostics_zip_from_dir(&tmp, None).unwrap();
+        assert_eq!(all_name, "all-player-logs.zip");
+        let all_eocd = all_zip.len() - 22;
+        assert_eq!(u16::from_le_bytes([all_zip[all_eocd + 10], all_zip[all_eocd + 11]]), 2);
+
+        // Invalid filter returns 400
+        let err = build_http_all_diagnostics_zip_from_dir(&tmp, Some("warn;rm -rf")).unwrap_err();
+        assert_eq!(err.0, 400);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -468,7 +468,7 @@ public final class OnlineClient {
                 + "Connection: Upgrade\r\n"
                 + "Sec-WebSocket-Key: " + key + "\r\n"
                 + "Sec-WebSocket-Version: 13\r\n"
-                + "User-Agent: MC3DR-Android/1.3\r\n\r\n";
+                + "User-Agent: MC3DR-Android/1.2.1\r\n\r\n";
         out.write(req.getBytes(StandardCharsets.US_ASCII));
         out.flush();
 
