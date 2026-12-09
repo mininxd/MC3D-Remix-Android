@@ -193,7 +193,8 @@ HLE_STDCALL(CDirectSoundStream_Process, 3) {
                 ++v.pkts_since_reset;
                 v.packets.push_back(std::move(pk));
                 if (v.rebuffering) {
-                    if (v.packets.size() >= 2u || v.max_packets < 2u) {
+                    const uint32_t target_pkts = std::min<uint32_t>(v.max_packets, 3u);
+                    if (v.packets.size() >= target_pkts || v.max_packets < 2u) {
                         v.rebuffering = false;
                         v.rebuffer_start_ms = 0;
                     } else if (v.rebuffer_start_ms == 0) {

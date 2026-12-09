@@ -107,7 +107,8 @@ uint64_t HashDetectionBody(const char* body) {
 bool IsSummarySection(const char* body) {
     return std::strncmp(body, "[SUMMARY]", 9u) == 0 ||
            std::strncmp(body, "[AUDIO_SUMMARY]", 15u) == 0 ||
-           std::strncmp(body, "[RENDER_SUMMARY]", 16u) == 0;
+           std::strncmp(body, "[RENDER_SUMMARY]", 16u) == 0 ||
+           std::strncmp(body, "[ONLINE_SUMMARY]", 16u) == 0;
 }
 
 void SeedPersistedKeysLocked(std::FILE* fp) {
@@ -190,7 +191,7 @@ void EnsureOpenLocked() {
         std::fprintf(g_fp, "=== MC3D-Remix Android 3D Object, Particle, Neon & Audio Accuracy Log ===\n");
         std::fprintf(g_fp, "# Format: [SSSSS.MMM] [LEVEL ] [SECTION] key=value ...\n");
         std::fprintf(g_fp, "# Levels: [INFO  ] asset/summary  [OK    ] clean draw  [WARN  ] minor  [ERROR ] broken draw  [DANGER] critical\n");
-        std::fprintf(g_fp, "# Sections: [LOAD_MOD] [LOAD_TEX] [PAGE_TEX] [PAGE_SHDR] [OBJ3D] [UI2D] [NEON] [PARTICLE] [RENDER_AUDIT] [AUDIO_VOICE] [AUDIO_PITCH] [AUDIO_WARN] [AUDIO_ERROR] [SUMMARY] [RENDER_SUMMARY] [AUDIO_SUMMARY]\n");
+        std::fprintf(g_fp, "# Sections: [LOAD_MOD] [LOAD_TEX] [PAGE_TEX] [PAGE_SHDR] [OBJ3D] [UI2D] [NEON] [PARTICLE] [RENDER_AUDIT] [AUDIO_VOICE] [AUDIO_PITCH] [AUDIO_WARN] [AUDIO_ERROR] [ONLINE_EVENT] [ONLINE_WARN] [SUMMARY] [RENDER_SUMMARY] [AUDIO_SUMMARY] [ONLINE_SUMMARY]\n");
         std::fprintf(g_fp, "# Filter examples: grep '\\[NEON' / grep '\\[PARTICLE' / grep '\\[AUDIO' / grep '\\[ERROR' / grep '\\[WARN'\n\n");
     }
 

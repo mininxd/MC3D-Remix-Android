@@ -89,6 +89,13 @@ std::atomic<uint32_t> g_audio_issue_logs{0};
 uint64_t g_prev_audio_underruns = 0;
 uint64_t g_prev_audio_clips = 0;
 
+// Online multiplayer telemetry state (updated from game thread, dumped in OnSwapSummary).
+std::mutex g_online_snap_mu;
+OnlineTelemetrySnapshot g_online_snap{};
+uint64_t g_prev_online_up_anomalies = 0;
+std::unordered_set<uint64_t> g_logged_online_events;
+constexpr size_t kMaxLoggedOnlineEvents = 512u;
+
 void UpdateAtomicMaxU32(std::atomic<uint32_t>& dst, uint32_t val) {
     uint32_t cur = dst.load(std::memory_order_relaxed);
     while (val > cur && !dst.compare_exchange_weak(cur, val, std::memory_order_relaxed)) {}
@@ -576,6 +583,38 @@ void LogRenderAuditInfo(const char* tag, uint64_t dedup_key, const char* fmt, ..
     va_end(ap);
 }
 
+void RecordOnlineStats(const OnlineTelemetrySnapshot& snap) {
+    if (!game::Opt().debug_logging) return;
+    std::lock_guard<std::mutex> lk(g_online_snap_mu);
+    g_online_snap = snap;
+}
+
+void LogOnlineEvent(bool is_warn, const char* tag, uint64_t dedup_key, const char* fmt, ...) {
+    if (!game::Opt().debug_logging) return;
+    Init();
+    const char* safe_tag = (tag && tag[0]) ? tag : "ONLINE";
+    uint64_t sig = Mix64(dedup_key, is_warn ? 0x51A1u : 0x51A0u);
+    for (const char* p = safe_tag; *p; ++p) sig = Mix64(sig, static_cast<uint8_t>(*p));
+
+    char detail_buf[512];
+    detail_buf[0] = '\0';
+    if (fmt && fmt[0]) {
+        va_list ap;
+        va_start(ap, fmt);
+        std::vsnprintf(detail_buf, sizeof(detail_buf), fmt, ap);
+        va_end(ap);
+    }
+
+    std::lock_guard<std::mutex> lk(detail::IoMutex());
+    if (!detail::InsertBoundedLocked(g_logged_online_events, sig, kMaxLoggedOnlineEvents)) return;
+    detail::WriteUniqueLineLocked(
+        is_warn ? logfmt::Severity::Warn : logfmt::Severity::Info,
+        is_warn,
+        is_warn ? "[ONLINE_WARN] tag=%s %s" : "[ONLINE_EVENT] tag=%s %s",
+        safe_tag,
+        detail_buf);
+}
+
 void OnSwapSummary() {
     if (!game::Opt().debug_logging) return;
     Init();
@@ -722,6 +761,43 @@ void OnSwapSummary() {
         static_cast<unsigned long long>(rstat(RenderStat::VkWaitValBlocked)),
         static_cast<unsigned long long>(rstat(RenderStat::VkScene3dDraws)),
         static_cast<unsigned long long>(rstat(RenderStat::VkPostFxPasses)));
+
+    OnlineTelemetrySnapshot osnap{};
+    {
+        std::lock_guard<std::mutex> olk(g_online_snap_mu);
+        osnap = g_online_snap;
+    }
+    if (osnap.active || osnap.peers_total > 0u || osnap.bound_racers > 0u || osnap.bound_ambient > 0u) {
+        const uint64_t d_up_anom = (osnap.up_anomaly_count >= g_prev_online_up_anomalies)
+                                       ? (osnap.up_anomaly_count - g_prev_online_up_anomalies)
+                                       : osnap.up_anomaly_count;
+        g_prev_online_up_anomalies = osnap.up_anomaly_count;
+        const logfmt::Severity olv = (d_up_anom > 0u) ? logfmt::Severity::Warn : logfmt::Severity::Info;
+        detail::WriteLineLocked(
+            olv, d_up_anom > 0u,
+            "[ONLINE_SUMMARY] swap=%llu active=%u conn=%u city=%d peers=%u bound=(racer=%u,amb=%u,ai=%u) "
+            "suv=%u sleep=%u ghost=%u lod=%u near=%.1fm maxSpd=%.0f "
+            "phys=(icsSync=%llu,colSkip=%llu,dmgClamp=%llu,upAnom=%llu(+%llu))",
+            static_cast<unsigned long long>(f),
+            osnap.active ? 1u : 0u,
+            osnap.connected ? 1u : 0u,
+            osnap.city_id,
+            osnap.peers_total,
+            osnap.bound_racers,
+            osnap.bound_ambient,
+            osnap.native_ai_count,
+            osnap.suv_count,
+            osnap.sleeping_count,
+            osnap.ghost_count,
+            osnap.lod_tier,
+            osnap.nearest_dist_m,
+            osnap.max_peer_speed_kmh,
+            static_cast<unsigned long long>(osnap.ics_sync_count),
+            static_cast<unsigned long long>(osnap.collider_skip_count),
+            static_cast<unsigned long long>(osnap.dmg_clamp_count),
+            static_cast<unsigned long long>(osnap.up_anomaly_count),
+            static_cast<unsigned long long>(d_up_anom));
+    }
 }
 
 }  // namespace objlog

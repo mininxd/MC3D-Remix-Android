@@ -379,6 +379,7 @@ bool StreamFrame(Voice& v, float s[2]) {
     if (v.packets.empty()) {
         if (v.active && !v.ending && v.pos > 0 && v.pkts_since_reset >= 2u) {
             game::objlog::RecordAudioPacketEvent(3);
+            v.pkts_since_reset = 0u;
             if (v.max_packets >= 2u) {
                 v.rebuffering = true;
                 v.rebuffer_start_ms = 0;
@@ -432,7 +433,9 @@ void SkipStreamBlock(Voice& v, uint32_t frames, double step) {
     }
     if (v.packets.empty()) {
         if (v.active && !v.ending && v.pos > 0 && v.pkts_since_reset >= 2u) {
-            game::objlog::RecordAudioPacketEvent(3);
+            // Silent/muted stream drained its queue (e.g. menu fade-out or muted radio):
+            // rebuffer cleanly without raising an audible underrun warning.
+            v.pkts_since_reset = 0u;
             if (v.max_packets >= 2u) {
                 v.rebuffering = true;
                 v.rebuffer_start_ms = 0;
@@ -590,8 +593,9 @@ void Render(float* out, uint32_t frames) {
                 if (v.paused || v.sync || (!v.stream && !v.playing)) continue;
                 if (v.stream) {
                     if (v.rebuffering) {
-                        if (v.packets.size() >= 2u || v.ending || v.max_packets < 2u ||
-                            (v.rebuffer_start_ms != 0 && (now_ms - v.rebuffer_start_ms) >= 120)) {
+                        const uint32_t target_pkts = std::min<uint32_t>(v.max_packets, 3u);
+                        if (v.packets.size() >= target_pkts || v.ending || v.max_packets < 2u ||
+                            (v.rebuffer_start_ms != 0 && (now_ms - v.rebuffer_start_ms) >= 180)) {
                             v.rebuffering = false;
                             v.rebuffer_start_ms = 0;
                         } else {

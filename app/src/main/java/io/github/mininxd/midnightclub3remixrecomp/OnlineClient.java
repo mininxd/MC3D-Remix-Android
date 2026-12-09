@@ -1,5 +1,6 @@
 package io.github.mininxd.midnightclub3remixrecomp;
 
+import android.os.Looper;
 import android.util.Base64;
 import android.util.Log;
 
@@ -467,7 +468,7 @@ public final class OnlineClient {
                 + "Connection: Upgrade\r\n"
                 + "Sec-WebSocket-Key: " + key + "\r\n"
                 + "Sec-WebSocket-Version: 13\r\n"
-                + "User-Agent: MC3DR-Android/1.2\r\n\r\n";
+                + "User-Agent: MC3DR-Android/1.3\r\n\r\n";
         out.write(req.getBytes(StandardCharsets.US_ASCII));
         out.flush();
 
@@ -642,12 +643,23 @@ public final class OnlineClient {
 
     private void closeSocketQuietly() {
         outStream = null;
-        Socket s = socket;
+        final Socket s = socket;
         socket = null;
         if (s != null) {
-            try {
-                s.close();
-            } catch (IOException ignored) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                Thread t = new Thread(() -> {
+                    try {
+                        s.close();
+                    } catch (IOException ignored) {
+                    }
+                }, "MC3D-OnlineClose");
+                t.setDaemon(true);
+                t.start();
+            } else {
+                try {
+                    s.close();
+                } catch (IOException ignored) {
+                }
             }
         }
     }

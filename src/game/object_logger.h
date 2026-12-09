@@ -58,5 +58,28 @@ void RecordAudioPumpEvent(bool from_bg_thread);
 void RecordAudioRenderStats(uint32_t active_streams, uint32_t active_buffers, float reverb_peak);
 void RecordAudioOutputStats(float peak_l, float peak_r, uint32_t clipped_samples, uint32_t nan_samples);
 
+// Online multiplayer telemetry hooks (called from src/game/cheats_hook.cpp).
+struct OnlineTelemetrySnapshot {
+    bool active = false;
+    bool connected = false;
+    int32_t city_id = -1;
+    uint32_t peers_total = 0u;
+    uint32_t bound_racers = 0u;
+    uint32_t bound_ambient = 0u;
+    uint32_t native_ai_count = 0u;
+    uint32_t suv_count = 0u;
+    uint32_t sleeping_count = 0u;
+    uint32_t ghost_count = 0u;
+    uint32_t lod_tier = 0u;
+    float nearest_dist_m = 9999.0f;
+    float max_peer_speed_kmh = 0.0f;
+    uint64_t ics_sync_count = 0u;
+    uint64_t collider_skip_count = 0u;
+    uint64_t dmg_clamp_count = 0u;
+    uint64_t up_anomaly_count = 0u;
+};
+void RecordOnlineStats(const OnlineTelemetrySnapshot& snap);
+void LogOnlineEvent(bool is_warn, const char* tag, uint64_t dedup_key, const char* fmt, ...);
+
 }  // namespace objlog
 }  // namespace game
