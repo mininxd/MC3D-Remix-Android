@@ -4502,13 +4502,7 @@ struct ScopedDynamicRemoteCarDraw {
         if (eff_speed_kmh < kDynamicLodMinSpeedKmh) return;
 
         // Disable Dynamic Player LOD completely whenever the remote car is close to the player or camera.
-        float dist_player = slot->dist_player;
-        if (g_local_car_valid.load(std::memory_order_relaxed)) {
-            const float pdx = cx - g_local_car_x.load(std::memory_order_relaxed);
-            const float pdy = cy - g_local_car_y.load(std::memory_order_relaxed);
-            const float pdz = cz - g_local_car_z.load(std::memory_order_relaxed);
-            dist_player = std::sqrt(pdx * pdx + pdy * pdy + pdz * pdz);
-        }
+        const float dist_player = slot->dist_player;
         if (dist < kDynamicLodCloseDisableDist || dist_player < kDynamicLodCloseDisableDist) {
             return;
         }
