@@ -1757,7 +1757,35 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     const uint32_t max_total_racers = (num_players < 10u) ? (10u - num_players) : 0u;
     const uint32_t player_limit = std::clamp<uint32_t>(game::Opt().online_player_limit, 2u, 32u);
     const uint32_t max_online_extra = (orig_count < max_total_racers) ? (max_total_racers - orig_count) : 0u;
-    const uint32_t extra_count = std::min<uint32_t>(player_limit, max_online_extra);
+    uint32_t extra_count = std::min<uint32_t>(player_limit, max_online_extra);
+
+    // Guard MC3's fixed Xbox resource heap ([0x0052B488] sysMemSimpleAllocator: +0x0C cap, +0x10 used):
+    // Loading 6-8 distinct full-detail mcRacer models during Career Cruise init can exhaust the heap right
+    // before hudmap.xbpf loads (sub_001B4740 OOM Quitf). Reserve >= 10 MB headroom and cap unique extra
+    // models (slots reusing player_model or an already-loaded model share geometry/textures for near-0 RAM).
+    uint32_t heap_free_bytes = 0u;
+    uint32_t max_unique_extra_models = 3u;
+    const uint32_t sys_alloc = safe_mem::Read32(0x0052B488u, 0u);
+    if (sys_alloc && safe_mem::CanAccess(sys_alloc, 0x18u)) {
+        const uint32_t heap_cap = safe_mem::Read32(sys_alloc + 0x0Cu, 0u);
+        const uint32_t heap_used = safe_mem::Read32(sys_alloc + 0x10u, 0u);
+        if (heap_cap > heap_used) {
+            heap_free_bytes = heap_cap - heap_used;
+            constexpr uint32_t kMinCityLoadReserve = 10u * 1024u * 1024u;
+            constexpr uint32_t kBytesPerUniqueCarModel = 2u * 1024u * 1024u;
+            if (heap_free_bytes <= kMinCityLoadReserve) {
+                // Heap already tight: only allow slots reusing already-loaded player_model and cap total extra slots.
+                max_unique_extra_models = 0u;
+                extra_count = std::min<uint32_t>(extra_count, 3u);
+            } else {
+                const uint32_t budget_models = (heap_free_bytes - kMinCityLoadReserve) / kBytesPerUniqueCarModel;
+                max_unique_extra_models = std::min<uint32_t>(3u, budget_models);
+                if (heap_free_bytes < 14u * 1024u * 1024u) {
+                    extra_count = std::min<uint32_t>(extra_count, 5u);
+                }
+            }
+        }
+    }
     if (extra_count == 0u) return;
     const uint32_t target_count = orig_count + extra_count;
 
@@ -1877,7 +1905,13 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     }
 
     // Construct clean same-class mcVehicleData + roaming Hookman/Cruise AI entries for extra slots
-    // (prioritizing known online peers' exact car models & paint when already present in the city!)
+    // (prioritizing known online peers' exact car models & paint when already present in the city,
+    // while capping unique extra models to max_unique_extra_models so MC3's fixed Xbox heap never OOMs).
+    std::vector<std::string> unique_extra_models;
+    auto is_model_loaded = [&](const std::string& m) -> bool {
+        if (m == player_model) return true;
+        return std::find(unique_extra_models.begin(), unique_extra_models.end(), m) != unique_extra_models.end();
+    };
     for (uint32_t e = 0; e < extra_count; ++e) {
         const uint32_t slot = orig_count + e;
         const uint32_t vdata_va = new_vdata_va + e * 0x108u;
@@ -1889,11 +1923,20 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
         uint32_t paint_color = (e * 2u + 1u) % 7u;
         uint32_t rim_id = 0u;
         if (e < peer_veh_targets.size()) {
-            model = peer_veh_targets[e].model;
-            paint_finish = peer_veh_targets[e].paint_finish;
-            paint_color = peer_veh_targets[e].paint_color;
-            rim_id = peer_veh_targets[e].rim_id;
-            custom_b64 = peer_veh_targets[e].custom_b64;
+            const std::string& pm = peer_veh_targets[e].model;
+            if (is_model_loaded(pm) || unique_extra_models.size() < max_unique_extra_models) {
+                model = pm;
+                paint_finish = peer_veh_targets[e].paint_finish;
+                paint_color = peer_veh_targets[e].paint_color;
+                rim_id = peer_veh_targets[e].rim_id;
+                custom_b64 = peer_veh_targets[e].custom_b64;
+            } else {
+                model = unique_extra_models.empty()
+                            ? player_model
+                            : unique_extra_models[e % unique_extra_models.size()];
+                paint_finish = peer_veh_targets[e].paint_finish;
+                paint_color = peer_veh_targets[e].paint_color;
+            }
         } else if (e == peer_veh_targets.size()) {
             // Keep one slot matching the local player's car model so friends cruising in the same car match immediately
             model = player_model;
@@ -1902,7 +1945,17 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
             rim_id = local_veh.rim_id;
             custom_b64 = local_veh.custom_b64;
         } else {
-            model = candidates[(e * 3u + 1u) % candidates.size()];
+            const std::string& cand = candidates[(e * 3u + 1u) % candidates.size()];
+            if (is_model_loaded(cand) || unique_extra_models.size() < max_unique_extra_models) {
+                model = cand;
+            } else {
+                model = unique_extra_models.empty()
+                            ? player_model
+                            : unique_extra_models[e % unique_extra_models.size()];
+            }
+        }
+        if (!is_model_loaded(model)) {
+            unique_extra_models.push_back(model);
         }
 
         std::memset(base + vdata_va, 0, 0x108u);
@@ -2020,6 +2073,13 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     g_online_racer_patch.orig_has_opp = orig_has_opp;
     g_online_racer_patch.alloc_opps_raw_va = new_opps_raw_va;
     g_online_racer_patch.alloc_vdata_va = new_vdata_va;
+    game::objlog::LogOnlineEvent(
+        false, "PREP_RACERS",
+        (static_cast<uint64_t>(orig_count) << 16) ^ (static_cast<uint64_t>(extra_count) << 8) ^
+            static_cast<uint64_t>(unique_extra_models.size()),
+        "orig=%u extra=%u uniq=%zu maxUniq=%u heapFree=%uKB playerModel=%s",
+        orig_count, extra_count, unique_extra_models.size(), max_unique_extra_models,
+        heap_free_bytes / 1024u, player_model.c_str());
     g_online_racer_patch.alloc_stats_raw_va = new_stats_raw_va;
 
     online::LogNet("INFO", "RACER",
