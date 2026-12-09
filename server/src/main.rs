@@ -735,9 +735,21 @@ fn parse_csv_query_tokens(
     let decoded = url_decode(raw);
     let mut tokens: Vec<String> = Vec::new();
     for part in decoded.split(',') {
-        let tok = part.trim().to_ascii_lowercase();
+        let mut tok = part.trim().to_ascii_lowercase();
         if tok.is_empty() {
             continue;
+        }
+        if let Some(inner) = tok.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let trimmed_inner = inner.trim();
+            if trimmed_inner.is_empty() {
+                return Err((
+                    400,
+                    format!(
+                        "{{\"error\":\"{err_code}\",\"usage\":\"/download_log?type=crash,object,app&filter=warn,error\"}}\n"
+                    ),
+                ));
+            }
+            tok = format!("[{trimmed_inner}]");
         }
         if tok.len() > 32
             || !tok
@@ -785,6 +797,71 @@ fn matches_diagnostic_log_type(fname: &str, types: &[String]) -> bool {
     false
 }
 
+fn canonical_log_level(tok: &str) -> Option<&'static str> {
+    let inner = tok
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(tok)
+        .trim();
+    match inner {
+        "debug" | "dbg" => Some("debug"),
+        "info" => Some("info"),
+        "ok" => Some("ok"),
+        "warn" | "warning" => Some("warn"),
+        "error" | "err" => Some("error"),
+        "danger" => Some("danger"),
+        "fatal" | "crit" | "critical" => Some("fatal"),
+        "report" => Some("report"),
+        _ => None,
+    }
+}
+
+fn line_has_log_level(line: &str, target_level: &str) -> bool {
+    let mut rest = line.trim_start();
+    let mut tag_count = 0usize;
+    while rest.starts_with('[') && tag_count < 6 {
+        let Some(end) = rest.find(']') else {
+            break;
+        };
+        let tag_lower = rest[1..end].trim().to_ascii_lowercase();
+        if canonical_log_level(&tag_lower) == Some(target_level) {
+            return true;
+        }
+        rest = rest[end + 1..].trim_start();
+        tag_count += 1;
+    }
+    false
+}
+
+fn line_matches_filter_token(line: &str, tok: &str) -> bool {
+    if let Some(target_level) = canonical_log_level(tok) {
+        return line_has_log_level(line, target_level);
+    }
+
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        return false;
+    }
+
+    if let Some(target_tag) = tok.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let mut rest = trimmed;
+        let mut tag_count = 0usize;
+        while rest.starts_with('[') && tag_count < 6 {
+            let Some(end) = rest.find(']') else {
+                break;
+            };
+            if rest[1..end].trim().eq_ignore_ascii_case(target_tag) {
+                return true;
+            }
+            rest = rest[end + 1..].trim_start();
+            tag_count += 1;
+        }
+        return false;
+    }
+
+    line.to_ascii_lowercase().contains(tok)
+}
+
 fn filter_diagnostic_log_bytes(bytes: &[u8], filters: &[String]) -> Vec<u8> {
     if filters.is_empty() {
         return bytes.to_vec();
@@ -792,8 +869,10 @@ fn filter_diagnostic_log_bytes(bytes: &[u8], filters: &[String]) -> Vec<u8> {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::new();
     for line in text.lines() {
-        let lower = line.to_ascii_lowercase();
-        if filters.iter().any(|tok| lower.contains(tok.as_str())) {
+        if filters
+            .iter()
+            .any(|tok| line_matches_filter_token(line, tok.as_str()))
+        {
             out.push_str(line);
             out.push('\n');
         }
@@ -3265,9 +3344,21 @@ fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
                     for pair in qs.split('&') {
                         if let Some((k, v)) = pair.split_once('=') {
                             if k.eq_ignore_ascii_case("type") {
-                                type_param = Some(v.to_string());
+                                match &mut type_param {
+                                    Some(existing) => {
+                                        existing.push(',');
+                                        existing.push_str(v);
+                                    }
+                                    None => type_param = Some(v.to_string()),
+                                }
                             } else if k.eq_ignore_ascii_case("filter") {
-                                filter_param = Some(v.to_string());
+                                match &mut filter_param {
+                                    Some(existing) => {
+                                        existing.push(',');
+                                        existing.push_str(v);
+                                    }
+                                    None => filter_param = Some(v.to_string()),
+                                }
                             }
                         }
                     }
@@ -3813,5 +3904,70 @@ mod tests {
         assert_eq!(err2.0, 400);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn download_log_level_filter_matches_only_exact_severity_tags() {
+        let object_log = concat!(
+            "=== MC3D-Remix Android 3D Object Log ===\n",
+            "# Levels: [INFO  ] asset/summary  [OK    ] clean draw  [WARN  ] minor  [ERROR ] broken draw  [DANGER] critical\n",
+            "# Sections: [OBJ3D] [AUDIO_WARN] [ONLINE_WARN] [SUMMARY]\n",
+            "# Filter examples: grep '\\[WARN'\n",
+            "[   10.000] [INFO  ] [SUMMARY] swap=100 draws=500 ok=490(+10) warn=0(+0) error=0(+0) danger=0(+0)\n",
+            "[   11.000] [OK    ] [OBJ3D] mesh=car warn=0\n",
+            "[   12.000] [WARN  ] [AUDIO_WARN] underrun=1\n",
+            "[   13.000] [ERROR ] [OBJ3D] unbound_tex=1 warn=0\n",
+        );
+        let app_log = concat!(
+            "[   10.000] [info  ] [t04a1] audio: warning threshold = 10\n",
+            "[   11.000] [info  ] [t04a1] [OK] touch: loaded font\n",
+            "[   12.000] [report] [t04a1] [OK] vulkan: RAM 8192 MB\n",
+            "[   13.000] [warn  ] [t04a1] audio(oboe): stream closed\n",
+            "[   14.000] [report] [t04a1] [WARN] vulkan: low-memory trim\n",
+            "[   15.000] [error ] [t04a1] vulkan: device lost\n",
+        );
+
+        let warn_filters = parse_csv_query_tokens(Some("warn"), "invalid_filter").unwrap();
+        let obj_filtered = String::from_utf8(filter_diagnostic_log_bytes(
+            object_log.as_bytes(),
+            &warn_filters,
+        ))
+        .unwrap();
+        assert_eq!(obj_filtered, "[   12.000] [WARN  ] [AUDIO_WARN] underrun=1\n");
+
+        let app_filtered = String::from_utf8(filter_diagnostic_log_bytes(
+            app_log.as_bytes(),
+            &warn_filters,
+        ))
+        .unwrap();
+        assert_eq!(
+            app_filtered,
+            concat!(
+                "[   13.000] [warn  ] [t04a1] audio(oboe): stream closed\n",
+                "[   14.000] [report] [t04a1] [WARN] vulkan: low-memory trim\n",
+            )
+        );
+
+        // Bracketed level token with padding spaces (`[warn ]`) works identically
+        let bracketed = parse_csv_query_tokens(Some("%5Bwarn%20%5D"), "invalid_filter").unwrap();
+        let obj_filtered_bracketed = String::from_utf8(filter_diagnostic_log_bytes(
+            object_log.as_bytes(),
+            &bracketed,
+        ))
+        .unwrap();
+        assert_eq!(obj_filtered_bracketed, obj_filtered);
+
+        // Non-level section filter skips `#` header comment lines
+        let section_filters =
+            parse_csv_query_tokens(Some("audio_warn"), "invalid_filter").unwrap();
+        let section_filtered = String::from_utf8(filter_diagnostic_log_bytes(
+            object_log.as_bytes(),
+            &section_filters,
+        ))
+        .unwrap();
+        assert_eq!(
+            section_filtered,
+            "[   12.000] [WARN  ] [AUDIO_WARN] underrun=1\n"
+        );
     }
 }
