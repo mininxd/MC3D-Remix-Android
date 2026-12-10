@@ -6525,3 +6525,17 @@ X86_FUNC(sub_00264730) {
         kernel::W32(obj + 0xF8u, saved_type);
     }
 }
+
+// Xbox OutputDebugStringA (__stdcall ret 0x04): executes `eax=1; int 0x2D; int3` where the Xbox kernel
+// skips the 1-byte `int3` padding at 0x00325AE5. Without this hook, any MC3 debug print via sub_001A1BA0
+// falls into x86_trap(0x325AE5, "int3") and aborts the process with SIGABRT.
+X86_FUNC(sub_00325AB8) {
+    const uint32_t msg_va = game::safe_mem::Read32(ctx.esp + 4u, 0u);
+    if (msg_va != 0u) {
+        const std::string msg = game::safe_mem::ReadSanitizedCString(msg_va, 256);
+        if (!msg.empty()) {
+            LOGI("[MC3_DBG] %s", msg.c_str());
+        }
+    }
+    ctx.esp += 8u;  // return address + 1 arg (__stdcall ret 0x04)
+}

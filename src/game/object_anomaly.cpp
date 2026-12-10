@@ -173,8 +173,11 @@ AnomalyReport AnalyzeDrawAnomalies(const gpu::State& s, const std::array<StageTe
             AppendTag(rep.summary, "P8_NO_PAL");
         }
         switch (t.sample_class) {
-            case TexSampleClass::ZeroBlack:
             case TexSampleClass::AlphaZeroBlack:
+                // Intentional alpha-blended black shadow / vignette / UI drop-shadow masks (non-zero alpha, RGB=0).
+                if (blend_on) break;
+                [[fallthrough]];
+            case TexSampleClass::ZeroBlack:
                 if (!rep.is_3d) {
                     // Full-screen linear video surfaces (Bink FMV intro fade-in) legitimately start black.
                     if (!(t.linear && t.width >= 512u && t.height >= 360u)) {

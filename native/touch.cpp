@@ -1600,7 +1600,8 @@ void UpdateAnalogStickLocked(float x, float y) {
 }
 
 bool IsNoSlideButton(size_t b) {
-    return b == kIdxPause || b == kIdxModeSwap || b == kIdxEditBtn || b == kIdxDeleteSave;
+    return b == kIdxPause || b == kIdxMap || b == kIdxModeSwap || b == kIdxEditBtn ||
+           b == kIdxDeleteSave || b == kIdxCityLeft || b == kIdxCityRight;
 }
 
 bool TryPromoteLoadingFingerLocked(Finger& f, uint64_t now) {
@@ -1870,8 +1871,9 @@ void FingerMove(SDL_FingerID id, float x, float y) {
             continue;
         }
         if (f.role == Role::Button) {
-            // Exact NFSU2 non-sliding header buttons (Mode Swap, Layout Settings, Pause)
-            if (f.button < kButtonCount && (f.button == kIdxModeSwap || f.button == kIdxEditBtn)) {
+            // Exact NFSU2 non-sliding header buttons (Mode Swap, Layout Settings, Pause, Map)
+            if (f.button < kButtonCount &&
+                (f.button == kIdxModeSwap || f.button == kIdxEditBtn || f.button == kIdxMap)) {
                 continue;
             }
             // Skip redundant 24-button HitButton() scans on sub-pixel touch jitter (240Hz digitizer noise)
@@ -3026,6 +3028,19 @@ void Apply(int port, input::Pad& pad) {
     bool gas_held = false;
     int steer = 0;
     const auto ctx = CurrentUiContext();
+    const bool in_city_map_now =
+        (ctx == game::UiContext::MainMenu) &&
+        game::Telemetry().in_city_map.load(std::memory_order_relaxed);
+    static bool s_was_city_map = false;
+    static uint64_t s_city_map_enter_ms = 0;
+    if (in_city_map_now && !s_was_city_map) {
+        s_city_map_enter_ms = now;
+        g_map_tap_pulse_until = 0;
+        g_map_full_pulse_until = 0;
+    }
+    s_was_city_map = in_city_map_now;
+    const bool city_btns_locked = !in_city_map_now || (now < s_city_map_enter_ms + 220u);
+
     if (ctx != game::UiContext::Gameplay || g_controls_hidden) {
         ClearAutoGasLocked();
     }
@@ -3037,6 +3052,7 @@ void Apply(int port, input::Pad& pad) {
         if (!g_pressed[i]) continue;
         const int p = kButtons[i].press;
         if (p == kModeSwap || p == kEditBtn || p == kSteerStick) continue;
+        if ((i == kIdxCityLeft || i == kIdxCityRight) && city_btns_locked) continue;
         used = true;
         if (i == kIdxMap) continue;  // Handled by tap (mini-map) vs hold (Xbox Back -> full map)
         if (kButtons[i].action == game::GameAction::Gas) gas_held = true;
