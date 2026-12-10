@@ -17,6 +17,7 @@
 
 #include "audio/output.h"
 #include "core/log.h"
+#include "game/audio_diag.h"
 #include "game/object_logger.h"
 
 namespace audio {
@@ -340,6 +341,7 @@ void Tick() {
         LOGW("audio(oboe): output stalled (%lldms without callback), reopening stream",
              static_cast<long long>(now - last_feed));
     }
+    game::audio_diag::RecordOboeEvent(stalled);
     OpenStreamLocked(reason);
 }
 
