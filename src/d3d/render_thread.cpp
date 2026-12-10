@@ -32,6 +32,7 @@ namespace gpu {
 namespace {
 
 std::atomic<uint32_t> g_state_dirty{kDirtyAll};
+std::atomic<bool> g_last_present_skipped{false};
 
 }  // namespace
 
@@ -41,6 +42,10 @@ void MarkStateDirty(uint32_t bits) {
 
 uint32_t ConsumeStateDirty() {
     return g_state_dirty.exchange(0u, std::memory_order_relaxed);
+}
+
+bool LastPresentSkipped() {
+    return g_last_present_skipped.load(std::memory_order_relaxed);
 }
 
 namespace {
@@ -233,6 +238,7 @@ public:
     }
 
     void Present(const Surface& front) override {
+        g_last_present_skipped.store(skip_frame_, std::memory_order_relaxed);
         if (!skip_frame_) {
             const bool perf = diag::Perf();
             Clock::time_point t{};
@@ -645,15 +651,80 @@ private:
     uint64_t next_id_ = 0;
     uint64_t last_present_ = 0;
 
-    // Frameskip is currently hidden and forced OFF.
+    // Auto-frameskip (OFF by default in Display Options):
+    // Only engages when live FPS drops under 30 FPS (< 28 FPS sustained for 4 frames),
+    // skips 1 out of every 2 GPU frames to recover frame pacing, and automatically disables
+    // once FPS reaches 28-30 FPS (>= 28.5 FPS for 6 frames, or >= 30 FPS immediately).
     void UpdateAutoFrameskip() {
-        game::Opt().frameskip = false;
-        skip_frame_ = false;
-        consecutive_skips_ = 0u;
+        const auto now = Clock::now();
+        if (!game::Opt().frameskip) {
+            skip_frame_ = false;
+            auto_skip_active_ = false;
+            consecutive_skips_ = 0u;
+            low_fps_streak_ = 0u;
+            ok_fps_streak_ = 0u;
+            has_frame_tp_ = false;
+            return;
+        }
+        if (has_frame_tp_) {
+            const float dt_ms = std::chrono::duration<float, std::milli>(now - last_frame_tp_).count();
+            // Ignore loading/pause hitches (> 250ms) and zero-dt bursts (< 1ms)
+            if (dt_ms >= 1.0f && dt_ms <= 250.0f) {
+                ema_ms_ = ema_ms_ * 0.85f + dt_ms * 0.15f;
+            }
+        } else {
+            ema_ms_ = 1000.0f / 30.0f;
+            has_frame_tp_ = true;
+        }
+        last_frame_tp_ = now;
+
+        const float fps = (ema_ms_ > 0.1f) ? (1000.0f / ema_ms_) : 60.0f;
+
+        if (!auto_skip_active_) {
+            if (fps < 28.0f) {
+                if (++low_fps_streak_ >= 4u) {
+                    auto_skip_active_ = true;
+                    low_fps_streak_ = 0u;
+                    ok_fps_streak_ = 0u;
+                }
+            } else {
+                low_fps_streak_ = 0u;
+            }
+        } else {
+            if (fps >= 30.0f) {
+                auto_skip_active_ = false;
+                ok_fps_streak_ = 0u;
+                low_fps_streak_ = 0u;
+            } else if (fps >= 28.5f) {
+                if (++ok_fps_streak_ >= 6u) {
+                    auto_skip_active_ = false;
+                    ok_fps_streak_ = 0u;
+                    low_fps_streak_ = 0u;
+                }
+            } else {
+                ok_fps_streak_ = 0u;
+            }
+        }
+
+        if (auto_skip_active_) {
+            if (consecutive_skips_ == 0u) {
+                skip_frame_ = true;
+                consecutive_skips_ = 1u;
+            } else {
+                skip_frame_ = false;
+                consecutive_skips_ = 0u;
+            }
+        } else {
+            skip_frame_ = false;
+            consecutive_skips_ = 0u;
+        }
     }
 
     bool skip_frame_ = false;
+    bool auto_skip_active_ = false;
     uint32_t consecutive_skips_ = 0u;
+    uint32_t low_fps_streak_ = 0u;
+    uint32_t ok_fps_streak_ = 0u;
     float ema_ms_ = 1000.0f / 30.0f;
     Clock::time_point last_frame_tp_{};
     bool has_frame_tp_ = false;

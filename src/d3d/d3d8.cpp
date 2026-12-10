@@ -682,13 +682,15 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
         ApplyPendingGamma();
         if (g_backend) {
             g_backend->Present(SurfaceOf(g_buffers[1]));
-            // the title records one frame while the GPU draws the one before it: a GPU bound frame rate then paces the
-            // game like a frame rate cap, and the frame times the game measures match the frames shown
-            if (g_backend_presents) {
-                wait_frame = g_backend_presents - 1;
-                do_wait = true;
+            if (!gpu::LastPresentSkipped()) {
+                // the title records one frame while the GPU draws the one before it: a GPU bound frame rate then paces the
+                // game like a frame rate cap, and the frame times the game measures match the frames shown
+                if (g_backend_presents) {
+                    wait_frame = g_backend_presents - 1;
+                    do_wait = true;
+                }
+                g_backend_presents++;
             }
-            g_backend_presents++;
         }
     }
     if (do_wait) gpu::WaitGpuFrame(wait_frame);

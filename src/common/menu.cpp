@@ -187,6 +187,7 @@ constexpr Row kDisplayRows[] = {
     {Kind::Value, kRenderResolution, "Render Scale"},
     {Kind::Value, kDynamicRes, "Dynamic Resolution"},
     {Kind::Value, kMaxFps, "Max FPS"},
+    {Kind::Value, kFrameskip, "Frameskip"},
     {Kind::Value, kScreenFilter, "Screen Filter"},
     {Kind::Value, kDisplayLogs, "Display Logs"},
     {Kind::Value, kVsync, "VSync"},
@@ -402,13 +403,14 @@ bool StepDisplayRow(int id, int step, Settings& s, char (&text)[64]) {
     game::Options& o = game::Opt();
     switch (id) {
         case kRenderResolution: {
-            // 30 to 125 in steps of 5 (default 75); adjusting switches Dynamic Resolution off cleanly
+            // 5 to 125 in steps of 5 (default 75); adjusting switches Dynamic Resolution off cleanly
+            // (Dynamic Resolution keeps its own 30% minimum floor in native/dynamic_resolution.cpp).
             if (step) {
                 if (o.dynamic_resolution) o.dynamic_resolution = false;
-                s.render_percent = uint32_t(StepRange(int(s.render_percent), 30, 125, 5, step));
+                s.render_percent = uint32_t(StepRange(int(s.render_percent), 5, 125, 5, step));
             }
             const uint32_t shown = o.dynamic_resolution ? dynres::Percent()
-                                                        : std::clamp(s.render_percent, 30u, 125u);
+                                                        : std::clamp(s.render_percent, 5u, 125u);
             std::snprintf(text, sizeof(text), "%u", shown);
             return true;
         }
