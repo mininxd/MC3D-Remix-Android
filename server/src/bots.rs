@@ -1,0 +1,369 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::config::{Rng, MAX_STREAMED_BOTS_PER_ROOM, UDP_MAGIC};
+use crate::protocol::Transport;
+use crate::state::ServerState;
+
+#[derive(Clone, Copy)]
+pub(crate) struct RoomAnchor {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) z: f32,
+    pub(crate) updated_at: Instant,
+}
+
+pub(crate) struct BotInfo {
+    pub(crate) player_id: u32,
+    pub(crate) room_id: u32,
+    pub(crate) city_id: u32,
+    pub(crate) local_slot: usize,
+    pub(crate) min_x: f32,
+    pub(crate) max_x: f32,
+    pub(crate) min_z: f32,
+    pub(crate) max_z: f32,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) z: f32,
+    pub(crate) yaw: f32,
+    pub(crate) speed: f32,
+    pub(crate) cruise_speed: f32,
+    pub(crate) wp_x: f32,
+    pub(crate) wp_z: f32,
+    pub(crate) autobot: bool,
+    pub(crate) rng: Rng,
+    pub(crate) seeded_near_player: bool,
+    pub(crate) mat34: [f32; 12],
+    pub(crate) has_real_mat: bool,
+    pub(crate) last_client_sync: Option<Instant>,
+    pub(crate) last_moving_sync: Option<Instant>,
+}
+
+impl BotInfo {
+    pub(crate) fn pick_next_waypoint(&mut self) {
+        // Choose a realistic street-grid leg: mostly straight or smooth +/-90 deg intersection turn.
+        let roll = self.rng.next_f32();
+        let turn = if roll < 0.45 {
+            self.rng.range(-0.22, 0.22) // straight / gentle curve
+        } else if roll < 0.72 {
+            1.5707963 + self.rng.range(-0.20, 0.20) // right street turn
+        } else {
+            -1.5707963 + self.rng.range(-0.20, 0.20) // left street turn
+        };
+        let mut desired_yaw = self.yaw + turn;
+        let leg = self.rng.range(95.0, 240.0);
+        let mut nx = self.x + desired_yaw.sin() * leg;
+        let mut nz = self.z + desired_yaw.cos() * leg;
+
+        // If outside city bounds, steer smoothly back toward a random downtown point.
+        if nx < self.min_x || nx > self.max_x || nz < self.min_z || nz > self.max_z {
+            let cx = self.rng.range(self.min_x * 0.65, self.max_x * 0.65);
+            let cz = self.rng.range(self.min_z * 0.65, self.max_z * 0.65);
+            desired_yaw = (cx - self.x).atan2(cz - self.z);
+            nx = (self.x + desired_yaw.sin() * leg).clamp(self.min_x, self.max_x);
+            nz = (self.z + desired_yaw.cos() * leg).clamp(self.min_z, self.max_z);
+        }
+
+        self.wp_x = nx;
+        self.wp_z = nz;
+        // Vary cruising pace like MC3 AI street racers (occasional bursts, normal cruising).
+        self.cruise_speed = if self.rng.next_f32() < 0.25 {
+            self.rng.range(30.0, 42.0)
+        } else {
+            self.rng.range(16.0, 29.0)
+        };
+    }
+
+    pub(crate) fn step_ai(&mut self, dt: f32, anchor: Option<RoomAnchor>) {
+        if let Some(a) = anchor {
+            // Smoothly follow real-player ground elevation so bots stay on road level.
+            self.y += (a.y - self.y) * (dt * 1.5).min(1.0);
+            // Put the first 2 bots per city into the player's broad neighborhood once so they are easy to spot,
+            // while still staying parked (static --bot) or cruising freely (--autobot).
+            if !self.seeded_near_player && self.local_slot < 2 {
+                self.seeded_near_player = true;
+                let ang = self.rng.range(0.0, std::f32::consts::TAU);
+                let dist = self.rng.range(45.0, 140.0);
+                self.x = (a.x + ang.cos() * dist).clamp(self.min_x, self.max_x);
+                self.z = (a.z + ang.sin() * dist).clamp(self.min_z, self.max_z);
+                self.y = a.y;
+                self.yaw = self.rng.range(-std::f32::consts::PI, std::f32::consts::PI);
+                if self.autobot {
+                    self.pick_next_waypoint();
+                }
+            }
+        } else {
+            self.seeded_near_player = false;
+        }
+
+        if !self.autobot {
+            self.speed = 0.0;
+            return;
+        }
+
+        let dx = self.wp_x - self.x;
+        let dz = self.wp_z - self.z;
+        let dist = (dx * dx + dz * dz).sqrt();
+        if dist < 24.0 {
+            self.pick_next_waypoint();
+        }
+
+        let dx = self.wp_x - self.x;
+        let dz = self.wp_z - self.z;
+        let desired_yaw = dx.atan2(dz);
+        let mut diff = desired_yaw - self.yaw;
+        while diff > std::f32::consts::PI {
+            diff -= std::f32::consts::TAU;
+        }
+        while diff < -std::f32::consts::PI {
+            diff += std::f32::consts::TAU;
+        }
+
+        // Corner speed slowdown & realistic steering turn rate (rad/s)
+        let corner_factor = (1.0 - (diff.abs() / 1.4).min(0.68)).max(0.32);
+        let target_speed = self.cruise_speed * corner_factor;
+        let accel = if target_speed > self.speed { 8.5 } else { 14.0 };
+        let delta_v = (target_speed - self.speed).clamp(-accel * dt, accel * dt);
+        self.speed = (self.speed + delta_v).max(4.0);
+
+        let max_turn_rate = (1.45 - (self.speed / 65.0)).clamp(0.65, 1.45);
+        let max_step = max_turn_rate * dt;
+        self.yaw += diff.clamp(-max_step, max_step);
+        while self.yaw > std::f32::consts::PI {
+            self.yaw -= std::f32::consts::TAU;
+        }
+        while self.yaw < -std::f32::consts::PI {
+            self.yaw += std::f32::consts::TAU;
+        }
+
+        self.x += self.yaw.sin() * self.speed * dt;
+        self.z += self.yaw.cos() * self.speed * dt;
+    }
+
+    pub(crate) fn sync_from_client(&mut self, mat34: [f32; 12], speed: f32, now: Instant) {
+        let prev_x = self.x;
+        let prev_z = self.z;
+        self.mat34 = mat34;
+        self.x = mat34[9];
+        self.y = mat34[10];
+        self.z = mat34[11];
+        let fx = -mat34[6];
+        let fz = -mat34[8];
+        if fx * fx + fz * fz > 1e-4 {
+            self.yaw = fx.atan2(fz);
+        }
+        self.speed = if self.autobot { speed } else { 0.0 };
+        let moved_sq = (self.x - prev_x) * (self.x - prev_x) + (self.z - prev_z) * (self.z - prev_z);
+        if !self.autobot || !self.has_real_mat || speed.abs() > 0.5 || moved_sq > 0.0025 {
+            self.last_moving_sync = Some(now);
+        }
+        self.has_real_mat = true;
+        self.last_client_sync = Some(now);
+    }
+
+    pub(crate) fn tick_broadcast(&mut self, dt: f32, has_humans: bool, anchor: Option<RoomAnchor>, now: Instant) -> Option<(u8, [u8; 64])> {
+        if self.has_real_mat {
+            if !has_humans {
+                self.has_real_mat = false;
+                self.last_client_sync = None;
+                self.last_moving_sync = None;
+            } else if self.autobot {
+                let sync_age = self
+                    .last_client_sync
+                    .map(|t| now.saturating_duration_since(t))
+                    .unwrap_or(Duration::MAX);
+                let moving_age = self
+                    .last_moving_sync
+                    .map(|t| now.saturating_duration_since(t))
+                    .unwrap_or(Duration::MAX);
+                if sync_age <= Duration::from_millis(400) && moving_age <= Duration::from_millis(2500) {
+                    // Live BOTS relay in handle_binary already forwards MC3D frames to other humans cleanly.
+                    return None;
+                }
+                if sync_age > Duration::from_millis(1800) || moving_age > Duration::from_millis(2500) {
+                    // Host stalled, paused, or stuck at 0 speed: seamlessly resume server-side road-grid AI.
+                    self.has_real_mat = false;
+                    self.last_client_sync = None;
+                    self.last_moving_sync = None;
+                } else {
+                    // Brief sync gap (400..1800ms): smoothly extrapolate heading and reflect off city bounds.
+                    let fx = -self.mat34[6];
+                    let fz = -self.mat34[8];
+                    let flen = (fx * fx + fz * fz).sqrt();
+                    if flen > 0.01 {
+                        let spd = self.speed.clamp(6.0, 22.0);
+                        let mut nx = self.mat34[9] + (fx / flen) * spd * dt;
+                        let mut nz = self.mat34[11] + (fz / flen) * spd * dt;
+                        let mut rfx = fx / flen;
+                        let mut rfz = fz / flen;
+                        if nx < self.min_x || nx > self.max_x {
+                            nx = nx.clamp(self.min_x, self.max_x);
+                            rfx = -rfx;
+                        }
+                        if nz < self.min_z || nz > self.max_z {
+                            nz = nz.clamp(self.min_z, self.max_z);
+                            rfz = -rfz;
+                        }
+                        self.yaw = rfx.atan2(rfz);
+                        let sy = self.yaw.sin();
+                        let cy = self.yaw.cos();
+                        self.mat34[0] = -cy;
+                        self.mat34[2] = sy;
+                        self.mat34[6] = -sy;
+                        self.mat34[8] = -cy;
+                        self.mat34[9] = nx;
+                        self.mat34[11] = nz;
+                        self.x = nx;
+                        self.z = nz;
+                        self.speed = spd;
+                    }
+                    return Some((0, build_bot_mat_packet(self.player_id, self.city_id, &self.mat34, self.speed)));
+                }
+            } else {
+                let recently_synced = self
+                    .last_client_sync
+                    .map(|t| now.saturating_duration_since(t) <= Duration::from_millis(400))
+                    .unwrap_or(false);
+                if recently_synced {
+                    return None;
+                }
+                return Some((0, build_bot_mat_packet(self.player_id, self.city_id, &self.mat34, 0.0)));
+            }
+        }
+
+        self.step_ai(dt, anchor);
+        if !has_humans {
+            return None;
+        }
+        Some((
+            1,
+            build_bot_packet(
+                self.player_id,
+                self.city_id,
+                self.x,
+                self.y,
+                self.z,
+                self.yaw,
+                self.speed,
+            ),
+        ))
+    }
+}
+
+pub(crate) fn build_bot_mat_packet(player_id: u32, city_id: u32, mat34: &[f32; 12], speed: f32) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0..4].copy_from_slice(UDP_MAGIC);
+    pkt[4..8].copy_from_slice(&player_id.to_le_bytes());
+    pkt[8..12].copy_from_slice(&city_id.to_le_bytes());
+    for (i, val) in mat34.iter().enumerate() {
+        let off = 12 + i * 4;
+        pkt[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+    pkt[60..64].copy_from_slice(&speed.to_le_bytes());
+    pkt
+}
+
+pub(crate) fn build_bot_packet(player_id: u32, city_id: u32, x: f32, y: f32, z: f32, yaw: f32, speed: f32) -> [u8; 64] {
+    let mut pkt = [0u8; 64];
+    pkt[0..4].copy_from_slice(UDP_MAGIC);
+    pkt[4..8].copy_from_slice(&player_id.to_le_bytes());
+    pkt[8..12].copy_from_slice(&city_id.to_le_bytes());
+
+    // Orthonormal AGE Matrix34: a=right(-cos(yaw),0,sin(yaw)), b=up(0,1,0),
+    // c=-forward(-sin(yaw),0,-cos(yaw)) so MC3 forward (-c) = (sin(yaw),0,cos(yaw)), d=pos(x,y,z)
+    let sy = yaw.sin();
+    let cy = yaw.cos();
+    let mat34: [f32; 12] = [
+        -cy, 0.0, sy,
+        0.0, 1.0, 0.0,
+        -sy, 0.0, -cy,
+        x, y, z,
+    ];
+    for (i, val) in mat34.iter().enumerate() {
+        let off = 12 + i * 4;
+        pkt[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+    pkt[60..64].copy_from_slice(&speed.to_le_bytes());
+    pkt
+}
+
+pub(crate) fn run_bot_simulator(state: Arc<ServerState>) {
+    let mut last_tick = Instant::now();
+    loop {
+        thread::sleep(Duration::from_millis(50)); // 20 Hz AI simulation & telemetry broadcast
+        let now = Instant::now();
+        let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.01, 0.15);
+        last_tick = now;
+
+        let anchors: HashMap<u32, RoomAnchor> = state
+            .room_anchors
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+
+        // Check which rooms currently have at least one non-bot real player so we only serialize packets when needed.
+        let rooms_with_humans: Vec<u32> = {
+            let players = match state.players.lock() {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            let mut active = Vec::new();
+            for p in players.values() {
+                if p.transport != Transport::Bot {
+                    if let Some(rid) = p.room_id {
+                        if !active.contains(&rid) {
+                            active.push(rid);
+                        }
+                    }
+                }
+            }
+            active
+        };
+
+        let mut packets_to_send: Vec<(u32, [u8; 64])> = Vec::new();
+        if let Ok(mut bots) = state.bots.lock() {
+            // Track per-room candidate packets with priority (host-synced first, then closest to room anchor)
+            // so even with 100-200 bots per city, each room only streams the 32 nearest bots at 20 Hz!
+            let mut per_room_pkts: HashMap<u32, Vec<(u8, f32, u32, [u8; 64])>> = HashMap::new();
+            for bot in bots.iter_mut() {
+                let has_humans = rooms_with_humans.contains(&bot.room_id);
+                let live_anchor = anchors
+                    .get(&bot.room_id)
+                    .copied()
+                    .filter(|a| a.updated_at.elapsed() <= Duration::from_secs(12));
+                if let Some((prio, pkt)) = bot.tick_broadcast(dt, has_humans, live_anchor, now) {
+                    let dist_sq = live_anchor
+                        .map(|a| {
+                            let dx = bot.x - a.x;
+                            let dz = bot.z - a.z;
+                            dx * dx + dz * dz
+                        })
+                        .unwrap_or(0.0);
+                    per_room_pkts
+                        .entry(bot.room_id)
+                        .or_default()
+                        .push((prio, dist_sq, bot.player_id, pkt));
+                }
+            }
+            for (_rid, mut list) in per_room_pkts {
+                if list.len() > MAX_STREAMED_BOTS_PER_ROOM {
+                    list.sort_by(|a, b| {
+                        a.0.cmp(&b.0)
+                            .then_with(|| a.1.total_cmp(&b.1))
+                            .then_with(|| a.2.cmp(&b.2))
+                    });
+                    list.truncate(MAX_STREAMED_BOTS_PER_ROOM);
+                }
+                for (_prio, _d2, pid, pkt) in list {
+                    packets_to_send.push((pid, pkt));
+                }
+            }
+        }
+
+        for (pid, pkt) in packets_to_send {
+            state.broadcast_room_binary(pid, &pkt);
+        }
+    }
+}

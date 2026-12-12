@@ -11,7 +11,8 @@ fi
 
 BIN="$SCRIPT_DIR/target/release/mc3dr-server"
 
-if [ ! -x "$BIN" ] || [ "$SCRIPT_DIR/src/main.rs" -nt "$BIN" ] || [ "$SCRIPT_DIR/Cargo.toml" -nt "$BIN" ]; then
+if [ ! -x "$BIN" ] || [ "$SCRIPT_DIR/Cargo.toml" -nt "$BIN" ] \
+    || [ -n "$(find "$SCRIPT_DIR/src" -name '*.rs' -newer "$BIN" -print -quit)" ]; then
     echo "[BUILD] Building mc3dr-server (release)..."
     cargo build --release --manifest-path "$SCRIPT_DIR/Cargo.toml"
 fi

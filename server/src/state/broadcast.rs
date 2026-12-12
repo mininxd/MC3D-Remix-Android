@@ -1,0 +1,322 @@
+//! Sending text/binary frames to single players, rooms and everyone.
+
+use std::time::Instant;
+
+use crate::bots::RoomAnchor;
+use crate::config::{
+    BOTS_MAGIC, DIAG_MAGIC, UDP_MAGIC,
+};
+use crate::protocol::{
+    should_forward_spatial, Transport,
+    SPATIAL_DISCRETE_FX_MASK,
+};
+
+use super::ServerState;
+
+impl ServerState {
+    pub(crate) fn send_to_player(&self, player_id: u32, line: &str) {
+        if let Ok(mut players) = self.players.lock() {
+            if let Some(p) = players.get_mut(&player_id) {
+                p.write_text(line);
+            }
+        }
+    }
+
+    pub(crate) fn send_ws_pong(&self, player_id: u32, payload: &[u8]) {
+        if let Ok(mut players) = self.players.lock() {
+            if let Some(p) = players.get_mut(&player_id) {
+                p.write_ws_pong(payload);
+            }
+        }
+    }
+
+    pub(crate) fn broadcast_room(&self, room_id: u32, exclude_id: Option<u32>, line: &str) {
+        let recipients: Vec<u32> = {
+            let rooms = match self.rooms.lock() {
+                Ok(r) => r,
+                Err(_) => return,
+            };
+            match rooms.get(&room_id) {
+                Some(room) => room
+                    .members
+                    .iter()
+                    .copied()
+                    .filter(|id| Some(*id) != exclude_id)
+                    .collect(),
+                None => return,
+            }
+        };
+        if let Ok(mut players) = self.players.lock() {
+            for pid in recipients {
+                if let Some(p) = players.get_mut(&pid) {
+                    p.write_text(line);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn refresh_bot_authority(&self, room_id: u32) {
+        let humans: Vec<u32> = {
+            let members = self
+                .rooms
+                .lock()
+                .ok()
+                .and_then(|rooms| rooms.get(&room_id).map(|r| r.members.clone()))
+                .unwrap_or_default();
+            let players = match self.players.lock() {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            members
+                .into_iter()
+                .filter(|id| players.get(id).map(|p| p.transport != Transport::Bot).unwrap_or(false))
+                .collect()
+        };
+        for (idx, pid) in humans.into_iter().enumerate() {
+            let is_auth = if idx == 0 { 1 } else { 0 };
+            self.send_to_player(pid, &format!("BOT_AUTH {is_auth}"));
+        }
+    }
+
+    pub(crate) fn broadcast_room_binary(&self, sender_id: u32, payload: &[u8]) {
+        // Silent diagnostic log upload over WSS ("DIAG" binary frames) — works in Main Menu before joining a city!
+        if payload.len() >= 9 && &payload[0..4] == DIAG_MAGIC {
+            self.handle_diag_binary(sender_id, payload);
+            return;
+        }
+
+        let (room_id, is_bot) = self
+            .players
+            .lock()
+            .ok()
+            .and_then(|p| {
+                p.get(&sender_id)
+                    .map(|pl| (pl.room_id, pl.transport == Transport::Bot))
+            })
+            .unwrap_or((None, false));
+
+        // Authoritative client-side MC3 physics/gravity/road-AI sync for debug bots ("BOTS" 64-byte frame).
+        if !is_bot && payload.len() >= 64 && &payload[0..4] == BOTS_MAGIC {
+            if let Some(rid) = room_id {
+                let bot_pid = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                let mut mat34 = [0.0f32; 12];
+                let mut all_finite = true;
+                for i in 0..12 {
+                    let off = 12 + i * 4;
+                    let v = f32::from_le_bytes([
+                        payload[off],
+                        payload[off + 1],
+                        payload[off + 2],
+                        payload[off + 3],
+                    ]);
+                    if !v.is_finite() {
+                        all_finite = false;
+                        break;
+                    }
+                    mat34[i] = v;
+                }
+                let speed = f32::from_le_bytes([payload[60], payload[61], payload[62], payload[63]]);
+                if all_finite && speed.is_finite() {
+                    let now = Instant::now();
+                    let mut updated = false;
+                    if let Ok(mut bots) = self.bots.lock() {
+                        if let Some(bot) = bots.iter_mut().find(|b| b.player_id == bot_pid && b.room_id == rid) {
+                            bot.sync_from_client(mat34, speed, now);
+                            updated = true;
+                        }
+                    }
+                    if updated {
+                        let fwd_len = payload.len().min(88);
+                        let mut fwd = vec![0u8; fwd_len];
+                        fwd.copy_from_slice(&payload[0..fwd_len]);
+                        fwd[0..4].copy_from_slice(UDP_MAGIC);
+                        // Forward grounded MC3 physics bot state to all OTHER human clients in the room.
+                        let recipients: Vec<u32> = self
+                            .rooms
+                            .lock()
+                            .ok()
+                            .and_then(|rooms| {
+                                rooms.get(&rid).map(|r| {
+                                    r.members
+                                        .iter()
+                                        .copied()
+                                        .filter(|&id| id != sender_id && id != bot_pid)
+                                        .collect()
+                                })
+                            })
+                            .unwrap_or_default();
+                        let bot_pos = Some([mat34[9], mat34[10], mat34[11]]);
+                        let now = Instant::now();
+                        if let Ok(mut players) = self.players.lock() {
+                            if let Some(bp) = players.get_mut(&bot_pid) {
+                                bp.pos = [mat34[9], mat34[10], mat34[11]];
+                                bp.has_pos = true;
+                            }
+                            let mut far_map = self.spatial_far_sent.lock().ok();
+                            for pid in recipients {
+                                if let Some(p) = players.get_mut(&pid) {
+                                    let recv_pos = if p.has_pos { Some(p.pos) } else { None };
+                                    let prev = far_map
+                                        .as_ref()
+                                        .and_then(|m| m.get(&(bot_pid, pid)).copied());
+                                    let (allow, is_far) =
+                                        should_forward_spatial(bot_pos, recv_pos, false, prev, now);
+                                    if allow {
+                                        p.write_binary(&fwd);
+                                        if is_far {
+                                            if let Some(m) = far_map.as_mut() {
+                                                m.insert((bot_pid, pid), now);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Record sender world position, live speed telemetry, and discrete FX edges for Spatial Interest Management.
+        let mut sender_pos: Option<[f32; 3]> = None;
+        let mut fx_changed = false;
+        if payload.len() >= 64 && &payload[0..4] == UDP_MAGIC {
+            let px = f32::from_le_bytes([payload[48], payload[49], payload[50], payload[51]]);
+            let py = f32::from_le_bytes([payload[52], payload[53], payload[54], payload[55]]);
+            let pz = f32::from_le_bytes([payload[56], payload[57], payload[58], payload[59]]);
+            let pos_ok = px.is_finite() && py.is_finite() && pz.is_finite();
+            if pos_ok {
+                sender_pos = Some([px, py, pz]);
+            }
+            let spd_mps = f32::from_le_bytes([payload[60], payload[61], payload[62], payload[63]]);
+            let vflags = if payload.len() >= 88 {
+                Some(u32::from_le_bytes([payload[84], payload[85], payload[86], payload[87]]))
+            } else {
+                None
+            };
+            if let Ok(mut players) = self.players.lock() {
+                if let Some(p) = players.get_mut(&sender_id) {
+                    if pos_ok {
+                        p.pos = [px, py, pz];
+                        p.has_pos = true;
+                    }
+                    if let Some(vf) = vflags {
+                        if (vf & SPATIAL_DISCRETE_FX_MASK) != (p.last_visual_flags & SPATIAL_DISCRETE_FX_MASK) {
+                            fx_changed = true;
+                        }
+                        p.last_visual_flags = vf;
+                    }
+                    if !is_bot && spd_mps.is_finite() {
+                        let kmh = (spd_mps.abs() * 3.6).clamp(0.0, 650.0);
+                        p.packets_sent = p.packets_sent.saturating_add(1);
+                        p.last_speed_kmh = kmh;
+                        if kmh > p.top_speed_kmh {
+                            p.top_speed_kmh = kmh;
+                        }
+                    }
+                }
+            }
+            if !is_bot && pos_ok {
+                if let Some(rid) = room_id {
+                    if let Ok(mut anchors) = self.room_anchors.lock() {
+                        anchors.insert(
+                            rid,
+                            RoomAnchor {
+                                x: px,
+                                y: py,
+                                z: pz,
+                                updated_at: Instant::now(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let recipients: Vec<u32> = if let Some(rid) = room_id {
+            self.rooms
+                .lock()
+                .ok()
+                .and_then(|rooms| {
+                    rooms.get(&rid).map(|r| {
+                        r.members
+                            .iter()
+                            .copied()
+                            .filter(|&id| id != sender_id)
+                            .collect()
+                    })
+                })
+                .unwrap_or_default()
+        } else {
+            self.players
+                .lock()
+                .ok()
+                .map(|p| p.keys().copied().filter(|&id| id != sender_id).collect())
+                .unwrap_or_default()
+        };
+
+        let now = Instant::now();
+        if let Ok(mut players) = self.players.lock() {
+            let mut far_map = self.spatial_far_sent.lock().ok();
+            for pid in recipients {
+                if let Some(p) = players.get_mut(&pid) {
+                    let recv_pos = if p.has_pos { Some(p.pos) } else { None };
+                    let prev = far_map
+                        .as_ref()
+                        .and_then(|m| m.get(&(sender_id, pid)).copied());
+                    let (allow, is_far) =
+                        should_forward_spatial(sender_pos, recv_pos, fx_changed, prev, now);
+                    if allow {
+                        p.write_binary(payload);
+                        if is_far {
+                            if let Some(m) = far_map.as_mut() {
+                                m.insert((sender_id, pid), now);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn broadcast_all(&self, exclude_id: Option<u32>, line: &str) {
+        if let Ok(mut players) = self.players.lock() {
+            for (pid, p) in players.iter_mut() {
+                if Some(*pid) == exclude_id {
+                    continue;
+                }
+                p.write_text(line);
+            }
+        }
+    }
+
+    pub(crate) fn broadcast_online_count(&self) {
+        let count = self.online_count();
+        self.broadcast_all(None, &format!("ONLINE_COUNT {count}"));
+        self.broadcast_city_counts();
+    }
+
+    pub(crate) fn city_counts_line(&self) -> String {
+        let total = self.online_count();
+        let (mut sd, mut atl, mut det, mut tok) = (0usize, 0usize, 0usize, 0usize);
+        if let Ok(rooms) = self.rooms.lock() {
+            for r in rooms.values() {
+                let n = r.members.len();
+                match r.city.to_ascii_lowercase().as_str() {
+                    "sandiego" | "san_diego" => sd += n,
+                    "atlanta" => atl += n,
+                    "detroit" => det += n,
+                    "tokyo" => tok += n,
+                    _ => {}
+                }
+            }
+        }
+        format!("CITY_COUNTS {total} {sd} {atl} {det} {tok}")
+    }
+
+    pub(crate) fn broadcast_city_counts(&self) {
+        let line = self.city_counts_line();
+        self.broadcast_all(None, &line);
+    }
+}
