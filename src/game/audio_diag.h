@@ -2,7 +2,7 @@
 // Lock-free, RT-audio-safe deep sound diagnostics:
 // Captures why playing DirectSound buffers (such as looping car engine voices) go silent
 // (mixbin mute, 3D distance/NaN attenuation, zero volume/headroom, null data/bad region,
-// mixer lock contention, or Oboe stalls/reopens) without ever blocking the Oboe RT callback thread.
+// mixer lock contention, or output stalls/reopens) without ever blocking the mixer thread.
 
 #include <cstdint>
 
@@ -40,14 +40,14 @@ struct SummarySnapshot {
     uint32_t mute_3d = 0;
     uint32_t null_data = 0;
     uint64_t lock_misses = 0;
-    uint64_t oboe_reopens = 0;
-    uint64_t oboe_stalls = 0;
+    uint64_t output_reopens = 0;
+    uint64_t output_stalls = 0;
 };
 
-// Called from the Oboe RT audio thread (lock-free, zero I/O, zero allocations).
+// Called from the audio mixer/output threads (lock-free, zero I/O, zero allocations).
 void RecordBlock(const BlockCounts& counts);
 void RecordLockMiss();
-void RecordOboeEvent(bool is_stall);
+void RecordOutputEvent(bool is_stall);
 void ReportSilentVoiceRT(SilentReason reason, uint32_t obj_va, bool looping, bool is3d,
                          uint16_t channels, uint32_t rate, uint32_t freq, uint8_t nbins,
                          float volume, float dist, float min_dist, float max_dist);

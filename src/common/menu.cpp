@@ -103,8 +103,9 @@ const char* const kScreenFilterNames[] = {"Off",  "CRT Light", "CRT Strong",   "
 constexpr uint32_t kAudioOutputs[] = {audio::kOutputAuto, audio::kOutputMono, audio::kOutputStereo,
                                       audio::kOutputSurround};
 const char* const kAudioOutputNames[] = {"AUTOMATIC", "MONO", "2.0 STEREO", "5.1 SURROUND"};
-constexpr uint32_t kAudioEngines[] = {audio::kEngineAuto, audio::kEngineAAudio, audio::kEngineOpenSLES};
-const char* const kAudioEngineNames[] = {"AUTOMATIC", "AAUDIO", "OPENSL ES"};
+constexpr uint32_t kAudioEngines[] = {audio::kEngineAuto, audio::kEngineAudioTrack, audio::kEngineAAudio,
+                                      audio::kEngineOpenSLES};
+const char* const kAudioEngineNames[] = {"AUTOMATIC", "AUDIOTRACK", "AAUDIO", "OPENSL ES"};
 const char* const kLanguageNames[] = {"ENGLISH", "FRENCH", "GERMAN", "ITALIAN", "SPANISH",
                                       "INDONESIAN"};  // as game::kLanguages
 constexpr uint32_t kFpsCaps[] = {30, 60, 90, 120, 144};
@@ -933,6 +934,7 @@ std::string rows::AudioEngineValue(int step) {
     game::Options& o = game::Opt();
     const int idx = StepTable(kAudioEngines, o.audio_engine, step);
     if (step) Changed();
+    if (kAudioEngines[idx] == audio::kEngineAudioTrack) return "AudioTrack";
     if (kAudioEngines[idx] == audio::kEngineOpenSLES) return "OpenSL ES";
     if (kAudioEngines[idx] == audio::kEngineAAudio) return "AAudio";
     return "Auto";

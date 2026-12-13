@@ -270,9 +270,18 @@ Gains Levels(const Voice& v, const Place& at) {
     // Own-car 48 kHz mono synth layers can arrive with directional crosstalk bins muted while
     // keeping an unmuted I3DL2 send (bin 10). When reverb is off that wet path is dropped;
     // provide a restrained -12 dB stereo dry send so the engine voice does not vanish.
+    float max_dir_bin = 0.0f;
+    for (uint32_t c = 0; c < v.channels && c < 2; c++) {
+        for (uint32_t s = c; s < per && s < n; s += step) {
+            const uint32_t b = bin[s];
+            if (b <= 9 && b != audio::Sub && v.bin_mb[b] > -10000) {
+                max_dir_bin = std::max(max_dir_bin, FastDb(v.bin_mb[b]));
+            }
+        }
+    }
     const bool i3dl2_dry_fallback =
-        !speakers && has_xtalk_bins && has_i3dl2_send && !v.is3d &&
-        v.channels == 1 && v.rate == 48000 && !g_reverb.on;
+        (!speakers || max_dir_bin < 0.01f) && has_i3dl2_send &&
+        (!g_reverb.on || max_dir_bin < 0.002f) && (has_xtalk_bins || !speakers || max_dir_bin < 0.01f);
     for (uint32_t c = 0; c < v.channels && c < 2; c++) {
         for (uint32_t s = c; s < per && s < n; s += step) {
             uint32_t b = bin[s];
@@ -283,7 +292,8 @@ Gains Levels(const Voice& v, const Place& at) {
             if (kSends >> b & 1) {
                 g.send[r] += std::ldexp(x, -g_bin_headroom[b]);
                 if (b == kI3dl2Send && i3dl2_dry_fallback) {
-                    const float dry = x * 0.25f;
+                    const float base_scale = g_reverb.on ? 0.18f : 0.35f;
+                    const float dry = x * (v.channels == 2 ? base_scale * 0.707f : base_scale);
                     g.out[r][audio::FrontLeft] = std::max(g.out[r][audio::FrontLeft], dry);
                     g.out[r][audio::FrontRight] = std::max(g.out[r][audio::FrontRight], dry);
                 }
@@ -665,16 +675,16 @@ void Render(float* out, uint32_t frames) {
     float rev_peak = 0.0f;
     {
         std::unique_lock<SoundMutex> lock(g_lock, std::defer_lock);
-        if (lock.try_lock_for(std::chrono::milliseconds(2))) {
+        if (lock.try_lock_for(std::chrono::milliseconds(8))) {
             const int64_t now_ms = NowMs();
             for (auto& slot : g_voices) {
                 Voice& v = *slot.voice;
                 if (v.paused || v.sync || (!v.stream && !v.playing)) continue;
                 if (v.stream) {
                     if (v.rebuffering) {
-                        const uint32_t target_pkts = std::min<uint32_t>(v.max_packets, 3u);
+                        const uint32_t target_pkts = std::min<uint32_t>(v.max_packets, 2u);
                         if (v.packets.size() >= target_pkts || v.ending || v.max_packets < 2u ||
-                            (v.rebuffer_start_ms != 0 && (now_ms - v.rebuffer_start_ms) >= 180)) {
+                            (v.rebuffer_start_ms != 0 && (now_ms - v.rebuffer_start_ms) >= 90)) {
                             v.rebuffering = false;
                             v.rebuffer_start_ms = 0;
                         } else {
@@ -724,7 +734,7 @@ void Start() {
     // gameplay frames (16-33ms) never race guest XACT/radio callbacks while loading-screen stalls
     // recover quickly without stream underruns.
     StartHostThread("dsound", [](X86Context& ctx) {
-        constexpr int64_t kStalePumpMs = 18;
+        constexpr int64_t kStalePumpMs = 4;
         for (;;) {
             std::vector<Done> done;
             {

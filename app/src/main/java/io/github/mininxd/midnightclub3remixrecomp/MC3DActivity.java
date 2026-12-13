@@ -52,6 +52,7 @@ public class MC3DActivity extends SDLActivity {
     private AlertDialog dialog;  // the one up, at most one at a time
     private boolean notNow;      // the player turned the access down this run
     private boolean resumed;
+    private AudioTrackOutput audioTrackOutput;
     private UpdateChecker.Release update;  // a newer release not shown yet
     private final GameImporter importer = new GameImporter(this);
     private boolean importing;  // the file picker or the copy is up: nothing else is asked meanwhile
@@ -66,6 +67,7 @@ public class MC3DActivity extends SDLActivity {
     public static native void nativeRecordCrash(String category, String details);
     public static native void nativeOnOnlineFieldEdited(int field, String value);
     private static native void nativeSetAudioPaused(boolean paused);
+    public static native void nativeOnAudioRouteChanged(boolean hasSurround, boolean hasExternal);
 
     private static void recordJavaCrash(Thread thread, Throwable throwable) {
         StringBuilder sb = new StringBuilder();
@@ -119,6 +121,7 @@ public class MC3DActivity extends SDLActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        getAudioTrackOutput();
 
         final Thread.UncaughtExceptionHandler defaultHandler = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
@@ -335,8 +338,19 @@ public class MC3DActivity extends SDLActivity {
         onlineClient.uploadDiagnosticsSilently(url, username, uid);
     }
 
+    public synchronized AudioTrackOutput getAudioTrackOutput() {
+        if (audioTrackOutput == null) {
+            audioTrackOutput = new AudioTrackOutput(this);
+        }
+        return audioTrackOutput;
+    }
+
     @Override
     protected void onDestroy() {
+        if (audioTrackOutput != null) {
+            audioTrackOutput.destroy();
+            audioTrackOutput = null;
+        }
         onlineClient.disconnect();
         super.onDestroy();
     }

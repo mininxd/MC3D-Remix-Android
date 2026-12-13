@@ -20,8 +20,8 @@ std::atomic<uint32_t> g_mute_bin{0};
 std::atomic<uint32_t> g_mute_3d{0};
 std::atomic<uint32_t> g_null_data{0};
 std::atomic<uint64_t> g_lock_misses{0};
-std::atomic<uint64_t> g_oboe_reopens{0};
-std::atomic<uint64_t> g_oboe_stalls{0};
+std::atomic<uint64_t> g_output_reopens{0};
+std::atomic<uint64_t> g_output_stalls{0};
 
 struct PendingSlot {
     // 0 = empty, 1 = writing (RT thread), 2 = ready (flush thread)
@@ -73,10 +73,10 @@ void RecordLockMiss() {
     g_lock_misses.fetch_add(1u, std::memory_order_relaxed);
 }
 
-void RecordOboeEvent(bool is_stall) {
-    g_oboe_reopens.fetch_add(1u, std::memory_order_relaxed);
+void RecordOutputEvent(bool is_stall) {
+    g_output_reopens.fetch_add(1u, std::memory_order_relaxed);
     if (is_stall) {
-        g_oboe_stalls.fetch_add(1u, std::memory_order_relaxed);
+        g_output_stalls.fetch_add(1u, std::memory_order_relaxed);
     }
 }
 
@@ -151,8 +151,8 @@ SummarySnapshot ReadSummary() {
     out.mute_3d = g_mute_3d.load(std::memory_order_relaxed);
     out.null_data = g_null_data.load(std::memory_order_relaxed);
     out.lock_misses = g_lock_misses.load(std::memory_order_relaxed);
-    out.oboe_reopens = g_oboe_reopens.load(std::memory_order_relaxed);
-    out.oboe_stalls = g_oboe_stalls.load(std::memory_order_relaxed);
+    out.output_reopens = g_output_reopens.load(std::memory_order_relaxed);
+    out.output_stalls = g_output_stalls.load(std::memory_order_relaxed);
     return out;
 }
 

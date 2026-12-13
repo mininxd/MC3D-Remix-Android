@@ -1,4 +1,4 @@
-// Native MC3 Audio Options menu integration for selecting the Audio Engine (Auto / AAudio / OpenSL ES).
+// Native MC3 Audio Options menu integration for selecting the Audio Engine (Auto / AudioTrack / AAudio / OpenSL ES).
 
 #include <atomic>
 #include <cstdint>
