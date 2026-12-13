@@ -2,10 +2,10 @@
 
 #include <atomic>
 #include <cstdint>
-#include <cstring>
 #include <string>
 
 #include "common/menu.h"
+#include "core/log.h"
 #include "cpu/x86_context.h"
 #include "cpu/x86_ops.h"
 #include "game/guest_mem_safe.h"
@@ -19,6 +19,7 @@ extern "C" void __imp__sub_00348D70(X86Context& ctx, uint8_t* base);
 
 namespace {
 
+constexpr uint32_t kMenuMgrGlobalPtr = 0x0050F148u;
 constexpr uint32_t kFnPlayerVehicleVolume = 0x0018F0B0u;
 constexpr uint32_t kListStructMinBytes = 0x2B0u;
 constexpr uint32_t kScratchBytes = 256u;
@@ -28,6 +29,7 @@ std::atomic<uint32_t> g_audio_list_va{0u};
 std::atomic<uint32_t> g_audio_screen_va{0u};
 std::atomic<uint32_t> g_audio_engine_handle{0u};
 std::atomic<uint32_t> g_audio_engine_idx{UINT32_MAX};
+std::atomic<uint32_t> g_audio_opt_logs{0u};
 
 struct SavedRegs {
     uint32_t esp, eax, ebx, ecx, edx, esi, edi, ebp;
@@ -48,6 +50,16 @@ struct SavedRegs {
     }
 };
 
+uint32_t GetAudioOptionsList(uint32_t* out_owner = nullptr) {
+    const uint32_t mgr_va = game::safe_mem::Read32(kMenuMgrGlobalPtr, 0u);
+    const uint32_t menu_obj_va = mgr_va ? game::safe_mem::Read32(mgr_va + 0x0Cu, 0u) : 0u;
+    const uint32_t list_va = menu_obj_va ? game::safe_mem::Read32(menu_obj_va + 0xFCu, 0u) : 0u;
+    const uint32_t owner_va = menu_obj_va ? game::safe_mem::Read32(menu_obj_va + 0x0Cu, 0u) : 0u;
+    if (out_owner) *out_owner = owner_va;
+    if (!list_va || !game::safe_mem::CanAccess(list_va, kListStructMinBytes)) return 0u;
+    return list_va;
+}
+
 void WriteGuestUtf16Ascii(uint32_t guest_va, const char* text, size_t max_chars) {
     if (!max_chars) return;
     auto* dst = static_cast<uint16_t*>(kernel::HostPtr(guest_va));
@@ -58,26 +70,8 @@ void WriteGuestUtf16Ascii(uint32_t guest_va, const char* text, size_t max_chars)
     dst[i] = 0u;
 }
 
-bool FindAudioEngineRow(app::rows::Row* out_row) {
-    size_t count = 0;
-    const app::rows::Row* general = app::rows::Page(2, &count);
-    if (!general) return false;
-    for (size_t i = 0; i < count; ++i) {
-        if (general[i].label && std::strcmp(general[i].label, "AUDIO ENGINE") == 0) {
-            *out_row = general[i];
-            return true;
-        }
-    }
-    return false;
-}
-
 std::string FormatAudioEngineLabel(int step) {
-    app::rows::Row row{};
-    if (!FindAudioEngineRow(&row)) return "Audio Engine: Automatic";
-    const std::string val = app::rows::Value(row, step);
-    if (val == "OPENSL ES") return "Audio Engine: OpenSL ES";
-    if (val == "AAUDIO") return "Audio Engine: AAudio";
-    return "Audio Engine: Auto";
+    return "Audio Engine: " + app::rows::AudioEngineValue(step);
 }
 
 bool IsValidMenuItemHandle(uint32_t handle) {
@@ -94,9 +88,8 @@ void AppendAudioEngineRow(X86Context& ctx, uint8_t* base, uint32_t screen_va) {
     g_audio_engine_handle.store(0u, std::memory_order_relaxed);
     g_audio_engine_idx.store(UINT32_MAX, std::memory_order_relaxed);
 
-    if (!screen_va || !game::safe_mem::CanAccess(screen_va, 0x100u)) return;
-    const uint32_t list_va = game::safe_mem::Read32(screen_va + 0xFCu, 0u);
-    if (!list_va || !game::safe_mem::CanAccess(list_va, kListStructMinBytes)) return;
+    const uint32_t list_va = GetAudioOptionsList();
+    if (!screen_va || !list_va) return;
     const uint32_t active_list = game::safe_mem::Read32(list_va + 0x258u, 0xFFFFFFFFu);
     if (active_list >= 4u) return;
     const uint32_t row_idx = game::safe_mem::Read32(list_va + active_list * 4u + 0x238u, kMaxAudioMenuItems);
@@ -135,6 +128,9 @@ void AppendAudioEngineRow(X86Context& ctx, uint8_t* base, uint32_t screen_va) {
         g_audio_screen_va.store(screen_va, std::memory_order_relaxed);
         g_audio_engine_handle.store(handle, std::memory_order_relaxed);
         g_audio_engine_idx.store(row_idx, std::memory_order_relaxed);
+        if (++g_audio_opt_logs <= 4u) {
+            LOGR("[OK] audio_options: appended '%s' row_idx=%u list=%08X", label.c_str(), row_idx, list_va);
+        }
     }
 
     saved.Restore(ctx);
@@ -157,10 +153,9 @@ extern "C" void sub_0018F0B0(X86Context& ctx, uint8_t* base) {
     const uint32_t handle = g_audio_engine_handle.load(std::memory_order_relaxed);
 
     if (screen_va && screen_va == g_audio_screen_va.load(std::memory_order_relaxed) &&
-        expected_list && expected_idx != UINT32_MAX &&
-        game::safe_mem::CanAccess(screen_va, 0x100u)) {
-        const uint32_t list_va = game::safe_mem::Read32(screen_va + 0xFCu, 0u);
-        if (list_va == expected_list && game::safe_mem::CanAccess(list_va, kListStructMinBytes)) {
+        expected_list && expected_idx != UINT32_MAX) {
+        const uint32_t list_va = GetAudioOptionsList();
+        if (list_va == expected_list) {
             const uint32_t col = game::safe_mem::Read32(list_va + 0x25Cu, 0u);
             const uint32_t sel_idx = (col < 4u)
                 ? game::safe_mem::Read32(list_va + (col << 4) + 0x268u, UINT32_MAX)

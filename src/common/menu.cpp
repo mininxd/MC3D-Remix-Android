@@ -172,7 +172,7 @@ void Changed() {
 }
 
 enum RowId { kRenderResolution, kMaxFps, kVsync, kFpsCounter, kAniso, kReloadBlur, kSensitivity,
-             kInvertMouse, kWalkSpeed, kFov, kViewmodelFov, kHoldAim, kDrawDistance, kAudioOutput, kAudioEngine, kLanguage,
+             kInvertMouse, kWalkSpeed, kFov, kViewmodelFov, kHoldAim, kDrawDistance, kAudioOutput, kLanguage,
              kFmvScale, kGyro, kGyroSensitivity, kTouchLayout, kTouchOpacity, kTouchSize, kTouchEdit,
              kCheckUpdates, kTouchSensitivity, kLeftDeadzone, kRightDeadzone, kLeftSensitivity, kRightSensitivity,
              kScreenFilter, kGyroInvertX, kGyroInvertY, kTouchSkin, kCredit, kBloom,
@@ -297,7 +297,6 @@ constexpr Row kControllerRows[] = {
 constexpr Row kGeneralRows[] = {
     {Kind::Value, kLanguage, "LANGUAGE"},
     {Kind::Value, kAudioOutput, "AUDIO OUTPUT"},
-    {Kind::Value, kAudioEngine, "AUDIO ENGINE"},
     {Kind::Heading, -1, "UPDATES"},
     {Kind::Value, kCheckUpdates, "CHECK FOR UPDATES"},
     {Kind::Value, kAutoUpdate, "STARTUP UPDATE CHECK"},
@@ -504,9 +503,6 @@ void StepInputRow(int id, int step, char (&text)[64]) {
     switch (id) {
         case kAudioOutput:
             std::snprintf(text, sizeof(text), "%s", kAudioOutputNames[StepTable(kAudioOutputs, o.audio_output, step)]);
-            break;
-        case kAudioEngine:
-            std::snprintf(text, sizeof(text), "%s", kAudioEngineNames[StepTable(kAudioEngines, o.audio_engine, step)]);
             break;
         case kDifficulty:
             std::snprintf(text, sizeof(text), "%s", kDifficultyNames[StepTable(kDifficultyValues, o.ai_difficulty, step)]);
@@ -931,6 +927,15 @@ bool rows::SyncNetworkingEdits() {
     if (has_room) o.online_room = room;
     Changed();
     return true;
+}
+
+std::string rows::AudioEngineValue(int step) {
+    game::Options& o = game::Opt();
+    const int idx = StepTable(kAudioEngines, o.audio_engine, step);
+    if (step) Changed();
+    if (kAudioEngines[idx] == audio::kEngineOpenSLES) return "OpenSL ES";
+    if (kAudioEngines[idx] == audio::kEngineAAudio) return "AAudio";
+    return "Auto";
 }
 
 bool MenuOpen() { return false; }

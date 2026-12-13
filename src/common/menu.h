@@ -40,6 +40,7 @@ bool Enabled(const Row& row);
 bool Opens(const Row& row);
 bool SliderRatio(int id, float* out_ratio);  // true if id has a continuous range bar (0..1)
 bool SyncNetworkingEdits();                  // applies pending Android dialog edits on game thread; true if changed
+std::string AudioEngineValue(int step = 0);  // steps/returns Audio Engine label for native Audio Options
 
 }  // namespace rows
 
