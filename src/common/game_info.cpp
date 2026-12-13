@@ -162,8 +162,6 @@ const app::GameInfo app::kGame = {
                 {"reflections", nullptr, &game::Opt().reflections},
                 {"anti_aliasing", nullptr, &game::Opt().anti_aliasing},
                 {"volumetric", nullptr, &game::Opt().volumetric},
-                {"draw_distance", nullptr, &game::Opt().draw_distance},
-                {"debug_logging", &game::Opt().debug_logging, nullptr},
                 {"screen_filter", nullptr, &game::Opt().screen_filter},
                 {"left_stick_deadzone", nullptr, &game::Opt().left_deadzone},
                 {"right_stick_deadzone", nullptr, &game::Opt().right_deadzone},

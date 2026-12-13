@@ -95,16 +95,6 @@ void UpdatePs2StreamBudget() {
     g_last_swap_tp = now;
 }
 
-float DrawDistanceScaleMul(uint32_t dd) {
-    switch (dd) {
-        case 0u: return 0.65f;
-        case 2u: return 1.35f;
-        case 4u: return 1.70f;
-        case 8u: return 2.10f;
-        default: return 1.0f;
-    }
-}
-
 extern "C" void __imp__sub_002D2990(X86Context& ctx, uint8_t* base);
 extern "C" void sub_002D2990(X86Context& ctx, uint8_t* base) {
     __imp__sub_002D2990(ctx, base);
@@ -122,9 +112,8 @@ extern "C" void sub_000A0CC0(X86Context& ctx, uint8_t* base) {
         float req = 1.0f;
         std::memcpy(&req, kernel::HostPtr(ctx.esp + 8u), 4u);
         if (std::isfinite(req) && req > 0.0f) {
-            const float obj_scale = std::clamp(float(dynres::Percent()) / 100.0f, 0.15f, 1.25f);
-            const float mul = DrawDistanceScaleMul(game::Opt().draw_distance) * obj_scale *
-                              g_stream_budget_mul.load(std::memory_order_relaxed);
+            const float obj_scale = std::clamp(float(dynres::Percent()) / 100.0f, 0.20f, 1.25f);
+            const float mul = obj_scale * g_stream_budget_mul.load(std::memory_order_relaxed);
             float scaled = std::max(0.18f, req * mul);
             // Quantize slightly so dynamic budget smoothing doesn't thrash cityLevel ring rebuilds every frame.
             scaled = std::round(scaled * 50.0f) * 0.02f;

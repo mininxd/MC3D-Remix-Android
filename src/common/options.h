@@ -29,7 +29,7 @@ struct Options {
     bool debug_logging = false; // opt-in heavy per-draw diagnostics (off by default for full FPS & thermals)
     uint32_t anti_aliasing = 0;  // 0 Off, 1 FXAA, 2 MSAA, 4 SSAA
     uint32_t volumetric = 0;     // 0 Off, 1 Low, 2 High
-    uint32_t draw_distance = 1;  // 0 Near, 1 Default, 2 2x, 4 4x, 8 8x
+    uint32_t draw_distance = 1;
     bool dynamic_resolution = false;
     bool frameskip = false;       // auto frameskip targeting 30 FPS when FPS drops below 30
     uint32_t dynamic_target_fps = 60;

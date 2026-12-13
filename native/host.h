@@ -72,9 +72,9 @@ DisplayLogsSnapshot GetDisplayLogs();
 
 }  // namespace host
 
-// 3D object render scale following the frame rate (dynamic_resolution.cpp); screen framebuffer stays native
+// the render resolution following the frame rate (dynamic_resolution.cpp)
 namespace dynres {
-uint32_t Percent();  // active 3D object scale percent (5..125%): Render Scale slider while Dynamic Res is off
+uint32_t Percent();  // the render resolution in use, percent of the screen's: RENDER RESOLUTION's while it is off
 void Frame();        // vulkan thread, each present
 }  // namespace dynres
 

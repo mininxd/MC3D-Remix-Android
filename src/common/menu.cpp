@@ -53,7 +53,7 @@ const char* StickModeName();
 void StepStickMode(int step);
 }  // namespace touch
 
-// native/dynamic_resolution.cpp: active 3D object render scale percentage (screen framebuffer stays native)
+// native/dynamic_resolution.cpp: the render resolution in use, percent of the screen's
 namespace dynres {
 uint32_t Percent();
 }  // namespace dynres
@@ -79,8 +79,8 @@ namespace {
 
 constexpr uint32_t kAnisoValues[] = {0, 2, 4, 8, 16};
 const char* const kAnisoNames[] = {"Off", "2x", "4x", "8x", "16x"};
-constexpr uint32_t kDistances[] = {0, 1, 2, 4, 8};
-const char* const kDistanceNames[] = {"Near", "Default", "2x", "4x", "8x"};
+constexpr uint32_t kDistances[] = {1, 2, 4, 8};
+const char* const kDistanceNames[] = {"Default", "2x", "4x", "8x"};
 constexpr uint32_t kAntiAliasings[] = {0, 1, 2, 4};
 const char* const kAntiAliasingNames[] = {"Off", "FXAA", "MSAA", "SSAA"};
 constexpr uint32_t kMotionBlurs[] = {0, 1};
@@ -205,7 +205,6 @@ constexpr Row kQualityRows[] = {
     {Kind::Value, kReflections, "Reflections"},
     {Kind::Value, kAniso, "Anisotropic Filtering"},
     {Kind::Value, kVolumetric, "Volumetric Lighting"},
-    {Kind::Value, kDrawDistance, "Draw Distance"},
 };
 
 // appended under MC3's stock Game Options rows
