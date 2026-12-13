@@ -5053,8 +5053,9 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
                            (stages.info[i].shadow ? 8u : 0u) | (stages.info[i].rect ? 16u : 0u) |
                            (uint32_t(stages.info[i].kind & 3u) << 5) | (shadow_func << 8);
     const uint32_t od = std::min(game::Opt().object_detail, 2u);
-    const uint32_t obj_key = (mipped && (stages.info[i].kind == kTex2D) && !stages.rt[i] &&
-                              !stages.info[i].shadow && !stages.info[i].rect)
+    const uint32_t obj_key = ((stages.info[i].kind == kTex2D) && !stages.rt[i] &&
+                              !stages.info[i].shadow && !stages.info[i].rect &&
+                              filterable && stages.levels[i] > 1u)
                                  ? od
                                  : 2u;
     const uint32_t sk[12] = {
