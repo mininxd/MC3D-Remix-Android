@@ -86,7 +86,7 @@ void UpdatePs2StreamBudget() {
         const float target_ms = 1000.0f / target_fps;
         float cur = g_stream_budget_mul.load(std::memory_order_relaxed);
         if (dt_ms > target_ms * 1.12f) {
-            cur = std::max(0.72f, cur - 0.03f);
+            cur = std::max(0.60f, cur - 0.04f);
         } else if (dt_ms < target_ms * 0.94f) {
             cur = std::min(1.0f, cur + 0.01f);
         }

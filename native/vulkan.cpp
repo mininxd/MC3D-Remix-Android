@@ -55,8 +55,8 @@ namespace gpu {
 namespace {
 
 constexpr int kFrames = 3;
-constexpr VkDeviceSize kUboRingSize = 6ull << 20;     // per frame: dynamic uniform constants only
-constexpr VkDeviceSize kGeomBufferSize = 8ull << 20;  // ping-pong double-buffered dynamic geometry (A/B)
+constexpr VkDeviceSize kUboRingSize = 4ull << 20;     // per frame: dynamic uniform constants (12 MiB total)
+constexpr VkDeviceSize kGeomBufferSize = 6ull << 20;  // per frame: dedicated buffered dynamic geometry (18 MiB total)
 constexpr VkDeviceSize kStreamRingSize = 8ull << 20;  // circular GPU-timeline staging ring (textures & static promotes)
 constexpr VkDeviceSize kUboRange = 3072;              // b0 and b1: 192 vertex constants, DrawConstants under it
 constexpr VkDeviceSize kUboAlign = 256;
@@ -1185,6 +1185,7 @@ struct Tex {
     TextureDesc d;
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     bool decode = false;  // DXT decoded on the CPU
+    bool used_in_2d = false;
     bool stream_eligible = false;
     bool swap_queued = false;
     uint32_t levels = 1;
@@ -1585,9 +1586,9 @@ void LatchCpuChangesInto(Target& t, std::vector<uint8_t>& px) {
 uint32_t TargetObjectMinMip(uint32_t w, uint32_t h, uint32_t levels, uint32_t obj_pct) {
     if (levels < 3u || w < 64u || h < 64u) return 0u;
     const uint32_t max_skip = (levels > 3u) ? (levels - 3u) : 1u;
-    if (obj_pct >= 75u) return 0u;
-    if (obj_pct >= 45u) return std::min(1u, max_skip);
-    if (obj_pct >= 25u) return std::min(2u, max_skip);
+    if (obj_pct >= 80u) return 0u;
+    if (obj_pct >= 50u) return std::min(1u, max_skip);
+    if (obj_pct >= 30u) return std::min(2u, max_skip);
     return std::min(3u, max_skip);
 }
 
@@ -2702,6 +2703,8 @@ private:
         VkCommandBuffer present_cb = VK_NULL_HANDLE;
         Buffer upload;
         VkDeviceSize used = 0;
+        Buffer geom;
+        VkDeviceSize geom_used = 0;
         Alloc dummy_vc{};
         std::array<std::array<float, 4>, 192> last_vsc{};
         size_t last_vsc_bytes = 0;
@@ -2770,11 +2773,6 @@ private:
         if (b.buf) CurrentFrame().buffers.push_back(b);
         b = {};
     }
-    struct GeomRing {
-        Buffer buf;
-        VkDeviceSize used = 0;
-        uint64_t busy_value = 0;
-    };
     static constexpr size_t kMaxStreamSpans = 16;
     struct RingSpan {
         VkDeviceSize end = 0;
@@ -2829,7 +2827,8 @@ private:
     VkPipeline OverlayPipeline(bool sdf, VkFormat color);
     VkPipeline EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps, bool record = true);
     VkSampler Sampler(const VkSamplerCreateInfo& ci);
-    VkSampler StageSampler(const State& s, int i, const DrawTextures& stages, bool clamp, bool fixed);
+    VkSampler StageSampler(const State& s, int i, const DrawTextures& stages, bool clamp, bool fixed,
+                           bool is_obj_3d);
     VkSampleCountFlagBits DesiredMsaaSamples() const;
 
     // targets
@@ -2849,13 +2848,13 @@ private:
     // draws
     void EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh);
     void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool signed_src, bool alphatest);
-    bool BindStageTextures(const State& s, DrawTextures& stages);
-    VkImageView BindTexture(const State& s, int stage, DrawTextures& stages);
+    bool BindStageTextures(const State& s, DrawTextures& stages, bool is_obj_3d);
+    VkImageView BindTexture(const State& s, int stage, DrawTextures& stages, bool is_obj_3d);
     bool GlowComposite(const State& s, const DrawTextures& stages) const;
     VkImageView BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, bool box,
                                   DrawTextures& stages);
     VkImageView BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
-                                 DrawTextures& stages);
+                                 DrawTextures& stages, bool is_obj_3d);
     bool CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key, uint32_t min_mip = 0);
     void UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p, const uint32_t* colours);
     bool UploadXboxFontPage(Tex& tx, const TextureDesc& d, const uint8_t* p, const uint32_t* colours,
@@ -2982,8 +2981,7 @@ private:
     std::atomic<uint64_t> value_{0};
     Frame frames_[kFrames];
     uint64_t frame_ = 0;
-    GeomRing geom_ring_[2];
-    uint32_t geom_parity_ = 0;
+    uint32_t last_obj_rt_pct_ = 100u;
     Buffer stream_ring_;
     VkDeviceSize stream_head_ = 0;
     VkDeviceSize stream_tail_ = 0;
@@ -3236,8 +3234,9 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     if (!CreateLayouts() || !CreateFrames() || !CreateSwapchain() || !CreateFixedImages()) return false;
     Begin();
     scale_ = app::RenderScale(guest_h_);
-    LOGI("vulkan: %ux%u guest, %ux%u screen, render scale %.3f", width, height, swap_extent_.width,
-         swap_extent_.height, scale_);
+    last_obj_rt_pct_ = std::clamp(app::Get().render_percent, 5u, 125u);
+    LOGI("vulkan: %ux%u guest, %ux%u screen, render scale %.3f (obj %u%%)", width, height, swap_extent_.width,
+         swap_extent_.height, scale_, last_obj_rt_pct_);
     return true;
 }
 
@@ -3742,16 +3741,14 @@ bool VulkanBackend::CreateFrames() {
                           VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                           true))
             return false;
-        VkSemaphoreCreateInfo bi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        VK_CHECK(vkCreateSemaphore(dev_, &bi, nullptr, &f.acquire));
-        VK_CHECK(vkCreateSemaphore(dev_, &bi, nullptr, &f.scene_done));
-    }
-    for (GeomRing& gr : geom_ring_) {
-        if (!CreateBuffer(gr.buf, kGeomBufferSize,
+        if (!CreateBuffer(f.geom, kGeomBufferSize,
                           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                           true))
             return false;
+        VkSemaphoreCreateInfo bi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        VK_CHECK(vkCreateSemaphore(dev_, &bi, nullptr, &f.acquire));
+        VK_CHECK(vkCreateSemaphore(dev_, &bi, nullptr, &f.scene_done));
     }
     if (!CreateBuffer(stream_ring_, kStreamRingSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true)) return false;
     return true;
@@ -3906,7 +3903,6 @@ void VulkanBackend::ReclaimStreamSpans() {
 }
 
 void VulkanBackend::RecordRingSync(uint64_t signal) {
-    geom_ring_[geom_parity_].busy_value = std::max(geom_ring_[geom_parity_].busy_value, signal);
     if (stream_head_ > stream_last_submit_head_) {
         ReclaimStreamSpans();
         if (span_count_ >= kMaxStreamSpans) {
@@ -3938,14 +3934,14 @@ VulkanBackend::Alloc VulkanBackend::Upload(VkDeviceSize size, VkDeviceSize align
     return {f->upload.buf, o, f->upload.mem.map + o};
 }
 
-// Double-buffered dynamic geometry stream (ping-pong A/B; never stalls pipeline mid-frame).
+// Triple-buffered dynamic geometry stream (synced natively per Frame without extra stalls).
 VulkanBackend::Alloc VulkanBackend::GeomAlloc(VkDeviceSize size, VkDeviceSize align) {
     const VkDeviceSize bytes = std::max<VkDeviceSize>(size, 4u);
-    GeomRing& gr = geom_ring_[geom_parity_];
-    const VkDeviceSize o = (gr.used + align - 1u) / align * align;
-    if (gr.buf.buf && o + bytes <= kGeomBufferSize) {
-        gr.used = o + bytes;
-        return {gr.buf.buf, o, gr.buf.mem.map + o};
+    Frame& f = CurrentFrame();
+    const VkDeviceSize o = (f.geom_used + align - 1u) / align * align;
+    if (f.geom.buf && o + bytes <= kGeomBufferSize) {
+        f.geom_used = o + bytes;
+        return {f.geom.buf, o, f.geom.mem.map + o};
     }
     Buffer b;
     if (!CreateBuffer(b, bytes,
@@ -3954,7 +3950,7 @@ VulkanBackend::Alloc VulkanBackend::GeomAlloc(VkDeviceSize size, VkDeviceSize al
                       true)) {
         return {VK_NULL_HANDLE, 0, nullptr};
     }
-    CurrentFrame().buffers.push_back(b);
+    f.buffers.push_back(b);
     return {b.buf, 0, b.mem.map};
 }
 
@@ -4252,6 +4248,7 @@ void VulkanBackend::ResetFrame(Frame& f) {
         f.total_sets = 0;
     }
     f.used = 0;
+    f.geom_used = 0;
     f.dummy_vc = {};
     f.has_last_vsc = false;
     f.has_last_dc = false;
@@ -4299,7 +4296,6 @@ void VulkanBackend::Submit(bool wait, bool present) {
     RecordRingSync(signal);
     if (wait) {
         ResetFrame(f);
-        if (Completed() >= geom_ring_[geom_parity_].busy_value) geom_ring_[geom_parity_].used = 0;
         vkResetCommandPool(dev_, f.pool, 0);
         Begin();
     }
@@ -5182,7 +5178,8 @@ VkBorderColor Border(uint32_t argb) {
     return sum >= 384 ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
 }
 
-VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures& stages, bool clamp, bool fixed) {
+VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures& stages, bool clamp, bool fixed,
+                                      bool is_obj_3d) {
     const auto& t = s.tss[size_t(i)];
     // Keep wrapping on texture stages with a texture matrix or texgen (XboxXBERecomp 6c63e71).
     if (fixed && ((t[kTssTexCoordIndex] >> 16 & 7) || (t[kTssTextureTransformFlags] & 7))) clamp = false;
@@ -5194,7 +5191,7 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
                            (uint32_t(stages.info[i].kind & 3u) << 5) | (shadow_func << 8);
     const uint32_t obj_pct = std::clamp(dynres::Percent(), 5u, 125u);
     const uint32_t obj_bucket = std::clamp((obj_pct + 2u) / 5u, 1u, 25u);
-    const bool obj_tex = (stages.info[i].kind == kTex2D) && !stages.rt[i] &&
+    const bool obj_tex = is_obj_3d && (stages.info[i].kind == kTex2D) && !stages.rt[i] &&
                          !stages.info[i].shadow && !stages.info[i].rect &&
                          filterable && stages.levels[i] > 1u;
     const uint32_t obj_key = obj_tex ? obj_bucket : 20u;
@@ -5228,8 +5225,9 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
     const bool mipped = mip && stages.levels[i] > 1;
     const bool eligible_af = (stages.info[i].kind == kTex2D) && !stages.rt[i] &&
                              !stages.info[i].shadow && !stages.info[i].rect && filterable && mipped;
+    const bool scale_obj_tex = eligible_af && is_obj_3d;
     const uint32_t q_pct = obj_bucket * 5u;
-    const uint32_t eff_user_aniso = !eligible_af ? user_aniso
+    const uint32_t eff_user_aniso = !scale_obj_tex ? user_aniso
                                   : (q_pct < 40u ? std::min(user_aniso, 1u)
                                                  : (q_pct < 75u ? std::min(user_aniso, 4u) : user_aniso));
     uint32_t an = 1;
@@ -5237,9 +5235,13 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
         an = eff_user_aniso;
         sd.minFilter = VK_FILTER_LINEAR;
         sd.magFilter = VK_FILTER_LINEAR;
-        if (eff_user_aniso >= 8u) sd.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        if (eff_user_aniso >= 8u && (!scale_obj_tex || q_pct > 60u)) sd.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
     } else if (eligible_af && eff_user_aniso > 0 && (min == kTexfAnisotropic || mag == kTexfAnisotropic)) {
         an = std::min(std::max<uint32_t>(t[kTssMaxAnisotropy], 1), std::max<uint32_t>(eff_user_aniso, 1));
+    }
+    if (scale_obj_tex && q_pct <= 60u) {
+        // Bilinear mipmap mode saves half of TMU texture cycles on mobile TBDR GPUs (Mali/PowerVR) at low object scale.
+        sd.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     }
     if (an > 1 && feats_.samplerAnisotropy) {
         sd.anisotropyEnable = VK_TRUE;
@@ -5255,7 +5257,7 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
     sd.addressModeW = Address(t[kTssAddressW]);
     const float limit = props_.limits.maxSamplerLodBias;
     const float obj_scale = std::clamp(float(q_pct) / 100.0f, 0.05f, 1.25f);
-    const float raw_bias = eligible_af
+    const float raw_bias = scale_obj_tex
                                ? ((obj_scale < 1.0f) ? (-std::log2(obj_scale) * 1.15f)
                                                      : ((obj_scale > 1.0f) ? (-std::log2(obj_scale)) : 0.0f))
                                : 0.0f;
@@ -5329,12 +5331,13 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     t.depth = depth;
     t.gw = gw;
     t.gh = gh;
-    // Scale main-scene targets at full user Render Scale while capping smaller offscreen effect targets
-    // (360x240 bloom/glow RGBA16F, 256x256 reflection cubemaps) at 1.0x guest res so 100% scale stays fast on mobile GPUs.
+    // Main screen/HUD targets stay native; offscreen reflection & glow targets scale with Render Scale (object scale).
     const bool full_scene_rt = (gw >= guest_w_ && gh >= guest_h_);
-    const float target_scale = full_scene_rt ? scale_ : std::min(scale_, 1.0f);
-    t.w = std::max(1u, uint32_t(std::lround(gw * target_scale)));
-    t.h = std::max(1u, uint32_t(std::lround(gh * target_scale)));
+    const uint32_t base_pct = std::clamp(app::Get().render_percent, 5u, 125u);
+    const float obj_rt_scale = std::clamp(float(base_pct) / 100.0f, 0.35f, 1.0f);
+    const float target_scale = full_scene_rt ? scale_ : (std::min(scale_, 1.0f) * obj_rt_scale);
+    t.w = std::max(full_scene_rt ? 1u : 16u, uint32_t(std::lround(gw * target_scale)));
+    t.h = std::max(full_scene_rt ? 1u : 16u, uint32_t(std::lround(gh * target_scale)));
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                               (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     if (!CreateImage(t.img, depth ? depth_fmt_ : kBgra, t.w, t.h, 1, 1, 1, usage, VK_IMAGE_VIEW_TYPE_2D)) {
@@ -5949,7 +5952,7 @@ bool VulkanBackend::UploadXboxFontPage(Tex& tx, const TextureDesc& d, const uint
 }
 
 VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
-                                            DrawTextures& stages) {
+                                            DrawTextures& stages, bool is_obj_3d) {
     TexInfo& info = stages.info[stage];
     StagePalette palette;
     ReadStagePalette(s, stage, d, palette);
@@ -5970,19 +5973,24 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     const bool eligible_stream = !d.linear && !d.cube && d.depth <= 1u && !fi.depth && d.levels >= 3u &&
                                  d.width >= 64u && d.height >= 64u && (d.width & (d.width - 1u)) == 0u &&
                                  (d.height & (d.height - 1u)) == 0u;
-    const uint32_t want_mip = eligible_stream ? TargetObjectMinMip(d.width, d.height, d.levels, obj_pct) : 0u;
+    const bool seen_2d = tx.used_in_2d || !is_obj_3d;
+    const bool allow_obj_scale = eligible_stream && is_obj_3d && !seen_2d;
+    const uint32_t want_mip = allow_obj_scale ? TargetObjectMinMip(d.width, d.height, d.levels, obj_pct) : 0u;
     bool same = SameTexture(tx, d);
+    bool force_mip0_upgrade = false;
     if (!same) {
-        uint32_t init_mip = want_mip;
-        if (eligible_stream && d.levels >= 4u && d.width >= 128u && d.height >= 128u &&
-            (want_mip + 1u) <= (d.levels - 3u)) {
-            init_mip = want_mip + 1u;
-        }
-        if (!CreateTexture(tx, d, fi, key, init_mip)) return VK_NULL_HANDLE;
+        if (!CreateTexture(tx, d, fi, key, want_mip)) return VK_NULL_HANDLE;
+        tx.used_in_2d = seen_2d;
+    } else if (!allow_obj_scale && tx.resident_min_mip > 0u) {
+        if (!CreateTexture(tx, d, fi, key, 0u)) return VK_NULL_HANDLE;
+        tx.used_in_2d = true;
+        force_mip0_upgrade = true;
+    } else {
+        tx.used_in_2d = seen_2d;
     }
     Tex& t = tx;
     const bool new_frame_hit = (t.frame != presents_ + 1);
-    if (new_frame_hit || !same || t.palette != palette.hash) {
+    if (new_frame_hit || !same || force_mip0_upgrade || t.palette != palette.hash) {
         const bool pal_changed = (t.palette != palette.hash);
         t.frame = presents_ + 1;
         t.palette = palette.hash;
@@ -5993,22 +6001,28 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
         const uint32_t total = TotalSize(d);
         const uint32_t rehash_mask =
             (fi.compressed && t.stable_frames >= 8u) ? 255u : (t.stable_frames >= 16u ? 127u : 31u);
-        bool need_full = !same || pal_changed || ep != t.epoch || t.stable_frames < 2u ||
+        bool need_full = !same || force_mip0_upgrade || pal_changed || ep != t.epoch || t.stable_frames < 2u ||
                          (((presents_ + (d.data >> 6)) & rehash_mask) == 0u);
         if (!need_full) {
-            const uint64_t fsig = FastMemSig(d.data, total);
-            if (fsig == t.fast_sig) {
-                ++t.stable_frames;
+            const bool skip_probe =
+                t.stable_frames >= 8u && (((presents_ + (d.data >> 6)) & 31u) != 0u);
+            if (skip_probe) {
                 ++perf_fast_tex_hits_;
             } else {
-                need_full = true;
+                const uint64_t fsig = FastMemSig(d.data, total);
+                if (fsig == t.fast_sig) {
+                    ++t.stable_frames;
+                    ++perf_fast_tex_hits_;
+                } else {
+                    need_full = true;
+                }
             }
         }
         if (need_full) {
             const uint64_t sig = MemSig(d.data, total) ^ ep ^ palette.hash;
             t.epoch = ep;
             t.fast_sig = FastMemSig(d.data, total);
-            if (sig != t.sig || !same) {
+            if (sig != t.sig || !same || force_mip0_upgrade) {
                 t.sig = sig;
                 t.stable_frames = 0;
                 const auto* raw_ptr = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
@@ -6024,7 +6038,7 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
                         t.font_patch_style = int8_t(btn_style);
                         t.stream_eligible = false;
                     } else {
-                        t.stream_eligible = eligible_stream && (t.xbox_btn < 0);
+                        t.stream_eligible = allow_obj_scale && (t.xbox_btn < 0);
                         t.want_min_mip = want_mip;
                         UploadTexture(t, d, fi, raw_ptr, palette.va ? palette.colours : nullptr);
                     }
@@ -6036,7 +6050,7 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
             }
         }
     }
-    if (t.stream_eligible && t.resident_min_mip != want_mip && !t.swap_queued && t.stable_draws >= 1u) {
+    if (t.stream_eligible && !t.used_in_2d && t.resident_min_mip != want_mip && !t.swap_queued && t.stable_draws >= 4u) {
         t.swap_queued = true;
         t.want_min_mip = want_mip;
         pending_tex_swaps_.push_back({key, d.data, want_mip});
@@ -6066,7 +6080,7 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     return t.img.view;
 }
 
-VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& stages) {
+VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& stages, bool is_obj_3d) {
     TexInfo& info = stages.info[stage];
     info = {};
     stages.valid[stage] = false;
@@ -6087,11 +6101,11 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     auto tit = targets_.find(TargetMapKey(d.data, fi.depth));
     if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed)
         return BindTargetTexture(s, stage, d, tit->second, true, stages);
-    return BindGuestTexture(s, stage, d, fi, stages);
+    return BindGuestTexture(s, stage, d, fi, stages, is_obj_3d);
 }
 
-bool VulkanBackend::BindStageTextures(const State& s, DrawTextures& stages) {
-    for (int i = 0; i < 4; i++) stages.view[i] = BindTexture(s, i, stages);
+bool VulkanBackend::BindStageTextures(const State& s, DrawTextures& stages, bool is_obj_3d) {
+    for (int i = 0; i < 4; i++) stages.view[i] = BindTexture(s, i, stages, is_obj_3d);
     // a stage without a texture reads a black one of its kind
     for (int i = 0; i < 4; i++) {
         if (stages.view[i]) continue;
@@ -6312,15 +6326,23 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                 ++frame_culled_;
                 return;
             }
-            // Always-on PS2 streamed rendering: progressively stream out distant tiny peripheral clutter
-            // scaled continuously by Render Scale (object scale), leaving near objects, skybox, and 2D HUD sharp.
-            if (!in_city_map && main_scene_3d &&
-                bounds.min_nz > 0.935f && ndc_w < 0.22f && ndc_h < 0.22f) {
+            // Always-on PS2 streamed rendering: cull tiny props in offscreen reflection sub-passes and
+            // stream distant small peripheral geometry scaled continuously by Render Scale (object scale).
+            const float obj_norm = std::clamp(float(dynres::Percent()) / 100.0f, 0.05f, 1.0f);
+            if (!in_city_map && !main_scene_3d && draw_rt_ && draw_rt_->gw < guest_w_ &&
+                ndc_w < 0.25f && ndc_h < 0.25f) {
+                const float refl_px = 5.0f + (1.0f - obj_norm) * 14.0f;
+                if (box_w_px < refl_px && box_h_px < refl_px) {
+                    ++perf_scissor_culled_;
+                    ++frame_culled_;
+                    return;
+                }
+            } else if (!in_city_map && main_scene_3d &&
+                       bounds.min_nz > (0.84f + 0.08f * obj_norm) && ndc_w < 0.24f && ndc_h < 0.24f) {
                 const float cx = (bounds.min_nx + bounds.max_nx) - 1.0f;
                 const float cy = (bounds.min_ny + bounds.max_ny) - 1.0f;
                 const float edge = std::min(1.0f, std::max(std::abs(cx), std::abs(cy)));
-                const float obj_norm = std::clamp(float(dynres::Percent()) / 100.0f, 0.05f, 1.0f);
-                const float base_px = 2.0f + (1.0f - obj_norm) * 7.5f;
+                const float base_px = 2.4f + (1.0f - obj_norm) * 8.5f;
                 const float stream_px = base_px * (1.0f + 0.65f * edge);
                 if (box_w_px < stream_px && box_h_px < stream_px) {
                     ++perf_scissor_culled_;
@@ -6350,8 +6372,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     sh.vkey = VertexKey(s, a, sh);
     EnsureVertexShader(s, a, sh);
 
+    const bool is_obj_3d = !a.pretransformed && !in_city_map && (s.rs[kRsZEnable] != 0u);
     DrawTextures stages;
-    if (!BindStageTextures(s, stages) || (!draw_rt_ && !draw_ds_)) return;
+    if (!BindStageTextures(s, stages, is_obj_3d) || (!draw_rt_ && !draw_ds_)) return;
     if (!game::Opt().bloom && GlowComposite(s, stages)) return;
     if (game::Opt().volumetric > 0u && !scene_postfx_done_ && scene_rt_ &&
         rt == scene_rt_ && scene_3d_draws_ >= 8u) {
@@ -6482,7 +6505,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                                              (uint64_t(i) << 32) | (s.ps ? s.ps->handle : 0u),
                                              "st=%d gw=%u ps=0x%X", i, stages.gw[i], s.ps ? s.ps->handle : 0u);
         }
-        samplers[i] = s.textures[size_t(i)] ? StageSampler(s, i, stages, clamp, fixed) : point_;
+        samplers[i] = s.textures[size_t(i)] ? StageSampler(s, i, stages, clamp, fixed, is_obj_3d) : point_;
     }
     VkDescriptorSet set = Set(stages.view, samplers);
 
@@ -7719,7 +7742,8 @@ void VulkanBackend::FlushPendingTexSwaps() {
         if (it == textures_.end()) continue;
         Tex& tx = it->second;
         tx.swap_queued = false;
-        if (!tx.stream_eligible || !tx.img || tx.d.data != req.guest_va || tx.xbox_btn >= 0 || tx.font_patch ||
+        if (!tx.stream_eligible || tx.used_in_2d || !tx.img || tx.d.data != req.guest_va ||
+            tx.xbox_btn >= 0 || tx.font_patch ||
             tx.resident_min_mip == req.target_min_mip || tx.want_min_mip != req.target_min_mip) {
             continue;
         }
@@ -7775,12 +7799,12 @@ void VulkanBackend::FlushPendingTexSwaps() {
 
 void VulkanBackend::ReleaseOldTextures() {
     const bool emergency_trim = low_mem_trim_.exchange(false, std::memory_order_acq_rel);
-    constexpr uint64_t kSweepEvery = 60;
+    constexpr uint64_t kSweepEvery = 180;
     if (!emergency_trim && (presents_ % kSweepEvery != 0)) return;
 
-    // Stream-friendly LRU eviction: keep the active city zone hot while swapping cold off-screen assets out.
-    constexpr uint64_t kIdleFrames = 900;
-    constexpr uint64_t kUnpromotedIdleFrames = 180;
+    // Stream-friendly LRU eviction: keep the active neighborhood warm while sweeping stale zones out.
+    constexpr uint64_t kIdleFrames = 3600;
+    constexpr uint64_t kUnpromotedIdleFrames = 240;
     constexpr uint64_t kRecentGuardFrames = 60;
 
     // 1. Prune transient unpromoted dynamic buffers quickly (zero malloc: iterate in-place).
@@ -7886,7 +7910,8 @@ void VulkanBackend::ReleaseOldTextures() {
 void VulkanBackend::ApplySettings() {
     const float want = app::RenderScale(guest_h_);
     const VkSampleCountFlagBits want_msaa = DesiredMsaaSamples();
-    if (std::fabs(want - scale_) <= 1e-4f && want_msaa == msaa_samples_) return;
+    const uint32_t want_obj_pct = std::clamp(app::Get().render_percent, 5u, 125u);
+    if (std::fabs(want - scale_) <= 1e-4f && want_msaa == msaa_samples_ && want_obj_pct == last_obj_rt_pct_) return;
     Submit(true, false);
     for (auto& [key, t] : targets_) {
         Retire(t.img);
@@ -7903,7 +7928,8 @@ void VulkanBackend::ApplySettings() {
     hiz_ds_data_ = 0;
     scale_ = want;
     msaa_samples_ = want_msaa;
-    LOGI("vulkan: render scale %.3f, MSAA %ux", scale_, uint32_t(msaa_samples_));
+    last_obj_rt_pct_ = want_obj_pct;
+    LOGI("vulkan: render scale %.3f (obj %u%%), MSAA %ux", scale_, last_obj_rt_pct_, uint32_t(msaa_samples_));
 }
 
 void VulkanBackend::SavePipelineCache(bool sync) {
@@ -8099,10 +8125,6 @@ void VulkanBackend::Present(const Surface& front) {
     const auto wait_t1 = std::chrono::steady_clock::now();
     const float gpu_wait_ms = std::chrono::duration<float, std::milli>(wait_t1 - wait_t0).count();
     vkResetCommandPool(dev_, next.pool, 0);
-    geom_parity_ ^= 1u;
-    GeomRing& next_geom = geom_ring_[geom_parity_];
-    WaitValue(next_geom.busy_value);
-    next_geom.used = 0;
     Begin();
     FlushPendingPromotes();
     FlushPendingTexSwaps();
