@@ -14,6 +14,7 @@
 #include "game/online_session_state.h"
 #include "game/online_net_sync.h"
 #include "game/online_vehicle_visuals.h"
+#include "game/weather_time_cheats.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 
@@ -228,7 +229,9 @@ enum class CollectBit : int {
     HeadSnowman = 19,
     BetaVer = 20,
     ImTheCops = 21,
-    Count = 22,
+    WeatherPack = 22,
+    TimePack = 23,
+    Count = 24,
 };
 
 struct CollectEntryDef {
@@ -259,6 +262,8 @@ constexpr CollectEntryDef kCollectEntries[] = {
     {CollectBit::HeadSnowman, "getheadm"},
     {CollectBit::BetaVer, "betaver"},
     {CollectBit::ImTheCops, "imthecops"},
+    {CollectBit::WeatherPack, "skycontrol"},
+    {CollectBit::TimePack, "clockwork"},
 };
 
 struct CheatState {
@@ -593,6 +598,7 @@ void ClearAllSessionCheats() {
     WriteByteFlag(kNativeHyperAgroAddr, 0u);
     WriteByteFlag(kUnlockAllCitiesFlag1, 0u);
     WriteByteFlag(kUnlockAllCitiesFlag2, 0u);
+    weather_time_cheats::ResetSessionState();
 }
 
 std::string ReadGuestActiveSaveName() {
@@ -878,6 +884,14 @@ std::atomic<bool>* FlagForCheat(CheatId id) {
 
 bool TryHandleCheatCode(const std::string& raw) {
     ResetCheatsOnSaveSwitch();
+    const auto wt_kind = weather_time_cheats::MatchCheatCode(UpperTrim(raw));
+    if (wt_kind != weather_time_cheats::CheatKind::None) {
+        RecordCollectedBit(wt_kind == weather_time_cheats::CheatKind::WeatherPack
+                               ? CollectBit::WeatherPack
+                               : CollectBit::TimePack);
+        weather_time_cheats::ActivateCheatCode(wt_kind);
+        return true;
+    }
     CheatId id;
     if (!ParseCheatName(raw, &id)) return false;
 
@@ -1059,7 +1073,8 @@ const char* StepAtomicToggle(std::atomic<bool>& flag, int step) {
 }  // namespace
 
 bool IsCollectionRow(int row_id) {
-    return row_id >= kRowIdBase && row_id < kRowIdEnd;
+    return (row_id >= kRowIdBase && row_id < kRowIdEnd) ||
+           weather_time_cheats::IsCollectionRow(row_id);
 }
 
 const app::rows::Row* CollectionRows(size_t* count) {
@@ -1073,6 +1088,9 @@ const app::rows::Row* CollectionRows(size_t* count) {
     }
     AppendGroupRow(s_rows, mask, kSpecialOptions, kRowSpecialSingle, kRowSpecialGroup, "Special Mode");
     AppendGroupRow(s_rows, mask, kHeadOptions, kRowHeadSingle, kRowHeadGroup, "Rider Head");
+    weather_time_cheats::AppendCollectionRows(
+        s_rows, (mask & BitMask(CollectBit::WeatherPack)) != 0u,
+        (mask & BitMask(CollectBit::TimePack)) != 0u);
     if (s_rows.empty()) {
         s_rows.push_back({app::rows::Kind::Action, kRowEmpty, "No Cheats Collected Yet"});
     }
@@ -1081,6 +1099,9 @@ const app::rows::Row* CollectionRows(size_t* count) {
 }
 
 std::string FormatCollectionRowValue(int row_id, int step) {
+    if (weather_time_cheats::IsCollectionRow(row_id)) {
+        return weather_time_cheats::StepCollectionRow(row_id, step);
+    }
     const uint32_t mask = EnsureCollectionLoaded();
     switch (row_id) {
         case kRowEmpty:
@@ -4922,6 +4943,7 @@ void OnFrameTick() {
     ApplyUnlockFlags();
     ApplyTrafficSettings();
     ApplyArcadeSettings();
+    weather_time_cheats::SyncActiveOverrides();
     ApplyFullThrottleNos();
     TickOnlineCruise();
 }
@@ -5430,9 +5452,11 @@ X86_FUNC(sub_00153510) {
 
 // Race settings sync before race load.
 X86_FUNC(sub_00269220) {
+    game::weather_time_cheats::SyncActiveOverrides();
     __imp__sub_00269220(ctx, base);
     game::cheats::ApplyTrafficSettings();
     game::cheats::ApplyArcadeSettings();
+    game::weather_time_cheats::SyncActiveOverrides();
 }
 
 // Race initialization (spawns HUD, powerup pickups, traffic for both Career and Arcade).
@@ -5442,6 +5466,7 @@ X86_FUNC(sub_00029337) {
         game::cheats::ApplyArcadeSettings();
         game::cheats::g_state.powerup_hud_loaded_by_cheat = true;
     }
+    game::weather_time_cheats::SyncActiveOverrides();
     __imp__sub_00029337(ctx, base);
 }
 
