@@ -15,6 +15,7 @@ use crate::diagnostics::{
 use crate::protocol::{format_peer_veh, sanitize_custom_b64, should_forward_spatial, Transport};
 use crate::rate_limit::{extract_http_client_ip, HttpRateLimiter};
 use crate::state::{Player, Room, ServerState};
+use crate::tracks::{load_tracks_file, save_tracks_file, TrackStore, MIN_COMMIT_POSES};
 
 #[test]
 fn crc32_ieee_matches_standard_vector() {
@@ -130,6 +131,11 @@ fn autobot_flag_defaults_bots_when_count_omitted_and_moves_ai() {
         host_ref: None,
         host_stalled: false,
         host_stall_pending: false,
+        track_idx: 0,
+        track_seg: 0,
+        track_t: 0.0,
+        track_reverse: false,
+        track_initialized: false,
     };
     let t0 = Instant::now();
     // Stalled client BOTS packets at 0 speed must suppress duplicate broadcasts while recent,
@@ -450,6 +456,11 @@ fn autobot_follows_recorded_road_breadcrumbs_with_gravity() {
         host_ref: None,
         host_stalled: false,
         host_stall_pending: false,
+        track_idx: 0,
+        track_seg: 0,
+        track_t: 0.0,
+        track_reverse: false,
+        track_initialized: false,
     };
 
     // High anchor (sky spawn) must not keep bot floating: gravity pulls bot down toward recorded street (~1.5..2.0m)
@@ -519,4 +530,81 @@ fn bot_auth_revocation_recovers_on_host_change_or_leave() {
     // When stalled host #10 leaves, room #4 clears the revocation so new host #11 gets BOT_AUTH 1
     assert_eq!(state.leave_room(10), Some(4));
     assert!(state.bot_auth_revoked.lock().unwrap().get(&4).is_none());
+}
+
+#[test]
+fn player_movement_records_persist_and_drive_bots_on_roads() {
+    let tmp_path = std::env::temp_dir().join(format!("mc3dr_tracks_test_{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let mut store = TrackStore::new(Some(tmp_path.clone()));
+    let mut t = Instant::now();
+    // Feed a real smooth straight + right-turn street trajectory spaced 6m apart
+    for step in 0..=MIN_COMMIT_POSES + 5 {
+        let z = step as f32 * 6.0;
+        let mat34 = [
+            -1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            0.0, 0.0, -1.0,
+            10.0, 2.2, z,
+        ];
+        t += Duration::from_millis(250);
+        store.record_human_pose(77, 3, mat34, 24.0, t);
+    }
+    // Reject airborne sky spawns cleanly
+    let sky = [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 499.7, 0.0];
+    assert!(!store.record_human_pose(77, 3, sky, 10.0, t + Duration::from_millis(50)));
+
+    store.finalize_player(77, true);
+    assert!(store.has_tracks(3));
+    save_tracks_file(&tmp_path, &store.city_tracks).unwrap();
+
+    let reloaded = load_tracks_file(&tmp_path).unwrap();
+    let tracks = reloaded.get(&3).unwrap();
+    assert!(!tracks.is_empty());
+
+    // Verify stationary --bot (autobot=false) plays back recorded player road movement when tracks exist
+    let mut bot = BotInfo {
+        player_id: 55,
+        room_id: 4,
+        city_id: 3,
+        local_slot: 0,
+        min_x: -750.0,
+        max_x: 750.0,
+        min_z: -750.0,
+        max_z: 750.0,
+        x: 0.0,
+        y: 50.0,
+        z: 0.0,
+        yaw: 0.0,
+        speed: 0.0,
+        cruise_speed: 20.0,
+        wp_x: 0.0,
+        wp_z: 0.0,
+        autobot: false,
+        rng: Rng::from_seed(9),
+        seeded_near_player: false,
+        mat34: [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 50.0, 0.0],
+        has_real_mat: false,
+        last_client_sync: None,
+        last_moving_sync: None,
+        host_ref: None,
+        host_stalled: false,
+        host_stall_pending: false,
+        track_idx: 0,
+        track_seg: 0,
+        track_t: 0.0,
+        track_reverse: false,
+        track_initialized: false,
+    };
+
+    for i in 0..40 {
+        let pkt = bot.tick_broadcast_with_roads(0.05, true, None, &[], tracks, t + Duration::from_millis((i + 1) * 50));
+        assert!(pkt.is_some());
+    }
+    assert!(bot.speed > 5.0);
+    assert!((bot.y - 2.2).abs() < 0.05, "expected bot pinned to recorded road elevation 2.2, got {}", bot.y);
+    assert!(bot.z > 5.0);
+
+    let _ = std::fs::remove_file(&tmp_path);
 }

@@ -79,7 +79,38 @@ impl ServerState {
             return;
         }
         let candidate_pid = humans[0];
-        let revoked = if let Ok(mut rev_map) = self.bot_auth_revoked.lock() {
+        let track_replay_only = self
+            .bots
+            .lock()
+            .ok()
+            .and_then(|bots| {
+                let mut room_has_static_bot = false;
+                let mut city_opt = None;
+                for b in bots.iter() {
+                    if b.room_id == room_id {
+                        city_opt = Some(b.city_id);
+                        if b.autobot {
+                            return Some(false);
+                        }
+                        room_has_static_bot = true;
+                    }
+                }
+                if !room_has_static_bot {
+                    return Some(false);
+                }
+                let cid = city_opt?;
+                let has_tracks = self
+                    .track_store
+                    .lock()
+                    .map(|ts| ts.has_tracks(cid))
+                    .unwrap_or(false);
+                Some(has_tracks)
+            })
+            .unwrap_or(false);
+
+        let revoked = if track_replay_only {
+            true
+        } else if let Ok(mut rev_map) = self.bot_auth_revoked.lock() {
             match rev_map.get(&room_id).copied() {
                 Some(rev_pid) if rev_pid == candidate_pid => true,
                 Some(_) => {
@@ -303,12 +334,42 @@ impl ServerState {
             }
             if !is_bot && pos_ok {
                 let city_id = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
-                let spd_ok = spd_mps.is_finite() && spd_mps >= 2.5;
+                let spd_ok = spd_mps.is_finite() && spd_mps >= 2.0;
                 if spd_ok {
-                    let fx = -f32::from_le_bytes([payload[36], payload[37], payload[38], payload[39]]);
-                    let fz = -f32::from_le_bytes([payload[44], payload[45], payload[46], payload[47]]);
-                    if fx.is_finite() && fz.is_finite() && (fx * fx + fz * fz) > 1e-4 {
-                        self.record_city_road(city_id, px, py, pz, fx.atan2(fz));
+                    let mut p_mat = [0.0f32; 12];
+                    let mut mat_ok = true;
+                    for i in 0..12 {
+                        let off = 12 + i * 4;
+                        let v = f32::from_le_bytes([
+                            payload[off],
+                            payload[off + 1],
+                            payload[off + 2],
+                            payload[off + 3],
+                        ]);
+                        if !v.is_finite() {
+                            mat_ok = false;
+                            break;
+                        }
+                        p_mat[i] = v;
+                    }
+                    if mat_ok {
+                        let fx = -p_mat[6];
+                        let fz = -p_mat[8];
+                        if (fx * fx + fz * fz) > 1e-4 {
+                            self.record_city_road(city_id, px, py, pz, fx.atan2(fz));
+                        }
+                        let gained_first_track = self
+                            .track_store
+                            .lock()
+                            .map(|mut ts| {
+                                ts.record_human_pose(sender_id, city_id, p_mat, spd_mps, Instant::now())
+                            })
+                            .unwrap_or(false);
+                        if gained_first_track {
+                            if let Some(rid) = room_id {
+                                self.refresh_bot_authority(rid);
+                            }
+                        }
                     }
                 }
                 if let Some(rid) = room_id {

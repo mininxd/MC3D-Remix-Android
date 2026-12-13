@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use crate::config::{Rng, MAX_STREAMED_BOTS_PER_ROOM, UDP_MAGIC};
 use crate::protocol::Transport;
 use crate::state::ServerState;
+use crate::tracks::RecordedPose;
 
 #[derive(Clone, Copy)]
 pub(crate) struct RoomAnchor {
@@ -53,6 +54,33 @@ pub(crate) struct BotInfo {
     pub(crate) host_stalled: bool,
     /// Set once when host_stalled flips so the simulator can revoke room bot authority.
     pub(crate) host_stall_pending: bool,
+    pub(crate) track_idx: usize,
+    pub(crate) track_seg: usize,
+    pub(crate) track_t: f32,
+    pub(crate) track_reverse: bool,
+    pub(crate) track_initialized: bool,
+}
+
+fn norm3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if l2 > 1e-8 && l2.is_finite() {
+        let inv = 1.0 / l2.sqrt();
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        fallback
+    }
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 /// How long an authority client may stream frames without the autobot moving >= HOST_MOVE_EPS_M.
@@ -149,6 +177,200 @@ impl BotInfo {
     #[cfg(test)]
     pub(crate) fn step_ai(&mut self, dt: f32, anchor: Option<RoomAnchor>) {
         self.step_ai_with_roads(dt, anchor, &[]);
+    }
+
+    pub(crate) fn step_track_playback(&mut self, dt: f32, tracks: &[Vec<RecordedPose>]) -> bool {
+        let playable: Vec<usize> = tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (t.len() >= 2).then_some(i))
+            .collect();
+        if playable.is_empty() {
+            self.track_initialized = false;
+            return false;
+        }
+
+        if !self.track_initialized
+            || self.track_idx >= tracks.len()
+            || tracks[self.track_idx].len() < 2
+        {
+            let pick = playable[self.local_slot % playable.len()];
+            let len = tracks[pick].len();
+            let stride = (len / 4).max(1);
+            let seg = ((self.local_slot / playable.len()) * stride) % (len - 1);
+            self.track_idx = pick;
+            self.track_seg = seg;
+            self.track_t = 0.0;
+            self.track_reverse = false;
+            self.track_initialized = true;
+        }
+
+        let mut remaining_dist = {
+            let cur_track = &tracks[self.track_idx];
+            let s_idx = self.track_seg.min(cur_track.len() - 1);
+            let spd = cur_track[s_idx].speed.clamp(5.0, 42.0);
+            spd * dt
+        };
+
+        for _ in 0..8 {
+            if remaining_dist <= 0.0 {
+                break;
+            }
+            let cur_track = &tracks[self.track_idx];
+            let n = cur_track.len();
+            if n < 2 {
+                break;
+            }
+            let (a_idx, b_idx) = if !self.track_reverse {
+                if self.track_seg + 1 >= n {
+                    (n - 2, n - 1)
+                } else {
+                    (self.track_seg, self.track_seg + 1)
+                }
+            } else if self.track_seg == 0 {
+                (1, 0)
+            } else {
+                let s = self.track_seg.min(n - 1);
+                (s, s - 1)
+            };
+
+            let pa = &cur_track[a_idx];
+            let pb = &cur_track[b_idx];
+            let dx = pb.mat34[9] - pa.mat34[9];
+            let dy = pb.mat34[10] - pa.mat34[10];
+            let dz = pb.mat34[11] - pa.mat34[11];
+            let seg_len = (dx * dx + dy * dy + dz * dz).sqrt().max(0.25);
+
+            let left_on_seg = (1.0 - self.track_t).max(0.0) * seg_len;
+            if remaining_dist < left_on_seg {
+                self.track_t = (self.track_t + remaining_dist / seg_len).clamp(0.0, 1.0);
+                break;
+            }
+
+            remaining_dist -= left_on_seg;
+            self.track_t = 0.0;
+
+            if !self.track_reverse {
+                if self.track_seg + 2 < n {
+                    self.track_seg += 1;
+                } else {
+                    // End of forward route: try nearby connecting street track, closed loop, or clean return lane.
+                    let end_p = cur_track[n - 1].mat34;
+                    let mut switched = false;
+                    if tracks.len() > 1 {
+                        let start_off = (self.rng.next_f32() * tracks.len() as f32) as usize;
+                        for k in 0..tracks.len() {
+                            let cand = (start_off + k) % tracks.len();
+                            if cand == self.track_idx || tracks[cand].len() < 2 {
+                                continue;
+                            }
+                            let c0 = tracks[cand][0].mat34;
+                            let d2 = (c0[9] - end_p[9]).powi(2) + (c0[11] - end_p[11]).powi(2);
+                            if d2 <= 24.0 * 24.0 && (c0[10] - end_p[10]).abs() <= 6.0 {
+                                self.track_idx = cand;
+                                self.track_seg = 0;
+                                self.track_reverse = false;
+                                switched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !switched {
+                        let s0 = cur_track[0].mat34;
+                        let loop_d2 = (s0[9] - end_p[9]).powi(2) + (s0[11] - end_p[11]).powi(2);
+                        if loop_d2 <= 28.0 * 28.0 && (s0[10] - end_p[10]).abs() <= 6.0 {
+                            self.track_seg = 0;
+                        } else {
+                            self.track_reverse = true;
+                            self.track_seg = n - 1;
+                        }
+                    }
+                }
+            } else if self.track_seg > 1 {
+                self.track_seg -= 1;
+            } else {
+                // Reached start while reversing: check another street start or resume forward A -> B.
+                let start_p = cur_track[0].mat34;
+                let mut switched = false;
+                if tracks.len() > 1 {
+                    let start_off = (self.rng.next_f32() * tracks.len() as f32) as usize;
+                    for k in 0..tracks.len() {
+                        let cand = (start_off + k) % tracks.len();
+                        if cand == self.track_idx || tracks[cand].len() < 2 {
+                            continue;
+                        }
+                        let c0 = tracks[cand][0].mat34;
+                        let d2 = (c0[9] - start_p[9]).powi(2) + (c0[11] - start_p[11]).powi(2);
+                        if d2 <= 24.0 * 24.0 && (c0[10] - start_p[10]).abs() <= 6.0 {
+                            self.track_idx = cand;
+                            self.track_seg = 0;
+                            self.track_reverse = false;
+                            switched = true;
+                            break;
+                        }
+                    }
+                }
+                if !switched {
+                    self.track_reverse = false;
+                    self.track_seg = 0;
+                }
+            }
+        }
+
+        let cur_track = &tracks[self.track_idx];
+        let n = cur_track.len();
+        let (a_idx, b_idx) = if !self.track_reverse {
+            let s = self.track_seg.min(n - 2);
+            (s, s + 1)
+        } else {
+            let s = self.track_seg.clamp(1, n - 1);
+            (s, s - 1)
+        };
+        let pa = &cur_track[a_idx];
+        let pb = &cur_track[b_idx];
+        let t = self.track_t.clamp(0.0, 1.0);
+        let lerp = |u: f32, v: f32| u + (v - u) * t;
+
+        let dir_sign = if self.track_reverse { -1.0f32 } else { 1.0f32 };
+        let raw_up = [
+            lerp(pa.mat34[3], pb.mat34[3]),
+            lerp(pa.mat34[4], pb.mat34[4]),
+            lerp(pa.mat34[5], pb.mat34[5]),
+        ];
+        let raw_nf = [
+            lerp(pa.mat34[6], pb.mat34[6]) * dir_sign,
+            lerp(pa.mat34[7], pb.mat34[7]) * dir_sign,
+            lerp(pa.mat34[8], pb.mat34[8]) * dir_sign,
+        ];
+        let u = norm3(raw_up, [0.0, 1.0, 0.0]);
+        let nf_proj = [
+            raw_nf[0] - u[0] * dot3(raw_nf, u),
+            raw_nf[1] - u[1] * dot3(raw_nf, u),
+            raw_nf[2] - u[2] * dot3(raw_nf, u),
+        ];
+        let nf0 = norm3(nf_proj, [0.0, 0.0, -1.0]);
+        let r = norm3(cross3(u, nf0), [-1.0, 0.0, 0.0]);
+        let nf = norm3(cross3(r, u), nf0);
+
+        // On reverse leg along an unlooped street, shift onto oncoming right lane cleanly.
+        let lane_shift = if self.track_reverse { 2.8f32 } else { 0.0f32 };
+        let px = lerp(pa.mat34[9], pb.mat34[9]) - r[0] * lane_shift;
+        let py = lerp(pa.mat34[10], pb.mat34[10]);
+        let pz = lerp(pa.mat34[11], pb.mat34[11]) - r[2] * lane_shift;
+        let spd = lerp(pa.speed, pb.speed).clamp(5.0, 42.0);
+
+        self.mat34 = [
+            r[0], r[1], r[2],
+            u[0], u[1], u[2],
+            nf[0], nf[1], nf[2],
+            px, py, pz,
+        ];
+        self.x = px;
+        self.y = py;
+        self.z = pz;
+        self.yaw = (-nf[0]).atan2(-nf[2]);
+        self.speed = spd;
+        true
     }
 
     pub(crate) fn step_ai_with_roads(&mut self, dt: f32, anchor: Option<RoomAnchor>, roads: &[RoadNode]) {
@@ -290,7 +512,7 @@ impl BotInfo {
 
     #[cfg(test)]
     pub(crate) fn tick_broadcast(&mut self, dt: f32, has_humans: bool, anchor: Option<RoomAnchor>, now: Instant) -> Option<(u8, [u8; 64])> {
-        self.tick_broadcast_with_roads(dt, has_humans, anchor, &[], now)
+        self.tick_broadcast_with_roads(dt, has_humans, anchor, &[], &[], now)
     }
 
     pub(crate) fn tick_broadcast_with_roads(
@@ -299,8 +521,17 @@ impl BotInfo {
         has_humans: bool,
         anchor: Option<RoomAnchor>,
         roads: &[RoadNode],
+        tracks: &[Vec<RecordedPose>],
         now: Instant,
     ) -> Option<(u8, [u8; 64])> {
+        // When recorded player movement tracks exist, drive `--bot` along real player paths cleanly on streets.
+        if !self.autobot && !tracks.is_empty() && self.step_track_playback(dt, tracks) {
+            if !has_humans {
+                return None;
+            }
+            return Some((0, build_bot_mat_packet(self.player_id, self.city_id, &self.mat34, self.speed)));
+        }
+
         if self.has_real_mat {
             if !has_humans {
                 self.has_real_mat = false;
@@ -383,6 +614,13 @@ impl BotInfo {
             }
         }
 
+        if self.autobot && !tracks.is_empty() && self.step_track_playback(dt, tracks) {
+            if !has_humans {
+                return None;
+            }
+            return Some((0, build_bot_mat_packet(self.player_id, self.city_id, &self.mat34, self.speed)));
+        }
+
         self.step_ai_with_roads(dt, anchor, roads);
         if !has_humans {
             return None;
@@ -457,6 +695,11 @@ pub(crate) fn run_bot_simulator(state: Arc<ServerState>) {
             .lock()
             .map(|m| m.clone())
             .unwrap_or_default();
+        let city_tracks: HashMap<u32, Vec<Vec<RecordedPose>>> = state
+            .track_store
+            .lock()
+            .map(|ts| ts.city_tracks.clone())
+            .unwrap_or_default();
 
         // Check which rooms currently have at least one non-bot real player so we only serialize packets when needed.
         let rooms_with_humans: Vec<u32> = {
@@ -490,7 +733,8 @@ pub(crate) fn run_bot_simulator(state: Arc<ServerState>) {
                     .copied()
                     .filter(|a| a.updated_at.elapsed() <= Duration::from_secs(12));
                 let roads = city_roads.get(&bot.city_id).map(|v| v.as_slice()).unwrap_or(&[]);
-                let tick = bot.tick_broadcast_with_roads(dt, has_humans, live_anchor, roads, now);
+                let tracks = city_tracks.get(&bot.city_id).map(|v| v.as_slice()).unwrap_or(&[]);
+                let tick = bot.tick_broadcast_with_roads(dt, has_humans, live_anchor, roads, tracks, now);
                 if bot.host_stall_pending {
                     bot.host_stall_pending = false;
                     if !stalled_rooms.contains(&bot.room_id) {

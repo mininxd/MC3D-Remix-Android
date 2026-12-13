@@ -122,6 +122,11 @@ impl ServerState {
                         host_ref: None,
                         host_stalled: false,
                         host_stall_pending: false,
+                        track_idx: 0,
+                        track_seg: 0,
+                        track_t: 0.0,
+                        track_reverse: false,
+                        track_initialized: false,
                     };
                     if autobot {
                         bot.pick_next_waypoint();

@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use crate::bots::{BotInfo, RoadNode, RoomAnchor};
 use crate::config::{
-    HTTP_RATE_LIMIT_MAX_REQUESTS,
-    HTTP_RATE_LIMIT_MAX_TRACKED_IPS, HTTP_RATE_LIMIT_WINDOW_SECS,
+    HTTP_RATE_LIMIT_MAX_REQUESTS, HTTP_RATE_LIMIT_MAX_TRACKED_IPS,
+    HTTP_RATE_LIMIT_WINDOW_SECS,
 };
+use crate::tracks::{TrackStore, DEFAULT_TRACKS_FILE};
 use crate::peer_writer::PeerWriter;
 use crate::protocol::{
     json_escape, slug_alnum_lower, Transport,
@@ -209,12 +210,26 @@ pub(crate) struct ServerState {
     pub(crate) bot_auth_revoked: Mutex<HashMap<u32, u32>>,
     /// Live road breadcrumbs (`city_id -> nodes`) learned from moving players & grounded bots so server AI stays on real streets.
     pub(crate) city_roads: Mutex<HashMap<u32, Vec<RoadNode>>>,
+    /// Persistent sequential player driving tracks (`city_id -> tracks`) recorded on real roads for `--bot` / `--autobot` playback.
+    pub(crate) track_store: Mutex<TrackStore>,
     pub(crate) player_history: Mutex<HashMap<String, PlayerRecord>>,
     pub(crate) http_rate_limiter: Mutex<HttpRateLimiter>,
 }
 
 impl ServerState {
     pub(crate) fn new(udp_port: u16) -> Self {
+        let path = if cfg!(test) {
+            None
+        } else {
+            Some(std::path::PathBuf::from(DEFAULT_TRACKS_FILE))
+        };
+        Self::new_with_tracks_path(udp_port, path)
+    }
+
+    pub(crate) fn new_with_tracks_path(
+        udp_port: u16,
+        tracks_path: Option<std::path::PathBuf>,
+    ) -> Self {
         let now = Instant::now();
         Self {
             started_at: now,
@@ -228,6 +243,7 @@ impl ServerState {
             bots: Mutex::new(Vec::new()),
             bot_auth_revoked: Mutex::new(HashMap::new()),
             city_roads: Mutex::new(HashMap::new()),
+            track_store: Mutex::new(TrackStore::new(tracks_path)),
             player_history: Mutex::new(HashMap::new()),
             http_rate_limiter: Mutex::new(HttpRateLimiter::new(
                 HTTP_RATE_LIMIT_MAX_REQUESTS,

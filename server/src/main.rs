@@ -6,6 +6,7 @@ mod peer_writer;
 mod protocol;
 mod rate_limit;
 mod state;
+mod tracks;
 
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
