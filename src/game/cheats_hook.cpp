@@ -12,6 +12,7 @@
 #include "game/guest_mem_safe.h"
 #include "game/object_logger.h"
 #include "game/online_session_state.h"
+#include "game/online_net_sync.h"
 #include "game/online_vehicle_visuals.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -2389,25 +2390,10 @@ void ApplyRemoteVehCarVisuals(X86Context& ctx, uint8_t* base, uint32_t veh_car_v
     }
     hc.siren_fx_active = siren_on;
 
-    // Sync Visual Damage / Engine Smoke level ([vehCar + 0x14] vehCarDamage)
-    const uint32_t veh_dmg = safe_mem::Read32(veh_car_va + 0x14u, 0u);
-    if (veh_dmg && safe_mem::CanAccess(veh_dmg, 0x30u)) {
-        const uint32_t dmg_cfg = safe_mem::Read32(veh_dmg + 0x0Cu, 0u);
-        if (dmg_cfg && safe_mem::CanAccess(dmg_cfg + 0x0Cu, 4u)) {
-            const float max_dmg = ReadGuestFloat(dmg_cfg + 0x0Cu, 0.0f);
-            if (std::isfinite(max_dmg) && max_dmg > 1.0f) {
-                const float eff_norm = wrecked_on
-                                           ? std::max(damage_norm, 0.90f)
-                                           : ((damage_norm < 0.15f) ? 0.0f : damage_norm);
-                const float target_dmg = std::clamp(eff_norm, 0.0f, 0.95f) * max_dmg;
-                const float prev_dmg = ReadGuestFloat(veh_dmg + 0x24u, 0.0f);
-                if (target_dmg == 0.0f && std::isfinite(prev_dmg) && prev_dmg > 0.05f) {
-                    g_online_dmg_clamp_count.fetch_add(1u, std::memory_order_relaxed);
-                }
-                WriteGuestFloat(veh_dmg + 0x24u, target_dmg);
-                WriteGuestFloat(veh_dmg + 0x28u, target_dmg);
-            }
-        }
+    // Sync Visual Damage / Engine Smoke & suppress phantom wheel-slip tire smoke on remote cars
+    if (online_net_sync::SanitizeRemoteSmokeState(
+            veh_car_va, burnout_on, handbrake, braking, wrecked_on, damage_norm)) {
+        g_online_dmg_clamp_count.fetch_add(1u, std::memory_order_relaxed);
     }
 
     // Toggle authentic blue NOS exhaust flames on state change (or keep lit while active)
@@ -3126,7 +3112,7 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                     } else {
                         std::memcpy(hc.smoothed_mat34, peer.mat34, sizeof(hc.smoothed_mat34));
                     }
-                    hc.initialized = true;
+                    hc.initialized = is_host_bot;
                     hc.last_update_ms = now_ms;
                     hc.last_seen_peer_ms = now_ms;
                     g_peer_cars.emplace(peer.player_id, hc);
@@ -3242,6 +3228,8 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
 
     static thread_local std::vector<std::pair<uint32_t, HijackedAmbientCar>> s_peer_cars_dirty;
     s_peer_cars_dirty.clear();
+    uint32_t anti_cull_models[32]{};
+    size_t anti_cull_count = 0u;
 
     for (const auto& peer : s_peers) {
         HijackedAmbientCar hc{};
@@ -3291,22 +3279,26 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                 }
             } else {
                 // Guest client or remote human player bound to a tuned mcRacer (vehCar):
-                // Dead-reckoned velocity extrapolation + live steering, brake lights, wheel momentum & NOS flames!
-                const float prev_x = hc.smoothed_mat34[9];
-                const float prev_y = hc.smoothed_mat34[10];
-                const float prev_z = hc.smoothed_mat34[11];
-                ExtrapolateAndBlendRemoteMat34(hc, peer, dt);
-                if (peer.bot_mode >= 0) {
-                    EnforceGravityAndBuildingCollision(ctx, base, hc, prev_x, prev_y, prev_z, dt);
-                }
+                // Quaternion SLERP + Rockstar-native phCollider::SetMatrix / phInertialCS::SetVel reconciliation
+                // + live steering, brake lights, wheel momentum & NOS flames!
                 const float r_ref_x = have_cam_eye ? cam_eye[0] : lx;
                 const float r_ref_y = have_cam_eye ? cam_eye[1] : ly;
                 const float r_ref_z = have_cam_eye ? cam_eye[2] : lz;
-                const float rdx = hc.smoothed_mat34[9] - r_ref_x;
-                const float rdy = hc.smoothed_mat34[10] - r_ref_y;
-                const float rdz = hc.smoothed_mat34[11] - r_ref_z;
-                const bool is_far = (have_cam_eye || have_local) &&
-                                    ((rdx * rdx + rdy * rdy + rdz * rdz) > (220.0f * 220.0f));
+                const float rdx = peer.mat34[9] - r_ref_x;
+                const float rdy = peer.mat34[10] - r_ref_y;
+                const float rdz = peer.mat34[11] - r_ref_z;
+                const float dist_sq = rdx * rdx + rdy * rdy + rdz * rdz;
+                const bool have_ref = (have_cam_eye || have_local);
+                const bool cooperative = !have_ref ||
+                                         (dist_sq <= online_net_sync::kCooperativePhysicsMaxDist *
+                                                         online_net_sync::kCooperativePhysicsMaxDist);
+                const bool anti_cull = !have_ref ||
+                                       (dist_sq <= online_net_sync::kAntiCullOverrideMaxDist *
+                                                       online_net_sync::kAntiCullOverrideMaxDist);
+                const bool is_far = have_ref && (dist_sq > (220.0f * 220.0f));
+                if (anti_cull && anti_cull_count < 32u) {
+                    anti_cull_models[anti_cull_count++] = hc.veh_mat_va;
+                }
                 if (game::Opt().online_show_mods && peer.bot_mode < 0 &&
                     g_online_racer_patch.alloc_vdata_va != 0u &&
                     hc.slot_idx >= g_online_racer_patch.orig_count &&
@@ -3319,8 +3311,15 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                         g_online_racer_patch.slot_custom_b64[hc.slot_idx],
                         peer.player_id);
                 }
+                online_net_sync::ReconcileParams rparams{};
+                rparams.veh_car_va = hc.veh_car_va;
+                rparams.veh_mat_va = hc.veh_mat_va;
+                rparams.peer = &peer;
+                rparams.dt = dt;
+                rparams.cooperative_physics = cooperative;
+                online_net_sync::ReconcileRemoteVehCar(
+                    ctx, base, rparams, hc.smoothed_mat34, hc.smoothed_vel, hc.initialized);
                 ApplyRemoteVehCarVisuals(ctx, base, hc.veh_car_va, peer, hc.smoothed_vel, hc, is_far);
-                WriteRawMat34(hc.veh_mat_va + 0x10u, hc.smoothed_mat34);
                 const uint16_t level_idx = safe_mem::Read16(hc.veh_mat_va + 0x08u, 0xFFFFu);
                 UpdateAmbientCollisionAndVis(ctx, base, ph_level, vis_grid, hc.amb_va + 0x0Cu, level_idx);
                 render_x = hc.smoothed_mat34[9];
@@ -3511,6 +3510,8 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
         }
         online::SetPeerRenderState(peer.player_id, true, render_x, render_y, render_z, eff_occluded);
     }
+
+    online_net_sync::SetAntiCullModels(anti_cull_models, anti_cull_count);
 
     if (!s_peer_cars_dirty.empty()) {
         std::lock_guard<std::mutex> lock(g_remote_cars_mu);
@@ -4878,10 +4879,12 @@ void PostUpdateHijackedRacer(X86Context& ctx, uint8_t* base, uint32_t racer_va) 
         return;
     }
     if (hc.native_ai_driven) return;
-    // Stationary host bot or remote/guest player on a mcRacer: override AI throttle/steer cleanly
-    ApplyVehCarBrakeLock(ctx, base, hc.veh_car_va);
-    if (!hc.host_static_anchored && hc.initialized && hc.veh_mat_va != 0u) {
+    // Stationary host bot: hold brake lock; moving/remote mcRacer: preserve wheel motion & mirror vehCarModel
+    if (hc.host_static_anchored) {
+        ApplyVehCarBrakeLock(ctx, base, hc.veh_car_va);
+    } else if (hc.initialized && hc.veh_mat_va != 0u) {
         WriteRawMat34(hc.veh_mat_va + 0x10u, hc.smoothed_mat34);
+        online_net_sync::SyncVehCarModelMatrix(hc.veh_car_va, hc.smoothed_mat34);
     }
 }
 
@@ -5523,23 +5526,7 @@ X86_FUNC(sub_00329060) {
     }
 }
 
-// Guard powerup HUD display notifications against NULL HUD pointers in Career races.
-// Both sub_0010B320 and sub_0010B370 are __thiscall [ret 0x04].
-X86_FUNC(sub_0010B320) {
-    if (!ctx.ecx || !game::safe_mem::CanAccess(ctx.ecx + 0x48u, 8u)) {
-        ctx.esp += 8u;
-        return;
-    }
-    __imp__sub_0010B320(ctx, base);
-}
-
-X86_FUNC(sub_0010B370) {
-    if (!ctx.ecx || !game::safe_mem::CanAccess(ctx.ecx + 0x48u, 8u)) {
-        ctx.esp += 8u;
-        return;
-    }
-    __imp__sub_0010B370(ctx, base);
-}
+// NOTE: sub_0010B320 and sub_0010B370 HUD null guards and mix balance live in audio_fixes_hook.cpp.
 
 // Keep Zone/Agro/Roar special ability enabled in Career Races & Career Cruise when ARCADE cheat is ON.
 // sub_002BF920 sets [mcSpecialAbility + 0x30] = -1 whenever [[0x0053F2E0] + 0x1C] == 1.

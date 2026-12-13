@@ -48,6 +48,7 @@ struct Options {
     float left_sensitivity = 1.0f;
     float right_sensitivity = 1.0f;
     uint32_t audio_output = 0;
+    uint32_t audio_engine = 0;
     std::string language = "int";
     bool infinite_ammo = false;
     uint32_t rapid_fire = 1;

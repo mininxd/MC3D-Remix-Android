@@ -35,6 +35,9 @@ int64_t NowMs() {
 }
 
 std::atomic<uint32_t> g_mode{kOutputAuto};
+std::atomic<uint32_t> g_engine{kEngineAuto};
+std::atomic<uint32_t> g_auto_tier{0};
+std::atomic<uint32_t> g_consec_stalls{0};
 std::atomic<bool> g_paused{false};
 std::atomic<bool> g_started{false};
 std::atomic<bool> g_stream_open{false};
@@ -169,13 +172,14 @@ void CloseStreamLocked() {
     g_callback.reset();
 }
 
-bool TryOpenOboe(bool use_s16, oboe::SharingMode sharing,
+bool TryOpenOboe(bool use_s16, oboe::SharingMode sharing, oboe::AudioApi api,
                  std::shared_ptr<oboe::AudioStream>& out_stream,
                  std::unique_ptr<OboeCallback>& out_cb,
                  oboe::Result& out_err) {
     auto cb = std::make_unique<OboeCallback>(g_render, use_s16);
     oboe::AudioStreamBuilder builder;
     builder.setDirection(oboe::Direction::Output)
+        ->setAudioApi(api)
         ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
         ->setSharingMode(sharing)
         ->setUsage(oboe::Usage::Game)
@@ -205,17 +209,57 @@ bool OpenStreamLocked(const char* reason) {
     oboe::Result err = oboe::Result::ErrorInternal;
     bool use_s16 = false;
 
-    // 1. Preferred: Float32 + Exclusive LowLatency (hardware MMAP fast-path)
-    if (!TryOpenOboe(false, oboe::SharingMode::Exclusive, stream, cb, err)) {
-        // 2. Fallback: Float32 + Shared LowLatency (Bluetooth / shared mixer)
-        if (!TryOpenOboe(false, oboe::SharingMode::Shared, stream, cb, err)) {
-            // 3. Fallback: Int16 + Shared LowLatency (legacy/quirky HAL)
-            use_s16 = true;
-            if (!TryOpenOboe(true, oboe::SharingMode::Shared, stream, cb, err)) {
-                LOGE("audio(oboe): failed to open output stream (%s): %s", reason, oboe::convertToText(err));
-                return false;
-            }
+    struct OpenCandidate {
+        bool s16;
+        oboe::SharingMode sharing;
+        oboe::AudioApi api;
+    };
+    const uint32_t engine = g_engine.load(std::memory_order_relaxed);
+    const uint32_t tier = g_auto_tier.load(std::memory_order_relaxed);
+    const uint32_t stalls = g_consec_stalls.load(std::memory_order_relaxed);
+
+    OpenCandidate candidates[6];
+    size_t count = 0;
+    auto push = [&](bool s16, oboe::SharingMode sharing, oboe::AudioApi api) {
+        if (count < sizeof(candidates) / sizeof(candidates[0])) {
+            candidates[count++] = {s16, sharing, api};
         }
+    };
+
+    if (engine == kEngineOpenSLES) {
+        push(false, oboe::SharingMode::Shared, oboe::AudioApi::OpenSLES);
+        push(true, oboe::SharingMode::Shared, oboe::AudioApi::OpenSLES);
+    } else if (engine == kEngineAAudio) {
+        if (stalls < 2u) {
+            push(false, oboe::SharingMode::Exclusive, oboe::AudioApi::AAudio);
+        }
+        push(false, oboe::SharingMode::Shared, oboe::AudioApi::AAudio);
+        push(true, oboe::SharingMode::Shared, oboe::AudioApi::AAudio);
+    } else {
+        // Auto mode steps down across Exclusive -> Shared -> OpenSL ES after consecutive AAudio stalls.
+        if (tier == 0u) {
+            push(false, oboe::SharingMode::Exclusive, oboe::AudioApi::AAudio);
+        }
+        if (tier <= 1u) {
+            push(false, oboe::SharingMode::Shared, oboe::AudioApi::AAudio);
+            push(true, oboe::SharingMode::Shared, oboe::AudioApi::AAudio);
+        }
+        push(false, oboe::SharingMode::Shared, oboe::AudioApi::OpenSLES);
+        push(true, oboe::SharingMode::Shared, oboe::AudioApi::OpenSLES);
+    }
+
+    bool opened = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (TryOpenOboe(candidates[i].s16, candidates[i].sharing, candidates[i].api, stream, cb, err)) {
+            use_s16 = candidates[i].s16;
+            opened = true;
+            break;
+        }
+    }
+    if (!opened) {
+        LOGE("audio(oboe): failed to open output stream (%s, engine=%u): %s",
+             reason, engine, oboe::convertToText(err));
+        return false;
     }
 
     // Use a 4-burst (~10-16ms, min 1024 frames) buffer with 512-frame callbacks (~93 Hz instead of 372 Hz)
@@ -271,6 +315,23 @@ bool IsMono() { return g_mode == kOutputMono; }
 
 void SetOutputMode(uint32_t mode) {
     if (g_mode.exchange(mode) != mode) LOGI("audio(oboe): output %u", mode);
+}
+
+void SetAudioEngine(uint32_t engine) {
+    if (engine > kEngineOpenSLES) engine = kEngineAuto;
+    if (g_engine.exchange(engine) != engine) {
+        g_consec_stalls.store(0u, std::memory_order_relaxed);
+        g_auto_tier.store(0u, std::memory_order_relaxed);
+        LOGI("audio(oboe): audio engine %u", engine);
+        if (g_started.load(std::memory_order_acquire) &&
+            !g_paused.load(std::memory_order_acquire)) {
+            g_reopen_requested.store(true, std::memory_order_release);
+        }
+    }
+}
+
+uint32_t GetAudioEngine() {
+    return g_engine.load(std::memory_order_relaxed);
 }
 
 void SetPaused(bool paused) {
@@ -330,16 +391,33 @@ void Tick() {
     const bool stalled = (last_feed > 0 && (now - last_feed) > kStallThresholdMs &&
                           (now - unpaused) > kStallThresholdMs);
     const bool is_open = g_stream_open.load(std::memory_order_acquire);
-    if (!requested && !stalled && is_open) return;
+    if (!requested && !stalled && is_open) {
+        if (last_feed > 0 && (now - g_last_reopen_ms.load(std::memory_order_relaxed)) > 3000) {
+            g_consec_stalls.store(0u, std::memory_order_relaxed);
+        }
+        return;
+    }
     const int64_t last_reopen = g_last_reopen_ms.load(std::memory_order_relaxed);
     if (!requested && (now - last_reopen) < kReopenCooldownMs) return;
 
     std::lock_guard<std::mutex> lock(g_stream_mu);
     if (g_paused.load(std::memory_order_acquire)) return;
-    const char* reason = requested ? "device_change" : (!g_stream ? "null_stream" : "watchdog_stall");
+    const char* reason = requested ? "engine_or_device" : (!g_stream ? "null_stream" : "watchdog_stall");
     if (stalled) {
+        const uint32_t stalls = g_consec_stalls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (g_engine.load(std::memory_order_relaxed) == kEngineAuto && stalls >= 2u) {
+            const uint32_t cur_tier = g_auto_tier.load(std::memory_order_relaxed);
+            if (cur_tier < 2u) {
+                g_auto_tier.store(cur_tier + 1u, std::memory_order_relaxed);
+                g_consec_stalls.store(0u, std::memory_order_relaxed);
+                LOGW("audio(oboe): stepping down Auto engine tier %u -> %u after %u stalls",
+                     cur_tier, cur_tier + 1u, stalls);
+            }
+        }
         LOGW("audio(oboe): output stalled (%lldms without callback), reopening stream",
              static_cast<long long>(now - last_feed));
+    } else if (requested) {
+        g_consec_stalls.store(0u, std::memory_order_relaxed);
     }
     game::audio_diag::RecordOboeEvent(stalled);
     OpenStreamLocked(reason);

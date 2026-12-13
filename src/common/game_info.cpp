@@ -87,6 +87,7 @@ void Init() {
     BootLanguage();
     input::LoadBindings();
     audio::SetOutputMode(Opt().audio_output);
+    audio::SetAudioEngine(Opt().audio_engine);
     if (g_online_auto_disabled_after_crash) {
         g_online_auto_disabled_after_crash = false;
         LOGW("online: automatically disabled Online Mode after previous crash");
@@ -170,7 +171,8 @@ const app::GameInfo app::kGame = {
                 {"dynamic_min_percent", nullptr, &game::Opt().dynamic_min_percent},
                 {"dynamic_max_percent", nullptr, &game::Opt().dynamic_max_percent},
                 {"dynamic_hold", nullptr, &game::Opt().dynamic_hold},
-                {"audio_output", nullptr, &game::Opt().audio_output}},
+                {"audio_output", nullptr, &game::Opt().audio_output},
+                {"audio_engine", nullptr, &game::Opt().audio_engine}},
     .load = game::Load,
     .save = game::Save,
     .init = game::Init,

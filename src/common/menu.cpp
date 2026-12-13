@@ -103,6 +103,8 @@ const char* const kScreenFilterNames[] = {"Off",  "CRT Light", "CRT Strong",   "
 constexpr uint32_t kAudioOutputs[] = {audio::kOutputAuto, audio::kOutputMono, audio::kOutputStereo,
                                       audio::kOutputSurround};
 const char* const kAudioOutputNames[] = {"AUTOMATIC", "MONO", "2.0 STEREO", "5.1 SURROUND"};
+constexpr uint32_t kAudioEngines[] = {audio::kEngineAuto, audio::kEngineAAudio, audio::kEngineOpenSLES};
+const char* const kAudioEngineNames[] = {"AUTOMATIC", "AAUDIO", "OPENSL ES"};
 const char* const kLanguageNames[] = {"ENGLISH", "FRENCH", "GERMAN", "ITALIAN", "SPANISH",
                                       "INDONESIAN"};  // as game::kLanguages
 constexpr uint32_t kFpsCaps[] = {30, 60, 90, 120, 144};
@@ -163,13 +165,14 @@ void SyncDynamicResolutionBounds(game::Options& o, uint32_t fps_cap) {
 void Changed() {
     game::Options& o = game::Opt();
     audio::SetOutputMode(o.audio_output);
+    audio::SetAudioEngine(o.audio_engine);
     online::SetPlayerRenderLimit(o.online_player_limit);
     online::SyncConfig(o.online_mode, o.online_server, game::cheats::EffectiveOnlineNickname(), o.online_room);
     Save();
 }
 
 enum RowId { kRenderResolution, kMaxFps, kVsync, kFpsCounter, kAniso, kReloadBlur, kSensitivity,
-             kInvertMouse, kWalkSpeed, kFov, kViewmodelFov, kHoldAim, kDrawDistance, kAudioOutput, kLanguage,
+             kInvertMouse, kWalkSpeed, kFov, kViewmodelFov, kHoldAim, kDrawDistance, kAudioOutput, kAudioEngine, kLanguage,
              kFmvScale, kGyro, kGyroSensitivity, kTouchLayout, kTouchOpacity, kTouchSize, kTouchEdit,
              kCheckUpdates, kTouchSensitivity, kLeftDeadzone, kRightDeadzone, kLeftSensitivity, kRightSensitivity,
              kScreenFilter, kGyroInvertX, kGyroInvertY, kTouchSkin, kCredit, kBloom,
@@ -294,6 +297,7 @@ constexpr Row kControllerRows[] = {
 constexpr Row kGeneralRows[] = {
     {Kind::Value, kLanguage, "LANGUAGE"},
     {Kind::Value, kAudioOutput, "AUDIO OUTPUT"},
+    {Kind::Value, kAudioEngine, "AUDIO ENGINE"},
     {Kind::Heading, -1, "UPDATES"},
     {Kind::Value, kCheckUpdates, "CHECK FOR UPDATES"},
     {Kind::Value, kAutoUpdate, "STARTUP UPDATE CHECK"},
@@ -500,6 +504,9 @@ void StepInputRow(int id, int step, char (&text)[64]) {
     switch (id) {
         case kAudioOutput:
             std::snprintf(text, sizeof(text), "%s", kAudioOutputNames[StepTable(kAudioOutputs, o.audio_output, step)]);
+            break;
+        case kAudioEngine:
+            std::snprintf(text, sizeof(text), "%s", kAudioEngineNames[StepTable(kAudioEngines, o.audio_engine, step)]);
             break;
         case kDifficulty:
             std::snprintf(text, sizeof(text), "%s", kDifficultyNames[StepTable(kDifficultyValues, o.ai_difficulty, step)]);
