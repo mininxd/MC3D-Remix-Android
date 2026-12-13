@@ -2460,12 +2460,12 @@ void EmitDisplayLogsOverlay(std::vector<Quad>& out, float w, float h, bool touch
                       fps_i, double(snap.frame_ms), p1_i, cpu_i, gpu_i);
         if (snap.temp_c > 0.0f) {
             std::snprintf(lines[line_count++], sizeof(lines[0]),
-                          "Res: %u%% (%ux%u)  |  AA: %s  |  Temp: %.1fC",
-                          snap.render_pct, snap.render_w, snap.render_h, aa_name, double(snap.temp_c));
+                          "Res: %ux%u (Obj %u%%)  |  AA: %s  |  Temp: %.1fC",
+                          snap.render_w, snap.render_h, snap.render_pct, aa_name, double(snap.temp_c));
         } else {
             std::snprintf(lines[line_count++], sizeof(lines[0]),
-                          "Res: %u%% (%ux%u)  |  AA: %s",
-                          snap.render_pct, snap.render_w, snap.render_h, aa_name);
+                          "Res: %ux%u (Obj %u%%)  |  AA: %s",
+                          snap.render_w, snap.render_h, snap.render_pct, aa_name);
         }
         std::snprintf(lines[line_count++], sizeof(lines[0]),
                       "Draws: %u  |  Verts: %s  |  Cull: %u",

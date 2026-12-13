@@ -309,6 +309,10 @@ private:
             std::lock_guard lock(m_);
             if (free_.empty()) {
                 b = new Batch;
+                b->cmds.reserve(512);
+                b->bytes.reserve(64u << 10);
+                b->vs.reserve(32);
+                b->ps.reserve(32);
             } else {
                 b = free_.back();
                 free_.pop_back();

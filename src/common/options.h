@@ -30,8 +30,6 @@ struct Options {
     uint32_t anti_aliasing = 0;  // 0 Off, 1 FXAA, 2 MSAA, 4 SSAA
     uint32_t volumetric = 0;     // 0 Off, 1 Low, 2 High
     uint32_t draw_distance = 1;  // 0 Near, 1 Default, 2 2x, 4 4x, 8 8x
-    uint32_t object_detail = 1;  // 0 Low (PS2 LOD + mip downscale), 1 Medium (Balanced), 2 High (Xbox Original)
-    bool streamed_rendering = true;  // PS2-style progressive camera-bubble & distance-ring object streaming
     bool dynamic_resolution = false;
     bool frameskip = false;       // auto frameskip targeting 30 FPS when FPS drops below 30
     uint32_t dynamic_target_fps = 60;

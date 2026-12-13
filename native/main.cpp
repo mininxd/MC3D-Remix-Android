@@ -699,10 +699,11 @@ bool Widescreen() {
     return m.width * 2 >= m.height * 3;  // 3:2 or wider
 }
 
-// SSAA renders twice as wide and high, the present averaging each 2x2 back to a pixel
+// Keep output framebuffer at native screen resolution (scaled only by SSAA).
+// Render Scale (dynres::Percent()) scales 3D game object LODs, textures, and streaming instead.
 float RenderScale(uint32_t guest_height) {
     float ssaa = game::Opt().anti_aliasing == 4 ? 2.0f : 1.0f;
-    float h = Output().height * (dynres::Percent() / 100.0f) * ssaa;
+    float h = Output().height * ssaa;
     return guest_height ? std::max(h / guest_height, 0.1f) : 1.0f;
 }
 

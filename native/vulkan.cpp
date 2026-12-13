@@ -55,8 +55,10 @@ namespace gpu {
 namespace {
 
 constexpr int kFrames = 3;
-constexpr VkDeviceSize kUploadSize = 32ull << 20;  // per frame: vertices, indices, constants, texture staging
-constexpr VkDeviceSize kUboRange = 3072;           // b0 and b1: 192 vertex constants, DrawConstants under it
+constexpr VkDeviceSize kUboRingSize = 6ull << 20;     // per frame: dynamic uniform constants only
+constexpr VkDeviceSize kGeomBufferSize = 8ull << 20;  // ping-pong double-buffered dynamic geometry (A/B)
+constexpr VkDeviceSize kStreamRingSize = 8ull << 20;  // circular GPU-timeline staging ring (textures & static promotes)
+constexpr VkDeviceSize kUboRange = 3072;              // b0 and b1: 192 vertex constants, DrawConstants under it
 constexpr VkDeviceSize kUboAlign = 256;
 constexpr VkFormat kBgra = VK_FORMAT_B8G8R8A8_UNORM;
 constexpr uint32_t kSetsPerPool = 1024;
@@ -1183,7 +1185,14 @@ struct Tex {
     TextureDesc d;
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     bool decode = false;  // DXT decoded on the CPU
+    bool stream_eligible = false;
+    bool swap_queued = false;
     uint32_t levels = 1;
+    uint32_t resident_min_mip = 0;
+    uint32_t want_min_mip = 0;
+    uint32_t pal_va = 0;
+    uint16_t pal_entries = 0;
+    uint8_t stable_draws = 0;
     VkDeviceSize mem_bytes = 0;
     uint64_t sig = 0;
     uint64_t fast_sig = 0;
@@ -1194,6 +1203,12 @@ struct Tex {
     int8_t xbox_btn = -1;
     int8_t font_patch_style = -1;
     const struct XboxFontPagePatch* font_patch = nullptr;
+};
+
+struct PendingTexSwap {
+    uint64_t key = 0;
+    uint32_t guest_va = 0;
+    uint32_t target_min_mip = 0;
 };
 
 enum XboxBtnId : int8_t {
@@ -1380,6 +1395,7 @@ struct DrawTextures {
     VkImageView view[4] = {};
     VkFormat fmt[4] = {};
     uint32_t levels[4] = {1, 1, 1, 1};
+    uint8_t min_mip[4] = {};
     bool rt[4] = {};
     float k[4] = {1, 1, 1, 1};
     float wide[4] = {};
@@ -1550,8 +1566,9 @@ bool LatchCpuWrite(Target& t) {
     return true;
 }
 
-std::vector<uint8_t> LatchCpuChanges(Target& t) {
-    std::vector<uint8_t> px(t.read.size(), 0);
+void LatchCpuChangesInto(Target& t, std::vector<uint8_t>& px) {
+    px.resize(t.read.size());
+    std::memset(px.data(), 0, t.read.size());
     uint32_t guest_pitch = GuestPitch(t.gw);
     const uint8_t* guest = static_cast<const uint8_t*>(kernel::HostPtr(t.data));
     for (uint32_t y = 0; y < t.gh; y++)
@@ -1563,7 +1580,15 @@ std::vector<uint8_t> LatchCpuChanges(Target& t) {
             std::memcpy(&px[i], c, 3);
             px[i + 3] = 255;
         }
-    return px;
+}
+
+uint32_t TargetObjectMinMip(uint32_t w, uint32_t h, uint32_t levels, uint32_t obj_pct) {
+    if (levels < 3u || w < 64u || h < 64u) return 0u;
+    const uint32_t max_skip = (levels > 3u) ? (levels - 3u) : 1u;
+    if (obj_pct >= 75u) return 0u;
+    if (obj_pct >= 45u) return std::min(1u, max_skip);
+    if (obj_pct >= 25u) return std::min(2u, max_skip);
+    return std::min(3u, max_skip);
 }
 
 TexKind TextureKind(const TextureDesc& d) {
@@ -1580,6 +1605,7 @@ bool SameTexture(const Tex& tx, const TextureDesc& d) {
 struct StagePalette {
     uint32_t colours[256] = {};
     uint32_t va = 0;
+    uint16_t entries = 0;
     uint64_t hash = 0;
 };
 
@@ -1589,7 +1615,8 @@ void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePale
     uint32_t header = s.palettes[size_t(stage)];
     palette.va = mem::VirtualFromPhysical(kernel::R32(header + kPaletteData));
     uint32_t size_code = kernel::R32(header + kPaletteCommon) >> kPaletteSizeShift;
-    size_t bytes = (std::size(palette.colours) >> size_code) * sizeof(uint32_t);
+    palette.entries = uint16_t(std::size(palette.colours) >> size_code);
+    size_t bytes = size_t(palette.entries) * sizeof(uint32_t);
     std::memcpy(palette.colours, kernel::HostPtr(palette.va), bytes);
     palette.hash = Hash(palette.colours, sizeof(palette.colours));
 }
@@ -2743,7 +2770,21 @@ private:
         if (b.buf) CurrentFrame().buffers.push_back(b);
         b = {};
     }
+    struct GeomRing {
+        Buffer buf;
+        VkDeviceSize used = 0;
+        uint64_t busy_value = 0;
+    };
+    static constexpr size_t kMaxStreamSpans = 16;
+    struct RingSpan {
+        VkDeviceSize end = 0;
+        uint64_t signal = 0;
+    };
     Alloc Upload(VkDeviceSize size, VkDeviceSize align = 16);
+    Alloc GeomAlloc(VkDeviceSize size, VkDeviceSize align = 16);
+    Alloc StageAlloc(VkDeviceSize size, VkDeviceSize align = 16);
+    void ReclaimStreamSpans();
+    void RecordRingSync(uint64_t signal);
     Alloc UploadCached(const uint8_t* src, uint32_t bytes, VkDeviceSize align, bool allow_cache);
     Alloc Constants(const void* data, size_t bytes);
     Alloc ConstantsTrimmed(const void* data, size_t bytes);
@@ -2815,11 +2856,12 @@ private:
                                   DrawTextures& stages);
     VkImageView BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
                                  DrawTextures& stages);
-    bool CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key);
+    bool CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key, uint32_t min_mip = 0);
     void UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p, const uint32_t* colours);
     bool UploadXboxFontPage(Tex& tx, const TextureDesc& d, const uint8_t* p, const uint32_t* colours,
                             const XboxFontPagePatch& patch, uint32_t style);
     void FlushPendingPromotes();
+    void FlushPendingTexSwaps();
     void BuildPipelineKey(const State& s, const Assembled& a, const DrawShaders& sh, PsoKey& k);
     void KeyDepthStencil(const State& s, const Assembled& a, PsoKey& k);
     void OnDepthCleared(const Target* ds, uint32_t count, const uint8_t* rects, const Viewport& vp, float z);
@@ -2940,6 +2982,15 @@ private:
     std::atomic<uint64_t> value_{0};
     Frame frames_[kFrames];
     uint64_t frame_ = 0;
+    GeomRing geom_ring_[2];
+    uint32_t geom_parity_ = 0;
+    Buffer stream_ring_;
+    VkDeviceSize stream_head_ = 0;
+    VkDeviceSize stream_tail_ = 0;
+    VkDeviceSize stream_last_submit_head_ = 0;
+    RingSpan stream_spans_[kMaxStreamSpans] = {};
+    size_t span_tail_ = 0;
+    size_t span_count_ = 0;
 
     // the rendering under way: its attachments and cached CB state
     bool rendering_ = false;
@@ -3050,9 +3101,9 @@ private:
         uint64_t key = 0;
         StaticBuf* ptr = nullptr;
     };
-    TexMru tex_mru_[4] = {};
+    TexMru tex_mru_[8] = {};
     uint32_t tex_mru_next_ = 0;
-    SbufMru sbuf_mru_[4] = {};
+    SbufMru sbuf_mru_[8] = {};
     uint32_t sbuf_mru_next_ = 0;
     void ClearTexMru() {
         for (auto& e : tex_mru_) e.ptr = nullptr;
@@ -3061,13 +3112,16 @@ private:
         for (auto& e : sbuf_mru_) e.ptr = nullptr;
     }
     std::vector<PendingStaticPromote> pending_promotes_;
+    std::vector<PendingTexSwap> pending_tex_swaps_;
+    std::vector<VkBufferMemoryBarrier> promote_barriers_;
+    std::vector<std::pair<uint64_t, uint64_t>> evict_victims_;
     VkDeviceSize static_buf_bytes_ = 0;
-    VkDeviceSize static_buf_budget_ = 256ull << 20;
-    VkDeviceSize tex_budget_ = 384ull << 20;
+    VkDeviceSize static_buf_budget_ = 144ull << 20;
+    VkDeviceSize tex_budget_ = 224ull << 20;
     VkDeviceSize texture_bytes_ = 0;
-    size_t max_static_buf_entries_ = 32768u;
-    size_t static_bufs_kept_ = 24576u;
-    size_t textures_kept_ = 6144u;
+    size_t max_static_buf_entries_ = 24576u;
+    size_t static_bufs_kept_ = 12288u;
+    size_t textures_kept_ = 3840u;
     Image lut_;
     Image dummy_[3];  // 2D, 3D, cube
     VkSampler linear_ = VK_NULL_HANDLE, point_ = VK_NULL_HANDLE;
@@ -3131,30 +3185,43 @@ void VulkanBackend::InitCacheBudgets() {
         total_ram_mb = (uint64_t(pages) * uint64_t(page_sz)) >> 20;
     }
     if (total_ram_mb >= 10000) {
-        static_buf_budget_ = 384ull << 20;
-        tex_budget_ = 512ull << 20;
-        max_static_buf_entries_ = 49152u;
-        static_bufs_kept_ = 32768u;
-        textures_kept_ = 8192u;
-    } else if (total_ram_mb >= 5800) {
-        static_buf_budget_ = 256ull << 20;
-        tex_budget_ = 384ull << 20;
+        static_buf_budget_ = 224ull << 20;
+        tex_budget_ = 320ull << 20;
         max_static_buf_entries_ = 32768u;
-        static_bufs_kept_ = 24576u;
-        textures_kept_ = 6144u;
+        static_bufs_kept_ = 16384u;
+        textures_kept_ = 5120u;
+    } else if (total_ram_mb >= 5800) {
+        static_buf_budget_ = 144ull << 20;
+        tex_budget_ = 224ull << 20;
+        max_static_buf_entries_ = 24576u;
+        static_bufs_kept_ = 12288u;
+        textures_kept_ = 3840u;
     } else {
-        static_buf_budget_ = 160ull << 20;
-        tex_budget_ = 256ull << 20;
-        max_static_buf_entries_ = 20480u;
-        static_bufs_kept_ = 14336u;
-        textures_kept_ = 4096u;
+        static_buf_budget_ = 96ull << 20;
+        tex_budget_ = 144ull << 20;
+        max_static_buf_entries_ = 16384u;
+        static_bufs_kept_ = 8192u;
+        textures_kept_ = 2560u;
     }
     static_bufs_.reserve(static_bufs_kept_);
     textures_.reserve(textures_kept_);
     modules_.reserve(512);
     pipelines_.reserve(1024);
     stage_samplers_.reserve(512);
-    LOGR("[OK] vulkan: RAM %llu MB -> caches: staticBuf=%llu MB (%zu kept/%zu max), tex=%llu MB (%zu kept)",
+    // Pre-reserve scratch arenas once at startup so rendering incurs zero malloc/realloc churn.
+    batch_buf_.reserve(256u << 10);
+    upload_px_.reserve(512u << 10);
+    upload_decoded_.reserve(512u << 10);
+    ui_quads_.reserve(1024);
+    ui_tex_verts_.reserve(4096);
+    ui_sdf_verts_.reserve(2048);
+    ui_runs_.reserve(256);
+    nav_icon_draws_.reserve(64);
+    pending_promotes_.reserve(32);
+    pending_tex_swaps_.reserve(64);
+    promote_barriers_.reserve(32);
+    evict_victims_.reserve(textures_kept_);
+    LOGR("[OK] vulkan: RAM %llu MB -> stream caches: staticBuf=%llu MB (%zu/%zu), tex=%llu MB (%zu)",
          (unsigned long long)total_ram_mb, (unsigned long long)(static_buf_budget_ >> 20),
          static_bufs_kept_, max_static_buf_entries_, (unsigned long long)(tex_budget_ >> 20), textures_kept_);
 }
@@ -3671,15 +3738,22 @@ bool VulkanBackend::CreateFrames() {
         VK_CHECK(vkAllocateCommandBuffers(dev_, &ai, cbs));
         f.cb = cbs[0];
         f.present_cb = cbs[1];
-        if (!CreateBuffer(f.upload, kUploadSize,
-                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                              VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        if (!CreateBuffer(f.upload, kUboRingSize,
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                           true))
             return false;
         VkSemaphoreCreateInfo bi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         VK_CHECK(vkCreateSemaphore(dev_, &bi, nullptr, &f.acquire));
         VK_CHECK(vkCreateSemaphore(dev_, &bi, nullptr, &f.scene_done));
     }
+    for (GeomRing& gr : geom_ring_) {
+        if (!CreateBuffer(gr.buf, kGeomBufferSize,
+                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                          true))
+            return false;
+    }
+    if (!CreateBuffer(stream_ring_, kStreamRingSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true)) return false;
     return true;
 }
 
@@ -3821,22 +3895,41 @@ void VulkanBackend::Destroy(Buffer& b) {
     b = {};
 }
 
-// bytes in this frame's ring; a big upload gets a buffer of its own, released with the frame. A full ring flushes:
-// callers upload before they begin rendering and bind
+void VulkanBackend::ReclaimStreamSpans() {
+    if (!span_count_) return;
+    const uint64_t done = Completed();
+    while (span_count_ > 0u && done >= stream_spans_[span_tail_].signal) {
+        stream_tail_ = stream_spans_[span_tail_].end;
+        span_tail_ = (span_tail_ + 1u) & (kMaxStreamSpans - 1u);
+        --span_count_;
+    }
+}
+
+void VulkanBackend::RecordRingSync(uint64_t signal) {
+    geom_ring_[geom_parity_].busy_value = std::max(geom_ring_[geom_parity_].busy_value, signal);
+    if (stream_head_ > stream_last_submit_head_) {
+        ReclaimStreamSpans();
+        if (span_count_ >= kMaxStreamSpans) {
+            WaitValue(stream_spans_[span_tail_].signal);
+            stream_tail_ = stream_spans_[span_tail_].end;
+            span_tail_ = (span_tail_ + 1u) & (kMaxStreamSpans - 1u);
+            --span_count_;
+        }
+        const size_t slot = (span_tail_ + span_count_) & (kMaxStreamSpans - 1u);
+        stream_spans_[slot] = {stream_head_, signal};
+        ++span_count_;
+        stream_last_submit_head_ = stream_head_;
+    }
+}
+
+// Per-frame UBO arena (bound cleanly via descriptor base f.upload.buf).
 VulkanBackend::Alloc VulkanBackend::Upload(VkDeviceSize size, VkDeviceSize align) {
-    if (size > kUploadSize / 4) {
-        Buffer b;
-        if (!CreateBuffer(b, size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                          true))
-            return {VK_NULL_HANDLE, 0, nullptr};
-        Alloc a{b.buf, 0, b.mem.map};
-        CurrentFrame().buffers.push_back(b);
-        return a;
+    if (size > kUboRingSize / 2) {
+        return GeomAlloc(size, align);
     }
     Frame* f = &CurrentFrame();
     VkDeviceSize o = (f->used + align - 1) / align * align;
-    if (o + size > kUploadSize) {
+    if (o + size > kUboRingSize) {
         Submit(true, false);
         f = &CurrentFrame();
         o = 0;
@@ -3845,10 +3938,59 @@ VulkanBackend::Alloc VulkanBackend::Upload(VkDeviceSize size, VkDeviceSize align
     return {f->upload.buf, o, f->upload.mem.map + o};
 }
 
+// Double-buffered dynamic geometry stream (ping-pong A/B; never stalls pipeline mid-frame).
+VulkanBackend::Alloc VulkanBackend::GeomAlloc(VkDeviceSize size, VkDeviceSize align) {
+    const VkDeviceSize bytes = std::max<VkDeviceSize>(size, 4u);
+    GeomRing& gr = geom_ring_[geom_parity_];
+    const VkDeviceSize o = (gr.used + align - 1u) / align * align;
+    if (gr.buf.buf && o + bytes <= kGeomBufferSize) {
+        gr.used = o + bytes;
+        return {gr.buf.buf, o, gr.buf.mem.map + o};
+    }
+    Buffer b;
+    if (!CreateBuffer(b, bytes,
+                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                      true)) {
+        return {VK_NULL_HANDLE, 0, nullptr};
+    }
+    CurrentFrame().buffers.push_back(b);
+    return {b.buf, 0, b.mem.map};
+}
+
+// Circular GPU-timeline staging ring buffer for async texture swapping & static buffer promotion.
+VulkanBackend::Alloc VulkanBackend::StageAlloc(VkDeviceSize size, VkDeviceSize align) {
+    const VkDeviceSize bytes = std::max<VkDeviceSize>(size, 4u);
+    if (stream_ring_.buf && bytes <= kStreamRingSize / 2u) {
+        ReclaimStreamSpans();
+        const VkDeviceSize off = stream_head_ % kStreamRingSize;
+        const VkDeviceSize aligned_off = (off + align - 1u) & ~(align - 1u);
+        const VkDeviceSize pad = aligned_off - off;
+        if (aligned_off + bytes <= kStreamRingSize) {
+            if ((stream_head_ + pad + bytes - stream_tail_) <= kStreamRingSize) {
+                stream_head_ += pad + bytes;
+                return {stream_ring_.buf, aligned_off, stream_ring_.mem.map + aligned_off};
+            }
+        } else {
+            const VkDeviceSize wrap_pad = kStreamRingSize - off;
+            if ((stream_head_ + wrap_pad + bytes - stream_tail_) <= kStreamRingSize) {
+                stream_head_ += wrap_pad + bytes;
+                return {stream_ring_.buf, 0, stream_ring_.mem.map};
+            }
+        }
+    }
+    Buffer b;
+    if (!CreateBuffer(b, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true)) {
+        return {VK_NULL_HANDLE, 0, nullptr};
+    }
+    CurrentFrame().buffers.push_back(b);
+    return {b.buf, 0, b.mem.map};
+}
+
 VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t bytes, VkDeviceSize align,
                                                  bool allow_cache) {
     const uint32_t alloc_bytes = std::max<uint32_t>(bytes, 4u);
-    if (allow_cache && src && bytes >= 128u && bytes <= (kUploadSize / 4) && kernel::g_base) {
+    if (allow_cache && src && bytes >= 128u && bytes <= (kGeomBufferSize / 2u) && kernel::g_base) {
         const uintptr_t p = reinterpret_cast<uintptr_t>(src);
         const uintptr_t base = reinterpret_cast<uintptr_t>(kernel::g_base);
         if (p >= base && (p - base) < 0x100000000ull) {
@@ -3867,10 +4009,8 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
             };
 
             // 1. Persistent DEVICE_LOCAL Static Object / Geometry Cache (zero per-frame memcpy, fast VRAM reads!)
-            // Cap total tracked keys so transient dynamic buffers never bloat static_bufs_, and NEVER split
-            // an active render pass on mobile TBDR GPUs: promotions are gently paced outside render passes in FlushPendingPromotes().
             ++frame_buf_lookups_;
-            const size_t max_promotes_frame = (last_raw_frame_ms_ > 28.0f) ? 6u : 16u;
+            const size_t max_promotes_frame = (last_raw_frame_ms_ > 28.0f) ? 4u : 8u;
             StaticBuf* sb_ptr = nullptr;
             for (const auto& m : sbuf_mru_) {
                 if (m.ptr && m.key == key) {
@@ -3886,14 +4026,12 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
                     sb_ptr = &static_bufs_[key];
                 }
                 if (sb_ptr) {
-                    sbuf_mru_[sbuf_mru_next_++ & 3u] = {key, sb_ptr};
+                    sbuf_mru_[sbuf_mru_next_++ & 7u] = {key, sb_ptr};
                 }
             }
             if (sb_ptr) {
                 StaticBuf& sb = *sb_ptr;
                 if (sb.promoted && sb.gpu.buf && sb.bytes == bytes && sb.epoch == ep) {
-                    // Lazy FastBufSig: same-frame hits and mature static buffers skip cold RAM probes
-                    // (re-verified 1-in-32 frames and always guarded by DirtyEpoch every frame).
                     const bool skip_probe =
                         (sb.last_frame == presents_ + 1) ||
                         (sb.stable_frames >= 8u && (((presents_ + (guest_va >> 6)) & 31u) != 0u));
@@ -3930,7 +4068,7 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
                         sb.has_unit_uv = false;
                     }
                     sb.last_frame = presents_ + 1;
-                    if (sb.stable_frames >= 4u && !sb.queued && bytes <= (8u << 20) &&
+                    if (sb.stable_frames >= 4u && !sb.queued && bytes <= (4u << 20) &&
                         static_buf_bytes_ + bytes <= static_buf_budget_ &&
                         pending_promotes_.size() < max_promotes_frame) {
                         sb.queued = true;
@@ -3939,7 +4077,7 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
                 }
             }
 
-            // 2. Intra-frame upload ring deduplication cache
+            // 2. Intra-frame double-buffered geometry deduplication cache (pointer-fixup free within frame)
             const uint64_t cur_sig = get_sig();
             Frame& f = CurrentFrame();
             auto it = f.buf_cache.find(key);
@@ -3948,17 +4086,16 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
                 ++frame_buf_hits_;
                 return it->second.alloc;
             }
-            Alloc a = Upload(alloc_bytes, align);
+            Alloc a = GeomAlloc(alloc_bytes, align);
             if (a.cpu) {
                 std::memcpy(a.cpu, src, bytes);
-                // Re-fetch CurrentFrame() in case Upload() flushed & reset the ring.
-                CurrentFrame().buf_cache[key] = {a, ep, cur_sig};
+                f.buf_cache[key] = {a, ep, cur_sig};
             }
             return a;
             }
         }
     }
-    Alloc a = Upload(alloc_bytes, align);
+    Alloc a = GeomAlloc(alloc_bytes, align);
     if (a.cpu && src && bytes) std::memcpy(a.cpu, src, bytes);
     return a;
 }
@@ -3975,8 +4112,8 @@ VulkanBackend::Alloc VulkanBackend::ConstantsTrimmed(const void* data, size_t by
         ((VkDeviceSize(copy_bytes) + kUboAlign - 1u) / kUboAlign) * kUboAlign, kUboAlign);
     Frame* f = &CurrentFrame();
     VkDeviceSize o = (f->used + kUboAlign - 1u) / kUboAlign * kUboAlign;
-    // Ensure descriptor binding 0 [o, o + kUboRange] stays strictly within kUploadSize
-    if (o + kUboRange > kUploadSize) {
+    // Ensure descriptor binding 0 [o, o + kUboRange] stays strictly within kUboRingSize
+    if (o + kUboRange > kUboRingSize) {
         Submit(true, false);
         f = &CurrentFrame();
         o = 0;
@@ -4159,8 +4296,10 @@ void VulkanBackend::Submit(bool wait, bool present) {
     if (r != VK_SUCCESS)
         LOGE("vulkan: submit %llu%s failed (%d)", (unsigned long long)signal, present ? " (present)" : "", int(r));
     f.value = signal;
+    RecordRingSync(signal);
     if (wait) {
         ResetFrame(f);
+        if (Completed() >= geom_ring_[geom_parity_].busy_value) geom_ring_[geom_parity_].used = 0;
         vkResetCommandPool(dev_, f.pool, 0);
         Begin();
     }
@@ -4219,6 +4358,7 @@ void VulkanBackend::SubmitPresentCb(Frame& f, bool present) {
              int(r));
     }
     f.value = signal;
+    RecordRingSync(signal);
 }
 
 void VulkanBackend::Transition(Image& im, VkImageLayout to) {
@@ -4433,7 +4573,7 @@ void VulkanBackend::FlushBatch() {
     batch_active_ = false;
     batch_verts_ = 0;
 
-    Alloc vb = Upload(VkDeviceSize(verts) * stride, 16);
+    Alloc vb = GeomAlloc(VkDeviceSize(verts) * stride, 16);
     if (!vb.cpu) return;
     std::memcpy(vb.cpu, batch_buf_.data(), size_t(verts) * stride);
 
@@ -5052,17 +5192,18 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
     const uint32_t flags = (clamp ? 1u : 0u) | (filterable ? 2u : 0u) | (stages.rt[i] ? 4u : 0u) |
                            (stages.info[i].shadow ? 8u : 0u) | (stages.info[i].rect ? 16u : 0u) |
                            (uint32_t(stages.info[i].kind & 3u) << 5) | (shadow_func << 8);
-    const uint32_t od = std::min(game::Opt().object_detail, 2u);
-    const uint32_t obj_key = ((stages.info[i].kind == kTex2D) && !stages.rt[i] &&
-                              !stages.info[i].shadow && !stages.info[i].rect &&
-                              filterable && stages.levels[i] > 1u)
-                                 ? od
-                                 : 2u;
+    const uint32_t obj_pct = std::clamp(dynres::Percent(), 5u, 125u);
+    const uint32_t obj_bucket = std::clamp((obj_pct + 2u) / 5u, 1u, 25u);
+    const bool obj_tex = (stages.info[i].kind == kTex2D) && !stages.rt[i] &&
+                         !stages.info[i].shadow && !stages.info[i].rect &&
+                         filterable && stages.levels[i] > 1u;
+    const uint32_t obj_key = obj_tex ? obj_bucket : 20u;
+    const uint32_t min_mip_key = obj_tex ? (stages.min_mip[i] & 7u) : 0u;
     const uint32_t sk[12] = {
         t[kTssMagFilter], t[kTssMinFilter], t[kTssMipFilter], t[kTssMaxAnisotropy],
         t[kTssAddressU], t[kTssAddressV], t[kTssAddressW], t[kTssMipLodBias],
         t[kTssMaxMipLevel], t[kTssBorderColor], stages.levels[i],
-        (user_aniso << 16) | (obj_key << 12) | flags,
+        (user_aniso << 19) | ((obj_key & 31u) << 14) | (min_mip_key << 11) | flags,
     };
     const uint64_t skey = Hash(sk, sizeof(sk));
     for (const auto& m : sampler_mru_) {
@@ -5087,9 +5228,10 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
     const bool mipped = mip && stages.levels[i] > 1;
     const bool eligible_af = (stages.info[i].kind == kTex2D) && !stages.rt[i] &&
                              !stages.info[i].shadow && !stages.info[i].rect && filterable && mipped;
-    const uint32_t eff_user_aniso = (eligible_af && od == 0u) ? std::min(user_aniso, 2u)
-                                  : (eligible_af && od == 1u) ? std::min(user_aniso, 4u)
-                                                              : user_aniso;
+    const uint32_t q_pct = obj_bucket * 5u;
+    const uint32_t eff_user_aniso = !eligible_af ? user_aniso
+                                  : (q_pct < 40u ? std::min(user_aniso, 1u)
+                                                 : (q_pct < 75u ? std::min(user_aniso, 4u) : user_aniso));
     uint32_t an = 1;
     if (eligible_af && eff_user_aniso > 1 && lin(min)) {
         an = eff_user_aniso;
@@ -5112,11 +5254,23 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
     sd.addressModeV = Address(clamp && v == kTaddressWrap ? kTaddressClamp : v);
     sd.addressModeW = Address(t[kTssAddressW]);
     const float limit = props_.limits.maxSamplerLodBias;
-    const float obj_bias = eligible_af ? (od == 0u ? 1.25f : (od == 1u ? 0.60f : 0.0f)) : 0.0f;
+    const float obj_scale = std::clamp(float(q_pct) / 100.0f, 0.05f, 1.25f);
+    const float raw_bias = eligible_af
+                               ? ((obj_scale < 1.0f) ? (-std::log2(obj_scale) * 1.15f)
+                                                     : ((obj_scale > 1.0f) ? (-std::log2(obj_scale)) : 0.0f))
+                               : 0.0f;
+    const float obj_bias = (raw_bias > 0.0f && stages.min_mip[i] > 0u)
+                               ? std::max(0.0f, raw_bias - float(stages.min_mip[i]))
+                               : raw_bias;
     float bias = mipped ? std::clamp(Bits(t[kTssMipLodBias]) + obj_bias, -limit, limit) : 0.0f;
-    if (sd.anisotropyEnable) bias = std::clamp(bias, -0.5f, std::max(0.5f, 0.5f + obj_bias));
+    if (sd.anisotropyEnable) {
+        bias = std::clamp(bias, std::min(-0.5f, -0.5f + obj_bias), std::max(0.5f, 0.5f + obj_bias));
+    }
     sd.mipLodBias = bias;
-    sd.minLod = std::min(float(t[kTssMaxMipLevel]), float(stages.levels[i] - 1));
+    const uint32_t max_lvl_req = (t[kTssMaxMipLevel] > stages.min_mip[i])
+                                     ? (t[kTssMaxMipLevel] - stages.min_mip[i])
+                                     : 0u;
+    sd.minLod = std::min(float(max_lvl_req), float(stages.levels[i] - 1u));
     sd.maxLod = mip ? VK_LOD_CLAMP_NONE : sd.minLod;
     sd.borderColor = Border(t[kTssBorderColor]);
     if (stages.info[i].shadow) {
@@ -5297,7 +5451,7 @@ bool VulkanBackend::PixelImage(Image& im, const std::vector<uint8_t>& px, uint32
     if (!CreateImage(im, kBgra, w, h, 1, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                      VK_IMAGE_VIEW_TYPE_2D))
         return false;
-    Alloc a = Upload(VkDeviceSize(w) * h * 4, 16);
+    Alloc a = StageAlloc(VkDeviceSize(w) * h * 4, 16);
     if (!a.cpu) return false;
     for (uint32_t y = 0; y < h; y++) std::memcpy(a.cpu + size_t(y) * w * 4, &px[size_t(y) * pitch], w * 4);
     Transition(im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -5312,12 +5466,12 @@ void VulkanBackend::UploadTarget(Target& t, const Surface& s) {
     TextureDesc d;
     if (!DescribeSurface(s, d) && !Describe(s.header, d)) return;
     if (Format(d.format).depth) return;
-    std::vector<uint8_t> px;
+    std::vector<uint8_t>& px = upload_px_;
     uint32_t pitch;
     bool over = !t.drawn && d.width == t.gw && d.height == t.gh && t.read.size() == size_t(t.gw) * t.gh * 4;
     if (over) {
         pitch = t.gw * 4;
-        px = LatchCpuChanges(t);
+        LatchCpuChangesInto(t, px);
     } else {
         DecodeLevel(d, 0, 0, static_cast<const uint8_t*>(kernel::HostPtr(d.data)), nullptr, px, pitch);
     }
@@ -5570,7 +5724,8 @@ VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const Te
     return t.img.view;
 }
 
-bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key) {
+bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key,
+                                  uint32_t min_mip) {
     texture_bytes_ -= std::min<VkDeviceSize>(texture_bytes_, tx.mem_bytes);
     Retire(tx.img);
     tx = Tex{};
@@ -5585,13 +5740,27 @@ bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInf
         default: tx.fmt = kBgra; break;
     }
     if (tx.decode) tx.fmt = kBgra;
-    uint32_t w = d.width, h = d.height;
-    tx.levels = d.levels;
-    if (bc && ((w & 3) || (h & 3))) {
-        w = (w + 3) & ~3u;
-        h = (h + 3) & ~3u;
-        tx.levels = 1;
+    if (min_mip > 0u && (d.linear || d.cube || d.depth > 1u || d.levels <= 2u || min_mip >= d.levels)) {
+        min_mip = 0u;
     }
+    uint32_t w = std::max(d.width >> min_mip, 1u);
+    uint32_t h = std::max(d.height >> min_mip, 1u);
+    tx.levels = d.levels - min_mip;
+    if (bc && ((w & 3) || (h & 3))) {
+        if (min_mip > 0u) {
+            min_mip = 0u;
+            w = d.width;
+            h = d.height;
+            tx.levels = d.levels;
+        }
+        if ((w & 3) || (h & 3)) {
+            w = (w + 3) & ~3u;
+            h = (h + 3) & ~3u;
+            tx.levels = 1;
+        }
+    }
+    tx.resident_min_mip = min_mip;
+    tx.want_min_mip = min_mip;
     VkImageViewType vt = d.cube ? VK_IMAGE_VIEW_TYPE_CUBE : d.depth > 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
     if (!CreateImage(tx.img, tx.fmt, w, h, d.cube ? 1 : d.depth, d.cube ? 6 : 1, tx.levels,
                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, vt, d.cube)) {
@@ -5615,7 +5784,7 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
     for (uint32_t f = 0; f < faces; f++)
         for (uint32_t l = 0; l < tx.levels; l++) {
             uint32_t pitch;
-            DecodeLevel(d, l, f, p, colours, px, pitch);
+            DecodeLevel(d, tx.resident_min_mip + l, f, p, colours, px, pitch);
             uint32_t mw = std::max(tx.img.w >> l, 1u), mh = std::max(tx.img.h >> l, 1u), md = std::max(tx.img.d >> l, 1u);
             const std::vector<uint8_t>* src = &px;
             if (tx.decode) {
@@ -5628,7 +5797,7 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
             uint32_t rows = bc ? std::max(1u, (mh + 3) / 4) : mh;
             size_t src_rows = pitch ? src->size() / pitch / md : 0;
             const VkDeviceSize total_bytes = VkDeviceSize(row) * rows * md;
-            Alloc a = Upload(total_bytes, 16);
+            Alloc a = StageAlloc(total_bytes, 16);
             if (!a.cpu) continue;
             if (pitch == row && src_rows >= rows && size_t(total_bytes) <= src->size()) {
                 // Single sequential streaming copy saturates ARM64 write-combining buffers.
@@ -5674,6 +5843,9 @@ bool VulkanBackend::UploadXboxFontPage(Tex& tx, const TextureDesc& d, const uint
     texture_bytes_ += tx.mem_bytes;
     tx.fmt = kBgra;
     tx.levels = 1u;
+    tx.resident_min_mip = 0u;
+    tx.want_min_mip = 0u;
+    tx.stream_eligible = false;
 
     std::vector<uint8_t> hd(kDstBytes, 0u);
     auto sample_src = [&](float sx, float sy, uint8_t out_bgra[4]) {
@@ -5765,7 +5937,7 @@ bool VulkanBackend::UploadXboxFontPage(Tex& tx, const TextureDesc& d, const uint
         ++patched;
     }
 
-    Alloc a = Upload(kDstBytes, 16);
+    Alloc a = StageAlloc(kDstBytes, 16);
     if (!a.cpu) return false;
     std::memcpy(a.cpu, hd.data(), kDstBytes);
     Transition(tx.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -5791,16 +5963,32 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     }
     if (!tx_ptr) {
         tx_ptr = &textures_[key];
-        tex_mru_[tex_mru_next_++ & 3u] = {key, tx_ptr};
+        tex_mru_[tex_mru_next_++ & 7u] = {key, tx_ptr};
     }
     Tex& tx = *tx_ptr;
+    const uint32_t obj_pct = std::clamp(dynres::Percent(), 5u, 125u);
+    const bool eligible_stream = !d.linear && !d.cube && d.depth <= 1u && !fi.depth && d.levels >= 3u &&
+                                 d.width >= 64u && d.height >= 64u && (d.width & (d.width - 1u)) == 0u &&
+                                 (d.height & (d.height - 1u)) == 0u;
+    const uint32_t want_mip = eligible_stream ? TargetObjectMinMip(d.width, d.height, d.levels, obj_pct) : 0u;
     bool same = SameTexture(tx, d);
-    if (!same && !CreateTexture(tx, d, fi, key)) return VK_NULL_HANDLE;
+    if (!same) {
+        uint32_t init_mip = want_mip;
+        if (eligible_stream && d.levels >= 4u && d.width >= 128u && d.height >= 128u &&
+            (want_mip + 1u) <= (d.levels - 3u)) {
+            init_mip = want_mip + 1u;
+        }
+        if (!CreateTexture(tx, d, fi, key, init_mip)) return VK_NULL_HANDLE;
+    }
     Tex& t = tx;
-    if (t.frame != presents_ + 1 || !same || t.palette != palette.hash) {
+    const bool new_frame_hit = (t.frame != presents_ + 1);
+    if (new_frame_hit || !same || t.palette != palette.hash) {
         const bool pal_changed = (t.palette != palette.hash);
         t.frame = presents_ + 1;
         t.palette = palette.hash;
+        t.pal_va = palette.va;
+        t.pal_entries = palette.entries;
+        if (new_frame_hit && t.stable_draws < 255u) ++t.stable_draws;
         const uint64_t ep = DirtyEpoch(d.data);
         const uint32_t total = TotalSize(d);
         const uint32_t rehash_mask =
@@ -5834,14 +6022,24 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
                     if (font_patch && UploadXboxFontPage(t, d, raw_ptr, palette.colours, *font_patch, btn_style)) {
                         t.font_patch = font_patch;
                         t.font_patch_style = int8_t(btn_style);
+                        t.stream_eligible = false;
                     } else {
+                        t.stream_eligible = eligible_stream && (t.xbox_btn < 0);
+                        t.want_min_mip = want_mip;
                         UploadTexture(t, d, fi, raw_ptr, palette.va ? palette.colours : nullptr);
                     }
+                } else {
+                    t.stream_eligible = false;
                 }
             } else {
                 ++t.stable_frames;
             }
         }
+    }
+    if (t.stream_eligible && t.resident_min_mip != want_mip && !t.swap_queued && t.stable_draws >= 1u) {
+        t.swap_queued = true;
+        t.want_min_mip = want_mip;
+        pending_tex_swaps_.push_back({key, d.data, want_mip});
     }
     const uint32_t btn_style = std::min(game::Opt().button_style, kBtnStyleCount - 1u);
     if (t.font_patch && t.font_patch_style != int8_t(btn_style) && palette.va) {
@@ -5856,6 +6054,7 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
         if (btn_img.view) {
             stages.fmt[stage] = VK_FORMAT_R8G8B8A8_UNORM;
             stages.levels[stage] = 1;
+            stages.min_mip[stage] = 0;
             return btn_img.view;
         }
     }
@@ -5863,6 +6062,7 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
     stages.fmt[stage] = t.fmt;
     stages.levels[stage] = t.levels;
+    stages.min_mip[stage] = uint8_t(std::min<uint32_t>(t.resident_min_mip, 7u));
     return t.img.view;
 }
 
@@ -5876,6 +6076,7 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     stages.wide[stage] = 0;
     stages.fmt[stage] = kBgra;
     stages.levels[stage] = 1;
+    stages.min_mip[stage] = 0;
     TextureDesc d;
     if (!s.textures[size_t(stage)] || !Describe(s.textures[size_t(stage)], d)) return VK_NULL_HANDLE;
     stages.desc[stage] = d;
@@ -6111,15 +6312,15 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                 ++frame_culled_;
                 return;
             }
-            // PS2-style streamed rendering: progressively stream out distant tiny peripheral clutter while keeping
-            // nearby hero objects, roads, skybox (large bounds), and 2D HUD untouched.
-            if (!in_city_map && main_scene_3d && game::Opt().streamed_rendering &&
+            // Always-on PS2 streamed rendering: progressively stream out distant tiny peripheral clutter
+            // scaled continuously by Render Scale (object scale), leaving near objects, skybox, and 2D HUD sharp.
+            if (!in_city_map && main_scene_3d &&
                 bounds.min_nz > 0.935f && ndc_w < 0.22f && ndc_h < 0.22f) {
                 const float cx = (bounds.min_nx + bounds.max_nx) - 1.0f;
                 const float cy = (bounds.min_ny + bounds.max_ny) - 1.0f;
                 const float edge = std::min(1.0f, std::max(std::abs(cx), std::abs(cy)));
-                const uint32_t od = std::min(game::Opt().object_detail, 2u);
-                const float base_px = (od == 0u) ? 7.5f : (od == 1u ? 4.5f : 2.5f);
+                const float obj_norm = std::clamp(float(dynres::Percent()) / 100.0f, 0.05f, 1.0f);
+                const float base_px = 2.0f + (1.0f - obj_norm) * 7.5f;
                 const float stream_px = base_px * (1.0f + 0.65f * edge);
                 if (box_w_px < stream_px && box_h_px < stream_px) {
                     ++perf_scissor_culled_;
@@ -6212,11 +6413,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         }
     }
 
-    // everything uploaded before the rendering: a full ring flushes
-    VkDeviceSize need = 2 * kUboRange + 1024;
-    for (uint32_t i = 0; i < a.buffer_count; i++) need += a.buffers[i].bytes + 16;
-    need += VkDeviceSize(a.index_count) * 4 + 16;
-    if (need < kUploadSize / 4 && CurrentFrame().used + need > kUploadSize) Submit(true, false);
+    // UBO ring capacity check (geometry & texture staging use separate double-buffered/circular rings).
+    if (CurrentFrame().used + 2u * kUboRange + 1024u > kUboRingSize) Submit(true, false);
     DrawConstants c{};
     FillSurfaceConstants(s, size, c);
     FillFogConstants(s, c);
@@ -7242,7 +7440,7 @@ void VulkanBackend::PrepareUi(float w, float h) {
             }
             if (!verts.empty()) {
                 const size_t bytes = verts.size() * sizeof(OverlayTexVert);
-                nav_trig_alloc_ = Upload(bytes, 16);
+                nav_trig_alloc_ = GeomAlloc(bytes, 16);
                 if (nav_trig_alloc_.cpu) std::memcpy(nav_trig_alloc_.cpu, verts.data(), bytes);
             }
         }
@@ -7301,16 +7499,12 @@ void VulkanBackend::PrepareUi(float w, float h) {
 
     const VkDeviceSize tex_bytes = ui_tex_verts_.size() * sizeof(OverlayTexVert);
     const VkDeviceSize sdf_bytes = ui_sdf_verts_.size() * sizeof(OverlaySdfVert);
-    const VkDeviceSize need_ui = tex_bytes + sdf_bytes + kUboRange + 1024;
-    if (!active_cb_ && need_ui < kUploadSize / 4 && CurrentFrame().used + need_ui > kUploadSize) {
-        Submit(true, false);
-    }
     if (tex_bytes > 0) {
-        ui_tex_alloc_ = Upload(tex_bytes, 16);
+        ui_tex_alloc_ = GeomAlloc(tex_bytes, 16);
         if (ui_tex_alloc_.cpu) std::memcpy(ui_tex_alloc_.cpu, ui_tex_verts_.data(), size_t(tex_bytes));
     }
     if (sdf_bytes > 0) {
-        ui_sdf_alloc_ = Upload(sdf_bytes, 16);
+        ui_sdf_alloc_ = GeomAlloc(sdf_bytes, 16);
         if (ui_sdf_alloc_.cpu) std::memcpy(ui_sdf_alloc_.cpu, ui_sdf_verts_.data(), size_t(sdf_bytes));
     }
 }
@@ -7369,7 +7563,7 @@ void VulkanBackend::RenderUi() {
 
 void VulkanBackend::UploadGammaRamp() {
     ramp_dirty_ = false;
-    Alloc a = Upload(256 * 4, 16);
+    Alloc a = StageAlloc(256 * 4, 16);
     bool identity = true;
     for (int i = 0; i < 256; i++) {
         uint8_t* p = a.cpu + i * 4;
@@ -7394,7 +7588,7 @@ void VulkanBackend::UploadSkin() {
     if (!touch::LoadSkin(rgba, w, h)) return;
     constexpr VkImageUsageFlags kSampled = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (!CreateImage(skin_, VK_FORMAT_R8G8B8A8_UNORM, w, h, 1, 1, 1, kSampled, VK_IMAGE_VIEW_TYPE_2D)) return;
-    Alloc a = Upload(rgba.size(), 16);
+    Alloc a = StageAlloc(rgba.size(), 16);
     if (!a.cpu) {
         Destroy(skin_);
         return;
@@ -7429,7 +7623,7 @@ void VulkanBackend::UploadXboxButtons() {
                 SDL_free(data);
                 continue;
             }
-            Alloc a = Upload(kBtnBytes, 16);
+            Alloc a = StageAlloc(kBtnBytes, 16);
             if (!a.cpu) {
                 Destroy(xbox_btns_[st][i]);
                 SDL_free(data);
@@ -7458,10 +7652,9 @@ void VulkanBackend::FlushPendingPromotes() {
     // never suffer mid-frame render-pass splits when city/map geometry streams in.
     // Relaxed pacing: cap staging bytes per frame (512 KiB, or 128 KiB after a heavy frame) so
     // collecting city geometry never causes frame-time spikes while still filling VRAM smoothly.
-    const VkDeviceSize max_promote_bytes = (last_raw_frame_ms_ > 28.0f) ? (512ull << 10) : (1024ull << 10);
+    const VkDeviceSize max_promote_bytes = (last_raw_frame_ms_ > 28.0f) ? (256ull << 10) : (512ull << 10);
     VkDeviceSize promoted_this_frame = 0;
-    std::vector<VkBufferMemoryBarrier> barriers;
-    barriers.reserve(pending_promotes_.size());
+    promote_barriers_.clear();
     for (const PendingStaticPromote& req : pending_promotes_) {
         auto it = static_bufs_.find(req.key);
         if (it == static_bufs_.end()) continue;
@@ -7480,7 +7673,7 @@ void VulkanBackend::FlushPendingPromotes() {
                           false)) {
             continue;
         }
-        Alloc stg = Upload(alloc_bytes, 16);
+        Alloc stg = StageAlloc(alloc_bytes, 16);
         if (!stg.cpu) {
             Destroy(dev_buf);
             continue;
@@ -7495,31 +7688,102 @@ void VulkanBackend::FlushPendingPromotes() {
         bb.buffer = dev_buf.buf;
         bb.offset = 0;
         bb.size = alloc_bytes;
-        barriers.push_back(bb);
+        promote_barriers_.push_back(bb);
         sb.gpu = dev_buf;
         sb.promoted = true;
         static_buf_bytes_ += req.bytes;
         promoted_this_frame += req.bytes;
     }
-    if (!barriers.empty()) {
+    if (!promote_barriers_.empty()) {
         vkCmdPipelineBarrier(Cb(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, nullptr,
-                             uint32_t(barriers.size()), barriers.data(), 0, nullptr);
+                             uint32_t(promote_barriers_.size()), promote_barriers_.data(), 0, nullptr);
     }
     pending_promotes_.clear();
 }
 
+void VulkanBackend::FlushPendingTexSwaps() {
+    if (pending_tex_swaps_.empty() || !kernel::g_base) {
+        pending_tex_swaps_.clear();
+        return;
+    }
+    const bool slow = (last_raw_frame_ms_ > 28.0f);
+    const size_t max_swaps = slow ? 1u : 2u;
+    const VkDeviceSize max_bytes = slow ? (512ull << 10) : (1024ull << 10);
+    size_t swapped = 0;
+    VkDeviceSize used_bytes = 0;
+    size_t consumed = 0;
+    for (const PendingTexSwap& req : pending_tex_swaps_) {
+        if (swapped >= max_swaps || (swapped > 0 && used_bytes >= max_bytes)) break;
+        ++consumed;
+        auto it = textures_.find(req.key);
+        if (it == textures_.end()) continue;
+        Tex& tx = it->second;
+        tx.swap_queued = false;
+        if (!tx.stream_eligible || !tx.img || tx.d.data != req.guest_va || tx.xbox_btn >= 0 || tx.font_patch ||
+            tx.resident_min_mip == req.target_min_mip || tx.want_min_mip != req.target_min_mip) {
+            continue;
+        }
+        const auto* raw_ptr = static_cast<const uint8_t*>(kernel::HostPtr(tx.d.data));
+        if (!raw_ptr || DirtyEpoch(tx.d.data) != tx.epoch) continue;
+        uint32_t pal_buf[256] = {};
+        if (tx.d.format == 0x0B) {
+            if (!tx.pal_va || !tx.pal_entries) continue;
+            const auto* psrc = static_cast<const uint8_t*>(kernel::HostPtr(tx.pal_va));
+            if (!psrc) continue;
+            const size_t pbytes = std::min<size_t>(tx.pal_entries, 256u) * sizeof(uint32_t);
+            std::memcpy(pal_buf, psrc, pbytes);
+            if (Hash(pal_buf, sizeof(pal_buf)) != tx.palette) continue;
+        }
+        const TextureDesc saved_d = tx.d;
+        const uint64_t saved_sig = tx.sig;
+        const uint64_t saved_fast_sig = tx.fast_sig;
+        const uint64_t saved_epoch = tx.epoch;
+        const uint64_t saved_frame = tx.frame;
+        const uint64_t saved_palette = tx.palette;
+        const uint32_t saved_stable_frames = tx.stable_frames;
+        const uint8_t saved_stable_draws = tx.stable_draws;
+        const uint32_t saved_pal_va = tx.pal_va;
+        const uint16_t saved_pal_entries = tx.pal_entries;
+        const FormatInfo& fi = Format(saved_d.format);
+        if (!CreateTexture(tx, saved_d, fi, req.key, req.target_min_mip)) {
+            ClearTexMru();
+            continue;
+        }
+        tx.sig = saved_sig;
+        tx.fast_sig = saved_fast_sig;
+        tx.epoch = saved_epoch;
+        tx.frame = saved_frame;
+        tx.palette = saved_palette;
+        tx.stable_frames = saved_stable_frames;
+        tx.stable_draws = saved_stable_draws;
+        tx.pal_va = saved_pal_va;
+        tx.pal_entries = saved_pal_entries;
+        tx.stream_eligible = true;
+        UploadTexture(tx, saved_d, fi, raw_ptr, (saved_d.format == 0x0B) ? pal_buf : nullptr);
+        Transition(tx.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        ClearTexMru();
+        used_bytes += tx.mem_bytes;
+        ++swapped;
+    }
+    if (consumed >= pending_tex_swaps_.size()) {
+        pending_tex_swaps_.clear();
+    } else if (consumed > 0) {
+        pending_tex_swaps_.erase(pending_tex_swaps_.begin(),
+                                 pending_tex_swaps_.begin() + ptrdiff_t(consumed));
+    }
+}
+
 void VulkanBackend::ReleaseOldTextures() {
     const bool emergency_trim = low_mem_trim_.exchange(false, std::memory_order_acq_rel);
-    constexpr uint64_t kSweepEvery = 240;
+    constexpr uint64_t kSweepEvery = 60;
     if (!emergency_trim && (presents_ % kSweepEvery != 0)) return;
 
-    // Keep city models, objects, and textures resident for long play sessions (~10-20 minutes idle)
-    // and only evict oldest-used entries when memory or entry counts actually approach the RAM budget.
-    constexpr uint64_t kIdleFrames = 36000;
-    constexpr uint64_t kUnpromotedIdleFrames = 300;
+    // Stream-friendly LRU eviction: keep the active city zone hot while swapping cold off-screen assets out.
+    constexpr uint64_t kIdleFrames = 900;
+    constexpr uint64_t kUnpromotedIdleFrames = 180;
     constexpr uint64_t kRecentGuardFrames = 60;
 
-    // 1. Always prune transient unpromoted buffers (particles/HUD/streaming dynamic verts)
+    // 1. Prune transient unpromoted dynamic buffers quickly (zero malloc: iterate in-place).
     for (auto it = static_bufs_.begin(); it != static_bufs_.end();) {
         if (!it->second.promoted && !it->second.queued &&
             it->second.last_frame + kUnpromotedIdleFrames < presents_) {
@@ -7529,21 +7793,20 @@ void VulkanBackend::ReleaseOldTextures() {
         }
     }
 
-    // 2. Texture cache retention & oldest-first LRU eviction only when over budget or low-memory
+    // 2. Texture swapping & LRU eviction under compact active budget.
     const size_t tex_hi_cnt = emergency_trim ? (textures_kept_ / 2u) : textures_kept_;
-    const VkDeviceSize tex_hi_bytes = emergency_trim ? (tex_budget_ / 2u) : ((tex_budget_ * 7u) / 8u);
+    const VkDeviceSize tex_hi_bytes = emergency_trim ? (tex_budget_ / 2u) : ((tex_budget_ * 3u) / 4u);
     const bool tex_pressure = (textures_.size() > tex_hi_cnt) || (texture_bytes_ > tex_hi_bytes);
     if (tex_pressure) {
         const size_t tex_lo_cnt = (tex_hi_cnt * 3u) / 4u;
         const VkDeviceSize tex_lo_bytes = (tex_hi_bytes * 3u) / 4u;
-        const uint64_t min_idle = emergency_trim ? 600u : kRecentGuardFrames;
-        std::vector<std::pair<uint64_t, uint64_t>> victims;  // (last_frame, key)
-        victims.reserve(textures_.size());
+        const uint64_t min_idle = emergency_trim ? 180u : kRecentGuardFrames;
+        evict_victims_.clear();
         for (const auto& [k, tx] : textures_) {
-            if (tx.frame + min_idle < presents_) victims.emplace_back(tx.frame, k);
+            if (tx.frame + min_idle < presents_) evict_victims_.emplace_back(tx.frame, k);
         }
-        std::sort(victims.begin(), victims.end());
-        for (const auto& [fr, k] : victims) {
+        std::sort(evict_victims_.begin(), evict_victims_.end());
+        for (const auto& [fr, k] : evict_victims_) {
             if (!emergency_trim && textures_.size() <= tex_lo_cnt && texture_bytes_ <= tex_lo_bytes &&
                 fr + kIdleFrames >= presents_) {
                 break;
@@ -7556,7 +7819,7 @@ void VulkanBackend::ReleaseOldTextures() {
                 textures_.erase(it);
             }
         }
-    } else if (textures_.size() > (textures_kept_ / 2u)) {
+    } else {
         for (auto it = textures_.begin(); it != textures_.end();) {
             if (it->second.frame + kIdleFrames < presents_) {
                 texture_bytes_ -= std::min<VkDeviceSize>(texture_bytes_, it->second.mem_bytes);
@@ -7568,21 +7831,20 @@ void VulkanBackend::ReleaseOldTextures() {
         }
     }
 
-    // 3. Promoted DEVICE_LOCAL static geometry / object buffer retention & oldest-first LRU eviction
+    // 3. Promoted DEVICE_LOCAL static geometry retention & oldest-first LRU eviction (zero malloc).
     const size_t buf_hi_cnt = emergency_trim ? (static_bufs_kept_ / 2u) : static_bufs_kept_;
-    const VkDeviceSize buf_hi_bytes = emergency_trim ? (static_buf_budget_ / 2u) : ((static_buf_budget_ * 7u) / 8u);
+    const VkDeviceSize buf_hi_bytes = emergency_trim ? (static_buf_budget_ / 2u) : ((static_buf_budget_ * 3u) / 4u);
     const bool buf_pressure = (static_bufs_.size() > buf_hi_cnt) || (static_buf_bytes_ > buf_hi_bytes);
     if (buf_pressure) {
         const size_t buf_lo_cnt = (buf_hi_cnt * 3u) / 4u;
         const VkDeviceSize buf_lo_bytes = (buf_hi_bytes * 3u) / 4u;
-        const uint64_t min_idle = emergency_trim ? 600u : kRecentGuardFrames;
-        std::vector<std::pair<uint64_t, uint64_t>> victims;  // (last_frame, key)
-        victims.reserve(static_bufs_.size());
+        const uint64_t min_idle = emergency_trim ? 180u : kRecentGuardFrames;
+        evict_victims_.clear();
         for (const auto& [k, sb] : static_bufs_) {
-            if (sb.promoted && sb.last_frame + min_idle < presents_) victims.emplace_back(sb.last_frame, k);
+            if (sb.promoted && sb.last_frame + min_idle < presents_) evict_victims_.emplace_back(sb.last_frame, k);
         }
-        std::sort(victims.begin(), victims.end());
-        for (const auto& [fr, k] : victims) {
+        std::sort(evict_victims_.begin(), evict_victims_.end());
+        for (const auto& [fr, k] : evict_victims_) {
             if (!emergency_trim && static_bufs_.size() <= buf_lo_cnt && static_buf_bytes_ <= buf_lo_bytes &&
                 fr + kIdleFrames >= presents_) {
                 break;
@@ -7597,7 +7859,7 @@ void VulkanBackend::ReleaseOldTextures() {
                 static_bufs_.erase(it);
             }
         }
-    } else if (static_bufs_.size() > (static_bufs_kept_ / 2u)) {
+    } else {
         for (auto it = static_bufs_.begin(); it != static_bufs_.end();) {
             if (it->second.promoted && it->second.last_frame + kIdleFrames < presents_) {
                 if (it->second.gpu.buf) {
@@ -7758,8 +8020,8 @@ void VulkanBackend::Present(const Surface& front) {
         ApplyScenePostFx();
     }
     EndRender();
-    // Leave 512 KiB in f.upload before sealing f.cb so DrawFrame's UI & blit constants never overflow.
-    if (CurrentFrame().used > kUploadSize - (512u << 10)) {
+    // Leave 256 KiB in UBO ring before sealing f.cb so DrawFrame's blit constants never overflow.
+    if (CurrentFrame().used > kUboRingSize - (256u << 10)) {
         Submit(true, false);
     }
     if (t) {
@@ -7837,8 +8099,13 @@ void VulkanBackend::Present(const Surface& front) {
     const auto wait_t1 = std::chrono::steady_clock::now();
     const float gpu_wait_ms = std::chrono::duration<float, std::milli>(wait_t1 - wait_t0).count();
     vkResetCommandPool(dev_, next.pool, 0);
+    geom_parity_ ^= 1u;
+    GeomRing& next_geom = geom_ring_[geom_parity_];
+    WaitValue(next_geom.busy_value);
+    next_geom.used = 0;
     Begin();
     FlushPendingPromotes();
+    FlushPendingTexSwaps();
     ReleaseOldTextures();
     fps_n_++;
     auto now = std::chrono::steady_clock::now();

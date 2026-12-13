@@ -389,7 +389,25 @@ void DecodeLevel(const TextureDesc& d, uint32_t level, uint32_t face, const uint
     }
     uint32_t mx, my, mz;
     SwizzleMasks(w, h, z, mx, my, mz);
-    std::vector<uint32_t> xo(w), yo(h), zo(z);
+    // Stack LUT avoids heap malloc/free on every mip decode; persistent thread_local fallback for oversize > 1024px textures.
+    constexpr uint32_t kStackLutMax = 1024u;
+    uint32_t sxo[kStackLutMax], syo[kStackLutMax], szo[64];
+    thread_local std::vector<uint32_t> lxo, lyo, lzo;
+    uint32_t* xo = sxo;
+    uint32_t* yo = syo;
+    uint32_t* zo = szo;
+    if (w > kStackLutMax) {
+        if (lxo.size() < w) lxo.resize(w);
+        xo = lxo.data();
+    }
+    if (h > kStackLutMax) {
+        if (lyo.size() < h) lyo.resize(h);
+        yo = lyo.data();
+    }
+    if (z > 64u) {
+        if (lzo.size() < z) lzo.resize(z);
+        zo = lzo.data();
+    }
     for (uint32_t x = 0; x < w; x++) xo[x] = Deposit(x, mx);
     for (uint32_t y = 0; y < h; y++) yo[y] = Deposit(y, my);
     for (uint32_t k = 0; k < z; k++) zo[k] = Deposit(k, mz);
