@@ -15,6 +15,14 @@ pub(crate) struct RoomAnchor {
     pub(crate) updated_at: Instant,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RoadNode {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) z: f32,
+    pub(crate) yaw: f32,
+}
+
 pub(crate) struct BotInfo {
     pub(crate) player_id: u32,
     pub(crate) room_id: u32,
@@ -86,26 +94,120 @@ impl BotInfo {
         };
     }
 
+    pub(crate) fn pick_next_waypoint_with_roads(&mut self, roads: &[RoadNode]) {
+        if !roads.is_empty() {
+            let mut forward: Vec<RoadNode> = Vec::new();
+            let mut fallback: Vec<RoadNode> = Vec::new();
+            let hx = self.yaw.sin();
+            let hz = self.yaw.cos();
+            for &n in roads {
+                let dx = n.x - self.x;
+                let dz = n.z - self.z;
+                let d2 = dx * dx + dz * dz;
+                if !(22.0 * 22.0..=145.0 * 145.0).contains(&d2) {
+                    continue;
+                }
+                if (n.y - self.y).abs() > 14.0 && roads.len() > 8 {
+                    continue;
+                }
+                let inv_d = 1.0 / d2.sqrt();
+                let dot = (dx * hx + dz * hz) * inv_d;
+                if dot > -0.25 {
+                    forward.push(n);
+                } else {
+                    fallback.push(n);
+                }
+            }
+            let chosen = if !forward.is_empty() {
+                let idx = (self.rng.next_f32() * forward.len() as f32) as usize % forward.len();
+                Some(forward[idx])
+            } else if !fallback.is_empty() {
+                let idx = (self.rng.next_f32() * fallback.len() as f32) as usize % fallback.len();
+                Some(fallback[idx])
+            } else {
+                // Steer back toward nearest known street breadcrumb if outside mapped network.
+                roads.iter().copied().min_by(|a, b| {
+                    let da = (a.x - self.x).powi(2) + (a.z - self.z).powi(2);
+                    let db = (b.x - self.x).powi(2) + (b.z - self.z).powi(2);
+                    da.total_cmp(&db)
+                })
+            };
+            if let Some(n) = chosen {
+                self.wp_x = n.x;
+                self.wp_z = n.z;
+                self.cruise_speed = if self.rng.next_f32() < 0.25 {
+                    self.rng.range(28.0, 38.0)
+                } else {
+                    self.rng.range(16.0, 27.0)
+                };
+                return;
+            }
+        }
+        self.pick_next_waypoint();
+    }
+
+    #[cfg(test)]
     pub(crate) fn step_ai(&mut self, dt: f32, anchor: Option<RoomAnchor>) {
+        self.step_ai_with_roads(dt, anchor, &[]);
+    }
+
+    pub(crate) fn step_ai_with_roads(&mut self, dt: f32, anchor: Option<RoomAnchor>, roads: &[RoadNode]) {
+        // Track grounded road height from recorded street breadcrumbs first, falling back to grounded anchor only.
+        let road_ground = roads
+            .iter()
+            .filter(|n| {
+                let dx = n.x - self.x;
+                let dz = n.z - self.z;
+                dx * dx + dz * dz <= 160.0 * 160.0
+            })
+            .min_by(|a, b| {
+                let da = (a.x - self.x).powi(2) + (a.z - self.z).powi(2) + ((a.y - self.y) * 2.0).powi(2);
+                let db = (b.x - self.x).powi(2) + (b.z - self.z).powi(2) + ((b.y - self.y) * 2.0).powi(2);
+                da.total_cmp(&db)
+            })
+            .map(|n| n.y);
+
         if let Some(a) = anchor {
-            // Smoothly follow real-player ground elevation so bots stay on road level.
-            self.y += (a.y - self.y) * (dt * 1.5).min(1.0);
             // Put the first 2 bots per city into the player's broad neighborhood once so they are easy to spot,
-            // while still staying parked (static --bot) or cruising freely (--autobot).
+            // preferring a mapped road breadcrumb when available.
             if !self.seeded_near_player && self.local_slot < 2 {
                 self.seeded_near_player = true;
-                let ang = self.rng.range(0.0, std::f32::consts::TAU);
-                let dist = self.rng.range(45.0, 140.0);
-                self.x = (a.x + ang.cos() * dist).clamp(self.min_x, self.max_x);
-                self.z = (a.z + ang.sin() * dist).clamp(self.min_z, self.max_z);
-                self.y = a.y;
-                self.yaw = self.rng.range(-std::f32::consts::PI, std::f32::consts::PI);
+                let road_seed = roads.iter().copied().find(|n| {
+                    let dx = n.x - a.x;
+                    let dz = n.z - a.z;
+                    (35.0 * 35.0..=150.0 * 150.0).contains(&(dx * dx + dz * dz))
+                });
+                if let Some(rn) = road_seed {
+                    self.x = rn.x.clamp(self.min_x, self.max_x);
+                    self.z = rn.z.clamp(self.min_z, self.max_z);
+                    self.y = rn.y;
+                    self.yaw = rn.yaw;
+                } else {
+                    let ang = self.rng.range(0.0, std::f32::consts::TAU);
+                    let dist = self.rng.range(45.0, 140.0);
+                    self.x = (a.x + ang.cos() * dist).clamp(self.min_x, self.max_x);
+                    self.z = (a.z + ang.sin() * dist).clamp(self.min_z, self.max_z);
+                    if a.y.abs() <= 95.0 {
+                        self.y = a.y;
+                    }
+                    self.yaw = self.rng.range(-std::f32::consts::PI, std::f32::consts::PI);
+                }
                 if self.autobot {
-                    self.pick_next_waypoint();
+                    self.pick_next_waypoint_with_roads(roads);
                 }
             }
         } else {
             self.seeded_near_player = false;
+        }
+
+        // Enforce downward gravity when above street level and smooth slope climb toward road surface.
+        if let Some(gy) = road_ground.or_else(|| anchor.filter(|a| a.y.abs() <= 95.0 && roads.is_empty()).map(|a| a.y)) {
+            if self.y > gy + 0.12 {
+                let fall = (12.0 * dt).max((self.y - gy) * (dt * 4.5).min(1.0));
+                self.y = (self.y - fall).max(gy);
+            } else if self.y < gy {
+                self.y += (gy - self.y) * (dt * 6.0).min(1.0);
+            }
         }
 
         if !self.autobot {
@@ -117,7 +219,7 @@ impl BotInfo {
         let dz = self.wp_z - self.z;
         let dist = (dx * dx + dz * dz).sqrt();
         if dist < 24.0 {
-            self.pick_next_waypoint();
+            self.pick_next_waypoint_with_roads(roads);
         }
 
         let dx = self.wp_x - self.x;
@@ -186,7 +288,19 @@ impl BotInfo {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn tick_broadcast(&mut self, dt: f32, has_humans: bool, anchor: Option<RoomAnchor>, now: Instant) -> Option<(u8, [u8; 64])> {
+        self.tick_broadcast_with_roads(dt, has_humans, anchor, &[], now)
+    }
+
+    pub(crate) fn tick_broadcast_with_roads(
+        &mut self,
+        dt: f32,
+        has_humans: bool,
+        anchor: Option<RoomAnchor>,
+        roads: &[RoadNode],
+        now: Instant,
+    ) -> Option<(u8, [u8; 64])> {
         if self.has_real_mat {
             if !has_humans {
                 self.has_real_mat = false;
@@ -269,7 +383,7 @@ impl BotInfo {
             }
         }
 
-        self.step_ai(dt, anchor);
+        self.step_ai_with_roads(dt, anchor, roads);
         if !has_humans {
             return None;
         }
@@ -338,6 +452,11 @@ pub(crate) fn run_bot_simulator(state: Arc<ServerState>) {
             .lock()
             .map(|m| m.clone())
             .unwrap_or_default();
+        let city_roads: HashMap<u32, Vec<RoadNode>> = state
+            .city_roads
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
 
         // Check which rooms currently have at least one non-bot real player so we only serialize packets when needed.
         let rooms_with_humans: Vec<u32> = {
@@ -370,7 +489,8 @@ pub(crate) fn run_bot_simulator(state: Arc<ServerState>) {
                     .get(&bot.room_id)
                     .copied()
                     .filter(|a| a.updated_at.elapsed() <= Duration::from_secs(12));
-                let tick = bot.tick_broadcast(dt, has_humans, live_anchor, now);
+                let roads = city_roads.get(&bot.city_id).map(|v| v.as_slice()).unwrap_or(&[]);
+                let tick = bot.tick_broadcast_with_roads(dt, has_humans, live_anchor, roads, now);
                 if bot.host_stall_pending {
                     bot.host_stall_pending = false;
                     if !stalled_rooms.contains(&bot.room_id) {

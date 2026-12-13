@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicU32;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::bots::{BotInfo, RoomAnchor};
+use crate::bots::{BotInfo, RoadNode, RoomAnchor};
 use crate::config::{
     HTTP_RATE_LIMIT_MAX_REQUESTS,
     HTTP_RATE_LIMIT_MAX_TRACKED_IPS, HTTP_RATE_LIMIT_WINDOW_SECS,
@@ -204,9 +204,11 @@ pub(crate) struct ServerState {
     pub(crate) room_anchors: Mutex<HashMap<u32, RoomAnchor>>,
     pub(crate) spatial_far_sent: Mutex<HashMap<(u32, u32), Instant>>,
     pub(crate) bots: Mutex<Vec<BotInfo>>,
-    /// Rooms whose physics-authority client failed to drive --autobot cars (native AI stalled).
-    /// Every human in these rooms is told BOT_AUTH 0 so they render the server road-grid AI instead.
-    pub(crate) bot_auth_revoked: Mutex<HashSet<u32>>,
+    /// Per-room map of the stalled host player ID (`room_id -> host_player_id`) whose --autobot physics authority
+    /// was revoked. Automatically clears if that host leaves or another human becomes host, preventing permanent lockouts.
+    pub(crate) bot_auth_revoked: Mutex<HashMap<u32, u32>>,
+    /// Live road breadcrumbs (`city_id -> nodes`) learned from moving players & grounded bots so server AI stays on real streets.
+    pub(crate) city_roads: Mutex<HashMap<u32, Vec<RoadNode>>>,
     pub(crate) player_history: Mutex<HashMap<String, PlayerRecord>>,
     pub(crate) http_rate_limiter: Mutex<HttpRateLimiter>,
 }
@@ -224,7 +226,8 @@ impl ServerState {
             room_anchors: Mutex::new(HashMap::new()),
             spatial_far_sent: Mutex::new(HashMap::new()),
             bots: Mutex::new(Vec::new()),
-            bot_auth_revoked: Mutex::new(HashSet::new()),
+            bot_auth_revoked: Mutex::new(HashMap::new()),
+            city_roads: Mutex::new(HashMap::new()),
             player_history: Mutex::new(HashMap::new()),
             http_rate_limiter: Mutex::new(HttpRateLimiter::new(
                 HTTP_RATE_LIMIT_MAX_REQUESTS,

@@ -8,9 +8,15 @@
 #include "game/rt_tracker.h"
 #include "game/stateblock_hle.h"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+
+#include "common/options.h"
 
 #include "cpu/x86_context.h"
 #include "cpu/x86_ops.h"
@@ -65,11 +71,75 @@ WRAP_POST(sub_0041DF10)
 // 2. MC3D Lifecycle (Present/Swap Diagnostics; sub_002D2850 is owned by game.cpp)
 // ============================================================================
 
+std::atomic<float> g_stream_budget_mul{1.0f};
+std::chrono::steady_clock::time_point g_last_swap_tp{};
+
+void UpdatePs2StreamBudget() {
+    const auto now = std::chrono::steady_clock::now();
+    if (g_last_swap_tp.time_since_epoch().count() != 0) {
+        const float dt_ms = std::chrono::duration<float, std::milli>(now - g_last_swap_tp).count();
+        const float target_fps = float(std::clamp<uint32_t>(game::Opt().dynamic_target_fps, 30u, 120u));
+        const float target_ms = 1000.0f / target_fps;
+        float cur = g_stream_budget_mul.load(std::memory_order_relaxed);
+        if (!game::Opt().streamed_rendering) {
+            cur = 1.0f;
+        } else if (dt_ms > target_ms * 1.12f) {
+            cur = std::max(0.70f, cur - 0.03f);
+        } else if (dt_ms < target_ms * 0.94f) {
+            cur = std::min(1.0f, cur + 0.01f);
+        }
+        g_stream_budget_mul.store(cur, std::memory_order_relaxed);
+    }
+    g_last_swap_tp = now;
+}
+
+float DrawDistanceScaleMul(uint32_t dd) {
+    switch (dd) {
+        case 0u: return 0.65f;
+        case 2u: return 1.35f;
+        case 4u: return 1.70f;
+        case 8u: return 2.10f;
+        default: return 1.0f;
+    }
+}
+
+float ObjectDetailScaleMul(uint32_t od) {
+    switch (od) {
+        case 0u: return 0.55f;
+        case 1u: return 0.78f;
+        default: return 1.0f;
+    }
+}
+
 extern "C" void __imp__sub_002D2990(X86Context& ctx, uint8_t* base);
 extern "C" void sub_002D2990(X86Context& ctx, uint8_t* base) {
     __imp__sub_002D2990(ctx, base);
+    UpdatePs2StreamBudget();
     game::aspect_fix::OnSwap();
     game::render_accuracy::OnSwapDiagnostics();
+}
+
+// cityLevel::SetLodScale(int vp_idx, float scale), __thiscall ret 0x08
+// Drives native MC3 distance-sorted LOD & PVS rings without sacrificing 2D HUD resolution.
+extern "C" void __imp__sub_000A0CC0(X86Context& ctx, uint8_t* base);
+extern "C" void sub_000A0CC0(X86Context& ctx, uint8_t* base) {
+    if (game::safe_mem::CanAccess(ctx.esp + 8u, 4u)) {
+        float req = 1.0f;
+        std::memcpy(&req, kernel::HostPtr(ctx.esp + 8u), 4u);
+        if (std::isfinite(req) && req > 0.0f) {
+            const uint32_t od = std::min(game::Opt().object_detail, 2u);
+            const float mul = DrawDistanceScaleMul(game::Opt().draw_distance) *
+                              ObjectDetailScaleMul(od) *
+                              (game::Opt().streamed_rendering ? g_stream_budget_mul.load(std::memory_order_relaxed) : 1.0f);
+            float scaled = std::max(0.25f, req * mul);
+            // Quantize slightly so dynamic budget smoothing doesn't thrash cityLevel ring rebuilds every frame.
+            scaled = std::round(scaled * 50.0f) * 0.02f;
+            if (std::fabs(scaled - req) > 0.01f) {
+                std::memcpy(kernel::HostPtr(ctx.esp + 8u), &scaled, 4u);
+            }
+        }
+    }
+    __imp__sub_000A0CC0(ctx, base);
 }
 
 // ============================================================================

@@ -79,8 +79,10 @@ namespace {
 
 constexpr uint32_t kAnisoValues[] = {0, 2, 4, 8, 16};
 const char* const kAnisoNames[] = {"Off", "2x", "4x", "8x", "16x"};
-constexpr uint32_t kDistances[] = {1, 2, 4, 8};
-const char* const kDistanceNames[] = {"Default", "2x", "4x", "8x"};
+constexpr uint32_t kDistances[] = {0, 1, 2, 4, 8};
+const char* const kDistanceNames[] = {"Near", "Default", "2x", "4x", "8x"};
+constexpr uint32_t kObjectDetailValues[] = {0, 1, 2};
+const char* const kObjectDetailNames[] = {"Low", "Medium", "High"};
 constexpr uint32_t kAntiAliasings[] = {0, 1, 2, 4};
 const char* const kAntiAliasingNames[] = {"Off", "FXAA", "MSAA", "SSAA"};
 constexpr uint32_t kMotionBlurs[] = {0, 1};
@@ -177,7 +179,7 @@ enum RowId { kRenderResolution, kMaxFps, kVsync, kFpsCounter, kAniso, kReloadBlu
              kFmvScale, kGyro, kGyroSensitivity, kTouchLayout, kTouchOpacity, kTouchSize, kTouchEdit,
              kCheckUpdates, kTouchSensitivity, kLeftDeadzone, kRightDeadzone, kLeftSensitivity, kRightSensitivity,
              kScreenFilter, kGyroInvertX, kGyroInvertY, kTouchSkin, kCredit, kBloom,
-             kAntiAliasing, kMotionBlur, kReflections, kVolumetric, kTouchStick, kDynamicRes, kDynamicTarget, kDynamicMin,
+             kAntiAliasing, kMotionBlur, kReflections, kVolumetric, kObjectDetail, kStreamedRendering, kTouchStick, kDynamicRes, kDynamicTarget, kDynamicMin,
              kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kRadarOnTop, kAutoBurnout, kAutoWeightTransfer, kDisplayLogs, kResetHints, kDifficulty,
              kButtonStyle, kFrameskip, kOnlineMode, kOnlineNickname, kOnlineServer, kOnlineRoom,
              kOnlineShowNames, kOnlineShowMods, kOnlineNameSize, kOnlinePlayerLimit, kOnlineDynamicLod, kOnlineGhostMode, kServerStatus, kOnlineReset, kStatConnection, kStatServer, kStatRoom, kStatTotal,
@@ -190,6 +192,8 @@ using rows::Row;
 constexpr Row kDisplayRows[] = {
     {Kind::Value, kRenderResolution, "Render Scale"},
     {Kind::Value, kDynamicRes, "Dynamic Resolution"},
+    {Kind::Value, kObjectDetail, "Object Resolution"},
+    {Kind::Value, kStreamedRendering, "Streamed Rendering"},
     {Kind::Value, kMaxFps, "Max FPS"},
     {Kind::Value, kFrameskip, "Frameskip"},
     {Kind::Value, kScreenFilter, "Screen Filter"},
@@ -205,6 +209,7 @@ constexpr Row kQualityRows[] = {
     {Kind::Value, kReflections, "Reflections"},
     {Kind::Value, kAniso, "Anisotropic Filtering"},
     {Kind::Value, kVolumetric, "Volumetric Lighting"},
+    {Kind::Value, kDrawDistance, "Draw Distance"},
 };
 
 // appended under MC3's stock Game Options rows
@@ -367,6 +372,7 @@ bool* ToggleFlag(Settings& s, int id) {
         case kInvertMouse: return &o.invert_mouse;
         case kHoldAim: return &o.hold_aim;
         case kDynamicRes: return &o.dynamic_resolution;
+        case kStreamedRendering: return &o.streamed_rendering;
         case kFrameskip: return &o.frameskip;
         case kRadarOnTop: return &o.radar_on_top;
         case kAutoBurnout: return &o.auto_burnout;
@@ -492,6 +498,11 @@ bool StepGraphicsRow(int id, int step, Settings& s, char (&text)[64]) {
             return true;
         case kDrawDistance:
             std::snprintf(text, sizeof(text), "%s", kDistanceNames[StepTable(kDistances, o.draw_distance, step)]);
+            return true;
+        case kObjectDetail:
+            o.object_detail = std::min(o.object_detail, 2u);
+            std::snprintf(text, sizeof(text), "%s",
+                          kObjectDetailNames[StepTable(kObjectDetailValues, o.object_detail, step)]);
             return true;
         default:
             return false;

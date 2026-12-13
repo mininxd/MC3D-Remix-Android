@@ -5052,10 +5052,16 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
     const uint32_t flags = (clamp ? 1u : 0u) | (filterable ? 2u : 0u) | (stages.rt[i] ? 4u : 0u) |
                            (stages.info[i].shadow ? 8u : 0u) | (stages.info[i].rect ? 16u : 0u) |
                            (uint32_t(stages.info[i].kind & 3u) << 5) | (shadow_func << 8);
+    const uint32_t od = std::min(game::Opt().object_detail, 2u);
+    const uint32_t obj_key = (mipped && (stages.info[i].kind == kTex2D) && !stages.rt[i] &&
+                              !stages.info[i].shadow && !stages.info[i].rect)
+                                 ? od
+                                 : 2u;
     const uint32_t sk[12] = {
         t[kTssMagFilter], t[kTssMinFilter], t[kTssMipFilter], t[kTssMaxAnisotropy],
         t[kTssAddressU], t[kTssAddressV], t[kTssAddressW], t[kTssMipLodBias],
-        t[kTssMaxMipLevel], t[kTssBorderColor], stages.levels[i], (user_aniso << 16) | flags,
+        t[kTssMaxMipLevel], t[kTssBorderColor], stages.levels[i],
+        (user_aniso << 16) | (obj_key << 12) | flags,
     };
     const uint64_t skey = Hash(sk, sizeof(sk));
     for (const auto& m : sampler_mru_) {
@@ -5080,14 +5086,17 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
     const bool mipped = mip && stages.levels[i] > 1;
     const bool eligible_af = (stages.info[i].kind == kTex2D) && !stages.rt[i] &&
                              !stages.info[i].shadow && !stages.info[i].rect && filterable && mipped;
+    const uint32_t eff_user_aniso = (eligible_af && od == 0u) ? std::min(user_aniso, 2u)
+                                  : (eligible_af && od == 1u) ? std::min(user_aniso, 4u)
+                                                              : user_aniso;
     uint32_t an = 1;
-    if (eligible_af && user_aniso > 1 && lin(min)) {
-        an = user_aniso;
+    if (eligible_af && eff_user_aniso > 1 && lin(min)) {
+        an = eff_user_aniso;
         sd.minFilter = VK_FILTER_LINEAR;
         sd.magFilter = VK_FILTER_LINEAR;
-        if (user_aniso >= 8u) sd.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-    } else if (eligible_af && user_aniso > 0 && (min == kTexfAnisotropic || mag == kTexfAnisotropic)) {
-        an = std::max<uint32_t>(t[kTssMaxAnisotropy], 1);
+        if (eff_user_aniso >= 8u) sd.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    } else if (eligible_af && eff_user_aniso > 0 && (min == kTexfAnisotropic || mag == kTexfAnisotropic)) {
+        an = std::min(std::max<uint32_t>(t[kTssMaxAnisotropy], 1), std::max<uint32_t>(eff_user_aniso, 1));
     }
     if (an > 1 && feats_.samplerAnisotropy) {
         sd.anisotropyEnable = VK_TRUE;
@@ -5102,8 +5111,9 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
     sd.addressModeV = Address(clamp && v == kTaddressWrap ? kTaddressClamp : v);
     sd.addressModeW = Address(t[kTssAddressW]);
     const float limit = props_.limits.maxSamplerLodBias;
-    float bias = mipped ? std::clamp(Bits(t[kTssMipLodBias]), -limit, limit) : 0.0f;
-    if (sd.anisotropyEnable) bias = std::clamp(bias, -0.5f, 0.5f);
+    const float obj_bias = eligible_af ? (od == 0u ? 1.25f : (od == 1u ? 0.60f : 0.0f)) : 0.0f;
+    float bias = mipped ? std::clamp(Bits(t[kTssMipLodBias]) + obj_bias, -limit, limit) : 0.0f;
+    if (sd.anisotropyEnable) bias = std::clamp(bias, -0.5f, std::max(0.5f, 0.5f + obj_bias));
     sd.mipLodBias = bias;
     sd.minLod = std::min(float(t[kTssMaxMipLevel]), float(stages.levels[i] - 1));
     sd.maxLod = mip ? VK_LOD_CLAMP_NONE : sd.minLod;
@@ -6090,12 +6100,32 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             return;
         }
         const float min_px = in_city_map ? 0.25f : 1.25f;
-        if (bounds.valid && bounds.all_front_w &&
-            (bounds.max_nx - bounds.min_nx) * float(size.w) < min_px &&
-            (bounds.max_ny - bounds.min_ny) * float(size.h) < min_px) {
-            ++perf_scissor_culled_;
-            ++frame_culled_;
-            return;
+        if (bounds.valid && bounds.all_front_w) {
+            const float ndc_w = bounds.max_nx - bounds.min_nx;
+            const float ndc_h = bounds.max_ny - bounds.min_ny;
+            const float box_w_px = ndc_w * float(size.w);
+            const float box_h_px = ndc_h * float(size.h);
+            if (box_w_px < min_px && box_h_px < min_px) {
+                ++perf_scissor_culled_;
+                ++frame_culled_;
+                return;
+            }
+            // PS2-style streamed rendering: progressively stream out distant tiny peripheral clutter while keeping
+            // nearby hero objects, roads, skybox (large bounds), and 2D HUD untouched.
+            if (!in_city_map && main_scene_3d && game::Opt().streamed_rendering &&
+                bounds.min_nz > 0.935f && ndc_w < 0.22f && ndc_h < 0.22f) {
+                const float cx = (bounds.min_nx + bounds.max_nx) - 1.0f;
+                const float cy = (bounds.min_ny + bounds.max_ny) - 1.0f;
+                const float edge = std::min(1.0f, std::max(std::abs(cx), std::abs(cy)));
+                const uint32_t od = std::min(game::Opt().object_detail, 2u);
+                const float base_px = (od == 0u) ? 7.5f : (od == 1u ? 4.5f : 2.5f);
+                const float stream_px = base_px * (1.0f + 0.65f * edge);
+                if (box_w_px < stream_px && box_h_px < stream_px) {
+                    ++perf_scissor_culled_;
+                    ++frame_culled_;
+                    return;
+                }
+            }
         }
         if (main_scene_3d && hiz_.has_occluders && bounds.valid && bounds.all_front_w) {
             ++perf_hiz_tested_;

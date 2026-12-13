@@ -93,6 +93,7 @@ void Init() {
         LOGW("online: automatically disabled Online Mode after previous crash");
         app::Save();
     }
+    Opt().object_detail = std::min(Opt().object_detail, 2u);
     const bool online_enabled = Opt().online_mode;
     online::SetPlayerRenderLimit(Opt().online_player_limit);
     online::SyncConfig(online_enabled, Opt().online_server, cheats::EffectiveOnlineNickname(), Opt().online_room);
@@ -162,6 +163,10 @@ const app::GameInfo app::kGame = {
                 {"reflections", nullptr, &game::Opt().reflections},
                 {"anti_aliasing", nullptr, &game::Opt().anti_aliasing},
                 {"volumetric", nullptr, &game::Opt().volumetric},
+                {"draw_distance", nullptr, &game::Opt().draw_distance},
+                {"object_detail", nullptr, &game::Opt().object_detail},
+                {"streamed_rendering", &game::Opt().streamed_rendering, nullptr},
+                {"debug_logging", &game::Opt().debug_logging, nullptr},
                 {"screen_filter", nullptr, &game::Opt().screen_filter},
                 {"left_stick_deadzone", nullptr, &game::Opt().left_deadzone},
                 {"right_stick_deadzone", nullptr, &game::Opt().right_deadzone},

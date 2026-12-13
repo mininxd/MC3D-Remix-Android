@@ -292,7 +292,7 @@ Gains Levels(const Voice& v, const Place& at) {
             if (kSends >> b & 1) {
                 g.send[r] += std::ldexp(x, -g_bin_headroom[b]);
                 if (b == kI3dl2Send && i3dl2_dry_fallback) {
-                    const float base_scale = g_reverb.on ? 0.18f : 0.35f;
+                    const float base_scale = g_reverb.on ? 0.30f : 0.44f;
                     const float dry = x * (v.channels == 2 ? base_scale * 0.707f : base_scale);
                     g.out[r][audio::FrontLeft] = std::max(g.out[r][audio::FrontLeft], dry);
                     g.out[r][audio::FrontRight] = std::max(g.out[r][audio::FrontRight], dry);

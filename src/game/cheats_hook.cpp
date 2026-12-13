@@ -1530,6 +1530,7 @@ struct HijackedAmbientCar {
     bool ghost_active = false;
     bool occluded_state = false;
     uint8_t occluded_streak = 0u;
+    uint64_t last_occ_ray_ms = 0ull;
     float vel_y = 0.0f;
     uint64_t crash_start_ms = 0ull;
     uint64_t last_update_ms = 0ull;
@@ -3115,7 +3116,7 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                         ReadMat34(best_veh_mat, hc.smoothed_mat34);
                         // If this online-spawned race car was parked out of sight (y < -100) or too far,
                         // move BOTH its visual matrix AND its rigid-body physics ICS onto a distinct road lane!
-                        bool needs_road_spawn = !std::isfinite(hc.smoothed_mat34[10]) || hc.smoothed_mat34[10] < -100.0f;
+                        bool needs_road_spawn = !std::isfinite(hc.smoothed_mat34[10]) || std::fabs(hc.smoothed_mat34[10]) > 100.0f;
                         if (!needs_road_spawn && have_local) {
                             const float rdx = hc.smoothed_mat34[9] - lx;
                             const float rdz = hc.smoothed_mat34[11] - lz;
@@ -3332,6 +3333,10 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                         g_online_racer_patch.slot_custom_b64[hc.slot_idx],
                         peer.player_id);
                 }
+                const float prev_x = hc.smoothed_mat34[9];
+                const float prev_y = hc.smoothed_mat34[10];
+                const float prev_z = hc.smoothed_mat34[11];
+                const bool was_init = hc.initialized;
                 online_net_sync::ReconcileParams rparams{};
                 rparams.veh_car_va = hc.veh_car_va;
                 rparams.veh_mat_va = hc.veh_mat_va;
@@ -3340,6 +3345,15 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                 rparams.cooperative_physics = cooperative;
                 online_net_sync::ReconcileRemoteVehCar(
                     ctx, base, rparams, hc.smoothed_mat34, hc.smoothed_vel, hc.initialized);
+                if (peer.bot_mode >= 0 && !hc.native_ai_driven && !hc.host_static_anchored) {
+                    const float ref_x = was_init ? prev_x : hc.smoothed_mat34[9];
+                    const float ref_y = was_init ? prev_y : (hc.smoothed_mat34[10] + 0.5f);
+                    const float ref_z = was_init ? prev_z : hc.smoothed_mat34[11];
+                    EnforceGravityAndBuildingCollision(ctx, base, hc, ref_x, ref_y, ref_z, dt);
+                    online_net_sync::CommitTransformNative(
+                        ctx, base, hc.veh_car_va, hc.veh_mat_va,
+                        hc.smoothed_mat34, hc.smoothed_vel, 0.0f, true);
+                }
                 ApplyRemoteVehCarVisuals(ctx, base, hc.veh_car_va, peer, hc.smoothed_vel, hc, is_far);
                 const uint16_t level_idx = safe_mem::Read16(hc.veh_mat_va + 0x08u, 0xFFFFu);
                 UpdateAmbientCollisionAndVis(ctx, base, ph_level, vis_grid, hc.amb_va + 0x0Cu, level_idx);
@@ -3498,17 +3512,22 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                 // Beyond max render distance: cull immediately with zero raycast cost
                 raw_occluded = true;
             } else if (have_cam_eye) {
-                // Require BOTH body (+1.5m) and roof (+2.8m) rays to be blocked so thin poles, signs, trees,
-                // and guardrails never cause playername flickering!
-                const bool hit_low = CastStaticWorldRay(ctx, base,
-                                                        cam_eye[0], cam_eye[1], cam_eye[2],
-                                                        render_x, render_y + 1.5f, render_z,
-                                                        nullptr, nullptr);
-                if (hit_low) {
-                    raw_occluded = CastStaticWorldRay(ctx, base,
-                                                      cam_eye[0], cam_eye[1], cam_eye[2],
-                                                      render_x, render_y + 2.8f, render_z,
-                                                      nullptr, nullptr);
+                if (has_car && (now_ms - hc.last_occ_ray_ms) < 60ull) {
+                    raw_occluded = hc.occluded_state;
+                } else {
+                    if (has_car) hc.last_occ_ray_ms = now_ms;
+                    // Require BOTH body (+1.5m) and roof (+2.8m) rays to be blocked so thin poles, signs, trees,
+                    // and guardrails never cause playername flickering!
+                    const bool hit_low = CastStaticWorldRay(ctx, base,
+                                                            cam_eye[0], cam_eye[1], cam_eye[2],
+                                                            render_x, render_y + 1.5f, render_z,
+                                                            nullptr, nullptr);
+                    if (hit_low) {
+                        raw_occluded = CastStaticWorldRay(ctx, base,
+                                                          cam_eye[0], cam_eye[1], cam_eye[2],
+                                                          render_x, render_y + 2.8f, render_z,
+                                                          nullptr, nullptr);
+                    }
                 }
             }
         }

@@ -41,6 +41,11 @@ impl ServerState {
             }
         };
 
+        if let Ok(mut rev_map) = self.bot_auth_revoked.lock() {
+            if rev_map.get(&room_id).copied() == Some(player_id) {
+                rev_map.remove(&room_id);
+            }
+        }
         if removed_room {
             println!("[ROOM #{room_id}] Closed (empty)");
         } else {

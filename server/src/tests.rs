@@ -1,9 +1,9 @@
 //! Unit tests spanning several server modules.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use crate::bots::BotInfo;
+use crate::bots::{BotInfo, RoomAnchor};
 use crate::config::{
     Config, Rng, DEFAULT_AUTOBOTS_PER_CITY, HTTP_RATE_LIMIT_MAX_REQUESTS,
     HTTP_RATE_LIMIT_WINDOW_SECS,
@@ -12,8 +12,9 @@ use crate::diagnostics::{
     build_http_all_diagnostics_zip_from_dir, build_zip_archive, crc32_ieee,
     filter_diagnostic_log_bytes, parse_csv_query_tokens,
 };
-use crate::protocol::{format_peer_veh, sanitize_custom_b64, should_forward_spatial};
+use crate::protocol::{format_peer_veh, sanitize_custom_b64, should_forward_spatial, Transport};
 use crate::rate_limit::{extract_http_client_ip, HttpRateLimiter};
+use crate::state::{Player, Room, ServerState};
 
 #[test]
 fn crc32_ieee_matches_standard_vector() {
@@ -405,4 +406,117 @@ fn download_log_level_filter_matches_only_exact_severity_tags() {
         section_filtered,
         "[   12.000] [WARN  ] [AUDIO_WARN] underrun=1\n"
     );
+}
+
+#[test]
+fn autobot_follows_recorded_road_breadcrumbs_with_gravity() {
+    let state = ServerState::new(0);
+    // Reject out-of-range sky/hidden positions when recording city road breadcrumbs
+    state.record_city_road(3, 12.0, 499.7, 13.0, 0.0);
+    state.record_city_road(3, 0.0, -500.0, 0.0, 0.0);
+    assert!(state.city_roads.lock().unwrap().get(&3).is_none());
+
+    // Record real Tokyo street nodes spaced >= 20m apart
+    state.record_city_road(3, 0.0, 1.5, 40.0, 0.0);
+    state.record_city_road(3, 0.0, 1.8, 90.0, 0.0);
+    state.record_city_road(3, 25.0, 2.0, 140.0, 0.4);
+    let roads = state.city_roads.lock().unwrap().get(&3).cloned().unwrap();
+    assert_eq!(roads.len(), 3);
+
+    let mut bot = BotInfo {
+        player_id: 99,
+        room_id: 4,
+        city_id: 3,
+        local_slot: 0,
+        min_x: -750.0,
+        max_x: 750.0,
+        min_z: -750.0,
+        max_z: 750.0,
+        x: 0.0,
+        y: 35.0, // airborne above street
+        z: 10.0,
+        yaw: 0.0,
+        speed: 18.0,
+        cruise_speed: 22.0,
+        wp_x: 0.0,
+        wp_z: 15.0,
+        autobot: true,
+        rng: Rng::from_seed(7),
+        seeded_near_player: true,
+        mat34: [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 35.0, 10.0],
+        has_real_mat: false,
+        last_client_sync: None,
+        last_moving_sync: None,
+        host_ref: None,
+        host_stalled: false,
+        host_stall_pending: false,
+    };
+
+    // High anchor (sky spawn) must not keep bot floating: gravity pulls bot down toward recorded street (~1.5..2.0m)
+    let sky_anchor = Some(RoomAnchor {
+        x: 0.0,
+        y: 499.7,
+        z: 0.0,
+        updated_at: Instant::now(),
+    });
+    for _ in 0..80 {
+        bot.step_ai_with_roads(0.05, sky_anchor, &roads);
+    }
+    assert!(
+        bot.y < 3.5 && bot.y > 0.5,
+        "expected gravity to ground bot onto street level (~1.5-2.0m), got y={}",
+        bot.y
+    );
+    // Waypoint selected along recorded RoadNodes
+    assert!(roads.iter().any(|r| (r.x - bot.wp_x).abs() < 0.01 && (r.z - bot.wp_z).abs() < 0.01));
+}
+
+#[test]
+fn bot_auth_revocation_recovers_on_host_change_or_leave() {
+    let state = ServerState::new(0);
+    let make_human = |id: u32, rid: u32| Player {
+        id,
+        nickname: format!("P{id}"),
+        user_id: String::new(),
+        addr: SocketAddr::from(([127, 0, 0, 1], 10000 + id as u16)),
+        udp_addr: None,
+        room_id: Some(rid),
+        transport: Transport::WebSocket,
+        writer: None,
+        veh_model: String::new(),
+        paint_finish: 0,
+        paint_color: 0,
+        rim_id: 0,
+        veh_custom: String::new(),
+        pos: [0.0; 3],
+        has_pos: false,
+        last_visual_flags: 0,
+        connected_at: Instant::now(),
+        top_speed_kmh: 0.0,
+        last_speed_kmh: 0.0,
+        packets_sent: 0,
+    };
+
+    state.players.lock().unwrap().insert(10, make_human(10, 4));
+    state.players.lock().unwrap().insert(11, make_human(11, 4));
+    state.rooms.lock().unwrap().insert(
+        4,
+        Room {
+            id: 4,
+            name: "cruise_tokyo".into(),
+            city: "Tokyo".into(),
+            persistent_city: true,
+            host_id: 10,
+            max_players: 16,
+            members: vec![10, 11],
+        },
+    );
+
+    // Revoking stalls host #10 specifically
+    state.revoke_bot_authority(4);
+    assert_eq!(state.bot_auth_revoked.lock().unwrap().get(&4).copied(), Some(10));
+
+    // When stalled host #10 leaves, room #4 clears the revocation so new host #11 gets BOT_AUTH 1
+    assert_eq!(state.leave_room(10), Some(4));
+    assert!(state.bot_auth_revoked.lock().unwrap().get(&4).is_none());
 }

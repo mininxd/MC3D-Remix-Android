@@ -72,28 +72,87 @@ impl ServerState {
                 .filter(|id| players.get(id).map(|p| p.transport != Transport::Bot).unwrap_or(false))
                 .collect()
         };
-        let revoked = self
-            .bot_auth_revoked
-            .lock()
-            .map(|s| s.contains(&room_id))
-            .unwrap_or(false);
+        if humans.is_empty() {
+            if let Ok(mut rev_map) = self.bot_auth_revoked.lock() {
+                rev_map.remove(&room_id);
+            }
+            return;
+        }
+        let candidate_pid = humans[0];
+        let revoked = if let Ok(mut rev_map) = self.bot_auth_revoked.lock() {
+            match rev_map.get(&room_id).copied() {
+                Some(rev_pid) if rev_pid == candidate_pid => true,
+                Some(_) => {
+                    rev_map.remove(&room_id);
+                    false
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
         for (idx, pid) in humans.into_iter().enumerate() {
             let is_auth = if idx == 0 && !revoked { 1 } else { 0 };
             self.send_to_player(pid, &format!("BOT_AUTH {is_auth}"));
         }
     }
 
-    /// Stop delegating bot physics to a client in this room (its native AI left --autobot cars parked).
+    /// Stop delegating bot physics to the current host client in this room (its native AI left --autobot cars parked).
     pub(crate) fn revoke_bot_authority(&self, room_id: u32) {
+        let host_pid = {
+            let members = self
+                .rooms
+                .lock()
+                .ok()
+                .and_then(|rooms| rooms.get(&room_id).map(|r| r.members.clone()))
+                .unwrap_or_default();
+            let players = match self.players.lock() {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            members
+                .into_iter()
+                .find(|id| players.get(id).map(|p| p.transport != crate::protocol::Transport::Bot).unwrap_or(false))
+        };
+        let Some(host_pid) = host_pid else {
+            return;
+        };
         let newly = self
             .bot_auth_revoked
             .lock()
-            .map(|mut s| s.insert(room_id))
+            .map(|mut m| m.insert(room_id, host_pid) != Some(host_pid))
             .unwrap_or(false);
         if newly {
-            println!("[BOT] Room {room_id}: host native AI left autobots stalled; server AI now drives them for everyone");
+            println!("[BOT] Room {room_id}: host #{host_pid} native AI left autobots stalled; server AI now drives them until host changes");
             self.refresh_bot_authority(room_id);
         }
+    }
+
+    pub(crate) fn record_city_road(&self, city_id: u32, x: f32, y: f32, z: f32, yaw: f32) {
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() || !yaw.is_finite() {
+            return;
+        }
+        // Ignore sky spawns (y > 95) and hidden underground park points (y < -95).
+        if y.abs() > 95.0 {
+            return;
+        }
+        let Ok(mut map) = self.city_roads.lock() else {
+            return;
+        };
+        let nodes = map.entry(city_id).or_default();
+        const MIN_SPACING_SQ: f32 = 20.0 * 20.0;
+        const MAX_NODES_PER_CITY: usize = 384;
+        if nodes.iter().any(|n| {
+            let dx = n.x - x;
+            let dz = n.z - z;
+            dx * dx + dz * dz < MIN_SPACING_SQ && (n.y - y).abs() < 6.0
+        }) {
+            return;
+        }
+        if nodes.len() >= MAX_NODES_PER_CITY {
+            nodes.remove(0);
+        }
+        nodes.push(crate::bots::RoadNode { x, y, z, yaw });
     }
 
     pub(crate) fn broadcast_room_binary(&self, sender_id: u32, payload: &[u8]) {
@@ -137,10 +196,18 @@ impl ServerState {
                 if all_finite && speed.is_finite() {
                     let now = Instant::now();
                     let mut updated = false;
+                    let mut rec_city: Option<u32> = None;
                     if let Ok(mut bots) = self.bots.lock() {
                         if let Some(bot) = bots.iter_mut().find(|b| b.player_id == bot_pid && b.room_id == rid) {
                             updated = bot.sync_from_client(mat34, speed, now);
+                            if updated && speed >= 2.5 {
+                                rec_city = Some(bot.city_id);
+                            }
                         }
+                    }
+                    if let Some(cid) = rec_city {
+                        let yaw = (-mat34[6]).atan2(-mat34[8]);
+                        self.record_city_road(cid, mat34[9], mat34[10], mat34[11], yaw);
                     }
                     if updated {
                         let fwd_len = payload.len().min(88);
@@ -235,6 +302,15 @@ impl ServerState {
                 }
             }
             if !is_bot && pos_ok {
+                let city_id = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+                let spd_ok = spd_mps.is_finite() && spd_mps >= 2.5;
+                if spd_ok {
+                    let fx = -f32::from_le_bytes([payload[36], payload[37], payload[38], payload[39]]);
+                    let fz = -f32::from_le_bytes([payload[44], payload[45], payload[46], payload[47]]);
+                    if fx.is_finite() && fz.is_finite() && (fx * fx + fz * fz) > 1e-4 {
+                        self.record_city_road(city_id, px, py, pz, fx.atan2(fz));
+                    }
+                }
                 if let Some(rid) = room_id {
                     if let Ok(mut anchors) = self.room_anchors.lock() {
                         anchors.insert(
