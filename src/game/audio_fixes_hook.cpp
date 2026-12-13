@@ -1,4 +1,4 @@
-// Audio balance, mute/reverb-fallback prevention, HUD null guard, and NPC horn rate limiting.
+// Audio balance, gear-shift volume attenuator, mute/reverb-fallback prevention, HUD null guard, and NPC horn rate limiting.
 
 #include <algorithm>
 #include <chrono>
@@ -13,6 +13,8 @@
 #include "kernel/kernel.h"
 
 namespace {
+
+constexpr float kPlayerShiftMaxVol = 0.25f;  // -12 dB cap on own-car shift up / shift down one-shots
 
 int64_t NowMs() {
     using namespace std::chrono;
@@ -29,15 +31,32 @@ void WriteF32Safe(uint32_t va, float val) {
     std::memcpy(kernel::HostPtr(va), &val, 4u);
 }
 
-// Attenuates overly hot 2D clutch/gear-shift one-shots passed as float [esp+4].
-void ScaleStackFloatArg(uint32_t esp, float scale) {
-    if (!game::safe_mem::CanAccess(esp + 4u, 4u)) return;
-    const float v = game::safe_mem::ReadF32(esp + 4u, 0.0f);
-    if (!std::isfinite(v) || v <= 0.0f) return;
-    WriteF32Safe(esp + 4u, std::clamp(v * scale, 0.0f, 1.0f));
+// Clamps own-car gear shift up/down audOneShot ([vehAudio+0x40]) and its active child audSound ([+0x20]).
+void ClampPlayerShiftOneShot(uint32_t veh_audio, float max_vol) {
+    if (!veh_audio || !game::safe_mem::CanAccess(veh_audio, 0x48u)) return;
+    if (game::safe_mem::Read8(veh_audio + 0x10u, 0u) == 0u) return;
+
+    const uint32_t shift_obj = game::safe_mem::Read32(veh_audio + 0x40u, 0u);
+    if (!shift_obj || !game::safe_mem::CanAccess(shift_obj, 0x24u)) return;
+
+    const float obj_vol = game::safe_mem::ReadF32(shift_obj + 0x18u, max_vol);
+    if (std::isfinite(obj_vol) && obj_vol > max_vol) {
+        WriteF32Safe(shift_obj + 0x18u, max_vol);
+    }
+
+    const uint32_t child_snd = game::safe_mem::Read32(shift_obj + 0x20u, 0u);
+    if (child_snd && game::safe_mem::CanAccess(child_snd, 0x70u)) {
+        const float child_vol = game::safe_mem::ReadF32(child_snd + 0x24u, 0.0f);
+        if (std::isfinite(child_vol) && child_vol > max_vol) {
+            WriteF32Safe(child_snd + 0x24u, max_vol);
+            const uint8_t flags = game::safe_mem::Read8(child_snd + 0x10u, 0u);
+            WriteU8Safe(child_snd + 0x10u, static_cast<uint8_t>(flags | 0x01u));
+        }
+    }
 }
 
-// Boosts active audLoopSlice child audSound entries for local player engine/supercharger clarity.
+// Boosts active audLoopSlice child audSound entries for local player engine/supercharger clarity
+// without pushing the mix into limiter clipping.
 void BoostAudLoopSlice(uint32_t slice_va, float mul, float floor_bias) {
     if (!slice_va || !game::safe_mem::CanAccess(slice_va, 0x34u)) return;
     const uint32_t data_va = game::safe_mem::Read32(slice_va + 0x04u, 0u);
@@ -71,17 +90,23 @@ std::unordered_map<uint32_t, int64_t> g_horn_slot_ms;
 
 }  // namespace
 
-// sub_0010B320(vol) / sub_0010B370(vol) - __thiscall ret 0x04
-// 1. Guard against NULL HUD / invalid vehAudio pointers during Career races (moved from cheats_hook.cpp).
-// 2. Reduce excessive clutch / gear-shift volume so it stays balanced below the engine mix.
+// sub_0010B060(dt) - vehAudio gear shift up/down & exhaust update, __thiscall ret 0x04
+extern "C" void __imp__sub_0010B060(X86Context& ctx, uint8_t* base);
+extern "C" void sub_0010B060(X86Context& ctx, uint8_t* base) {
+    const uint32_t veh_audio = ctx.ecx;
+    ClampPlayerShiftOneShot(veh_audio, kPlayerShiftMaxVol);
+    __imp__sub_0010B060(ctx, base);
+    ClampPlayerShiftOneShot(veh_audio, kPlayerShiftMaxVol);
+}
+
+// sub_0010B320(name) / sub_0010B370(name) - __thiscall ret 0x04
+// Guard against NULL HUD / invalid vehAudio pointers during Career races (moved from cheats_hook.cpp).
 extern "C" void __imp__sub_0010B320(X86Context& ctx, uint8_t* base);
 extern "C" void sub_0010B320(X86Context& ctx, uint8_t* base) {
     if (!ctx.ecx || !game::safe_mem::CanAccess(ctx.ecx + 0x48u, 8u)) {
         ctx.esp += 8u;
         return;
     }
-    const bool is_player = game::safe_mem::Read8(ctx.ecx + 0x10u, 0u) != 0u;
-    ScaleStackFloatArg(ctx.esp, is_player ? 0.38f : 0.55f);
     __imp__sub_0010B320(ctx, base);
 }
 
@@ -91,13 +116,11 @@ extern "C" void sub_0010B370(X86Context& ctx, uint8_t* base) {
         ctx.esp += 8u;
         return;
     }
-    const bool is_player = game::safe_mem::Read8(ctx.ecx + 0x10u, 0u) != 0u;
-    ScaleStackFloatArg(ctx.esp, is_player ? 0.38f : 0.55f);
     __imp__sub_0010B370(ctx, base);
 }
 
 // sub_0010C9A0() - vehAudio::Update(), __thiscall ret 0
-// Boosts player car engine loops ([esi+0x50], [esi+0x54], and matching-vtable [esi+0x74]).
+// Gently boosts player car engine loops ([esi+0x50], [esi+0x54], and matching-vtable [esi+0x74]).
 extern "C" void __imp__sub_0010C9A0(X86Context& ctx, uint8_t* base);
 extern "C" void sub_0010C9A0(X86Context& ctx, uint8_t* base) {
     const uint32_t veh_audio = ctx.ecx;
@@ -110,13 +133,13 @@ extern "C" void sub_0010C9A0(X86Context& ctx, uint8_t* base) {
     const uint32_t slice54 = game::safe_mem::Read32(veh_audio + 0x54u, 0u);
     const uint32_t slice74 = game::safe_mem::Read32(veh_audio + 0x74u, 0u);
 
-    BoostAudLoopSlice(slice50, 1.55f, 0.05f);
-    BoostAudLoopSlice(slice54, 1.55f, 0.05f);
+    BoostAudLoopSlice(slice50, 1.22f, 0.02f);
+    BoostAudLoopSlice(slice54, 1.22f, 0.02f);
     if (slice74 && slice50 &&
         game::safe_mem::CanAccess(slice74, 4u) &&
         game::safe_mem::CanAccess(slice50, 4u) &&
         game::safe_mem::Read32(slice74, 0u) == game::safe_mem::Read32(slice50, 0u)) {
-        BoostAudLoopSlice(slice74, 1.30f, 0.03f);
+        BoostAudLoopSlice(slice74, 1.15f, 0.01f);
     }
 }
 

@@ -402,8 +402,20 @@ void Tick() {
 
     std::lock_guard<std::mutex> lock(g_stream_mu);
     if (g_paused.load(std::memory_order_acquire)) return;
-    const char* reason = requested ? "engine_or_device" : (!g_stream ? "null_stream" : "watchdog_stall");
-    if (stalled) {
+    // Re-check timing under g_stream_mu so a concurrent StartOutput/SetPaused cannot trigger a false stall.
+    const int64_t now2 = NowMs();
+    const bool req2 = requested || g_reopen_requested.exchange(false, std::memory_order_acq_rel);
+    const int64_t feed2 = g_last_feed_ms.load(std::memory_order_relaxed);
+    const int64_t unpaused2 = g_unpaused_ms.load(std::memory_order_relaxed);
+    const int64_t reopen2 = g_last_reopen_ms.load(std::memory_order_relaxed);
+    const bool open2 = g_stream_open.load(std::memory_order_acquire);
+    const bool stalled2 = (feed2 > 0 && (now2 - feed2) > kStallThresholdMs &&
+                           (now2 - unpaused2) > kStallThresholdMs);
+    if (!req2 && !stalled2 && open2) return;
+    if (!req2 && (now2 - reopen2) < kReopenCooldownMs) return;
+
+    const char* reason = req2 ? "engine_or_device" : (!g_stream ? "null_stream" : "watchdog_stall");
+    if (stalled2) {
         const uint32_t stalls = g_consec_stalls.fetch_add(1u, std::memory_order_relaxed) + 1u;
         if (g_engine.load(std::memory_order_relaxed) == kEngineAuto && stalls >= 2u) {
             const uint32_t cur_tier = g_auto_tier.load(std::memory_order_relaxed);
@@ -415,17 +427,21 @@ void Tick() {
             }
         }
         LOGW("audio(oboe): output stalled (%lldms without callback), reopening stream",
-             static_cast<long long>(now - last_feed));
-    } else if (requested) {
+             static_cast<long long>(now2 - feed2));
+    } else if (req2) {
         g_consec_stalls.store(0u, std::memory_order_relaxed);
     }
-    game::audio_diag::RecordOboeEvent(stalled);
+    game::audio_diag::RecordOboeEvent(stalled2);
     OpenStreamLocked(reason);
 }
 
 void StartOutput(std::function<void(float*, uint32_t)> render) {
     std::lock_guard<std::mutex> lock(g_stream_mu);
+    const int64_t now = NowMs();
     g_render = std::move(render);
+    g_unpaused_ms.store(now, std::memory_order_relaxed);
+    g_last_feed_ms.store(now, std::memory_order_relaxed);
+    g_last_reopen_ms.store(now, std::memory_order_relaxed);
     g_started.store(true, std::memory_order_release);
     if (!g_paused.load(std::memory_order_acquire)) {
         OpenStreamLocked("startup");

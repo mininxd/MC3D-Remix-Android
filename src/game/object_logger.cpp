@@ -89,6 +89,8 @@ std::atomic<uint32_t> g_audio_pitch_logs{0};
 std::atomic<uint32_t> g_audio_issue_logs{0};
 uint64_t g_prev_audio_underruns = 0;
 uint64_t g_prev_audio_clips = 0;
+uint64_t g_prev_oboe_stalls = 0;
+uint64_t g_prev_audio_lock_misses = 0;
 
 // Online multiplayer telemetry state (updated from game thread, dumped in OnSwapSummary).
 std::mutex g_online_snap_mu;
@@ -700,9 +702,13 @@ void OnSwapSummary() {
     const float rev_pk = g_audio_reverb_peak_milli.exchange(0u, std::memory_order_relaxed) / 1000.0f;
     game::audio_diag::FlushPendingWarnings();
     const game::audio_diag::SummarySnapshot ad = game::audio_diag::ReadSummary();
+    const uint64_t d_oboe_stalls = ad.oboe_stalls - g_prev_oboe_stalls;
+    const uint64_t d_lock_misses = ad.lock_misses - g_prev_audio_lock_misses;
+    g_prev_oboe_stalls = ad.oboe_stalls;
+    g_prev_audio_lock_misses = ad.lock_misses;
     const logfmt::Severity audio_lv =
         (nans > 0u || ad.null_data > 0u) ? logfmt::Severity::Error :
-        (d_underruns >= 3u || ad.mute_bin > 0u || ad.oboe_stalls > 0u || ad.lock_misses > 0u)
+        (d_underruns >= 3u || ad.mute_bin > 0u || d_oboe_stalls > 0u || d_lock_misses > 0u)
             ? logfmt::Severity::Warn
             : logfmt::Severity::Info;
     detail::WriteLineLocked(
