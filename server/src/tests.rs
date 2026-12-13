@@ -126,17 +126,35 @@ fn autobot_flag_defaults_bots_when_count_omitted_and_moves_ai() {
         has_real_mat: false,
         last_client_sync: None,
         last_moving_sync: None,
+        host_ref: None,
+        host_stalled: false,
+        host_stall_pending: false,
     };
     let t0 = Instant::now();
     // Stalled client BOTS packets at 0 speed must suppress duplicate broadcasts while recent,
     // then automatically recover back to server road-grid AI once stalled > 2.5s.
-    bot.sync_from_client(bot.mat34, 0.0, t0);
+    let parked = bot.mat34;
+    assert!(bot.sync_from_client(parked, 0.0, t0));
     assert!(bot.tick_broadcast(0.05, true, None, t0 + Duration::from_millis(100)).is_none());
-    let recovered = bot.tick_broadcast(0.05, true, None, t0 + Duration::from_secs(3));
-    assert!(recovered.is_some());
+    // Host keeps streaming the same parked frame (native AI never drove the car).
+    let mut t = t0;
+    while t < t0 + Duration::from_secs(5) {
+        t += Duration::from_millis(50);
+        bot.sync_from_client(parked, 0.0, t);
+        bot.tick_broadcast(0.05, true, None, t);
+    }
+    assert!(bot.host_stalled);
+    assert!(bot.host_stall_pending);
     assert!(!bot.has_real_mat);
+
+    // Further parked host frames must NOT yank the bot back; server AI keeps it moving.
+    for _ in 0..40 {
+        t += Duration::from_millis(50);
+        assert!(!bot.sync_from_client(parked, 0.0, t));
+        assert!(bot.tick_broadcast(0.05, true, None, t).is_some());
+    }
     assert!(bot.speed >= 4.0);
-    assert!(bot.x != 0.0 || bot.z != 0.0);
+    assert!(bot.x.abs() + bot.z.abs() > 10.0);
 }
 
 #[test]

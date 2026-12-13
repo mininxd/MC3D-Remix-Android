@@ -39,7 +39,17 @@ pub(crate) struct BotInfo {
     pub(crate) has_real_mat: bool,
     pub(crate) last_client_sync: Option<Instant>,
     pub(crate) last_moving_sync: Option<Instant>,
+    /// Host position at the last time it was seen genuinely moving (stall detection reference).
+    pub(crate) host_ref: Option<(f32, f32)>,
+    /// Host client streamed parked frames for an autobot; server AI owns this bot from now on.
+    pub(crate) host_stalled: bool,
+    /// Set once when host_stalled flips so the simulator can revoke room bot authority.
+    pub(crate) host_stall_pending: bool,
 }
+
+/// How long an authority client may stream frames without the autobot moving >= HOST_MOVE_EPS_M.
+const HOST_STALL_TIMEOUT: Duration = Duration::from_millis(3500);
+const HOST_MOVE_EPS_M: f32 = 3.0;
 
 impl BotInfo {
     pub(crate) fn pick_next_waypoint(&mut self) {
@@ -142,9 +152,11 @@ impl BotInfo {
         self.z += self.yaw.cos() * self.speed * dt;
     }
 
-    pub(crate) fn sync_from_client(&mut self, mat34: [f32; 12], speed: f32, now: Instant) {
-        let prev_x = self.x;
-        let prev_z = self.z;
+    /// Returns false when the frame is ignored (host stalled), so it is not relayed to other clients.
+    pub(crate) fn sync_from_client(&mut self, mat34: [f32; 12], speed: f32, now: Instant) -> bool {
+        if self.autobot && self.host_stalled {
+            return false;
+        }
         self.mat34 = mat34;
         self.x = mat34[9];
         self.y = mat34[10];
@@ -155,12 +167,23 @@ impl BotInfo {
             self.yaw = fx.atan2(fz);
         }
         self.speed = if self.autobot { speed } else { 0.0 };
-        let moved_sq = (self.x - prev_x) * (self.x - prev_x) + (self.z - prev_z) * (self.z - prev_z);
-        if !self.autobot || !self.has_real_mat || speed.abs() > 0.5 || moved_sq > 0.0025 {
+        // Measure real displacement over time against a reference point; the host's reported speed
+        // can be a nonzero AI target while the car sits still.
+        let moved = match self.host_ref {
+            Some((rx, rz)) => {
+                let dx = self.x - rx;
+                let dz = self.z - rz;
+                dx * dx + dz * dz > HOST_MOVE_EPS_M * HOST_MOVE_EPS_M
+            }
+            None => true,
+        };
+        if !self.autobot || !self.has_real_mat || moved {
             self.last_moving_sync = Some(now);
+            self.host_ref = Some((self.x, self.z));
         }
         self.has_real_mat = true;
         self.last_client_sync = Some(now);
+        true
     }
 
     pub(crate) fn tick_broadcast(&mut self, dt: f32, has_humans: bool, anchor: Option<RoomAnchor>, now: Instant) -> Option<(u8, [u8; 64])> {
@@ -178,15 +201,28 @@ impl BotInfo {
                     .last_moving_sync
                     .map(|t| now.saturating_duration_since(t))
                     .unwrap_or(Duration::MAX);
-                if sync_age <= Duration::from_millis(400) && moving_age <= Duration::from_millis(2500) {
+                if sync_age <= Duration::from_millis(400) && moving_age <= HOST_STALL_TIMEOUT {
                     // Live BOTS relay in handle_binary already forwards MC3D frames to other humans cleanly.
                     return None;
                 }
-                if sync_age > Duration::from_millis(1800) || moving_age > Duration::from_millis(2500) {
-                    // Host stalled, paused, or stuck at 0 speed: seamlessly resume server-side road-grid AI.
+                if sync_age <= Duration::from_millis(1800) && moving_age > HOST_STALL_TIMEOUT {
+                    // Host is alive but its native AI never moves the car: take over permanently so its
+                    // parked frames can't keep snapping the bot back to the spawn point.
+                    self.host_stalled = true;
+                    self.host_stall_pending = true;
                     self.has_real_mat = false;
                     self.last_client_sync = None;
                     self.last_moving_sync = None;
+                    self.host_ref = None;
+                    self.speed = self.speed.max(self.cruise_speed * 0.5);
+                    self.pick_next_waypoint();
+                } else if sync_age > Duration::from_millis(1800) {
+                    // Host stopped streaming (paused/left): resume server-side road-grid AI.
+                    self.has_real_mat = false;
+                    self.last_client_sync = None;
+                    self.last_moving_sync = None;
+                    self.host_ref = None;
+                    self.pick_next_waypoint();
                 } else {
                     // Brief sync gap (400..1800ms): smoothly extrapolate heading and reflect off city bounds.
                     let fx = -self.mat34[6];
@@ -323,6 +359,7 @@ pub(crate) fn run_bot_simulator(state: Arc<ServerState>) {
         };
 
         let mut packets_to_send: Vec<(u32, [u8; 64])> = Vec::new();
+        let mut stalled_rooms: Vec<u32> = Vec::new();
         if let Ok(mut bots) = state.bots.lock() {
             // Track per-room candidate packets with priority (host-synced first, then closest to room anchor)
             // so even with 100-200 bots per city, each room only streams the 32 nearest bots at 20 Hz!
@@ -333,7 +370,14 @@ pub(crate) fn run_bot_simulator(state: Arc<ServerState>) {
                     .get(&bot.room_id)
                     .copied()
                     .filter(|a| a.updated_at.elapsed() <= Duration::from_secs(12));
-                if let Some((prio, pkt)) = bot.tick_broadcast(dt, has_humans, live_anchor, now) {
+                let tick = bot.tick_broadcast(dt, has_humans, live_anchor, now);
+                if bot.host_stall_pending {
+                    bot.host_stall_pending = false;
+                    if !stalled_rooms.contains(&bot.room_id) {
+                        stalled_rooms.push(bot.room_id);
+                    }
+                }
+                if let Some((prio, pkt)) = tick {
                     let dist_sq = live_anchor
                         .map(|a| {
                             let dx = bot.x - a.x;
@@ -362,6 +406,9 @@ pub(crate) fn run_bot_simulator(state: Arc<ServerState>) {
             }
         }
 
+        for rid in stalled_rooms {
+            state.revoke_bot_authority(rid);
+        }
         for (pid, pkt) in packets_to_send {
             state.broadcast_room_binary(pid, &pkt);
         }

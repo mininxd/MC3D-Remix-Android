@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicU32;
 use std::sync::Mutex;
@@ -204,6 +204,9 @@ pub(crate) struct ServerState {
     pub(crate) room_anchors: Mutex<HashMap<u32, RoomAnchor>>,
     pub(crate) spatial_far_sent: Mutex<HashMap<(u32, u32), Instant>>,
     pub(crate) bots: Mutex<Vec<BotInfo>>,
+    /// Rooms whose physics-authority client failed to drive --autobot cars (native AI stalled).
+    /// Every human in these rooms is told BOT_AUTH 0 so they render the server road-grid AI instead.
+    pub(crate) bot_auth_revoked: Mutex<HashSet<u32>>,
     pub(crate) player_history: Mutex<HashMap<String, PlayerRecord>>,
     pub(crate) http_rate_limiter: Mutex<HttpRateLimiter>,
 }
@@ -221,6 +224,7 @@ impl ServerState {
             room_anchors: Mutex::new(HashMap::new()),
             spatial_far_sent: Mutex::new(HashMap::new()),
             bots: Mutex::new(Vec::new()),
+            bot_auth_revoked: Mutex::new(HashSet::new()),
             player_history: Mutex::new(HashMap::new()),
             http_rate_limiter: Mutex::new(HttpRateLimiter::new(
                 HTTP_RATE_LIMIT_MAX_REQUESTS,

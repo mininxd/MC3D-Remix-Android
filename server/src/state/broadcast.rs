@@ -72,9 +72,27 @@ impl ServerState {
                 .filter(|id| players.get(id).map(|p| p.transport != Transport::Bot).unwrap_or(false))
                 .collect()
         };
+        let revoked = self
+            .bot_auth_revoked
+            .lock()
+            .map(|s| s.contains(&room_id))
+            .unwrap_or(false);
         for (idx, pid) in humans.into_iter().enumerate() {
-            let is_auth = if idx == 0 { 1 } else { 0 };
+            let is_auth = if idx == 0 && !revoked { 1 } else { 0 };
             self.send_to_player(pid, &format!("BOT_AUTH {is_auth}"));
+        }
+    }
+
+    /// Stop delegating bot physics to a client in this room (its native AI left --autobot cars parked).
+    pub(crate) fn revoke_bot_authority(&self, room_id: u32) {
+        let newly = self
+            .bot_auth_revoked
+            .lock()
+            .map(|mut s| s.insert(room_id))
+            .unwrap_or(false);
+        if newly {
+            println!("[BOT] Room {room_id}: host native AI left autobots stalled; server AI now drives them for everyone");
+            self.refresh_bot_authority(room_id);
         }
     }
 
@@ -121,8 +139,7 @@ impl ServerState {
                     let mut updated = false;
                     if let Ok(mut bots) = self.bots.lock() {
                         if let Some(bot) = bots.iter_mut().find(|b| b.player_id == bot_pid && b.room_id == rid) {
-                            bot.sync_from_client(mat34, speed, now);
-                            updated = true;
+                            updated = bot.sync_from_client(mat34, speed, now);
                         }
                     }
                     if updated {

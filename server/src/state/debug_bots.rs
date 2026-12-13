@@ -26,6 +26,9 @@ impl ServerState {
 
     pub(crate) fn spawn_debug_bots(&self, per_city: usize, city_filter: &str, autobot: bool) {
         self.clear_bots();
+        if let Ok(mut revoked) = self.bot_auth_revoked.lock() {
+            revoked.clear();
+        }
         if per_city == 0 {
             println!("[BOT] Debug bots disabled (0 per city)");
             return;
@@ -116,6 +119,9 @@ impl ServerState {
                         has_real_mat: false,
                         last_client_sync: None,
                         last_moving_sync: None,
+                        host_ref: None,
+                        host_stalled: false,
+                        host_stall_pending: false,
                     };
                     if autobot {
                         bot.pick_next_waypoint();
