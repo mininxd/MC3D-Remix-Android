@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -33,12 +34,15 @@ extern "C" void __imp__sub_0018DB10(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00186A30(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00186A80(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_001869D0(X86Context& ctx, uint8_t* base);
+extern "C" void __imp__sub_00200C00(X86Context& ctx, uint8_t* base);
+extern "C" void __imp__sub_000EAE40(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00348BE0(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00348D70(X86Context& ctx, uint8_t* base);
 
 extern "C" void sub_00139520(X86Context& ctx, uint8_t* base);
 extern "C" void sub_001395E0(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00160B90(X86Context& ctx, uint8_t* base);
+extern "C" void sub_002D3FD0(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00348950(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00348AF0(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00349A40(X86Context& ctx, uint8_t* base);
@@ -1053,6 +1057,181 @@ extern "C" void sub_001869D0(X86Context& ctx, uint8_t* base) {
         }
     }
     __imp__sub_001869D0(ctx, base);
+}
+
+namespace {
+uint32_t MenuFloatToBits(float v) {
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+std::string ToUpperAscii(const std::string& in) {
+    std::string out = in;
+    for (char& c : out) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+uint32_t FindNativeMenu2dFont() {
+    if (const uint32_t list_va = GetOptionScreenList()) {
+        if (game::safe_mem::CanAccess(list_va + 0x254u, 4u)) {
+            const uint32_t font_va = game::safe_mem::Read32(list_va + 0x254u, 0u);
+            if (font_va != 0u && game::safe_mem::CanAccess(font_va, 0x64u) &&
+                game::safe_mem::Read8(font_va + 0x60u, 0u) != 0u &&
+                game::safe_mem::Read16(font_va + 0x04u, 0u) > 0u) {
+                return font_va;
+            }
+        }
+    }
+    uint32_t node = game::safe_mem::Read32(0x00507E3Cu, 0u);
+    for (int i = 0; i < 48 && node != 0u; ++i) {
+        if (!game::safe_mem::CanAccess(node, 0x178u)) break;
+        if (game::safe_mem::Read8(node + 0x60u, 0u) != 0u &&
+            game::safe_mem::Read16(node + 0x04u, 0u) > 0u) {
+            return node;
+        }
+        node = game::safe_mem::Read32(node + 0x174u, 0u);
+    }
+    return 0u;
+}
+
+// Render Networking -> Server Status 100% natively via MC3's own 2D text engine (sub_000EAE40)
+// directly over MC3's dark skyscraper wall in the exact Credits two-column center-split layout
+// (no Flash player, no dark box, no Android overlay).
+void DrawNativeServerStatusScreen(X86Context& ctx, uint8_t* base) {
+    const uint32_t font_va = FindNativeMenu2dFont();
+    if (!font_va) return;
+
+    const SavedRegs saved = SavedRegs::Save(ctx);
+    const uint32_t scratch_va = (saved.esp - 384u) & ~0xFu;
+    const uint32_t call_esp = (scratch_va - 32u) & ~0xFu;
+    if (call_esp < 0x10000u || !game::safe_mem::CanAccess(call_esp - 0x1200u, 0x1400u)) {
+        return;
+    }
+
+    const uint32_t style_va = scratch_va + 0x00u;
+    const uint32_t shadow_va = scratch_va + 0x40u;
+    const uint32_t text_va = scratch_va + 0x80u;  // up to 96 UTF-16 chars (192 bytes)
+
+    // Ensure MC3's native 2D ortho render state is active before drawing text.
+    ctx.esp = call_esp;
+    X86_PUSH32(0u);
+    sub_002D3FD0(ctx, base);
+
+    auto draw_text = [&](float x, float y, float scale, uint32_t flags, uint32_t box_w,
+                         uint32_t argb, const char* text) {
+        if (!text || !text[0]) return;
+        WriteGuestUtf16Ascii(text_va, text, 96u);
+        const uint32_t s_bits = MenuFloatToBits(scale);
+
+        // 1px black drop shadow
+        std::memset(base + shadow_va, 0, 0x40u);
+        kernel::W32(shadow_va + 0x00u, flags);
+        kernel::W32(shadow_va + 0x10u, 48u);
+        kernel::W32(shadow_va + 0x18u, box_w);
+        kernel::W16(shadow_va + 0x1Cu, 0u);
+        kernel::W32(shadow_va + 0x20u, 0x7FFFFFFFu);
+        kernel::W32(shadow_va + 0x30u, MenuFloatToBits(1.0f));
+        kernel::W32(shadow_va + 0x34u, MenuFloatToBits(1.0f));
+        kernel::W32(shadow_va + 0x38u, 0xD0000000u);
+        ctx.esp = call_esp;
+        X86_PUSH32(0u);
+        X86_PUSH32(0u);
+        X86_PUSH32(shadow_va);
+        X86_PUSH32(s_bits);
+        X86_PUSH32(s_bits);
+        X86_PUSH32(text_va);
+        X86_PUSH32(MenuFloatToBits(y + 1.3f));
+        X86_PUSH32(MenuFloatToBits(x + 1.3f));
+        ctx.ecx = font_va;
+        X86_PUSH32(0u);
+        __imp__sub_000EAE40(ctx, base);
+
+        // Foreground native MC3 text
+        std::memset(base + style_va, 0, 0x40u);
+        kernel::W32(style_va + 0x00u, flags);
+        kernel::W32(style_va + 0x10u, 48u);
+        kernel::W32(style_va + 0x18u, box_w);
+        kernel::W16(style_va + 0x1Cu, 0u);
+        kernel::W32(style_va + 0x20u, 0x7FFFFFFFu);
+        kernel::W32(style_va + 0x30u, MenuFloatToBits(1.0f));
+        kernel::W32(style_va + 0x34u, MenuFloatToBits(1.0f));
+        kernel::W32(style_va + 0x38u, argb);
+        ctx.esp = call_esp;
+        X86_PUSH32(0u);
+        X86_PUSH32(0u);
+        X86_PUSH32(style_va);
+        X86_PUSH32(s_bits);
+        X86_PUSH32(s_bits);
+        X86_PUSH32(text_va);
+        X86_PUSH32(MenuFloatToBits(y));
+        X86_PUSH32(MenuFloatToBits(x));
+        ctx.ecx = font_va;
+        X86_PUSH32(0u);
+        __imp__sub_000EAE40(ctx, base);
+    };
+
+    const online::CityStats st = online::CurrentCityStats();
+    const std::string status = ToUpperAscii(online::StatusText());
+    const std::string my_uid = std::string("#") + online::LocalUserId();
+    const game::Options& o = game::Opt();
+    const std::string room = ToUpperAscii(o.online_room.empty() ? "PUBLIC" : o.online_room);
+
+    char total_buf[32], sd_buf[32], atl_buf[32], det_buf[32], tok_buf[32];
+    std::snprintf(total_buf, sizeof(total_buf), "%u", st.total);
+    std::snprintf(sd_buf, sizeof(sd_buf), "%u", st.sandiego);
+    std::snprintf(atl_buf, sizeof(atl_buf), "%u", st.atlanta);
+    std::snprintf(det_buf, sizeof(det_buf), "%u", st.detroit);
+    std::snprintf(tok_buf, sizeof(tok_buf), "%u", st.tokyo);
+
+    const online::State st_enum = online::CurrentState();
+    uint32_t status_col = 0xFFC8CED8u;
+    if (st_enum == online::State::Connected) status_col = 0xFF72F59Eu;
+    else if (st_enum == online::State::Connecting) status_col = 0xFFFAD15Cu;
+    else if (st_enum == online::State::Error) status_col = 0xFFFA7070u;
+
+    // Credits-style placement directly over the center dark skyscraper wall (640x480 virtual coords):
+    // Left column right-aligned to x=300 (120 + 180), right column left-aligned at x=314.
+    draw_text(226.0f, 82.0f, 1.28f, 0x00u, 0u, 0xFFFFFFFFu, "SERVER STATUS");
+
+    float y = 128.0f;
+    auto draw_pair = [&](const char* label, const char* val, uint32_t val_col) {
+        draw_text(120.0f, y, 0.86f, 0x04u, 180u, 0xFFC8CFD8u, label);
+        draw_text(314.0f, y, 0.86f, 0x00u, 0u, val_col, val);
+        y += 22.0f;
+    };
+
+    draw_pair("CONNECTION", status.c_str(), status_col);
+    draw_pair("USER ID", my_uid.c_str(), 0xFF8CE0FFu);
+    draw_pair("ROOM", room.c_str(), 0xFFF2F6FCu);
+    draw_pair("TOTAL ONLINE", total_buf, 0xFFFAEB73u);
+
+    y += 14.0f;
+    draw_text(226.0f, y, 1.00f, 0x00u, 0u, 0xFFE84848u, "ACTIVE PLAYERS BY CITY");
+    y += 30.0f;
+
+    draw_pair("SAN DIEGO", sd_buf, 0xFFF2F6FCu);
+    draw_pair("ATLANTA", atl_buf, 0xFFF2F6FCu);
+    draw_pair("DETROIT", det_buf, 0xFFF2F6FCu);
+    draw_pair("TOKYO", tok_buf, 0xFFF2F6FCu);
+
+    saved.Restore(ctx);
+}
+}  // namespace
+
+// uiScreen::Draw (__thiscall ret 0, vtable +0x20 on mcMenuCredits 0x004617B8):
+// Draws native MC3 Server Status text directly inside the menu render pass without Flash or overlays.
+extern "C" void sub_00200C00(X86Context& ctx, uint8_t* base) {
+    const uint32_t screen_va = ctx.ecx;
+    __imp__sub_00200C00(ctx, base);
+    if (online::IsServerStatusScreenOpen() &&
+        screen_va != 0u &&
+        game::safe_mem::Read32(screen_va, 0u) == 0x004617B8u &&
+        (game::safe_mem::Read8(screen_va + 0x44u, 0u) & 0x01u) != 0u) {
+        DrawNativeServerStatusScreen(ctx, base);
+    }
 }
 
 // Populate mcMenuGameOptions with Display, Quality, or Touchscreen Options rows when active,

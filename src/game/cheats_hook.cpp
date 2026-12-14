@@ -4932,6 +4932,17 @@ bool BeginOnlineLivePauseFrame(X86Context& ctx, uint8_t* base) {
     if (!g_online_cruise_active.load(std::memory_order_relaxed)) return false;
     if (game::Telemetry().in_save_screen.load(std::memory_order_relaxed)) return false;
 
+    // Only keep simulation live-unpaused in Online Free Cruise (ev_mode == 1) or a real
+    // multi-player race session (2+ players). Solo races behave as singleplayer and pause normally!
+    const uint32_t city_mgr = safe_mem::Read32(0x00533E24u, 0u);
+    const uint32_t cur_ev = (city_mgr && safe_mem::CanAccess(city_mgr + 0x04u, 4u))
+                                ? safe_mem::Read32(city_mgr + 0x04u, 0u)
+                                : 0u;
+    const uint32_t ev_mode = (cur_ev && safe_mem::CanAccess(cur_ev + 0x10u, 4u))
+                                 ? safe_mem::Read32(cur_ev + 0x10u, 0u)
+                                 : 0u;
+    if (ev_mode != 1u && !online::IsInOnlineRaceSession()) return false;
+
     const uint32_t state_mgr = safe_mem::Read32(0x00557ED0u, 0u);
     if (!state_mgr || !safe_mem::CanAccess(state_mgr, 0x10u)) return false;
     const uint32_t app_state = safe_mem::Read32(state_mgr + 0x04u, 0u);
@@ -6981,13 +6992,24 @@ X86_FUNC(sub_001D1550) {
             ? game::safe_mem::Read16(hookmen_va + 0x1300u + flare_idx * 2u, 0u)
             : 0u;
 
-    // 1. Simultaneous launch triggered by room host -> activate online race session & let MC3 launch natively!
+    // 1. Simultaneous launch triggered by room host -> let MC3 launch natively!
+    // If at least 1 other player joined the room, run as a live Multiplayer Race;
+    // if nobody else joined (solo/own race), treat as a Singleplayer Race so Pause freezes the game normally.
     if (t_pending_launch_race_id != 0u && race_id != 0u && race_id == t_pending_launch_race_id) {
         const std::vector<uint32_t> members = t_pending_launch_members;
         t_pending_launch_race_id = 0u;
         t_pending_launch_expire_ms = 0ull;
         t_pending_launch_members.clear();
-        online::SetOnlineRaceSession(true, race_id, members);
+        const uint32_t my_id = online::PlayerId();
+        size_t other_players = 0u;
+        for (uint32_t pid : members) {
+            if (pid != 0u && pid != my_id) ++other_players;
+        }
+        if (other_players > 0u) {
+            online::SetOnlineRaceSession(true, race_id, members);
+        } else {
+            online::SetOnlineRaceSession(false, 0u, {});
+        }
         if (game::safe_mem::CanAccess(hookmen_va + 0x1250u, 1u)) {
             game::cheats::WriteByteFlag(hookmen_va + 0x1250u, 1u);
         }
