@@ -137,6 +137,7 @@ X86_EXTERN_FUNC(__imp__sub_001C7860);
 X86_EXTERN_FUNC(__imp__sub_001D1550);
 X86_EXTERN_FUNC(__imp__sub_001D71C0);
 X86_EXTERN_FUNC(__imp__sub_001D8F20);
+X86_EXTERN_FUNC(sub_002D3FD0);
 
 namespace game::cheats {
 namespace {
@@ -6773,8 +6774,25 @@ void ResetOptionalRaceRoomUiState(X86Context& ctx, uint8_t* base) {
     }
 }
 
+uint32_t FindLiveHud2dFont() {
+    uint32_t node = game::safe_mem::Read32(0x00507E3Cu, 0u);
+    uint32_t fallback = 0u;
+    for (int i = 0; i < 48 && node != 0u; ++i) {
+        if (!game::safe_mem::CanAccess(node, 0x178u)) break;
+        const bool is_2d = (game::safe_mem::Read8(node + 0x60u, 0u) != 0u);
+        const bool has_pages = (game::safe_mem::Read16(node + 0x04u, 0u) > 0u);
+        if (is_2d && has_pages) {
+            if (node == t_hud_2d_font_va) return node;
+            if (fallback == 0u) fallback = node;
+        }
+        node = game::safe_mem::Read32(node + 0x174u, 0u);
+    }
+    t_hud_2d_font_va = fallback;
+    return fallback;
+}
+
 void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
-    if (t_in_native_chat_draw || t_hud_2d_font_va == 0u) return;
+    if (t_in_native_chat_draw) return;
     if (!game::Opt().online_mode || !online::IsConnected()) return;
     const auto& tel = game::Telemetry();
     if (static_cast<game::UiContext>(tel.ui_context.load(std::memory_order_relaxed)) != game::UiContext::Gameplay) {
@@ -6790,8 +6808,11 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
     online::CollectRecentChatMessages(msgs, 9000ull);
     if (msgs.empty()) return;
 
+    const uint32_t font_va = FindLiveHud2dFont();
+    if (!font_va) return;
+
     const uint32_t scratch = EnsureOptRaceUiScratch(ctx, base);
-    if (!scratch || !game::safe_mem::CanAccess(t_hud_2d_font_va + 0x60u, 4u)) return;
+    if (!scratch || !game::safe_mem::CanAccess(font_va + 0x60u, 4u)) return;
 
     const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
     const uint32_t call_esp = (saved.esp - 128u) & ~0xFu;
@@ -6799,21 +6820,38 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
         return;
     }
 
+    // Ensure MC3's 2D HUD ortho viewport & render state is active (same setup as hudHud::Draw).
+    ctx.esp = call_esp;
+    X86_PUSH32(0u);
+    sub_002D3FD0(ctx, base);
+
     const uint64_t now_ms = SteadyNowMs();
     const size_t start_i = (msgs.size() > 5u) ? (msgs.size() - 5u) : 0u;
 
     const uint32_t style_va = scratch + kNativeChatStyleOff;
     const uint32_t shadow_va = scratch + kNativeChatShadowOff;
     const uint32_t text_va = scratch + kNativeChatTextOff;
-    std::memset(base + style_va, 0, 0x40u);
-    std::memset(base + shadow_va, 0, 0x40u);
-    kernel::W32(style_va + 0x20u, 0x7FFFFFFFu);
-    kernel::W32(shadow_va + 0x20u, 0x7FFFFFFFu);
+    auto init_style = [&](uint32_t va) {
+        std::memset(base + va, 0, 0x40u);
+        kernel::W32(va + 0x00u, 0x04u);                 // Right-aligned in MC3 txtStringStyle
+        kernel::W32(va + 0x10u, 48u);                   // Line box height
+        kernel::W32(va + 0x18u, 300u);                  // Box width -> right edge at base_x + 300
+        kernel::W16(va + 0x1Cu, 0u);                    // Start char index
+        kernel::W32(va + 0x20u, 0x7FFFFFFFu);           // End char index
+        kernel::W32(va + 0x30u, FloatToBits(1.0f));     // Style scale_x multiplier (required!)
+        kernel::W32(va + 0x34u, FloatToBits(1.0f));     // Style scale_y multiplier (required!)
+    };
+    init_style(style_va);
+    init_style(shadow_va);
 
-    const uint32_t sx_bits = FloatToBits(0.82f);
-    const uint32_t sy_bits = FloatToBits(0.82f);
-    const float base_x = 24.0f;
-    float cur_y = 66.0f;
+    // Top-right HUD placement (640x480 virtual HUD coords: base_x=318 + width=300 => right edge at 618).
+    const uint32_t race_timer = game::safe_mem::Read32(0x00557EECu, 0u);
+    const uint32_t race_state = race_timer ? game::safe_mem::Read32(race_timer + 0x04u, 0u) : 0u;
+    const bool in_race_hud = online::IsInOnlineRaceSession() || race_state == 2u || race_state == 4u;
+    const uint32_t sx_bits = FloatToBits(0.85f);
+    const uint32_t sy_bits = FloatToBits(0.85f);
+    const float base_x = 318.0f;
+    float cur_y = in_race_hud ? 64.0f : 26.0f;
 
     t_in_native_chat_draw = true;
     for (size_t i = start_i; i < msgs.size(); ++i) {
@@ -6833,6 +6871,8 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
 
         // 1px black drop shadow for crisp readability over headlights/sky with zero box backdrop
         const uint32_t shadow_a = (a_byte * 210u) / 255u;
+        kernel::W32(shadow_va + 0x04u, 0u);
+        kernel::W32(shadow_va + 0x08u, 0u);
         kernel::W32(shadow_va + 0x38u, (shadow_a << 24));
         ctx.esp = call_esp;
         X86_PUSH32(0u);
@@ -6843,12 +6883,14 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
         X86_PUSH32(text_va);
         X86_PUSH32(FloatToBits(cur_y + 1.2f));
         X86_PUSH32(FloatToBits(base_x + 1.2f));
-        ctx.ecx = t_hud_2d_font_va;
+        ctx.ecx = font_va;
         X86_PUSH32(0u);
         __imp__sub_000EAE40(ctx, base);
 
-        // Foreground native MC3 text (green for system room events, crisp white for player chat)
+        // Foreground native MC3 HUD text (green for system room events, crisp white for player chat)
         const uint32_t rgb = m.is_system ? 0x0080FF98u : 0x00FFFFFFu;
+        kernel::W32(style_va + 0x04u, 0u);
+        kernel::W32(style_va + 0x08u, 0u);
         kernel::W32(style_va + 0x38u, (a_byte << 24) | rgb);
         ctx.esp = call_esp;
         X86_PUSH32(0u);
@@ -6859,7 +6901,7 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
         X86_PUSH32(text_va);
         X86_PUSH32(FloatToBits(cur_y));
         X86_PUSH32(FloatToBits(base_x));
-        ctx.ecx = t_hud_2d_font_va;
+        ctx.ecx = font_va;
         X86_PUSH32(0u);
         __imp__sub_000EAE40(ctx, base);
 
@@ -7029,7 +7071,7 @@ X86_FUNC(sub_001D1550) {
 X86_FUNC(sub_000EAE40) {
     if (!t_in_opt_flare_minibox && !t_in_native_chat_draw && ctx.ecx != 0u &&
         game::safe_mem::CanAccess(ctx.ecx + 0x60u, 1u) &&
-        game::safe_mem::Read8(ctx.ecx + 0x60u, 1u) == 0u) {
+        game::safe_mem::Read8(ctx.ecx + 0x60u, 0u) != 0u) {
         t_hud_2d_font_va = ctx.ecx;
     }
 
