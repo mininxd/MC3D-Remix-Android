@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::thread;
 
 use crate::bots::run_bot_simulator;
-use crate::client::{handle_client, run_udp_relay};
+use crate::client::{handle_client, run_udp_relay, run_ws_keepalive};
 use crate::config::Config;
 use crate::state::ServerState;
 
@@ -47,6 +47,11 @@ fn main() {
     {
         let bot_state = Arc::clone(&state);
         thread::spawn(move || run_bot_simulator(bot_state));
+    }
+
+    {
+        let ka_state = Arc::clone(&state);
+        thread::spawn(move || run_ws_keepalive(ka_state));
     }
 
     {

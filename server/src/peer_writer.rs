@@ -27,6 +27,7 @@ enum OutboundFrame {
     WsText(String),
     WsBinary(Vec<u8>),
     WsPong(Vec<u8>),
+    WsPing,
 }
 
 struct QueueState {
@@ -137,6 +138,17 @@ impl PeerWriter {
         }
     }
 
+    pub fn send_ws_ping(&self) {
+        if !self.is_websocket {
+            return;
+        }
+        if let Ok(mut q) = self.shared.state.lock() {
+            if q.push_control(OutboundFrame::WsPing) {
+                self.shared.cv.notify_one();
+            }
+        }
+    }
+
     pub fn send_ws_pong(&self, data: &[u8]) {
         if !self.is_websocket {
             return;
@@ -198,6 +210,7 @@ fn writer_loop(mut stream: TcpStream, shared: Arc<Shared>) {
             OutboundFrame::WsText(line) => write_ws_frame(&mut stream, 0x1, line.as_bytes()),
             OutboundFrame::WsBinary(data) => write_ws_frame(&mut stream, 0x2, &data),
             OutboundFrame::WsPong(data) => write_ws_frame(&mut stream, 0xA, &data),
+            OutboundFrame::WsPing => write_ws_frame(&mut stream, 0x9, b"mc3dr"),
         };
 
         if res.is_err() {

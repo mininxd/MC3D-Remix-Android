@@ -324,9 +324,28 @@ pub(crate) fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &s
     true
 }
 
+/// Dead-peer cutoff. Idle but healthy clients (no bots/peers => no traffic) are kept alive by the
+/// server's own 15 s WS ping (clients answer with a pong), so this only fires on truly dead sockets.
+const IDLE_READ_TIMEOUT_SECS: u64 = 120;
+
+pub(crate) fn run_ws_keepalive(state: Arc<ServerState>) {
+    loop {
+        std::thread::sleep(Duration::from_secs(15));
+        if let Ok(players) = state.players.lock() {
+            for p in players.values() {
+                if p.transport == Transport::WebSocket {
+                    if let Some(w) = p.writer.as_ref() {
+                        w.send_ws_ping();
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<ServerState>) {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(IDLE_READ_TIMEOUT_SECS)));
 
     let mut writer = match stream.try_clone() {
         Ok(s) => s,
