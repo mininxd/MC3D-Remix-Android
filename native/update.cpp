@@ -1,6 +1,7 @@
 // The options menu's update check and native Android input dialogs
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <mutex>
 #include <string>
 
@@ -8,6 +9,8 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_system.h>
+
+#include "host.h"
 
 namespace host {
 
@@ -114,7 +117,70 @@ bool ConsumeOnlineSettingsChanged(std::string* out_nickname, bool* has_nickname,
     return true;
 }
 
+namespace {
+std::mutex g_verify_mutex;
+VerifyStatusSnapshot g_verify_status{};
+std::atomic<bool> g_verify_screen_open{false};
+}  // namespace
+
+void StartVerifyFiles() {
+    WithActivity("verifyGameFiles", "()V", [](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m); });
+}
+
+void CancelVerifyFiles() {
+    WithActivity("cancelVerifyGameFiles", "()V", [](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m); });
+}
+
+void SetVerifyScreenOpen(bool open) {
+    g_verify_screen_open.store(open, std::memory_order_relaxed);
+}
+
+bool IsVerifyScreenOpen() {
+    return g_verify_screen_open.load(std::memory_order_relaxed);
+}
+
+VerifyStatusSnapshot GetVerifyStatus() {
+    std::lock_guard<std::mutex> lock(g_verify_mutex);
+    VerifyStatusSnapshot snap = g_verify_status;
+    snap.screen_open = g_verify_screen_open.load(std::memory_order_relaxed);
+    return snap;
+}
+
 }  // namespace host
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeOnVerifyProgress(
+    JNIEnv* env, jclass,
+    jint state, jint checked_files, jint total_files,
+    jint missing_files, jint repaired_files,
+    jlong bytes_done, jlong bytes_total, jfloat speed_mbps,
+    jboolean configured, jstring current_file, jstring message) {
+    auto to_utf8 = [env](jstring js) -> std::string {
+        if (!js) return {};
+        const char* chars = env->GetStringUTFChars(js, nullptr);
+        if (!chars) return {};
+        std::string out(chars);
+        env->ReleaseStringUTFChars(js, chars);
+        return out;
+    };
+    const std::string cur = to_utf8(current_file);
+    const std::string msg = to_utf8(message);
+    std::lock_guard<std::mutex> lock(host::g_verify_mutex);
+    host::g_verify_status.state = static_cast<int>(state);
+    host::g_verify_status.checked_files = static_cast<int>(checked_files);
+    host::g_verify_status.total_files = static_cast<int>(total_files);
+    host::g_verify_status.missing_files = static_cast<int>(missing_files);
+    host::g_verify_status.repaired_files = static_cast<int>(repaired_files);
+    host::g_verify_status.bytes_done = bytes_done > 0 ? static_cast<uint64_t>(bytes_done) : 0ull;
+    host::g_verify_status.bytes_total = bytes_total > 0 ? static_cast<uint64_t>(bytes_total) : 0ull;
+    host::g_verify_status.speed_mbps = static_cast<float>(speed_mbps);
+    host::g_verify_status.configured = (configured != JNI_FALSE);
+    host::g_verify_status.current_file = cur;
+    host::g_verify_status.message = msg;
+    const auto since = std::chrono::steady_clock::now().time_since_epoch();
+    host::g_verify_status.updated_ms =
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(since).count()) + 1ull;
+}
 
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeOnOnlineFieldEdited(

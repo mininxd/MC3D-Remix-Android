@@ -518,6 +518,7 @@ enum : int {
     kSteerStick = -13,  // Progressive NFSU2-style analog steering thumbstick
     kModeSwap = -14,    // NFSU2 top-right button: swap Buttons <-> Analog Stick
     kEditBtn = -15,     // NFSU2 top-right button: open/close Layout Editor
+    kQuickChat = -16,   // Online Quick Chat preset picker toggle button
     kAnalogA = 0,
     kAnalogB = 1,
     kAnalogX = 2,
@@ -561,6 +562,8 @@ enum class SvgIcon : uint8_t {
     CityRight,
     BrightMinus,
     BrightPlus,
+    Hydraulics,
+    Chat,
     Count,
 };
 
@@ -604,6 +607,8 @@ constexpr SvgSpec kSvgSpecs[kSvgIconCount] = {
     {"city-right",      192, 192},
     {"bright-minus",    192, 192},
     {"bright-plus",     192, 192},
+    {"hydraulics",      192, 192},
+    {"chat",            192, 192},
 };
 
 enum Skin : uint32_t { kOutline = 0, kSkins = 1 };
@@ -616,6 +621,8 @@ enum class When : uint8_t {
     PlayStick,
     PlayNos,
     PlaySpecial,
+    PlayHydraulics,
+    PlayOnline,
     AlwaysActive,
     MainMenuOnly,
     MenusAndGarage,
@@ -670,6 +677,8 @@ constexpr Button kButtons[] = {
     {"city_right",   "Next City",      SvgIcon::CityRight,      kAnalogRT,     game::GameAction::Count,          When::CityMap,        1.0f,           false, false},
     {"bright_minus", "Brightness -",   SvgIcon::BrightMinus,    kAnalogWhite,  game::GameAction::Count,          When::GarageColor,    1.0f,           false, false},
     {"bright_plus",  "Brightness +",   SvgIcon::BrightPlus,     kAnalogBlack,  game::GameAction::Count,          When::GarageColor,    1.0f,           false, false},
+    {"hydraulics",   "Hydraulics",     SvgIcon::Hydraulics,     kBit + 1,      game::GameAction::Hydraulics,     When::PlayHydraulics, 1.0f,           false, false},
+    {"quick_chat",   "Quick Chat",     SvgIcon::Chat,           kQuickChat,    game::GameAction::Count,          When::PlayOnline,     1.0f,           false, false},
 };
 
 constexpr size_t kButtonCount = std::size(kButtons);
@@ -701,6 +710,8 @@ constexpr size_t kIdxCityLeft = 24;
 constexpr size_t kIdxCityRight = 25;
 constexpr size_t kIdxBrightMinus = 26;
 constexpr size_t kIdxBrightPlus = 27;
+constexpr size_t kIdxHydraulics = 28;
+constexpr size_t kIdxQuickChat = 29;
 
 // Screen-percentage placement:
 //   x, y in [0..1] screen shares
@@ -749,6 +760,8 @@ Layout ComputeDefaultLayout(float, float) {
     L[kIdxCityRight]      = {0.1900f, 0.1450f, 0.0920f, false};
     L[kIdxBrightMinus]    = {0.3500f, 0.6250f, 0.0657f, false};
     L[kIdxBrightPlus]     = {0.3500f, 0.8250f, 0.0657f, false};
+    L[kIdxHydraulics]     = {0.3750f, 0.6750f, 0.0645f, false};
+    L[kIdxQuickChat]      = {0.3500f, 0.0750f, 0.0645f, false};
     return L;
 }
 
@@ -1132,7 +1145,7 @@ bool IsOrbitContext(game::UiContext ctx) {
 
 bool IsGameplayButton(When w) {
     return w == When::Play || w == When::PlayCar || w == When::PlaySteerBtn || w == When::PlayStick ||
-           w == When::PlayNos || w == When::PlaySpecial ||
+           w == When::PlayNos || w == When::PlaySpecial || w == When::PlayHydraulics || w == When::PlayOnline ||
            w == When::AlwaysActive;
 }
 
@@ -1212,6 +1225,17 @@ bool ButtonShown(size_t i) {
         case When::PlaySpecial:
             return ctx == game::UiContext::Gameplay &&
                    game::Telemetry().special_ready.load(std::memory_order_relaxed);
+        case When::PlayHydraulics:
+            return ctx == game::UiContext::Gameplay &&
+                   game::Telemetry().has_hydraulics.load(std::memory_order_relaxed);
+        case When::PlayOnline: {
+            if (!game::Opt().online_mode || !online::IsConnected()) return false;
+            if (ctx != game::UiContext::Gameplay) return false;
+            const auto& tel = game::Telemetry();
+            return !tel.in_city_map.load(std::memory_order_relaxed) &&
+                   !tel.in_game_pause.load(std::memory_order_relaxed) &&
+                   !tel.in_save_screen.load(std::memory_order_relaxed);
+        }
     }
     return false;
 }
@@ -1601,7 +1625,7 @@ void UpdateAnalogStickLocked(float x, float y) {
 
 bool IsNoSlideButton(size_t b) {
     return b == kIdxPause || b == kIdxMap || b == kIdxModeSwap || b == kIdxEditBtn ||
-           b == kIdxDeleteSave || b == kIdxCityLeft || b == kIdxCityRight;
+           b == kIdxQuickChat || b == kIdxDeleteSave || b == kIdxCityLeft || b == kIdxCityRight;
 }
 
 bool TryPromoteLoadingFingerLocked(Finger& f, uint64_t now) {
@@ -1627,7 +1651,8 @@ bool TryPromoteLoadingFingerLocked(Finger& f, uint64_t now) {
 }
 
 // ============================================================================
-// Online Quick Chat HUD Feed + Compact 8-Preset Picker
+// Online Quick Chat 8-Preset Picker (anchored to kIdxQuickChat touchscreen button;
+// chat message text feed itself renders natively inside MC3's HUD via sub_000EAE40)
 // ============================================================================
 bool g_quick_chat_open = false;
 
@@ -1643,55 +1668,51 @@ bool QuickChatUiEligible(game::UiContext ctx) {
     return true;
 }
 
-void QuickChatButtonRect(float w, float h, float& x0, float& y0, float& x1, float& y1) {
-    const float s = UiScale(w, h);
-    x0 = 12.0f * s;
-    y0 = 10.0f * s;
-    x1 = x0 + 68.0f * s;
-    y1 = y0 + 28.0f * s;
-}
-
 void QuickChatItemRect(float w, float h, size_t idx, float& x0, float& y0, float& x1, float& y1) {
     const float s = UiScale(w, h);
-    float bx0, by0, bx1, by1;
-    QuickChatButtonRect(w, h, bx0, by0, bx1, by1);
+    float bx0 = 0.0f, by0 = 0.0f, bx1 = 0.0f, by1 = 0.0f;
+    ButtonRect(kIdxQuickChat, bx0, by0, bx1, by1);
     const float cell_w = 148.0f * s;
     const float cell_h = 28.0f * s;
     const float gap = 5.0f * s;
+    const float grid_w = cell_w * 2.0f + gap;
+    const float grid_h = cell_h * 4.0f + gap * 3.0f;
+
+    float origin_x = bx0;
+    if (origin_x + grid_w > w - 12.0f * s) {
+        origin_x = std::max(12.0f * s, bx1 - grid_w);
+    }
+    float origin_y = by1 + 8.0f * s;
+    if (origin_y + grid_h > h - 12.0f * s) {
+        origin_y = std::max(12.0f * s, by0 - grid_h - 8.0f * s);
+    }
+
     const size_t col = idx % 2u;
     const size_t row = idx / 2u;
-    x0 = bx0 + float(col) * (cell_w + gap);
-    y0 = by1 + 6.0f * s + float(row) * (cell_h + gap);
+    x0 = origin_x + float(col) * (cell_w + gap);
+    y0 = origin_y + float(row) * (cell_h + gap);
     x1 = x0 + cell_w;
     y1 = y0 + cell_h;
 }
 
-// Handle tap on Quick Chat toggle pill or preset item. Returns true if consumed.
+// Handle tap on Quick Chat preset item when picker is open. Returns true if consumed.
 bool HandleQuickChatTapLocked(float x, float y, game::UiContext ctx, int& out_send_preset) {
     out_send_preset = -1;
-    if (!QuickChatUiEligible(ctx)) {
+    if (!QuickChatUiEligible(ctx) || g_controls_hidden) {
         g_quick_chat_open = false;
         return false;
     }
+    if (!g_quick_chat_open) return false;
     const float w = Width();
     const float h = Height();
-    float bx0, by0, bx1, by1;
-    QuickChatButtonRect(w, h, bx0, by0, bx1, by1);
-    const float pad = 6.0f * UiScale(w, h);
-    if (x >= bx0 - pad && x <= bx1 + pad && y >= by0 - pad && y <= by1 + pad) {
-        g_quick_chat_open = !g_quick_chat_open;
-        return true;
-    }
-    if (g_quick_chat_open) {
-        const int count = online::QuickChatPresetCount();
-        for (int i = 0; i < count; ++i) {
-            float ix0, iy0, ix1, iy1;
-            QuickChatItemRect(w, h, static_cast<size_t>(i), ix0, iy0, ix1, iy1);
-            if (x >= ix0 && x <= ix1 && y >= iy0 && y <= iy1) {
-                out_send_preset = i;
-                g_quick_chat_open = false;
-                return true;
-            }
+    const int count = online::QuickChatPresetCount();
+    for (int i = 0; i < count; ++i) {
+        float ix0, iy0, ix1, iy1;
+        QuickChatItemRect(w, h, static_cast<size_t>(i), ix0, iy0, ix1, iy1);
+        if (x >= ix0 && x <= ix1 && y >= iy0 && y <= iy1) {
+            out_send_preset = i;
+            g_quick_chat_open = false;
+            return true;
         }
     }
     return false;
@@ -1955,9 +1976,9 @@ void FingerMove(SDL_FingerID id, float x, float y) {
             continue;
         }
         if (f.role == Role::Button) {
-            // Exact NFSU2 non-sliding header buttons (Mode Swap, Layout Settings, Pause, Map)
+            // Exact NFSU2 non-sliding header buttons (Mode Swap, Layout Settings, Pause, Map, Quick Chat)
             if (f.button < kButtonCount &&
-                (f.button == kIdxModeSwap || f.button == kIdxEditBtn || f.button == kIdxMap)) {
+                (f.button == kIdxModeSwap || f.button == kIdxEditBtn || f.button == kIdxMap || f.button == kIdxQuickChat)) {
                 continue;
             }
             // Skip redundant 24-button HitButton() scans on sub-pixel touch jitter (240Hz digitizer noise)
@@ -2089,6 +2110,7 @@ void FingerMove(SDL_FingerID id, float x, float y) {
 void FingerUp(SDL_FingerID id) {
     bool open_editor = false;
     bool toggle_mode = false;
+    bool toggle_quick_chat = false;
     const uint64_t now = NowMs();
     const auto ctx = CurrentUiContext();
     for (const Finger& f : g_fingers) {
@@ -2100,6 +2122,7 @@ void FingerUp(SDL_FingerID id) {
             if (HitButton(f.x, f.y) == f.button) {
                 if (f.button == kIdxModeSwap) toggle_mode = true;
                 else if (f.button == kIdxEditBtn) open_editor = true;
+                else if (f.button == kIdxQuickChat) toggle_quick_chat = true;
             }
         }
         // If finger paused still for > 90ms before lifting, stop momentum cleanly (no unwanted drift)
@@ -2148,6 +2171,9 @@ void FingerUp(SDL_FingerID id) {
         Recount();
         OpenEditor();
         return;
+    }
+    if (toggle_quick_chat) {
+        g_quick_chat_open = QuickChatUiEligible(ctx) && !g_quick_chat_open;
     }
     if (toggle_mode) {
         const bool next_analog = !g_analog_stick;
@@ -2486,6 +2512,172 @@ void EmitServerStatusCreditsOverlay(std::vector<Quad>& out, float w, float h) {
     emit_pair("TOKYO", tok_buf, 0.96f, 0.97f, 1.0f);
 }
 
+void EmitVerifyFilesOverlay(std::vector<Quad>& out, float w, float h, uint64_t now_ms) {
+    if (!g_skin_ready.load(std::memory_order_relaxed)) return;
+    const host::VerifyStatusSnapshot st = host::GetVerifyStatus();
+
+    auto format_bytes = [](uint64_t bytes, char* buf, size_t n) {
+        if (bytes >= (1024ull * 1024ull * 1024ull)) {
+            std::snprintf(buf, n, "%.2f GB", double(bytes) / (1024.0 * 1024.0 * 1024.0));
+        } else {
+            std::snprintf(buf, n, "%.1f MB", double(bytes) / (1024.0 * 1024.0));
+        }
+    };
+
+    const char* state_label = "IDLE";
+    float sr = 0.78f, sg = 0.80f, sb = 0.84f;
+    if (st.state == 1) {
+        state_label = "CONNECTING TO S3";
+        sr = 0.98f; sg = 0.82f; sb = 0.36f;
+    } else if (st.state == 2) {
+        state_label = "VERIFYING FILES";
+        sr = 0.50f; sg = 0.84f; sb = 1.00f;
+    } else if (st.state == 3) {
+        state_label = "DOWNLOADING MISSING";
+        sr = 0.42f; sg = 0.95f; sb = 0.65f;
+    } else if (st.state == 4) {
+        state_label = (st.repaired_files > 0) ? "REPAIRED OK" : "ALL FILES VERIFIED";
+        sr = 0.45f; sg = 0.98f; sb = 0.62f;
+    } else if (st.state == 5) {
+        state_label = "FAILED";
+        sr = 0.98f; sg = 0.44f; sb = 0.44f;
+    }
+
+    // 1. Full Credits-style Verify Files stats panel when Options -> Verify Files screen is open
+    if (st.screen_open) {
+        const float stage_w = std::min(w, h * (4.0f / 3.0f));
+        const float panel_w = std::clamp(stage_w * 0.80f, w * 0.44f, w * 0.86f);
+        const float cx = w * 0.5f;
+        const float x0 = cx - panel_w * 0.5f;
+        const float x1 = cx + panel_w * 0.5f;
+
+        const float title_h = std::clamp(h * 0.032f, 17.0f, 38.0f);
+        const float line_h = std::clamp(h * 0.025f, 14.0f, 30.0f);
+        const float sub_h = std::clamp(h * 0.020f, 12.0f, 24.0f);
+        const float row_step = line_h * 1.62f;
+        const float pad_x = panel_w * 0.075f;
+        const float pad_y = line_h * 1.15f;
+
+        const float content_h = title_h * 1.35f + line_h * 0.65f + row_step * 6.0f +
+                                line_h * 1.4f + sub_h * 1.6f;
+        const float panel_h = content_h + pad_y * 2.0f;
+        const float y0 = std::max(h * 0.10f, h * 0.47f - panel_h * 0.5f);
+        const float y1 = y0 + panel_h;
+
+        EmitPanel(out, x0, y0, x1, y1, 0.03f, 0.04f, 0.06f, 0.78f, std::max(4.0f, h * 0.008f),
+                  1.0f, 1.0f, 1.0f, 1.0f, 0.14f);
+
+        const float left_x = x0 + pad_x;
+        const float right_x = x1 - pad_x;
+        float y = y0 + pad_y + title_h * 0.5f;
+
+        EmitTextCentered(out, cx, y, title_h, 0.96f, 0.97f, 1.0f, 0.98f, "VERIFY GAME FILES");
+        y += title_h * 0.85f;
+        EmitPanel(out, left_x, y, right_x, y + std::max(1.0f, h * 0.002f), 1.0f, 1.0f, 1.0f, 0.22f, 0.0f);
+        y += line_h * 0.95f;
+
+        auto emit_pair = [&](const char* label, const char* value, float vr, float vg, float vb) {
+            EmitTextLeft(out, left_x, y, line_h, 0.72f, 0.77f, 0.84f, 0.94f, label);
+            EmitTextRight(out, right_x, y, line_h, vr, vg, vb, 0.98f, value);
+            y += row_step;
+        };
+
+        char files_buf[48], miss_buf[48], bytes_buf[64], speed_buf[32], file_buf[48];
+        if (st.total_files > 0) {
+            std::snprintf(files_buf, sizeof(files_buf), "%d / %d", st.checked_files, st.total_files);
+        } else {
+            std::snprintf(files_buf, sizeof(files_buf), "%d", st.checked_files);
+        }
+        std::snprintf(miss_buf, sizeof(miss_buf), "%d / %d", st.repaired_files, st.missing_files);
+        if (st.bytes_total > 0ull) {
+            char b1[24], b2[24];
+            format_bytes(st.bytes_done, b1, sizeof(b1));
+            format_bytes(st.bytes_total, b2, sizeof(b2));
+            std::snprintf(bytes_buf, sizeof(bytes_buf), "%s / %s", b1, b2);
+        } else {
+            std::snprintf(bytes_buf, sizeof(bytes_buf), "--");
+        }
+        if (st.state == 3 && st.speed_mbps > 0.01f) {
+            std::snprintf(speed_buf, sizeof(speed_buf), "%.1f MB/S", double(st.speed_mbps));
+        } else {
+            std::snprintf(speed_buf, sizeof(speed_buf), "--");
+        }
+        if (!st.current_file.empty()) {
+            std::string cf = st.current_file;
+            if (cf.size() > 30u) cf = "..." + cf.substr(cf.size() - 27u);
+            std::snprintf(file_buf, sizeof(file_buf), "%s", cf.c_str());
+        } else {
+            std::snprintf(file_buf, sizeof(file_buf), "--");
+        }
+
+        emit_pair("STATUS", state_label, sr, sg, sb);
+        emit_pair("FILES CHECKED", files_buf, 0.96f, 0.97f, 1.0f);
+        emit_pair("REPAIRED / MISSING", miss_buf,
+                  st.missing_files > 0 ? 0.98f : 0.45f,
+                  st.missing_files > 0 ? 0.85f : 0.96f,
+                  st.missing_files > 0 ? 0.40f : 0.62f);
+        emit_pair("DOWNLOADED", bytes_buf, 0.95f, 0.97f, 1.0f);
+        emit_pair("SPEED", speed_buf, 0.55f, 0.88f, 1.0f);
+        emit_pair("CURRENT FILE", file_buf, 0.86f, 0.90f, 0.95f);
+
+        // Progress bar
+        float frac = 0.0f;
+        if (st.state == 4) {
+            frac = 1.0f;
+        } else if (st.state == 3 && st.bytes_total > 0ull) {
+            frac = std::clamp(float(double(st.bytes_done) / double(st.bytes_total)), 0.0f, 1.0f);
+        } else if (st.state == 2 && st.total_files > 0) {
+            frac = std::clamp(float(st.checked_files) / float(st.total_files), 0.0f, 1.0f);
+        }
+        const float bar_h = std::max(5.0f, h * 0.009f);
+        const float bar_y = y + line_h * 0.10f;
+        EmitPanel(out, left_x, bar_y, right_x, bar_y + bar_h, 1.0f, 1.0f, 1.0f, 0.14f, bar_h * 0.5f);
+        if (frac > 0.005f) {
+            EmitPanel(out, left_x, bar_y, left_x + (right_x - left_x) * frac, bar_y + bar_h,
+                      sr, sg, sb, 0.95f, bar_h * 0.5f);
+        }
+
+        const char* foot = !st.message.empty()
+                               ? st.message.c_str()
+                               : ((st.state >= 1 && st.state <= 3) ? "PRESS BACK TO CONTINUE IN BACKGROUND" : "");
+        if (foot[0]) {
+            EmitTextCentered(out, cx, bar_y + bar_h + sub_h * 1.15f, sub_h, sr, sg, sb, 0.92f, foot);
+        }
+        return;
+    }
+
+    // 2. Compact pure native text status banner while verifying/downloading in background (or 6s after finish)
+    const bool active = (st.state >= 1 && st.state <= 3);
+    const bool recent_done = (st.state == 4 || st.state == 5) &&
+                             st.updated_ms > 0ull && now_ms >= st.updated_ms &&
+                             (now_ms - st.updated_ms) < 6000ull;
+    if (!active && !recent_done) return;
+
+    char banner[160]{};
+    if (st.state == 1) {
+        std::snprintf(banner, sizeof(banner), "VERIFY FILES: CONNECTING TO STORAGE...");
+    } else if (st.state == 2) {
+        std::snprintf(banner, sizeof(banner), "VERIFYING FILES: %d / %d", st.checked_files, st.total_files);
+    } else if (st.state == 3) {
+        const int pct = st.bytes_total > 0ull
+                            ? std::clamp(int(double(st.bytes_done) * 100.0 / double(st.bytes_total)), 0, 100)
+                            : 0;
+        std::snprintf(banner, sizeof(banner), "DOWNLOADING MISSING FILES: %d%% (%d/%d) %.1f MB/S",
+                      pct, st.repaired_files, st.missing_files, double(st.speed_mbps));
+    } else if (!st.message.empty()) {
+        std::snprintf(banner, sizeof(banner), "VERIFY FILES: %s", st.message.c_str());
+    } else {
+        std::snprintf(banner, sizeof(banner), "VERIFY FILES: %s", state_label);
+    }
+
+    const float s = UiScale(w, h);
+    const float th = std::clamp(11.0f * s, 13.0f, h * 0.024f);
+    const float tx = 14.0f * s;
+    const float ty = h - 18.0f * s;
+    EmitTextLeft(out, tx + 1.2f, ty + 1.2f, th, 0.0f, 0.0f, 0.0f, 0.85f, banner);
+    EmitTextLeft(out, tx, ty, th, sr, sg, sb, 0.96f, banner);
+}
+
 void EmitDisplayLogsOverlay(std::vector<Quad>& out, float w, float h, bool touch_visible) {
     const uint32_t mode = game::Opt().display_logs;
     if (mode == 0u || !g_skin_ready.load(std::memory_order_relaxed)) return;
@@ -2608,110 +2800,25 @@ void EmitDisplayLogsOverlay(std::vector<Quad>& out, float w, float h, bool touch
     }
 }
 
-void EmitQuickChatOverlay(std::vector<Quad>& out, float w, float h,
-                          game::UiContext ctx,
-                          const std::vector<online::ChatMessage>& msgs,
-                          uint64_t now_ms,
-                          bool show_button) {
+void EmitQuickChatPicker(std::vector<Quad>& out, float w, float h, game::UiContext ctx) {
     if (!g_skin_ready.load(std::memory_order_relaxed)) return;
-    if (!QuickChatUiEligible(ctx)) {
+    if (!QuickChatUiEligible(ctx) || g_controls_hidden) {
         g_quick_chat_open = false;
         return;
     }
+    if (!g_quick_chat_open) return;
 
     const float s = UiScale(w, h);
-    float bx0, by0, bx1, by1;
-    QuickChatButtonRect(w, h, bx0, by0, bx1, by1);
-
-    if (show_button || g_quick_chat_open) {
-        const float r = g_quick_chat_open ? 0.12f : 0.05f;
-        const float g = g_quick_chat_open ? 0.24f : 0.06f;
-        const float b = g_quick_chat_open ? 0.16f : 0.08f;
-        const float br = g_quick_chat_open ? 0.30f : 0.40f;
-        const float bg = g_quick_chat_open ? 0.92f : 0.45f;
-        const float bb = g_quick_chat_open ? 0.46f : 0.52f;
-        EmitPanel(out, bx0, by0, bx1, by1, r, g, b, 0.68f, 6.0f * s,
-                  std::max(1.0f, 1.2f * s), br, bg, bb, 0.68f);
-        const float lbl_h = std::clamp(11.0f * s, 12.0f, h * 0.024f);
-        EmitTextCentered(out, (bx0 + bx1) * 0.5f, (by0 + by1) * 0.5f, lbl_h,
-                         g_quick_chat_open ? 0.55f : 0.96f,
-                         g_quick_chat_open ? 1.00f : 0.98f,
-                         g_quick_chat_open ? 0.68f : 1.00f,
-                         0.94f, g_quick_chat_open ? "CLOSE" : "CHAT");
-    }
-
-    float feed_top_y = by1 + 8.0f * s;
-    if (g_quick_chat_open) {
-        const int count = online::QuickChatPresetCount();
-        const float item_h = std::clamp(10.5f * s, 11.5f, h * 0.022f);
-        for (int i = 0; i < count; ++i) {
-            float ix0, iy0, ix1, iy1;
-            QuickChatItemRect(w, h, static_cast<size_t>(i), ix0, iy0, ix1, iy1);
-            EmitPanel(out, ix0, iy0, ix1, iy1,
-                      0.05f, 0.07f, 0.10f, 0.78f, 6.0f * s,
-                      std::max(1.0f, 1.0f * s), 0.30f, 0.62f, 0.85f, 0.55f);
-            EmitTextLeft(out, ix0 + 8.0f * s, (iy0 + iy1) * 0.5f, item_h,
-                         0.95f, 0.97f, 1.00f, 0.95f, online::QuickChatPresetText(i));
-            feed_top_y = std::max(feed_top_y, iy1 + 8.0f * s);
-        }
-    }
-
-    if (msgs.empty()) return;
-
-    const float line_h = std::clamp(11.0f * s, 13.0f, h * 0.025f);
-    const float line_gap = line_h * 0.36f;
-    const float pad_h = 8.0f * s;
-    const float pad_v = 5.0f * s;
-
-    const size_t start_i = (msgs.size() > 5u) ? (msgs.size() - 5u) : 0u;
-    float max_tw = 0.0f;
-    std::vector<std::string> formatted;
-    std::vector<float> alphas;
-    std::vector<bool> is_sys_vec;
-    formatted.reserve(5u);
-    alphas.reserve(5u);
-    is_sys_vec.reserve(5u);
-    for (size_t i = start_i; i < msgs.size(); ++i) {
-        const auto& m = msgs[i];
-        const uint64_t age_ms = (now_ms >= m.timestamp_ms) ? (now_ms - m.timestamp_ms) : 0ull;
-        if (age_ms >= 9000ull) continue;
-        float a = 1.0f;
-        if (age_ms > 7200ull) {
-            a = std::clamp(1.0f - float(age_ms - 7200ull) / 1800.0f, 0.0f, 1.0f);
-        }
-        if (a <= 0.02f) continue;
-        std::string line = m.is_system ? m.text : (m.sender + ": " + m.text);
-        if (line.size() > 56u) line.resize(56u);
-        max_tw = std::max(max_tw, MeasureTextWidth(line_h, line.c_str()));
-        formatted.push_back(std::move(line));
-        alphas.push_back(a);
-        is_sys_vec.push_back(m.is_system);
-    }
-    if (formatted.empty()) return;
-
-    float max_a = 0.0f;
-    for (float a : alphas) max_a = std::max(max_a, a);
-
-    const float box_w = std::min(w * 0.44f, max_tw + pad_h * 2.0f);
-    const float box_h = float(formatted.size()) * line_h + float(formatted.size() - 1u) * line_gap + pad_v * 2.0f;
-    const float x0 = bx0;
-    const float y0 = feed_top_y;
-    const float x1 = x0 + box_w;
-    const float y1 = y0 + box_h;
-
-    EmitPanel(out, x0, y0, x1, y1,
-              0.04f, 0.05f, 0.07f, 0.58f * max_a, 6.0f * s,
-              std::max(1.0f, 1.0f * s), 0.28f, 0.34f, 0.42f, 0.42f * max_a);
-
-    float cy = y0 + pad_v + line_h * 0.5f;
-    for (size_t k = 0; k < formatted.size(); ++k) {
-        const float a = alphas[k];
-        const bool is_sys = is_sys_vec[k];
-        const float r = is_sys ? 0.42f : 0.96f;
-        const float g = is_sys ? 1.00f : 0.97f;
-        const float b = is_sys ? 0.58f : 1.00f;
-        EmitTextLeft(out, x0 + pad_h, cy, line_h, r, g, b, 0.94f * a, formatted[k].c_str());
-        cy += line_h + line_gap;
+    const int count = online::QuickChatPresetCount();
+    const float item_h = std::clamp(10.5f * s, 11.5f, h * 0.022f);
+    for (int i = 0; i < count; ++i) {
+        float ix0, iy0, ix1, iy1;
+        QuickChatItemRect(w, h, static_cast<size_t>(i), ix0, iy0, ix1, iy1);
+        EmitPanel(out, ix0, iy0, ix1, iy1,
+                  0.05f, 0.07f, 0.10f, 0.80f, 6.0f * s,
+                  std::max(1.0f, 1.0f * s), 0.30f, 0.62f, 0.85f, 0.58f);
+        EmitTextLeft(out, ix0 + 8.0f * s, (iy0 + iy1) * 0.5f, item_h,
+                     0.95f, 0.97f, 1.00f, 0.96f, online::QuickChatPresetText(i));
     }
 }
 // ============================================================================
@@ -3242,7 +3349,7 @@ void Apply(int port, input::Pad& pad) {
     for (size_t i = 0; i < kButtonCount; i++) {
         if (!g_pressed[i]) continue;
         const int p = kButtons[i].press;
-        if (p == kModeSwap || p == kEditBtn || p == kSteerStick) continue;
+        if (p == kModeSwap || p == kEditBtn || p == kSteerStick || p == kQuickChat) continue;
         if ((i == kIdxCityLeft || i == kIdxCityRight) && city_btns_locked) continue;
         used = true;
         if (i == kIdxMap) continue;  // Handled by tap (mini-map) vs hold (Xbox Back -> full map)
@@ -3395,9 +3502,7 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
     // Collect online player arrows OUTSIDE g_lock so the Vulkan render thread never blocks Android touch
     // input (SDL_EVENT_FINGER_MOTION) or the game thread's ReadPad() while acquiring online_client's mutex!
     static thread_local std::vector<online::RemoteArrow> s_arrows;
-    static thread_local std::vector<online::ChatMessage> s_chat_msgs;
     s_arrows.clear();
-    s_chat_msgs.clear();
     {
         const auto ui_ctx = static_cast<game::UiContext>(game::Telemetry().ui_context.load(std::memory_order_relaxed));
         const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
@@ -3408,11 +3513,6 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
             (ui_ctx == game::UiContext::Gameplay || in_game_pause) &&
             !in_city_map && !in_save_screen) {
             online::CollectRemoteArrows(w_pre, h_pre, s_arrows);
-        }
-        if (g_skin_ready.load(std::memory_order_relaxed) &&
-            game::Opt().online_mode && ui_ctx == game::UiContext::Gameplay &&
-            !in_city_map && !in_game_pause && !in_save_screen) {
-            online::CollectRecentChatMessages(s_chat_msgs, 9000ull);
         }
     }
 
@@ -3463,9 +3563,9 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
             }
         }
         EmitServerStatusCreditsOverlay(out, w, h);
+        EmitVerifyFilesOverlay(out, w, h, now);
         EmitDisplayLogsOverlay(out, w, h, fade_alpha > 0.05f);
-        EmitQuickChatOverlay(out, w, h, CurrentUiContext(), s_chat_msgs, now,
-                             fade_alpha > 0.05f && !g_controls_hidden);
+        EmitQuickChatPicker(out, w, h, CurrentUiContext());
     }
 
     if (!editing && fade_alpha <= 0.004f) {
@@ -3676,6 +3776,17 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
                     tg = 0.941f;
                     tb = 0.533f;
                     ta = std::min(1.0f, eff_vis + 0.30f);
+                } else if (!editing && i == kIdxQuickChat && g_quick_chat_open) {
+                    tr = 0.42f;
+                    tg = 1.00f;
+                    tb = 0.58f;
+                    ta = std::min(1.0f, eff_vis + 0.25f);
+                } else if (!editing && i == kIdxHydraulics &&
+                           game::Telemetry().hydraulics_active.load(std::memory_order_relaxed)) {
+                    tr = 1.00f;
+                    tg = 0.86f;
+                    tb = 0.36f;
+                    ta = std::min(1.0f, eff_vis + 0.25f);
                 }
                 out.push_back(Quad{qx0, qy0, qx1, qy1, uv.u0, uv.v0, uv.u1, uv.v1,
                                    tr, tg, tb, ta, 0, 0, 0, 0, 0, 0, 0u});

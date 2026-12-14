@@ -16,6 +16,11 @@
 #include "game/guest_mem_safe.h"
 #include "kernel/memory.h"
 
+namespace host {
+void StartVerifyFiles();
+void SetVerifyScreenOpen(bool open);
+}  // namespace host
+
 extern "C" void __imp__sub_00154E40(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_0018C770(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_0018CAD0(X86Context& ctx, uint8_t* base);
@@ -64,6 +69,7 @@ constexpr uint32_t kActionTouchOptions = 0x7F4Eu;
 constexpr uint32_t kActionCheatCollections = 0x7F4Fu;
 constexpr uint32_t kActionServerStatus = 0x7F50u;
 constexpr uint32_t kActionOnlineOptions = 0x7F51u;
+constexpr uint32_t kActionVerifyFiles = 0x7F52u;
 constexpr uint32_t kFnMenuAction = 0x00163830u;
 constexpr uint32_t kFnSettingCallback = 0x0018DB10u;
 constexpr uint32_t kMaxListItems = 16u;
@@ -80,6 +86,7 @@ enum class NativePage : int {
     Networking = 6,
     ServerStatus = 7,
     OnlineOptions = 8,
+    VerifyFiles = 9,
 };
 
 std::atomic<int> g_native_page{static_cast<int>(NativePage::None)};
@@ -358,6 +365,7 @@ void AppendCustomOptionsFallback(X86Context& ctx, uint8_t* base) {
         if (!IsFrontendOptionsMenu() && game::Opt().online_mode) {
             AppendRootOptionItem(ctx, base, list_va, owner_va, kActionOnlineOptions, "Online Options");
         }
+        AppendRootOptionItem(ctx, base, list_va, owner_va, kActionVerifyFiles, "Verify Files");
     }
     if (!g_inserted_cheat_collections && IsFrontendOptionsMenu()) {
         AppendRootOptionItem(ctx, base, list_va, owner_va, kActionCheatCollections, "Cheat Collections");
@@ -549,6 +557,7 @@ void ApplyNativeScreenTitle(X86Context& ctx, uint8_t* base, NativePage page) {
         else if (page == NativePage::Networking) title = "Network";
         else if (page == NativePage::ServerStatus) title = "Stats";
         else if (page == NativePage::OnlineOptions) title = "Online";
+        else if (page == NativePage::VerifyFiles) title = "Verify";
         else title = "Touch";
     } else {
         if (page == NativePage::Display) title = "Display Options";
@@ -557,6 +566,7 @@ void ApplyNativeScreenTitle(X86Context& ctx, uint8_t* base, NativePage page) {
         else if (page == NativePage::Networking) title = "Networking";
         else if (page == NativePage::ServerStatus) title = "Server Status";
         else if (page == NativePage::OnlineOptions) title = "Online Options";
+        else if (page == NativePage::VerifyFiles) title = "Verify Files";
         else title = "Touchscreen";
     }
 
@@ -627,6 +637,7 @@ extern "C" void sub_0018C770(X86Context& ctx, uint8_t* base) {
     g_entering_networking.store(false, std::memory_order_relaxed);
     g_server_status_credits_active = false;
     online::SetServerStatusScreenOpen(false);
+    host::SetVerifyScreenOpen(false);
     g_last_mm_status_widget = 0u;
     g_last_mm_status_text.clear();
     ScopedMainMenuPopulate guard;
@@ -709,6 +720,9 @@ extern "C" void sub_00348D70(X86Context& ctx, uint8_t* base) {
                                      kActionOnlineOptions, "Online Options");
                 g_options_shift += 1u;
             }
+            AppendRootOptionItem(ctx, base, g_audio_list_va, g_audio_owner_va,
+                                 kActionVerifyFiles, "Verify Files");
+            g_options_shift += 1u;
             g_inserted_audio_subitems = true;
         }
     }
@@ -905,12 +919,18 @@ extern "C" void sub_00163830(X86Context& ctx, uint8_t* base) {
         online::RequestCityStats();
         if (game::safe_mem::CanAccess(ctx.esp + 4u, 4u)) X86_MEM32(ctx.esp + 4u) = kActionCredits;
         LOGI("[OK] options_menu: entering native Credits screen (0x42) for Server Status");
+    } else if (action == kActionVerifyFiles) {
+        g_native_page.store(static_cast<int>(NativePage::VerifyFiles));
+        host::StartVerifyFiles();
+        if (game::safe_mem::CanAccess(ctx.esp + 4u, 4u)) X86_MEM32(ctx.esp + 4u) = kActionCredits;
+        LOGI("[OK] options_menu: entering native Credits screen (0x42) for Verify Files");
     } else if ((action == kActionOptionsRoot || action == kActionGameOptions || action == kActionCredits) &&
                !g_backing_to_networking) {
         g_entering_networking.store(false, std::memory_order_relaxed);
         ClearNativeEntries();
-    g_native_page.store(static_cast<int>(NativePage::None));
+        g_native_page.store(static_cast<int>(NativePage::None));
         online::SetServerStatusScreenOpen(false);
+        host::SetVerifyScreenOpen(false);
     }
     __imp__sub_00163830(ctx, base);
 }
@@ -930,19 +950,22 @@ extern "C" void sub_00163C40(X86Context& ctx, uint8_t* base) {
     }
     ClearNativeEntries();
     online::SetServerStatusScreenOpen(false);
+    host::SetVerifyScreenOpen(false);
     g_entering_networking.store(false, std::memory_order_relaxed);
     g_native_page.store(static_cast<int>(NativePage::None), std::memory_order_relaxed);
     __imp__sub_00163C40(ctx, base);
 }
 
-// Native Credits screen (mcMenuCredits, action 0x42) overrides for Server Status:
+// Native Credits screen (mcMenuCredits, action 0x42) overrides for Server Status & Verify Files:
 // Leaves CMenuList empty (exact same as Credits), triggers bg_options.xbck Credits layout
 // (MenuOptionScreen=4, Showcredits=1, video=""), and enables our small 2-column left/right-aligned
-// Credits-style Server Status renderer in the exact Credits display area without touching Options -> Credits.
+// Credits-style overlay renderer in the exact Credits display area without touching Options -> Credits.
 // mcMenuCredits::OnEnter (__thiscall ret 0x04)
 extern "C" void sub_00186A30(X86Context& ctx, uint8_t* base) {
-    if (static_cast<NativePage>(g_native_page.load()) != NativePage::ServerStatus) {
+    const auto page = static_cast<NativePage>(g_native_page.load());
+    if (page != NativePage::ServerStatus && page != NativePage::VerifyFiles) {
         online::SetServerStatusScreenOpen(false);
+        host::SetVerifyScreenOpen(false);
         __imp__sub_00186A30(ctx, base);
         return;
     }
@@ -960,14 +983,17 @@ extern "C" void sub_00186A30(X86Context& ctx, uint8_t* base) {
 
 // mcMenuCredits::Update (__thiscall ret 0)
 extern "C" void sub_00186A80(X86Context& ctx, uint8_t* base) {
-    if (static_cast<NativePage>(g_native_page.load()) != NativePage::ServerStatus) {
+    const auto page = static_cast<NativePage>(g_native_page.load());
+    if (page != NativePage::ServerStatus && page != NativePage::VerifyFiles) {
         online::SetServerStatusScreenOpen(false);
+        host::SetVerifyScreenOpen(false);
         __imp__sub_00186A80(ctx, base);
         return;
     }
     const uint32_t screen_va = ctx.ecx;
     if (!screen_va || (game::safe_mem::Read8(screen_va + 0x44u, 0u) & 0x01u) == 0u) {
         online::SetServerStatusScreenOpen(false);
+        host::SetVerifyScreenOpen(false);
         ctx.esp += 4u;  // __thiscall ret 0
         return;
     }
@@ -979,6 +1005,7 @@ extern "C" void sub_00186A80(X86Context& ctx, uint8_t* base) {
 
     if (!owner_va || game::safe_mem::Read32(owner_va + 0xD8u, 0u) != kActionCredits) {
         online::SetServerStatusScreenOpen(false);
+        host::SetVerifyScreenOpen(false);
         CallWidgetVtblU32(ctx, base, screen_va, 0x64u, 0u);
         if (flash_mc) SetFlashIntVar(ctx, base, flash_mc, kFlashVarShowCredits, 0u);
         ctx.esp += 4u;  // __thiscall ret 0
@@ -993,7 +1020,8 @@ extern "C" void sub_00186A80(X86Context& ctx, uint8_t* base) {
             SetFlashIntVar(ctx, base, flash_mc, kFlashVarShowCredits, 1u);
         }
     }
-    online::SetServerStatusScreenOpen(ready_to_show);
+    online::SetServerStatusScreenOpen(page == NativePage::ServerStatus && ready_to_show);
+    host::SetVerifyScreenOpen(page == NativePage::VerifyFiles && ready_to_show);
 
     // Tail-call base mcMenuScreen::Update (identical to __imp__sub_00186A80).
     sub_00160B90(ctx, base);
@@ -1002,8 +1030,10 @@ extern "C" void sub_00186A80(X86Context& ctx, uint8_t* base) {
 // mcMenuCredits::OnExit (__thiscall ret 0x04)
 extern "C" void sub_001869D0(X86Context& ctx, uint8_t* base) {
     online::SetServerStatusScreenOpen(false);
+    host::SetVerifyScreenOpen(false);
+    const auto page = static_cast<NativePage>(g_native_page.load());
     if (g_server_status_credits_active || g_backing_to_networking ||
-        static_cast<NativePage>(g_native_page.load()) == NativePage::ServerStatus) {
+        page == NativePage::ServerStatus || page == NativePage::VerifyFiles) {
         g_server_status_credits_active = false;
         if (const uint32_t flash_mc = GetOptionsFlashMc()) {
             const uint32_t video_val = game::safe_mem::Read8(kGlobalPalFlag, 0u) ? kFlashValPal : kFlashValNtsc;

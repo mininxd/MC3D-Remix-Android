@@ -14,6 +14,7 @@ jobs:
   build:
     name: Build APK
     runs-on: ubuntu-latest
+    environment: u3_altare
     timeout-minutes: 300
     env:
       NDK_VERSION: 28.2.13676358
@@ -38,6 +39,11 @@ jobs:
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION"
 
       - name: Build Release APK
+        env:
+          S3_ENDPOINT: ${{ secrets.ENDPOINT }}
+          S3_REGION: ${{ secrets.REGION }}
+          S3_ACCESS_KEY: ${{ secrets.ACCESS_KEY }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.SECRET_ACCESS_KEY }}
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease

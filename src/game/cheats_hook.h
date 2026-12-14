@@ -21,5 +21,6 @@ bool IsOnlineCruiseActive();
 bool ShouldSkipOnlineRemoteGlowDraw();
 std::string ActiveSaveName();
 std::string EffectiveOnlineNickname();
+void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base);
 
 }  // namespace game::cheats

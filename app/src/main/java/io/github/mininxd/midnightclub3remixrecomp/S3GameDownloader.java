@@ -1,0 +1,579 @@
+package io.github.mininxd.midnightclub3remixrecomp;
+
+import android.util.Log;
+import android.util.Xml;
+
+import org.xmlpull.v1.XmlPullParser;
+
+import java.io.BufferedInputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URI;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TimeZone;
+import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+// Pure-Java S3 SigV4 verifier & downloader for MC3D game assets (read-only u3_altare bucket).
+// Supports paginated ListObjectsV2, size verification, automatic resume (skipping intact files),
+// atomic .part writes, and ordering default.xbe last so the engine never boots partial data.
+final class S3GameDownloader {
+    private static final String TAG = "MC3DS3";
+    private static final String USER_AGENT = "MC3DR-Android/1.3";
+    private static final int CONNECT_TIMEOUT_MS = 15000;
+    private static final int READ_TIMEOUT_MS = 30000;
+    private static final int IO_BUFFER_BYTES = 256 * 1024;
+    private static final int MAX_RETRIES = 3;
+
+    static final int STATE_IDLE = 0;
+    static final int STATE_LISTING = 1;
+    static final int STATE_VERIFYING = 2;
+    static final int STATE_DOWNLOADING = 3;
+    static final int STATE_COMPLETE = 4;
+    static final int STATE_ERROR = 5;
+
+    static final class Progress {
+        final int state;
+        final int checkedFiles;
+        final int totalFiles;
+        final int missingFiles;
+        final int repairedFiles;
+        final long bytesDone;
+        final long bytesTotal;
+        final float speedMBps;
+        final String currentFile;
+        final String message;
+
+        Progress(int state, int checkedFiles, int totalFiles, int missingFiles, int repairedFiles,
+                 long bytesDone, long bytesTotal, float speedMBps, String currentFile, String message) {
+            this.state = state;
+            this.checkedFiles = checkedFiles;
+            this.totalFiles = totalFiles;
+            this.missingFiles = missingFiles;
+            this.repairedFiles = repairedFiles;
+            this.bytesDone = bytesDone;
+            this.bytesTotal = bytesTotal;
+            this.speedMBps = speedMBps;
+            this.currentFile = currentFile != null ? currentFile : "";
+            this.message = message != null ? message : "";
+        }
+    }
+
+    interface Listener {
+        void onProgress(Progress progress);
+    }
+
+    private static final class RemoteObject {
+        final String key;
+        final long size;
+
+        RemoteObject(String key, long size) {
+            this.key = key;
+            this.size = size;
+        }
+    }
+
+    private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean cancelled = new AtomicBoolean(false);
+
+    static boolean isConfigured() {
+        return !isEmpty(BuildConfig.S3_ENDPOINT)
+                && !isEmpty(BuildConfig.S3_ACCESS_KEY)
+                && !isEmpty(BuildConfig.S3_SECRET_ACCESS_KEY)
+                && !isEmpty(BuildConfig.S3_BUCKET);
+    }
+
+    boolean isRunning() {
+        return running.get();
+    }
+
+    void cancel() {
+        cancelled.set(true);
+    }
+
+    void verifyAndRepair(final File targetDir, final Listener listener) {
+        if (!running.compareAndSet(false, true)) {
+            return;
+        }
+        cancelled.set(false);
+        Thread worker = new Thread(() -> {
+            try {
+                runInternal(targetDir, listener);
+            } catch (Throwable t) {
+                Log.e(TAG, "S3 verify/download failed", t);
+                String msg = t.getMessage();
+                if (msg == null || msg.trim().isEmpty()) {
+                    msg = t.getClass().getSimpleName();
+                }
+                emit(listener, new Progress(STATE_ERROR, 0, 0, 0, 0, 0L, 0L, 0f, "", msg));
+            } finally {
+                running.set(false);
+            }
+        }, "MC3D-S3-Verify");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private void runInternal(File targetDir, Listener listener) throws Exception {
+        if (!isConfigured()) {
+            emit(listener, new Progress(STATE_ERROR, 0, 0, 0, 0, 0L, 0L, 0f, "",
+                    "S3 storage is not configured in this build"));
+            return;
+        }
+        if (targetDir == null) {
+            emit(listener, new Progress(STATE_ERROR, 0, 0, 0, 0, 0L, 0L, 0f, "",
+                    "No writable game folder available"));
+            return;
+        }
+        if (!targetDir.exists() && !targetDir.mkdirs()) {
+            throw new IOException("Cannot create folder: " + targetDir.getAbsolutePath());
+        }
+
+        emit(listener, new Progress(STATE_LISTING, 0, 0, 0, 0, 0L, 0L, 0f, "",
+                "FETCHING FILE MANIFEST..."));
+
+        List<RemoteObject> objects = listAllObjects();
+        if (cancelled.get()) {
+            emit(listener, new Progress(STATE_ERROR, 0, objects.size(), 0, 0, 0L, 0L, 0f, "", "CANCELLED"));
+            return;
+        }
+        if (objects.isEmpty()) {
+            throw new IOException("Remote S3 bucket returned 0 game files");
+        }
+
+        final int totalFiles = objects.size();
+        List<RemoteObject> missing = new ArrayList<>();
+        long bytesTotal = 0L;
+        long lastEmitMs = 0L;
+        int checked = 0;
+
+        for (RemoteObject obj : objects) {
+            if (cancelled.get()) {
+                emit(listener, new Progress(STATE_ERROR, checked, totalFiles, missing.size(), 0,
+                        0L, bytesTotal, 0f, obj.key, "CANCELLED"));
+                return;
+            }
+            File local = safeResolve(targetDir, obj.key);
+            if (local != null) {
+                boolean intact = local.isFile() && local.length() == obj.size;
+                if (!intact) {
+                    missing.add(obj);
+                    bytesTotal += Math.max(0L, obj.size);
+                }
+            }
+            checked++;
+            long now = System.currentTimeMillis();
+            if (now - lastEmitMs >= 60L || checked == totalFiles) {
+                lastEmitMs = now;
+                emit(listener, new Progress(STATE_VERIFYING, checked, totalFiles, missing.size(), 0,
+                        0L, bytesTotal, 0f, obj.key,
+                        "VERIFYING " + checked + " / " + totalFiles + " FILES"));
+            }
+        }
+
+        if (missing.isEmpty()) {
+            emit(listener, new Progress(STATE_COMPLETE, totalFiles, totalFiles, 0, 0,
+                    0L, 0L, 0f, "", "ALL " + totalFiles + " FILES VERIFIED OK"));
+            return;
+        }
+
+        // Order default.xbe LAST so native/game_files.cpp never boots before all assets are downloaded.
+        Collections.sort(missing, Comparator.comparing((RemoteObject o) ->
+                "default.xbe".equalsIgnoreCase(o.key) ? 1 : 0).thenComparing(o -> o.key));
+
+        final int missingCount = missing.size();
+        int repaired = 0;
+        long bytesDone = 0L;
+        long startNs = System.nanoTime();
+        long speedSampleNs = startNs;
+        long speedSampleBytes = 0L;
+        float speedMBps = 0f;
+        byte[] buf = new byte[IO_BUFFER_BYTES];
+
+        for (RemoteObject obj : missing) {
+            if (cancelled.get()) {
+                emit(listener, new Progress(STATE_ERROR, totalFiles, totalFiles, missingCount, repaired,
+                        bytesDone, bytesTotal, 0f, obj.key, "CANCELLED"));
+                return;
+            }
+            File dst = safeResolve(targetDir, obj.key);
+            if (dst == null) continue;
+            File parent = dst.getParentFile();
+            if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                throw new IOException("Cannot create directory: " + parent.getAbsolutePath());
+            }
+
+            final long baseBytesDone = bytesDone;
+            final int curRepaired = repaired;
+            final long[] lastFileEmit = {0L};
+            final long[] speedNsRef = {speedSampleNs};
+            final long[] speedBytesRef = {speedSampleBytes};
+            final float[] speedRef = {speedMBps};
+
+            long written = downloadObjectWithRetry(obj, dst, buf, fileBytes -> {
+                long curTotalDone = baseBytesDone + fileBytes;
+                long nowMs = System.currentTimeMillis();
+                if (nowMs - lastFileEmit[0] >= 100L) {
+                    lastFileEmit[0] = nowMs;
+                    long nowNs = System.nanoTime();
+                    long dtNs = nowNs - speedNsRef[0];
+                    if (dtNs >= 350_000_000L) {
+                        long dBytes = curTotalDone - speedBytesRef[0];
+                        speedRef[0] = (float) ((dBytes / (1024.0 * 1024.0)) / (dtNs / 1_000_000_000.0));
+                        speedNsRef[0] = nowNs;
+                        speedBytesRef[0] = curTotalDone;
+                    }
+                    int pct = bytesTotal > 0L ? (int) Math.min(100L, (curTotalDone * 100L) / bytesTotal) : 0;
+                    emit(listener, new Progress(STATE_DOWNLOADING, totalFiles, totalFiles, missingCount, curRepaired,
+                            curTotalDone, bytesTotal, speedRef[0], obj.key,
+                            "DOWNLOADING " + pct + "% (" + (curRepaired + 1) + "/" + missingCount + ")"));
+                }
+            });
+
+            speedSampleNs = speedNsRef[0];
+            speedSampleBytes = speedBytesRef[0];
+            speedMBps = speedRef[0];
+            bytesDone += written;
+            repaired++;
+
+            int pct = bytesTotal > 0L ? (int) Math.min(100L, (bytesDone * 100L) / bytesTotal) : 100;
+            emit(listener, new Progress(STATE_DOWNLOADING, totalFiles, totalFiles, missingCount, repaired,
+                    bytesDone, bytesTotal, speedMBps, obj.key,
+                    "DOWNLOADING " + pct + "% (" + repaired + "/" + missingCount + ")"));
+        }
+
+        emit(listener, new Progress(STATE_COMPLETE, totalFiles, totalFiles, missingCount, repaired,
+                bytesDone, bytesTotal, 0f, "",
+                "DOWNLOADED " + repaired + " MISSING FILES OK"));
+    }
+
+    private interface BytesCallback {
+        void onBytes(long fileBytesSoFar);
+    }
+
+    private long downloadObjectWithRetry(RemoteObject obj, File dst, byte[] buf, BytesCallback cb) throws Exception {
+        IOException lastErr = null;
+        for (int attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+            if (cancelled.get()) {
+                throw new IOException("Cancelled");
+            }
+            File part = new File(dst.getParentFile(), dst.getName() + ".part");
+            try {
+                long written = downloadObjectOnce(obj, part, buf, cb);
+                if (obj.size >= 0L && written != obj.size) {
+                    throw new IOException("Size mismatch for " + obj.key + ": got " + written + ", expected " + obj.size);
+                }
+                if (dst.exists() && !dst.delete()) {
+                    Log.w(TAG, "Failed to delete existing file before rename: " + dst.getAbsolutePath());
+                }
+                if (!part.renameTo(dst)) {
+                    throw new IOException("Rename failed for " + dst.getAbsolutePath());
+                }
+                return written;
+            } catch (IOException e) {
+                lastErr = e;
+                //noinspection ResultOfMethodCallIgnored
+                part.delete();
+                if (cancelled.get() || attempt >= MAX_RETRIES) {
+                    throw e;
+                }
+                Log.w(TAG, "Retry " + attempt + "/" + MAX_RETRIES + " for " + obj.key + ": " + e.getMessage());
+                try {
+                    Thread.sleep(attempt == 1 ? 500L : 1500L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted", ie);
+                }
+            }
+        }
+        throw lastErr != null ? lastErr : new IOException("Download failed: " + obj.key);
+    }
+
+    private long downloadObjectOnce(RemoteObject obj, File partFile, byte[] buf, BytesCallback cb) throws Exception {
+        HttpURLConnection conn = openSignedGet(obj.key, Collections.emptyMap());
+        try {
+            int code = conn.getResponseCode();
+            if (code != HttpURLConnection.HTTP_OK) {
+                throw new IOException("HTTP " + code + " downloading " + obj.key);
+            }
+            long total = 0L;
+            try (InputStream in = new BufferedInputStream(conn.getInputStream(), IO_BUFFER_BYTES);
+                 FileOutputStream out = new FileOutputStream(partFile)) {
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    if (cancelled.get()) {
+                        throw new IOException("Cancelled");
+                    }
+                    out.write(buf, 0, n);
+                    total += n;
+                    cb.onBytes(total);
+                }
+                out.flush();
+            }
+            return total;
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private List<RemoteObject> listAllObjects() throws Exception {
+        List<RemoteObject> out = new ArrayList<>(1024);
+        String token = null;
+        while (!cancelled.get()) {
+            Map<String, String> query = new TreeMap<>();
+            query.put("list-type", "2");
+            if (token != null && !token.isEmpty()) {
+                query.put("continuation-token", token);
+            }
+            HttpURLConnection conn = openSignedGet("", query);
+            try {
+                int code = conn.getResponseCode();
+                if (code != HttpURLConnection.HTTP_OK) {
+                    throw new IOException("HTTP " + code + " listing S3 bucket");
+                }
+                try (InputStream in = new BufferedInputStream(conn.getInputStream(), 65536)) {
+                    token = parseListObjectsXml(in, out);
+                }
+            } finally {
+                conn.disconnect();
+            }
+            if (token == null || token.isEmpty()) {
+                break;
+            }
+        }
+        return out;
+    }
+
+    private static String parseListObjectsXml(InputStream in, List<RemoteObject> out) throws Exception {
+        XmlPullParser p = Xml.newPullParser();
+        p.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false);
+        p.setInput(in, "UTF-8");
+
+        boolean inContents = false;
+        boolean truncated = false;
+        String nextToken = null;
+        String key = null;
+        long size = -1L;
+        String tag = null;
+
+        int ev = p.getEventType();
+        while (ev != XmlPullParser.END_DOCUMENT) {
+            if (ev == XmlPullParser.START_TAG) {
+                tag = p.getName();
+                if ("Contents".equals(tag)) {
+                    inContents = true;
+                    key = null;
+                    size = -1L;
+                }
+            } else if (ev == XmlPullParser.TEXT) {
+                String text = p.getText();
+                if (text != null && tag != null) {
+                    if (inContents) {
+                        if ("Key".equals(tag)) {
+                            key = (key == null) ? text : (key + text);
+                        } else if ("Size".equals(tag)) {
+                            try {
+                                size = Long.parseLong(text.trim());
+                            } catch (NumberFormatException ignored) {
+                            }
+                        }
+                    } else {
+                        if ("IsTruncated".equals(tag)) {
+                            truncated = "true".equalsIgnoreCase(text.trim());
+                        } else if ("NextContinuationToken".equals(tag)) {
+                            nextToken = (nextToken == null) ? text : (nextToken + text);
+                        }
+                    }
+                }
+            } else if (ev == XmlPullParser.END_TAG) {
+                String endTag = p.getName();
+                if ("Contents".equals(endTag)) {
+                    if (key != null && !key.isEmpty() && !key.endsWith("/") && size >= 0L) {
+                        out.add(new RemoteObject(key, size));
+                    }
+                    inContents = false;
+                }
+                tag = null;
+            }
+            ev = p.next();
+        }
+        return truncated ? nextToken : null;
+    }
+
+    private static HttpURLConnection openSignedGet(String objectKey, Map<String, String> queryParams) throws Exception {
+        String endpoint = BuildConfig.S3_ENDPOINT.trim();
+        while (endpoint.endsWith("/")) {
+            endpoint = endpoint.substring(0, endpoint.length() - 1);
+        }
+        URI uri = new URI(endpoint);
+        String host = uri.getHost();
+        if (uri.getPort() > 0 && uri.getPort() != 80 && uri.getPort() != 443) {
+            host = host + ":" + uri.getPort();
+        }
+        String region = isEmpty(BuildConfig.S3_REGION) ? "auto" : BuildConfig.S3_REGION.trim();
+        String bucket = BuildConfig.S3_BUCKET.trim();
+
+        String canonicalUri = "/" + encodeRfc3986(bucket);
+        if (objectKey != null && !objectKey.isEmpty()) {
+            canonicalUri = canonicalUri + "/" + encodeKeyPath(objectKey);
+        }
+
+        StringBuilder canonicalQuery = new StringBuilder();
+        if (queryParams != null && !queryParams.isEmpty()) {
+            TreeMap<String, String> sorted = new TreeMap<>(queryParams);
+            boolean first = true;
+            for (Map.Entry<String, String> e : sorted.entrySet()) {
+                if (!first) canonicalQuery.append('&');
+                first = false;
+                canonicalQuery.append(encodeRfc3986(e.getKey()))
+                        .append('=')
+                        .append(encodeRfc3986(e.getValue() != null ? e.getValue() : ""));
+            }
+        }
+
+        Date now = new Date();
+        SimpleDateFormat amzFmt = new SimpleDateFormat("yyyyMMdd'T'HHmmss'Z'", Locale.US);
+        amzFmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+        SimpleDateFormat dateFmt = new SimpleDateFormat("yyyyMMdd", Locale.US);
+        dateFmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+        String amzDate = amzFmt.format(now);
+        String dateStamp = dateFmt.format(now);
+
+        final String payloadHash = "UNSIGNED-PAYLOAD";
+        String canonicalHeaders = "host:" + host + "\n"
+                + "x-amz-content-sha256:" + payloadHash + "\n"
+                + "x-amz-date:" + amzDate + "\n";
+        final String signedHeaders = "host;x-amz-content-sha256;x-amz-date";
+
+        String canonicalRequest = "GET\n"
+                + canonicalUri + "\n"
+                + canonicalQuery + "\n"
+                + canonicalHeaders + "\n"
+                + signedHeaders + "\n"
+                + payloadHash;
+
+        String credentialScope = dateStamp + "/" + region + "/s3/aws4_request";
+        String stringToSign = "AWS4-HMAC-SHA256\n"
+                + amzDate + "\n"
+                + credentialScope + "\n"
+                + sha256Hex(canonicalRequest.getBytes(StandardCharsets.UTF_8));
+
+        byte[] signingKey = getSignatureKey(BuildConfig.S3_SECRET_ACCESS_KEY, dateStamp, region, "s3");
+        String signature = hexLower(hmacSha256(signingKey, stringToSign));
+
+        String authorization = "AWS4-HMAC-SHA256 Credential=" + BuildConfig.S3_ACCESS_KEY + "/" + credentialScope
+                + ", SignedHeaders=" + signedHeaders
+                + ", Signature=" + signature;
+
+        String fullUrl = endpoint + canonicalUri + (canonicalQuery.length() > 0 ? "?" + canonicalQuery : "");
+        HttpURLConnection conn = (HttpURLConnection) new URL(fullUrl).openConnection();
+        conn.setRequestMethod("GET");
+        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+        conn.setReadTimeout(READ_TIMEOUT_MS);
+        conn.setRequestProperty("User-Agent", USER_AGENT);
+        conn.setRequestProperty("Host", host);
+        conn.setRequestProperty("x-amz-date", amzDate);
+        conn.setRequestProperty("x-amz-content-sha256", payloadHash);
+        conn.setRequestProperty("Authorization", authorization);
+        return conn;
+    }
+
+    private static File safeResolve(File root, String key) {
+        if (key == null || key.isEmpty() || key.startsWith("/") || key.contains("..")) {
+            return null;
+        }
+        String rel = key.replace('\\', '/');
+        File out = new File(root, rel);
+        try {
+            String rootCanon = root.getCanonicalPath();
+            String outCanon = out.getCanonicalPath();
+            if (!outCanon.startsWith(rootCanon + File.separator) && !outCanon.equals(rootCanon)) {
+                return null;
+            }
+        } catch (IOException ignored) {
+        }
+        return out;
+    }
+
+    private static void emit(Listener listener, Progress p) {
+        if (listener != null) {
+            listener.onProgress(p);
+        }
+    }
+
+    private static boolean isEmpty(String s) {
+        return s == null || s.trim().isEmpty();
+    }
+
+    private static String encodeKeyPath(String key) {
+        String[] parts = key.split("/", -1);
+        StringBuilder sb = new StringBuilder(key.length() + 16);
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) sb.append('/');
+            sb.append(encodeRfc3986(parts[i]));
+        }
+        return sb.toString();
+    }
+
+    private static String encodeRfc3986(String input) {
+        byte[] bytes = input.getBytes(StandardCharsets.UTF_8);
+        StringBuilder sb = new StringBuilder(bytes.length + 8);
+        final char[] hex = "0123456789ABCDEF".toCharArray();
+        for (byte b : bytes) {
+            int c = b & 0xFF;
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                    || c == '-' || c == '_' || c == '.' || c == '~') {
+                sb.append((char) c);
+            } else {
+                sb.append('%').append(hex[c >>> 4]).append(hex[c & 0x0F]);
+            }
+        }
+        return sb.toString();
+    }
+
+    private static byte[] hmacSha256(byte[] key, String data) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(key, "HmacSHA256"));
+        return mac.doFinal(data.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static byte[] getSignatureKey(String secret, String dateStamp, String region, String service) throws Exception {
+        byte[] kSecret = ("AWS4" + secret).getBytes(StandardCharsets.UTF_8);
+        byte[] kDate = hmacSha256(kSecret, dateStamp);
+        byte[] kRegion = hmacSha256(kDate, region);
+        byte[] kService = hmacSha256(kRegion, service);
+        return hmacSha256(kService, "aws4_request");
+    }
+
+    private static String sha256Hex(byte[] data) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        return hexLower(md.digest(data));
+    }
+
+    private static String hexLower(byte[] bytes) {
+        final char[] hex = "0123456789abcdef".toCharArray();
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            out[i * 2] = hex[v >>> 4];
+            out[i * 2 + 1] = hex[v & 0x0F];
+        }
+        return new String(out);
+    }
+}

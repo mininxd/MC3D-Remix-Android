@@ -1,6 +1,7 @@
 #pragma once
 // What the Android host's parts share: the window, the app's lifecycle and the event routing
 #include <cstdint>
+#include <string>
 #include <vector>
 
 union SDL_Event;
@@ -69,6 +70,28 @@ struct DisplayLogsSnapshot {
 void SetGpuInfo(const char* name, uint32_t vk_major, uint32_t vk_minor);
 void UpdateDisplayLogs(const DisplayLogsFrame& frame);
 DisplayLogsSnapshot GetDisplayLogs();
+
+// Live S3 game-file verification & auto-repair telemetry (driven via JNI from S3GameDownloader.java)
+struct VerifyStatusSnapshot {
+    int state = 0;           // 0=Idle, 1=Listing, 2=Verifying, 3=Downloading, 4=Complete, 5=Error
+    int checked_files = 0;
+    int total_files = 0;
+    int missing_files = 0;
+    int repaired_files = 0;
+    uint64_t bytes_done = 0;
+    uint64_t bytes_total = 0;
+    float speed_mbps = 0.0f;
+    uint64_t updated_ms = 0;
+    bool screen_open = false;
+    bool configured = false;
+    std::string current_file;
+    std::string message;
+};
+void StartVerifyFiles();
+void CancelVerifyFiles();
+void SetVerifyScreenOpen(bool open);
+bool IsVerifyScreenOpen();
+VerifyStatusSnapshot GetVerifyStatus();
 
 }  // namespace host
 

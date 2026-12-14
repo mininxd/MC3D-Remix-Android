@@ -7,6 +7,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -16,17 +18,24 @@ import android.os.storage.StorageVolume;
 import android.provider.Settings;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.InputEvent;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
@@ -36,6 +45,7 @@ import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import android.util.Log;
 
 import org.libsdl.app.SDLActivity;
@@ -54,8 +64,11 @@ public class MC3DActivity extends SDLActivity {
     private boolean resumed;
     private UpdateChecker.Release update;  // a newer release not shown yet
     private final GameImporter importer = new GameImporter(this);
-    private boolean importing;  // the file picker or the copy is up: nothing else is asked meanwhile
+    private final S3GameDownloader s3Downloader = new S3GameDownloader();
+    private boolean importing;  // the file picker, extraction, or S3 auto-download is up
     private boolean checking;   // a check asked from the menu is under way
+    private boolean s3AutoTried; // startup S3 auto-download already started or switched to manual ISO
+    private View s3StartupOverlay;
     private final OnlineClient onlineClient = new OnlineClient();
 
     @Override
@@ -65,6 +78,10 @@ public class MC3DActivity extends SDLActivity {
 
     public static native void nativeRecordCrash(String category, String details);
     public static native void nativeOnOnlineFieldEdited(int field, String value);
+    public static native void nativeOnVerifyProgress(
+            int state, int checkedFiles, int totalFiles, int missingFiles, int repairedFiles,
+            long bytesDone, long bytesTotal, float speedMBps, boolean configured,
+            String currentFile, String message);
     private static native void nativeSetAudioPaused(boolean paused);
 
     private static void recordJavaCrash(Thread thread, Throwable throwable) {
@@ -335,8 +352,45 @@ public class MC3DActivity extends SDLActivity {
         onlineClient.uploadDiagnosticsSilently(url, username, uid);
     }
 
+    // Resolve the active game directory for Options -> Verify Files
+    private File resolveActiveGameDir() {
+        File shared = new File(Environment.getExternalStorageDirectory(), SHARED);
+        if (isGameExtracted(shared)) return shared;
+        if (isGameExtracted(new File(shared, "assets"))) return new File(shared, "assets");
+        for (File card : cardFolders()) {
+            if (isGameExtracted(card)) return card;
+            if (isGameExtracted(new File(card, "assets"))) return new File(card, "assets");
+        }
+        File own = getExternalFilesDir(null);
+        if (own != null && isGameExtracted(new File(own, "assets"))) return new File(own, "assets");
+        return hasStorageAccess() ? shared : (own != null ? new File(own, "assets") : shared);
+    }
+
+    private void forwardVerifyProgress(S3GameDownloader.Progress p) {
+        if (mBrokenLibraries) return;
+        try {
+            nativeOnVerifyProgress(
+                    p.state, p.checkedFiles, p.totalFiles, p.missingFiles, p.repairedFiles,
+                    p.bytesDone, p.bytesTotal, p.speedMBps, S3GameDownloader.isConfigured(),
+                    p.currentFile, p.message);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    // Called from native Options -> Verify Files on the game thread
+    public void verifyGameFiles() {
+        if (s3Downloader.isRunning()) return;
+        File dir = resolveActiveGameDir();
+        s3Downloader.verifyAndRepair(dir, this::forwardVerifyProgress);
+    }
+
+    public void cancelVerifyGameFiles() {
+        s3Downloader.cancel();
+    }
+
     @Override
     protected void onDestroy() {
+        s3Downloader.cancel();
         onlineClient.disconnect();
         super.onDestroy();
     }
@@ -489,8 +543,229 @@ public class MC3DActivity extends SDLActivity {
             return;
         }
 
-        // 4. mc3dr folder or game does not exist: prompt to pick the ISO file
+        // 4. mc3dr folder or game does not exist: auto-download from S3 if configured, otherwise pick ISO
+        if (S3GameDownloader.isConfigured() && !s3AutoTried) {
+            s3AutoTried = true;
+            startS3AutoDownload(shared);
+            return;
+        }
         promptPickIso();
+    }
+
+    private static String formatSize(long bytes) {
+        if (bytes >= (1024L * 1024L * 1024L)) {
+            return String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0));
+        }
+        return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
+    }
+
+    private void dismissS3StartupOverlay() {
+        runOnUiThread(() -> {
+            if (s3StartupOverlay != null && s3StartupOverlay.getParent() instanceof ViewGroup) {
+                ((ViewGroup) s3StartupOverlay.getParent()).removeView(s3StartupOverlay);
+            }
+            s3StartupOverlay = null;
+        });
+    }
+
+    // Clean fullscreen native-style stats screen during startup auto-download (no AlertDialog popup)
+    private void startS3AutoDownload(final File targetDir) {
+        if (isFinishing() || mLayout == null) {
+            promptPickIso();
+            return;
+        }
+        importing = true;
+        runOnUiThread(() -> {
+            if (isFinishing() || mLayout == null) {
+                importing = false;
+                return;
+            }
+            if (s3StartupOverlay != null && s3StartupOverlay.getParent() instanceof ViewGroup) {
+                ((ViewGroup) s3StartupOverlay.getParent()).removeView(s3StartupOverlay);
+            }
+            final float d = getResources().getDisplayMetrics().density;
+            final FrameLayout root = new FrameLayout(this);
+            root.setBackgroundColor(Color.rgb(10, 12, 16));
+            root.setClickable(true);
+            root.setFocusable(true);
+
+            final LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            int padH = Math.round(32 * d);
+            int padV = Math.round(24 * d);
+            card.setPadding(padH, padV, padH, padV);
+
+            Typeface bold = Typeface.create("sans-serif-condensed", Typeface.BOLD);
+            Typeface reg = Typeface.create("sans-serif", Typeface.NORMAL);
+
+            TextView title = new TextView(this);
+            title.setText("GAME FILES MISSING - AUTO DOWNLOAD");
+            title.setTypeface(bold);
+            title.setTextColor(Color.rgb(245, 247, 255));
+            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
+            title.setGravity(Gravity.CENTER_HORIZONTAL);
+            card.addView(title);
+
+            View divider = new View(this);
+            divider.setBackgroundColor(Color.argb(60, 255, 255, 255));
+            LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, Math.round(d)));
+            divLp.topMargin = Math.round(10 * d);
+            divLp.bottomMargin = Math.round(14 * d);
+            card.addView(divider, divLp);
+
+            final TextView statusVal = addStatRow(card, "STATUS", "CONNECTING TO S3...", bold, reg, d);
+            final TextView filesVal = addStatRow(card, "FILES", "0 / 0", bold, reg, d);
+            final TextView bytesVal = addStatRow(card, "DOWNLOADED", "--", bold, reg, d);
+            final TextView speedVal = addStatRow(card, "SPEED", "--", bold, reg, d);
+            final TextView fileVal = addStatRow(card, "CURRENT FILE", "--", bold, reg, d);
+
+            final ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+            bar.setMax(1000);
+            bar.setIndeterminate(true);
+            LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Math.round(8 * d));
+            barLp.topMargin = Math.round(14 * d);
+            barLp.bottomMargin = Math.round(10 * d);
+            card.addView(bar, barLp);
+
+            final TextView msgView = new TextView(this);
+            msgView.setText("DOWNLOADING INTO /storage/emulated/0/" + SHARED);
+            msgView.setTypeface(reg);
+            msgView.setTextColor(Color.rgb(160, 176, 196));
+            msgView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            msgView.setGravity(Gravity.CENTER_HORIZONTAL);
+            card.addView(msgView);
+
+            final LinearLayout btnRow = new LinearLayout(this);
+            btnRow.setOrientation(LinearLayout.HORIZONTAL);
+            btnRow.setGravity(Gravity.CENTER_HORIZONTAL);
+            LinearLayout.LayoutParams btnRowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            btnRowLp.topMargin = Math.round(16 * d);
+
+            final Button retryBtn = new Button(this);
+            retryBtn.setText("RETRY");
+            retryBtn.setVisibility(View.GONE);
+            retryBtn.setOnClickListener(v -> {
+                retryBtn.setVisibility(View.GONE);
+                bar.setIndeterminate(true);
+                statusVal.setText("CONNECTING TO S3...");
+                statusVal.setTextColor(Color.rgb(250, 210, 92));
+                msgView.setText("RECONNECTING...");
+                launchS3StartupWorker(targetDir, statusVal, filesVal, bytesVal, speedVal, fileVal, bar, msgView, retryBtn);
+            });
+            btnRow.addView(retryBtn);
+
+            final Button isoBtn = new Button(this);
+            isoBtn.setText("SELECT ISO INSTEAD");
+            isoBtn.setOnClickListener(v -> {
+                s3Downloader.cancel();
+                dismissS3StartupOverlay();
+                importing = false;
+                promptPickIso();
+            });
+            btnRow.addView(isoBtn);
+            card.addView(btnRow, btnRowLp);
+
+            FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+                    Math.round(540 * d), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+            root.addView(card, cardLp);
+            mLayout.addView(root, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            s3StartupOverlay = root;
+
+            launchS3StartupWorker(targetDir, statusVal, filesVal, bytesVal, speedVal, fileVal, bar, msgView, retryBtn);
+        });
+    }
+
+    private TextView addStatRow(LinearLayout parent, String label, String initial,
+                                Typeface bold, Typeface reg, float d) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowLp.bottomMargin = Math.round(6 * d);
+
+        TextView left = new TextView(this);
+        left.setText(label);
+        left.setTypeface(bold);
+        left.setTextColor(Color.rgb(172, 186, 206));
+        left.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView right = new TextView(this);
+        right.setText(initial);
+        right.setTypeface(reg);
+        right.setTextColor(Color.rgb(242, 246, 255));
+        right.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        right.setGravity(Gravity.END);
+        right.setSingleLine(true);
+        row.addView(right, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f));
+
+        parent.addView(row, rowLp);
+        return right;
+    }
+
+    private void launchS3StartupWorker(final File targetDir,
+                                       final TextView statusVal, final TextView filesVal,
+                                       final TextView bytesVal, final TextView speedVal,
+                                       final TextView fileVal, final ProgressBar bar,
+                                       final TextView msgView, final Button retryBtn) {
+        s3Downloader.verifyAndRepair(targetDir, p -> {
+            forwardVerifyProgress(p);
+            runOnUiThread(() -> {
+                if (s3StartupOverlay == null) return;
+                if (p.state == S3GameDownloader.STATE_LISTING) {
+                    statusVal.setText("CONNECTING TO S3");
+                    statusVal.setTextColor(Color.rgb(250, 210, 92));
+                    bar.setIndeterminate(true);
+                } else if (p.state == S3GameDownloader.STATE_VERIFYING) {
+                    statusVal.setText("VERIFYING FILES");
+                    statusVal.setTextColor(Color.rgb(128, 214, 255));
+                    filesVal.setText(p.checkedFiles + " / " + p.totalFiles);
+                    bar.setIndeterminate(false);
+                    bar.setProgress(p.totalFiles > 0 ? (int) ((p.checkedFiles * 1000L) / p.totalFiles) : 0);
+                } else if (p.state == S3GameDownloader.STATE_DOWNLOADING) {
+                    statusVal.setText("DOWNLOADING MISSING");
+                    statusVal.setTextColor(Color.rgb(108, 245, 165));
+                    filesVal.setText(p.repairedFiles + " / " + p.missingFiles + " MISSING");
+                    if (p.bytesTotal > 0L) {
+                        int pct = (int) Math.min(100L, (p.bytesDone * 100L) / p.bytesTotal);
+                        bytesVal.setText(formatSize(p.bytesDone) + " / " + formatSize(p.bytesTotal) + " (" + pct + "%)");
+                        bar.setIndeterminate(false);
+                        bar.setProgress((int) Math.min(1000L, (p.bytesDone * 1000L) / p.bytesTotal));
+                    }
+                    speedVal.setText(p.speedMBps > 0.01f
+                            ? String.format(Locale.US, "%.1f MB/S", p.speedMBps)
+                            : "--");
+                } else if (p.state == S3GameDownloader.STATE_COMPLETE) {
+                    statusVal.setText("READY - STARTING GAME");
+                    statusVal.setTextColor(Color.rgb(108, 245, 165));
+                    bar.setIndeterminate(false);
+                    bar.setProgress(1000);
+                    msgView.setText(p.message);
+                    dismissS3StartupOverlay();
+                    importing = false;
+                    tellOfUpdate();
+                    return;
+                } else if (p.state == S3GameDownloader.STATE_ERROR) {
+                    statusVal.setText("DOWNLOAD FAILED");
+                    statusVal.setTextColor(Color.rgb(250, 112, 112));
+                    bar.setIndeterminate(false);
+                    retryBtn.setVisibility(View.VISIBLE);
+                }
+                if (p.currentFile != null && !p.currentFile.isEmpty()) {
+                    String cf = p.currentFile.length() > 32
+                            ? "..." + p.currentFile.substring(p.currentFile.length() - 29)
+                            : p.currentFile;
+                    fileVal.setText(cf);
+                }
+                if (p.message != null && !p.message.isEmpty()) {
+                    msgView.setText(p.message);
+                }
+            });
+        });
     }
 
     // the mc3dr folder on each SD card or USB stick mounted, as native/game_files.cpp looks in them
@@ -583,7 +858,7 @@ public class MC3DActivity extends SDLActivity {
     }
 
     private void promptPickIso() {
-        dialog = new AlertDialog.Builder(this)
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
                 .setTitle("Select Game ISO")
                 .setMessage("Please select your Midnight Club 3: DUB Edition Remix (.iso) disc image to extract and install the game.")
                 .setCancelable(false)
@@ -592,8 +867,16 @@ public class MC3DActivity extends SDLActivity {
                     finishAffinity();
                     System.exit(0);
                 })
-                .setOnDismissListener(d -> tellOfUpdate())
-                .show();
+                .setOnDismissListener(d -> tellOfUpdate());
+        if (S3GameDownloader.isConfigured()) {
+            b.setNeutralButton("Auto Download", (d, w) -> {
+                File target = hasStorageAccess()
+                        ? new File(Environment.getExternalStorageDirectory(), SHARED)
+                        : new File(getExternalFilesDir(null), "assets");
+                startS3AutoDownload(target);
+            });
+        }
+        dialog = b.show();
     }
 
     private void startImport() {

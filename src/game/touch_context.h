@@ -35,6 +35,7 @@ enum class GameAction : uint8_t {
     Pause,           // MC3D action 0x12 PAUSE
     RadioNext,       // MC3D action 0x14 MUSIC_UP
     RadioPrev,       // MC3D action 0x15 MUSIC_DOWN
+    Hydraulics,      // MC3D action 0x1A HYDRAULICS toggle
     Special,         // MC3D action 0x23 IN_ZONE
     Count,
 };
@@ -47,6 +48,8 @@ struct RemapSlot {
 struct TouchTelemetry {
     std::atomic<uint8_t> ui_context{static_cast<uint8_t>(UiContext::Loading)};
     std::atomic<bool> has_nos{false};        // player car has NOS purchased (max_nos > 0)
+    std::atomic<bool> has_hydraulics{false}; // player car has hydraulics installed ([vehHydraulics + 0x0C] != 0)
+    std::atomic<bool> hydraulics_active{false}; // player car hydraulics mode currently engaged ([vehHydraulics + 0x10] != 0)
     std::atomic<bool> turbo_ready{false};    // slipstream turbo filled AND car speed >= 10 km/h (not burnout)
     std::atomic<bool> special_ready{false};  // special ability meter ready/active (>= 25% or active)
     std::atomic<bool> special_full{false};   // special ability meter 100% filled and not yet active

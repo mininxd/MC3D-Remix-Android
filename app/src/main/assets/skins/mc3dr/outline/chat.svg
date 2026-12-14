@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Quick Chat (Outline)">
+  <g id="btn-chat" transform="scale(4)">
+    <circle cx="64" cy="64" r="52" fill="none" stroke="#FFFFFF" stroke-width="3.2"/>
+    <path d="M 46 39 L 82 39 A 10 10 0 0 1 92 49 L 92 67 A 10 10 0 0 1 82 77 L 56 77 L 41 90 A 2 2 0 0 1 38 88 L 41 76.5 A 10 10 0 0 1 36 67 L 36 49 A 10 10 0 0 1 46 39 Z" fill="none" stroke="#FFFFFF" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="50" cy="58" r="3.2" fill="#FFFFFF"/>
+    <circle cx="64" cy="58" r="3.2" fill="#FFFFFF"/>
+    <circle cx="78" cy="58" r="3.2" fill="#FFFFFF"/>
+  </g>
+</svg>

@@ -1,4 +1,5 @@
 #include "game/aspect_fix.h"
+#include "game/cheats_hook.h"
 #include "game/guest_mem_safe.h"
 #include "game/touch_context.h"
 #include "game/ui_aspect_rules.h"
@@ -154,6 +155,7 @@ extern "C" void __imp__sub_000B6D00(X86Context& ctx, uint8_t* base);
 extern "C" void sub_000B6D00(X86Context& ctx, uint8_t* base) {
     game::aspect_fix::SyncHudTouchLayout(ctx, base, ctx.ecx);
     __imp__sub_000B6D00(ctx, base);
+    game::cheats::DrawNativeHudQuickChat(ctx, base);
 }
 
 // 12. Speedometer cluster widgets -> apply local 1:1 circular aspect scale around anchor 0 only
