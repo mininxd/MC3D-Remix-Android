@@ -6960,12 +6960,12 @@ X86_FUNC(sub_001DB0D0) {
                 std::vector<std::string> player_lines;
                 player_lines.reserve(room.members.size());
                 for (const auto& m : room.members) {
-                    if (m.is_host) {
+                    if (m.player_id == room.host_id) {
                         player_lines.push_back(m.nickname + " (host)");
                     }
                 }
                 for (const auto& m : room.members) {
-                    if (!m.is_host) {
+                    if (m.player_id != room.host_id) {
                         player_lines.push_back(m.nickname);
                     }
                 }

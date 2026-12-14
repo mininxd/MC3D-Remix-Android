@@ -1683,12 +1683,12 @@ bool HandleQuickChatTapLocked(float x, float y, game::UiContext ctx, int& out_se
         return true;
     }
     if (g_quick_chat_open) {
-        const size_t count = online::QuickChatPresetCount();
-        for (size_t i = 0; i < count; ++i) {
+        const int count = online::QuickChatPresetCount();
+        for (int i = 0; i < count; ++i) {
             float ix0, iy0, ix1, iy1;
-            QuickChatItemRect(w, h, i, ix0, iy0, ix1, iy1);
+            QuickChatItemRect(w, h, static_cast<size_t>(i), ix0, iy0, ix1, iy1);
             if (x >= ix0 && x <= ix1 && y >= iy0 && y <= iy1) {
-                out_send_preset = static_cast<int>(i);
+                out_send_preset = i;
                 g_quick_chat_open = false;
                 return true;
             }
@@ -1732,7 +1732,7 @@ void FingerDown(SDL_FingerID id, float x, float y) {
         int send_preset = -1;
         if (HandleQuickChatTapLocked(x, y, ctx, send_preset)) {
             if (send_preset >= 0) {
-                online::SendQuickChat(static_cast<size_t>(send_preset));
+                online::SendQuickChat(send_preset);
             }
             f.role = Role::None;
             g_fingers.push_back(f);
@@ -2611,6 +2611,7 @@ void EmitDisplayLogsOverlay(std::vector<Quad>& out, float w, float h, bool touch
 void EmitQuickChatOverlay(std::vector<Quad>& out, float w, float h,
                           game::UiContext ctx,
                           const std::vector<online::ChatMessage>& msgs,
+                          uint64_t now_ms,
                           bool show_button) {
     if (!g_skin_ready.load(std::memory_order_relaxed)) return;
     if (!QuickChatUiEligible(ctx)) {
@@ -2641,11 +2642,11 @@ void EmitQuickChatOverlay(std::vector<Quad>& out, float w, float h,
 
     float feed_top_y = by1 + 8.0f * s;
     if (g_quick_chat_open) {
-        const size_t count = online::QuickChatPresetCount();
+        const int count = online::QuickChatPresetCount();
         const float item_h = std::clamp(10.5f * s, 11.5f, h * 0.022f);
-        for (size_t i = 0; i < count; ++i) {
+        for (int i = 0; i < count; ++i) {
             float ix0, iy0, ix1, iy1;
-            QuickChatItemRect(w, h, i, ix0, iy0, ix1, iy1);
+            QuickChatItemRect(w, h, static_cast<size_t>(i), ix0, iy0, ix1, iy1);
             EmitPanel(out, ix0, iy0, ix1, iy1,
                       0.05f, 0.07f, 0.10f, 0.78f, 6.0f * s,
                       std::max(1.0f, 1.0f * s), 0.30f, 0.62f, 0.85f, 0.55f);
@@ -2662,16 +2663,21 @@ void EmitQuickChatOverlay(std::vector<Quad>& out, float w, float h,
     const float pad_h = 8.0f * s;
     const float pad_v = 5.0f * s;
 
+    const size_t start_i = (msgs.size() > 5u) ? (msgs.size() - 5u) : 0u;
     float max_tw = 0.0f;
     std::vector<std::string> formatted;
     std::vector<float> alphas;
-    formatted.reserve(msgs.size());
-    alphas.reserve(msgs.size());
-    for (const auto& m : msgs) {
-        if (m.age_ms >= 9000ull) continue;
+    std::vector<bool> is_sys_vec;
+    formatted.reserve(5u);
+    alphas.reserve(5u);
+    is_sys_vec.reserve(5u);
+    for (size_t i = start_i; i < msgs.size(); ++i) {
+        const auto& m = msgs[i];
+        const uint64_t age_ms = (now_ms >= m.timestamp_ms) ? (now_ms - m.timestamp_ms) : 0ull;
+        if (age_ms >= 9000ull) continue;
         float a = 1.0f;
-        if (m.age_ms > 7200ull) {
-            a = std::clamp(1.0f - float(m.age_ms - 7200ull) / 1800.0f, 0.0f, 1.0f);
+        if (age_ms > 7200ull) {
+            a = std::clamp(1.0f - float(age_ms - 7200ull) / 1800.0f, 0.0f, 1.0f);
         }
         if (a <= 0.02f) continue;
         std::string line = m.is_system ? m.text : (m.sender + ": " + m.text);
@@ -2679,6 +2685,7 @@ void EmitQuickChatOverlay(std::vector<Quad>& out, float w, float h,
         max_tw = std::max(max_tw, MeasureTextWidth(line_h, line.c_str()));
         formatted.push_back(std::move(line));
         alphas.push_back(a);
+        is_sys_vec.push_back(m.is_system);
     }
     if (formatted.empty()) return;
 
@@ -2697,17 +2704,14 @@ void EmitQuickChatOverlay(std::vector<Quad>& out, float w, float h,
               std::max(1.0f, 1.0f * s), 0.28f, 0.34f, 0.42f, 0.42f * max_a);
 
     float cy = y0 + pad_v + line_h * 0.5f;
-    size_t msg_idx = 0u;
-    for (size_t i = 0; i < msgs.size() && msg_idx < formatted.size(); ++i) {
-        if (msgs[i].age_ms >= 9000ull) continue;
-        const float a = alphas[msg_idx];
-        const bool is_sys = msgs[i].is_system;
+    for (size_t k = 0; k < formatted.size(); ++k) {
+        const float a = alphas[k];
+        const bool is_sys = is_sys_vec[k];
         const float r = is_sys ? 0.42f : 0.96f;
         const float g = is_sys ? 1.00f : 0.97f;
         const float b = is_sys ? 0.58f : 1.00f;
-        EmitTextLeft(out, x0 + pad_h, cy, line_h, r, g, b, 0.94f * a, formatted[msg_idx].c_str());
+        EmitTextLeft(out, x0 + pad_h, cy, line_h, r, g, b, 0.94f * a, formatted[k].c_str());
         cy += line_h + line_gap;
-        ++msg_idx;
     }
 }
 // ============================================================================
@@ -3408,7 +3412,7 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
         if (g_skin_ready.load(std::memory_order_relaxed) &&
             game::Opt().online_mode && ui_ctx == game::UiContext::Gameplay &&
             !in_city_map && !in_game_pause && !in_save_screen) {
-            online::CollectRecentChatMessages(s_chat_msgs, 5u);
+            online::CollectRecentChatMessages(s_chat_msgs, 9000ull);
         }
     }
 
@@ -3460,7 +3464,7 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
         }
         EmitServerStatusCreditsOverlay(out, w, h);
         EmitDisplayLogsOverlay(out, w, h, fade_alpha > 0.05f);
-        EmitQuickChatOverlay(out, w, h, CurrentUiContext(), s_chat_msgs,
+        EmitQuickChatOverlay(out, w, h, CurrentUiContext(), s_chat_msgs, now,
                              fade_alpha > 0.05f && !g_controls_hidden);
     }
 
