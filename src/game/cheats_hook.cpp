@@ -133,7 +133,9 @@ X86_EXTERN_FUNC(__imp__sub_00269CA0);
 X86_EXTERN_FUNC(__imp__sub_00264730);
 X86_EXTERN_FUNC(__imp__sub_000EAE40);
 X86_EXTERN_FUNC(__imp__sub_000C2040);
+X86_EXTERN_FUNC(__imp__sub_001C7860);
 X86_EXTERN_FUNC(__imp__sub_001D1550);
+X86_EXTERN_FUNC(__imp__sub_001D71C0);
 X86_EXTERN_FUNC(__imp__sub_001D8F20);
 
 namespace game::cheats {
@@ -6486,6 +6488,7 @@ thread_local uint64_t t_opt_hold_start_ms = 0ull;
 thread_local float t_opt_hold_progress = 0.0f;
 thread_local uint16_t t_pending_launch_race_id = 0u;
 thread_local uint64_t t_pending_launch_expire_ms = 0ull;
+thread_local std::vector<uint32_t> t_pending_launch_members;
 thread_local float t_opt_joined_origin_x = 0.0f;
 thread_local float t_opt_joined_origin_z = 0.0f;
 thread_local bool t_opt_joined_origin_valid = false;
@@ -6549,6 +6552,50 @@ void RestoreAllGreenOptFlares(uint32_t hookmen_va) {
     }
 }
 
+uint32_t ForceOptFlareSlotGreenIfRoom(uint32_t hookmen_va, uint32_t slot) {
+    if (!hookmen_va || slot >= 16u || !game::safe_mem::CanAccess(hookmen_va + 0x1320u, 4u)) return 0u;
+    const bool online_cruise_ready =
+        game::Opt().online_mode &&
+        game::cheats::g_online_cruise_active.load(std::memory_order_relaxed) &&
+        !online::IsInOnlineRaceSession() &&
+        online::IsConnected();
+    if (!online_cruise_ready) return 0u;
+
+    const uint32_t flare_count = std::min<uint32_t>(game::safe_mem::Read32(hookmen_va + 0x24u, 0u), 16u);
+    const uint32_t flares_arr = game::safe_mem::Read32(hookmen_va + 0x28u, 0u);
+    if (!flares_arr || slot >= flare_count) return 0u;
+
+    const uint16_t race_id = game::safe_mem::Read16(hookmen_va + 0x1300u + slot * 2u, 0u);
+    if (race_id == 0u) return 0u;
+
+    online::RaceRoomInfo room{};
+    if (!online::GetRaceRoomInfo(race_id, room)) return 0u;
+
+    const uint32_t flare_sub = flares_arr + slot * 0x120u + 0x04u;
+    if (!game::safe_mem::CanAccess(flare_sub + 0x64u, 8u)) return 0u;
+
+    const uint32_t green_ptr = game::safe_mem::Read32(kFlareGreenPresetPtrAddr, 0u);
+    auto& saved = t_saved_opt_flares[slot];
+    if (saved.hookmen_va != hookmen_va) {
+        saved = SavedOptFlareSmoke{};
+        saved.hookmen_va = hookmen_va;
+    }
+    const uint32_t cur_idx = game::safe_mem::Read32(flare_sub + 0x68u, 0u);
+    const uint32_t cur_ptr = game::safe_mem::Read32(flare_sub + 0x64u, 0u);
+    if (!saved.is_green) {
+        saved.orig_idx = (cur_idx != kFlareGreenPresetIdx) ? cur_idx : 7u;
+        saved.orig_ptr = (cur_ptr != green_ptr) ? cur_ptr : game::safe_mem::Read32(0x00533E5Cu, 0u);
+        saved.is_green = true;
+    }
+    if (cur_idx != kFlareGreenPresetIdx) {
+        kernel::W32(flare_sub + 0x68u, kFlareGreenPresetIdx);
+    }
+    if (green_ptr != 0u && cur_ptr != green_ptr) {
+        kernel::W32(flare_sub + 0x64u, green_ptr);
+    }
+    return green_ptr;
+}
+
 void SyncOptionalRaceFlareColorsOnly(uint32_t hookmen_va) {
     if (!hookmen_va || !game::safe_mem::CanAccess(hookmen_va + 0x1320u, 4u)) return;
     const bool online_cruise_ready =
@@ -6582,11 +6629,11 @@ void SyncOptionalRaceFlareColorsOnly(uint32_t hookmen_va) {
             const uint32_t cur_idx = game::safe_mem::Read32(flare_sub + 0x68u, 0u);
             const uint32_t cur_ptr = game::safe_mem::Read32(flare_sub + 0x64u, 0u);
             if (!saved.is_green) {
-                saved.orig_idx = cur_idx;
-                saved.orig_ptr = cur_ptr;
+                saved.orig_idx = (cur_idx != kFlareGreenPresetIdx) ? cur_idx : 7u;
+                saved.orig_ptr = (cur_ptr != green_ptr) ? cur_ptr : game::safe_mem::Read32(0x00533E5Cu, 0u);
                 saved.is_green = true;
             }
-            // Index 9 turns the minimap/city map circle GREEN (sub_000C2040); green_ptr turns 3D smoke GREEN.
+            // Index 9 turns the minimap/city map circle GREEN (sub_000C2040); green_ptr turns 3D flare & smoke GREEN.
             if (cur_idx != kFlareGreenPresetIdx) {
                 kernel::W32(flare_sub + 0x68u, kFlareGreenPresetIdx);
             }
@@ -6619,6 +6666,7 @@ void SyncOptionalRaceFlaresAndLaunch(X86Context& ctx, uint8_t* base, uint32_t ho
         t_opt_hold_progress = 0.0f;
         t_pending_launch_race_id = 0u;
         t_pending_launch_expire_ms = 0ull;
+        t_pending_launch_members.clear();
         t_opt_joined_origin_valid = false;
         t_opt_joined_at_ms = 0ull;
         return;
@@ -6626,20 +6674,22 @@ void SyncOptionalRaceFlaresAndLaunch(X86Context& ctx, uint8_t* base, uint32_t ho
 
     const uint64_t now_ms = game::cheats::SteadyNowMs();
 
-    // Poll simultaneous multi-player race start broadcast from server/host
+    // Poll simultaneous multi-player race start broadcast from server/host.
+    // Do NOT set IsInOnlineRaceSession(true) yet — wait until sub_001D1550 actually consumes
+    // t_pending_launch_race_id and hands the launch off to MC3 natively!
     online::PendingRaceLaunch launch{};
     if (online::ConsumePendingRaceLaunch(launch) && launch.race_id != 0u) {
         t_pending_launch_race_id = launch.race_id;
         t_pending_launch_expire_ms = now_ms + 6000ull;
+        t_pending_launch_members = std::move(launch.member_ids);
         t_opt_hold_race_id = 0u;
         t_opt_hold_start_ms = 0ull;
         t_opt_hold_progress = 0.0f;
-        online::SetOnlineRaceSession(true, launch.race_id, launch.member_ids);
-        online::PushLocalSystemChat("Race starting!");
     }
     if (t_pending_launch_race_id != 0u && now_ms > t_pending_launch_expire_ms) {
         t_pending_launch_race_id = 0u;
         t_pending_launch_expire_ms = 0ull;
+        t_pending_launch_members.clear();
         online::SetOnlineRaceSession(false, 0u, {});
     }
 
@@ -6713,6 +6763,7 @@ void ResetOptionalRaceRoomUiState(X86Context& ctx, uint8_t* base) {
     t_opt_hold_progress = 0.0f;
     t_pending_launch_race_id = 0u;
     t_pending_launch_expire_ms = 0ull;
+    t_pending_launch_members.clear();
     t_opt_joined_origin_valid = false;
     t_opt_joined_at_ms = 0ull;
     t_opt_race_extra_trigger_va = 0u;
@@ -6829,11 +6880,49 @@ X86_FUNC(sub_000C2040) {
     __imp__sub_000C2040(ctx, base);
 }
 
+// Hook optional race flare setup (sub_001D71C0: __thiscall ret 0x08, ecx=hookmen_va, [esp+0x08]=slot_idx).
+// MC3 calls sub_001D71C0 EVERY frame inside sub_001D8F20, resetting [flare_sub+0x68] and [flare_sub+0x64] back to
+// redcp/sideracecp/fillercp/tokyoracecp. Re-apply greencp immediately after it finishes!
+X86_FUNC(sub_001D71C0) {
+    const uint32_t hookmen_va = ctx.ecx;
+    const uint32_t slot_idx = game::safe_mem::Read32(ctx.esp + 0x08u, 0xFFFFFFFFu);
+    __imp__sub_001D71C0(ctx, base);
+    if (hookmen_va != 0u && slot_idx < 16u) {
+        ForceOptFlareSlotGreenIfRoom(hookmen_va, slot_idx);
+    }
+}
+
+// Hook 3D flare/smoke preset resolver (sub_001C7860: __thiscall ret 0x04, ecx=flare_sub).
+// Called by sub_001C9080 right before reading [flare_sub+0x64] for the 3D flare beam & rising smoke particle color.
+X86_FUNC(sub_001C7860) {
+    const uint32_t flare_sub = ctx.ecx;
+    __imp__sub_001C7860(ctx, base);
+    const uint32_t hookmen_wrap = game::safe_mem::Read32(0x00533E24u, 0u);
+    const uint32_t hookmen_va = hookmen_wrap ? game::safe_mem::Read32(hookmen_wrap + 0x04u, 0u) : 0u;
+    if (hookmen_va != 0u && flare_sub != 0u && game::safe_mem::CanAccess(hookmen_va + 0x28u, 4u)) {
+        const uint32_t flare_count = std::min<uint32_t>(game::safe_mem::Read32(hookmen_va + 0x24u, 0u), 16u);
+        const uint32_t flares_arr = game::safe_mem::Read32(hookmen_va + 0x28u, 0u);
+        if (flares_arr != 0u && flare_sub >= flares_arr + 4u) {
+            const uint32_t delta = flare_sub - (flares_arr + 4u);
+            if ((delta % 0x120u) == 0u) {
+                const uint32_t slot = delta / 0x120u;
+                if (slot < flare_count) {
+                    const uint32_t green_ptr = ForceOptFlareSlotGreenIfRoom(hookmen_va, slot);
+                    if (green_ptr != 0u) {
+                        ctx.eax = green_ptr;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Hook optional race update (sub_001D8F20) to sync green smoke flares & poll simultaneous race launch.
 X86_FUNC(sub_001D8F20) {
     const uint32_t hookmen_va = ctx.ecx;
     SyncOptionalRaceFlaresAndLaunch(ctx, base, hookmen_va);
     __imp__sub_001D8F20(ctx, base);
+    SyncOptionalRaceFlareColorsOnly(hookmen_va);
 }
 
 // Hook optional race headlight trigger (__thiscall int sub_001D1550(player_mgr, flare_idx, a2, a3) [ret 0x10]):
@@ -6842,6 +6931,29 @@ X86_FUNC(sub_001D8F20) {
 // - Hold headlights (~1s) as room host -> broadcast RACE_START so all room players launch simultaneously!
 // - When RACE_START arrives for this race_id -> return 1 natively so MC3 launches this exact optional race!
 X86_FUNC(sub_001D1550) {
+    const uint32_t hookmen_va = ctx.ecx;
+    const uint32_t flare_idx = game::safe_mem::Read32(ctx.esp + 0x08u, 0xFFFFFFFFu);
+    const uint16_t race_id =
+        (hookmen_va != 0u && flare_idx < 16u &&
+         game::safe_mem::CanAccess(hookmen_va + 0x1300u + flare_idx * 2u, 2u))
+            ? game::safe_mem::Read16(hookmen_va + 0x1300u + flare_idx * 2u, 0u)
+            : 0u;
+
+    // 1. Simultaneous launch triggered by room host -> activate online race session & let MC3 launch natively!
+    if (t_pending_launch_race_id != 0u && race_id != 0u && race_id == t_pending_launch_race_id) {
+        const std::vector<uint32_t> members = t_pending_launch_members;
+        t_pending_launch_race_id = 0u;
+        t_pending_launch_expire_ms = 0ull;
+        t_pending_launch_members.clear();
+        online::SetOnlineRaceSession(true, race_id, members);
+        if (game::safe_mem::CanAccess(hookmen_va + 0x1250u, 1u)) {
+            game::cheats::WriteByteFlag(hookmen_va + 0x1250u, 1u);
+        }
+        ctx.eax = 1u;
+        ctx.esp += 20u;  // __thiscall ret 0x10
+        return;
+    }
+
     const bool intercept_online =
         game::Opt().online_mode &&
         game::cheats::g_online_cruise_active.load(std::memory_order_relaxed) &&
@@ -6853,22 +6965,9 @@ X86_FUNC(sub_001D1550) {
         return;
     }
 
-    const uint32_t hookmen_va = ctx.ecx;
-    const uint32_t flare_idx = game::safe_mem::Read32(ctx.esp + 0x08u, 0xFFFFFFFFu);
-    const uint16_t race_id =
-        (hookmen_va != 0u && flare_idx < 16u &&
-         game::safe_mem::CanAccess(hookmen_va + 0x1300u + flare_idx * 2u, 2u))
-            ? game::safe_mem::Read16(hookmen_va + 0x1300u + flare_idx * 2u, 0u)
-            : 0u;
-
-    // 1. Simultaneous launch triggered by room host -> let MC3 launch this exact race natively!
-    if (t_pending_launch_race_id != 0u && race_id != 0u && race_id == t_pending_launch_race_id) {
-        t_pending_launch_race_id = 0u;
-        t_pending_launch_expire_ms = 0ull;
-        if (game::safe_mem::CanAccess(hookmen_va + 0x1250u, 1u)) {
-            game::cheats::WriteByteFlag(hookmen_va + 0x1250u, 1u);
-        }
-        ctx.eax = 1u;
+    // While waiting for the matching flare slot to launch a pending RACE_START, ignore other flare triggers.
+    if (t_pending_launch_race_id != 0u) {
+        ctx.eax = 0u;
         ctx.esp += 20u;  // __thiscall ret 0x10
         return;
     }

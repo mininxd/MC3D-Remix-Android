@@ -104,6 +104,7 @@ thread_local bool g_skipped_controller = false;
 thread_local uint32_t g_options_shift = 0u;
 thread_local bool g_inserted_audio_subitems = false;
 thread_local bool g_inserted_cheat_collections = false;
+thread_local bool g_inserted_verify_files = false;
 thread_local uint32_t g_audio_handle = 0u;
 thread_local uint32_t g_audio_list_va = 0u;
 thread_local uint32_t g_audio_owner_va = 0u;
@@ -126,6 +127,7 @@ struct ScopedOptionsMenuPopulate {
         g_options_shift = 0u;
         g_inserted_audio_subitems = false;
         g_inserted_cheat_collections = false;
+        g_inserted_verify_files = false;
         g_audio_handle = 0u;
         g_audio_list_va = 0u;
         g_audio_owner_va = 0u;
@@ -134,6 +136,7 @@ struct ScopedOptionsMenuPopulate {
         g_in_options_populate = false;
         g_skipped_controller = false;
         g_inserted_cheat_collections = false;
+        g_inserted_verify_files = false;
         g_audio_handle = 0u;
         g_audio_list_va = 0u;
         g_audio_owner_va = 0u;
@@ -365,10 +368,12 @@ void AppendCustomOptionsFallback(X86Context& ctx, uint8_t* base) {
         if (!IsFrontendOptionsMenu() && game::Opt().online_mode) {
             AppendRootOptionItem(ctx, base, list_va, owner_va, kActionOnlineOptions, "Online Options");
         }
-        AppendRootOptionItem(ctx, base, list_va, owner_va, kActionVerifyFiles, "Verify Files");
     }
     if (!g_inserted_cheat_collections && IsFrontendOptionsMenu()) {
         AppendRootOptionItem(ctx, base, list_va, owner_va, kActionCheatCollections, "Cheat Collections");
+    }
+    if (!g_inserted_verify_files) {
+        AppendRootOptionItem(ctx, base, list_va, owner_va, kActionVerifyFiles, "Verify Files");
     }
 }
 
@@ -667,11 +672,17 @@ extern "C" void sub_00348BE0(X86Context& ctx, uint8_t* base) {
             }
         }
         if (cb_fn == kFnMenuAction && stored_param == kActionCredits &&
-            IsFrontendOptionsMenu() && !g_inserted_cheat_collections &&
             list_va != 0u && cb_obj != 0u) {
-            AppendRootOptionItem(ctx, base, list_va, cb_obj, kActionCheatCollections, "Cheat Collections");
-            g_inserted_cheat_collections = true;
-            ++g_options_shift;
+            if (IsFrontendOptionsMenu() && !g_inserted_cheat_collections) {
+                AppendRootOptionItem(ctx, base, list_va, cb_obj, kActionCheatCollections, "Cheat Collections");
+                g_inserted_cheat_collections = true;
+                ++g_options_shift;
+            }
+            if (!g_inserted_verify_files) {
+                AppendRootOptionItem(ctx, base, list_va, cb_obj, kActionVerifyFiles, "Verify Files");
+                g_inserted_verify_files = true;
+                ++g_options_shift;
+            }
         }
         if (game::safe_mem::CanAccess(ctx.esp + 4u, 4u)) {
             const int32_t idx = static_cast<int32_t>(X86_MEM32(ctx.esp + 4u));
@@ -720,9 +731,6 @@ extern "C" void sub_00348D70(X86Context& ctx, uint8_t* base) {
                                      kActionOnlineOptions, "Online Options");
                 g_options_shift += 1u;
             }
-            AppendRootOptionItem(ctx, base, g_audio_list_va, g_audio_owner_va,
-                                 kActionVerifyFiles, "Verify Files");
-            g_options_shift += 1u;
             g_inserted_audio_subitems = true;
         }
     }
@@ -811,17 +819,21 @@ extern "C" void sub_0018D610(X86Context& ctx, uint8_t* base) {
     g_options_populated_touch_active.store(input::TouchActive(), std::memory_order_relaxed);
     bool inserted_audio = false;
     bool inserted_cheats = false;
+    bool inserted_verify = false;
     {
         ScopedOptionsMenuPopulate guard;
         __imp__sub_0018D610(ctx, base);
         inserted_audio = g_inserted_audio_subitems;
         inserted_cheats = g_inserted_cheat_collections;
+        inserted_verify = g_inserted_verify_files;
     }
     g_inserted_audio_subitems = inserted_audio;
     g_inserted_cheat_collections = inserted_cheats;
+    g_inserted_verify_files = inserted_verify;
     AppendCustomOptionsFallback(ctx, base);
     g_inserted_audio_subitems = false;
     g_inserted_cheat_collections = false;
+    g_inserted_verify_files = false;
 }
 
 // Live-rebuild root Options list when switching between touchscreen and external controller while Options is open,

@@ -1451,10 +1451,6 @@ void RaceRoomStart(uint16_t race_id) {
             if (g_local_race_lobby_id == race_id) g_local_race_lobby_id = 0u;
             g_pending_race_launch = PendingRaceLaunch{race_id, my_id, member_ids};
             g_has_pending_race_launch = true;
-            g_online_race_member_ids.clear();
-            for (uint32_t pid : member_ids) g_online_race_member_ids.insert(pid);
-            g_online_race_session_id.store(race_id, std::memory_order_release);
-            g_online_race_session_active.store(true, std::memory_order_release);
         }
     } else {
         SendText("RACE_START " + std::to_string(race_id));
@@ -1824,10 +1820,6 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                 if (includes_me) {
                     online::g_pending_race_launch = online::PendingRaceLaunch{race_id, host_id, ids};
                     online::g_has_pending_race_launch = true;
-                    online::g_online_race_member_ids.clear();
-                    for (uint32_t pid : ids) online::g_online_race_member_ids.insert(pid);
-                    online::g_online_race_session_id.store(race_id, std::memory_order_release);
-                    online::g_online_race_session_active.store(true, std::memory_order_release);
                 }
             }
             if (includes_me) {
@@ -1949,10 +1941,6 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                         if (includes_me) {
                             online::g_pending_race_launch = online::PendingRaceLaunch{race_id, host_id, ids};
                             online::g_has_pending_race_launch = true;
-                            online::g_online_race_member_ids.clear();
-                            for (uint32_t pid : ids) online::g_online_race_member_ids.insert(pid);
-                            online::g_online_race_session_id.store(race_id, std::memory_order_release);
-                            online::g_online_race_session_active.store(true, std::memory_order_release);
                         }
                     }
                     if (includes_me) {
