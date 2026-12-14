@@ -1626,6 +1626,77 @@ bool TryPromoteLoadingFingerLocked(Finger& f, uint64_t now) {
     return true;
 }
 
+// ============================================================================
+// Online Quick Chat HUD Feed + Compact 8-Preset Picker
+// ============================================================================
+bool g_quick_chat_open = false;
+
+bool QuickChatUiEligible(game::UiContext ctx) {
+    if (!game::Opt().online_mode || !online::IsConnected()) return false;
+    if (ctx != game::UiContext::Gameplay) return false;
+    const auto& tel = game::Telemetry();
+    if (tel.in_city_map.load(std::memory_order_relaxed) ||
+        tel.in_game_pause.load(std::memory_order_relaxed) ||
+        tel.in_save_screen.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    return true;
+}
+
+void QuickChatButtonRect(float w, float h, float& x0, float& y0, float& x1, float& y1) {
+    const float s = UiScale(w, h);
+    x0 = 12.0f * s;
+    y0 = 10.0f * s;
+    x1 = x0 + 68.0f * s;
+    y1 = y0 + 28.0f * s;
+}
+
+void QuickChatItemRect(float w, float h, size_t idx, float& x0, float& y0, float& x1, float& y1) {
+    const float s = UiScale(w, h);
+    float bx0, by0, bx1, by1;
+    QuickChatButtonRect(w, h, bx0, by0, bx1, by1);
+    const float cell_w = 148.0f * s;
+    const float cell_h = 28.0f * s;
+    const float gap = 5.0f * s;
+    const size_t col = idx % 2u;
+    const size_t row = idx / 2u;
+    x0 = bx0 + float(col) * (cell_w + gap);
+    y0 = by1 + 6.0f * s + float(row) * (cell_h + gap);
+    x1 = x0 + cell_w;
+    y1 = y0 + cell_h;
+}
+
+// Handle tap on Quick Chat toggle pill or preset item. Returns true if consumed.
+bool HandleQuickChatTapLocked(float x, float y, game::UiContext ctx, int& out_send_preset) {
+    out_send_preset = -1;
+    if (!QuickChatUiEligible(ctx)) {
+        g_quick_chat_open = false;
+        return false;
+    }
+    const float w = Width();
+    const float h = Height();
+    float bx0, by0, bx1, by1;
+    QuickChatButtonRect(w, h, bx0, by0, bx1, by1);
+    const float pad = 6.0f * UiScale(w, h);
+    if (x >= bx0 - pad && x <= bx1 + pad && y >= by0 - pad && y <= by1 + pad) {
+        g_quick_chat_open = !g_quick_chat_open;
+        return true;
+    }
+    if (g_quick_chat_open) {
+        const size_t count = online::QuickChatPresetCount();
+        for (size_t i = 0; i < count; ++i) {
+            float ix0, iy0, ix1, iy1;
+            QuickChatItemRect(w, h, i, ix0, iy0, ix1, iy1);
+            if (x >= ix0 && x <= ix1 && y >= iy0 && y <= iy1) {
+                out_send_preset = static_cast<int>(i);
+                g_quick_chat_open = false;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void FingerDown(SDL_FingerID id, float x, float y) {
     const uint64_t now = NowMs();
     StartFadeLocked(1.0f, now);  // Smooth 200ms fade-in whenever screen is touched!
@@ -1654,6 +1725,19 @@ void FingerDown(SDL_FingerID id, float x, float y) {
         f.started_loading = (ctx == game::UiContext::Loading);
         g_fingers.push_back(f);
         return;
+    }
+
+    // Online Quick Chat button & preset picker tap handling (consumes tap cleanly before driving controls)
+    {
+        int send_preset = -1;
+        if (HandleQuickChatTapLocked(x, y, ctx, send_preset)) {
+            if (send_preset >= 0) {
+                online::SendQuickChat(static_cast<size_t>(send_preset));
+            }
+            f.role = Role::None;
+            g_fingers.push_back(f);
+            return;
+        }
     }
 
     // Interactive first-time spotlight hints: tapping the glowing target button immediately triggers it,
@@ -2523,6 +2607,109 @@ void EmitDisplayLogsOverlay(std::vector<Quad>& out, float w, float h, bool touch
         cy += line_h + line_gap;
     }
 }
+
+void EmitQuickChatOverlay(std::vector<Quad>& out, float w, float h,
+                          game::UiContext ctx,
+                          const std::vector<online::ChatMessage>& msgs,
+                          bool show_button) {
+    if (!g_skin_ready.load(std::memory_order_relaxed)) return;
+    if (!QuickChatUiEligible(ctx)) {
+        g_quick_chat_open = false;
+        return;
+    }
+
+    const float s = UiScale(w, h);
+    float bx0, by0, bx1, by1;
+    QuickChatButtonRect(w, h, bx0, by0, bx1, by1);
+
+    if (show_button || g_quick_chat_open) {
+        const float r = g_quick_chat_open ? 0.12f : 0.05f;
+        const float g = g_quick_chat_open ? 0.24f : 0.06f;
+        const float b = g_quick_chat_open ? 0.16f : 0.08f;
+        const float br = g_quick_chat_open ? 0.30f : 0.40f;
+        const float bg = g_quick_chat_open ? 0.92f : 0.45f;
+        const float bb = g_quick_chat_open ? 0.46f : 0.52f;
+        EmitPanel(out, bx0, by0, bx1, by1, r, g, b, 0.68f, 6.0f * s,
+                  std::max(1.0f, 1.2f * s), br, bg, bb, 0.68f);
+        const float lbl_h = std::clamp(11.0f * s, 12.0f, h * 0.024f);
+        EmitTextCentered(out, (bx0 + bx1) * 0.5f, (by0 + by1) * 0.5f, lbl_h,
+                         g_quick_chat_open ? 0.55f : 0.96f,
+                         g_quick_chat_open ? 1.00f : 0.98f,
+                         g_quick_chat_open ? 0.68f : 1.00f,
+                         0.94f, g_quick_chat_open ? "CLOSE" : "CHAT");
+    }
+
+    float feed_top_y = by1 + 8.0f * s;
+    if (g_quick_chat_open) {
+        const size_t count = online::QuickChatPresetCount();
+        const float item_h = std::clamp(10.5f * s, 11.5f, h * 0.022f);
+        for (size_t i = 0; i < count; ++i) {
+            float ix0, iy0, ix1, iy1;
+            QuickChatItemRect(w, h, i, ix0, iy0, ix1, iy1);
+            EmitPanel(out, ix0, iy0, ix1, iy1,
+                      0.05f, 0.07f, 0.10f, 0.78f, 6.0f * s,
+                      std::max(1.0f, 1.0f * s), 0.30f, 0.62f, 0.85f, 0.55f);
+            EmitTextLeft(out, ix0 + 8.0f * s, (iy0 + iy1) * 0.5f, item_h,
+                         0.95f, 0.97f, 1.00f, 0.95f, online::QuickChatPresetText(i));
+            feed_top_y = std::max(feed_top_y, iy1 + 8.0f * s);
+        }
+    }
+
+    if (msgs.empty()) return;
+
+    const float line_h = std::clamp(11.0f * s, 13.0f, h * 0.025f);
+    const float line_gap = line_h * 0.36f;
+    const float pad_h = 8.0f * s;
+    const float pad_v = 5.0f * s;
+
+    float max_tw = 0.0f;
+    std::vector<std::string> formatted;
+    std::vector<float> alphas;
+    formatted.reserve(msgs.size());
+    alphas.reserve(msgs.size());
+    for (const auto& m : msgs) {
+        if (m.age_ms >= 9000ull) continue;
+        float a = 1.0f;
+        if (m.age_ms > 7200ull) {
+            a = std::clamp(1.0f - float(m.age_ms - 7200ull) / 1800.0f, 0.0f, 1.0f);
+        }
+        if (a <= 0.02f) continue;
+        std::string line = m.is_system ? m.text : (m.sender + ": " + m.text);
+        if (line.size() > 56u) line.resize(56u);
+        max_tw = std::max(max_tw, MeasureTextWidth(line_h, line.c_str()));
+        formatted.push_back(std::move(line));
+        alphas.push_back(a);
+    }
+    if (formatted.empty()) return;
+
+    float max_a = 0.0f;
+    for (float a : alphas) max_a = std::max(max_a, a);
+
+    const float box_w = std::min(w * 0.44f, max_tw + pad_h * 2.0f);
+    const float box_h = float(formatted.size()) * line_h + float(formatted.size() - 1u) * line_gap + pad_v * 2.0f;
+    const float x0 = bx0;
+    const float y0 = feed_top_y;
+    const float x1 = x0 + box_w;
+    const float y1 = y0 + box_h;
+
+    EmitPanel(out, x0, y0, x1, y1,
+              0.04f, 0.05f, 0.07f, 0.58f * max_a, 6.0f * s,
+              std::max(1.0f, 1.0f * s), 0.28f, 0.34f, 0.42f, 0.42f * max_a);
+
+    float cy = y0 + pad_v + line_h * 0.5f;
+    size_t msg_idx = 0u;
+    for (size_t i = 0; i < msgs.size() && msg_idx < formatted.size(); ++i) {
+        if (msgs[i].age_ms >= 9000ull) continue;
+        const float a = alphas[msg_idx];
+        const bool is_sys = msgs[i].is_system;
+        const float r = is_sys ? 0.42f : 0.96f;
+        const float g = is_sys ? 1.00f : 0.97f;
+        const float b = is_sys ? 0.58f : 1.00f;
+        EmitTextLeft(out, x0 + pad_h, cy, line_h, r, g, b, 0.94f * a, formatted[msg_idx].c_str());
+        cy += line_h + line_gap;
+        ++msg_idx;
+    }
+}
 // ============================================================================
 void ReplaceAll(std::string& s, std::string_view from, std::string_view to) {
     if (from.empty()) return;
@@ -3204,7 +3391,9 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
     // Collect online player arrows OUTSIDE g_lock so the Vulkan render thread never blocks Android touch
     // input (SDL_EVENT_FINGER_MOTION) or the game thread's ReadPad() while acquiring online_client's mutex!
     static thread_local std::vector<online::RemoteArrow> s_arrows;
+    static thread_local std::vector<online::ChatMessage> s_chat_msgs;
     s_arrows.clear();
+    s_chat_msgs.clear();
     {
         const auto ui_ctx = static_cast<game::UiContext>(game::Telemetry().ui_context.load(std::memory_order_relaxed));
         const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
@@ -3215,6 +3404,11 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
             (ui_ctx == game::UiContext::Gameplay || in_game_pause) &&
             !in_city_map && !in_save_screen) {
             online::CollectRemoteArrows(w_pre, h_pre, s_arrows);
+        }
+        if (g_skin_ready.load(std::memory_order_relaxed) &&
+            game::Opt().online_mode && ui_ctx == game::UiContext::Gameplay &&
+            !in_city_map && !in_game_pause && !in_save_screen) {
+            online::CollectRecentChatMessages(s_chat_msgs, 5u);
         }
     }
 
@@ -3266,6 +3460,8 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
         }
         EmitServerStatusCreditsOverlay(out, w, h);
         EmitDisplayLogsOverlay(out, w, h, fade_alpha > 0.05f);
+        EmitQuickChatOverlay(out, w, h, CurrentUiContext(), s_chat_msgs,
+                             fade_alpha > 0.05f && !g_controls_hidden);
     }
 
     if (!editing && fade_alpha <= 0.004f) {

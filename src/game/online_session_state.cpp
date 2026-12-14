@@ -1,5 +1,6 @@
 #include "game/online_session_state.h"
 
+#include "common/online_client.h"
 #include "common/options.h"
 #include "game/guest_mem_safe.h"
 #include "game/object_logger.h"
@@ -18,6 +19,7 @@ constexpr uint32_t kCityMgrPtrAddr = 0x00533E24u;    // +0x04 -> mcEventData* (+
 constexpr uint32_t kRaceTimerPtrAddr = 0x00557EECu;  // +0x04: race state machine
 
 std::atomic<uint8_t> g_last_activity{static_cast<uint8_t>(Activity::Offline)};
+std::atomic<bool> g_saw_online_race_active{false};
 
 }  // namespace
 
@@ -92,9 +94,16 @@ StateSnapshot Evaluate(uint32_t veh_phys_va, bool has_car, uint32_t city_id) {
 
         if (!is_cruise_event || veh_race_locked || race_timer_active) {
             st.activity = Activity::CareerRace;
+            if (online::IsInOnlineRaceSession() && has_car && veh_phys_va != 0u) {
+                st.allow_cruise_sync = true;
+                g_saw_online_race_active.store(true, std::memory_order_relaxed);
+            }
         } else if (has_car && veh_phys_va != 0u) {
             st.activity = Activity::CareerCruise;
             st.allow_cruise_sync = true;
+            if (g_saw_online_race_active.exchange(false, std::memory_order_relaxed)) {
+                online::SetOnlineRaceSession(false);
+            }
         } else {
             st.activity = Activity::MenuOrLoading;
         }

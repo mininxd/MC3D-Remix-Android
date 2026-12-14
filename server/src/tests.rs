@@ -608,3 +608,86 @@ fn player_movement_records_persist_and_drive_bots_on_roads() {
 
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn optional_race_lobby_create_join_host_transfer_and_start() {
+    let state = ServerState::new(0);
+    let addr: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+    let now = Instant::now();
+    let p1 = 101u32;
+    let p2 = 102u32;
+    {
+        let mut players = state.players.lock().unwrap();
+        for (pid, name) in [(p1, "HostOne"), (p2, "GuestTwo")] {
+            players.insert(
+                pid,
+                crate::state::Player {
+                    id: pid,
+                    nickname: name.to_string(),
+                    user_id: format!("{pid:08}"),
+                    addr,
+                    udp_addr: None,
+                    room_id: None,
+                    transport: Transport::RawTcp,
+                    writer: None,
+                    veh_model: String::new(),
+                    paint_finish: 0,
+                    paint_color: 0,
+                    rim_id: 0,
+                    veh_custom: String::new(),
+                    pos: [0.0; 3],
+                    has_pos: false,
+                    last_visual_flags: 0,
+                    connected_at: now,
+                    top_speed_kmh: 0.0,
+                    last_speed_kmh: 0.0,
+                    packets_sent: 0,
+                },
+            );
+        }
+    }
+
+    state.join_city(p1, "SAN_DIEGO");
+    state.join_city(p2, "SAN_DIEGO");
+    let room_id = state.players.lock().unwrap().get(&p1).unwrap().room_id.unwrap();
+    assert_eq!(
+        state.players.lock().unwrap().get(&p2).unwrap().room_id,
+        Some(room_id)
+    );
+
+    // Host creates lobby for optional race 105
+    state.join_or_create_race_lobby(p1, 105);
+    {
+        let lobbies = state.race_lobbies.lock().unwrap();
+        let l = lobbies.get(&(room_id, 105)).unwrap();
+        assert_eq!(l.host_id, p1);
+        assert_eq!(l.members, vec![p1]);
+    }
+
+    // Guest joins existing lobby 105
+    state.join_or_create_race_lobby(p2, 105);
+    {
+        let lobbies = state.race_lobbies.lock().unwrap();
+        let l = lobbies.get(&(room_id, 105)).unwrap();
+        assert_eq!(l.host_id, p1);
+        assert_eq!(l.members, vec![p1, p2]);
+    }
+
+    // Non-host start must NOT close the lobby
+    state.start_race_lobby(p2, 105);
+    assert!(state.race_lobbies.lock().unwrap().contains_key(&(room_id, 105)));
+
+    // Host leaving transfers host to p2
+    state.remove_player_from_race_lobbies(p1, None);
+    {
+        let lobbies = state.race_lobbies.lock().unwrap();
+        let l = lobbies.get(&(room_id, 105)).unwrap();
+        assert_eq!(l.host_id, p2);
+        assert_eq!(l.members, vec![p2]);
+    }
+
+    // Rejoin p1 and let new host p2 start the race (closes lobby cleanly)
+    state.join_or_create_race_lobby(p1, 105);
+    state.start_race_lobby(p2, 105);
+    assert!(!state.race_lobbies.lock().unwrap().contains_key(&(room_id, 105)));
+}

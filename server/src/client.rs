@@ -282,6 +282,30 @@ pub(crate) fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &s
                 state.send_to_player(player_id, "ERR not_in_room");
             }
         }
+        "RACE_JOIN" => {
+            let race_id = arg
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            state.join_or_create_race_lobby(player_id, race_id);
+        }
+        "RACE_LEAVE" => {
+            let race_id = arg
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u16>().ok())
+                .filter(|&v| v > 0);
+            state.remove_player_from_race_lobbies(player_id, race_id);
+        }
+        "RACE_START" => {
+            let race_id = arg
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            state.start_race_lobby(player_id, race_id);
+        }
         "CHAT" => {
             let msg = sanitize_token(arg, "", 160);
             if msg.is_empty() {

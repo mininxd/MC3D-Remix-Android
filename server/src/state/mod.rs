@@ -195,6 +195,14 @@ pub(crate) struct Room {
     pub(crate) members: Vec<u32>,
 }
 
+#[derive(Clone)]
+pub(crate) struct RaceLobby {
+    pub(crate) room_id: u32,
+    pub(crate) race_id: u16,
+    pub(crate) host_id: u32,
+    pub(crate) members: Vec<u32>,
+}
+
 pub(crate) struct ServerState {
     pub(crate) started_at: Instant,
     pub(crate) udp_port: u16,
@@ -202,6 +210,7 @@ pub(crate) struct ServerState {
     pub(crate) next_room_id: AtomicU32,
     pub(crate) players: Mutex<HashMap<u32, Player>>,
     pub(crate) rooms: Mutex<HashMap<u32, Room>>,
+    pub(crate) race_lobbies: Mutex<HashMap<(u32, u16), RaceLobby>>,
     pub(crate) room_anchors: Mutex<HashMap<u32, RoomAnchor>>,
     pub(crate) spatial_far_sent: Mutex<HashMap<(u32, u32), Instant>>,
     pub(crate) bots: Mutex<Vec<BotInfo>>,
@@ -238,6 +247,7 @@ impl ServerState {
             next_room_id: AtomicU32::new(1),
             players: Mutex::new(HashMap::new()),
             rooms: Mutex::new(HashMap::new()),
+            race_lobbies: Mutex::new(HashMap::new()),
             room_anchors: Mutex::new(HashMap::new()),
             spatial_far_sent: Mutex::new(HashMap::new()),
             bots: Mutex::new(Vec::new()),

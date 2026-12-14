@@ -192,6 +192,161 @@ bool g_local_vehicle_sent_in_room = false;
 std::atomic<bool> g_bot_authority{false};
 std::atomic<uint32_t> g_player_render_limit{16u};
 
+struct RaceLobbyEntry {
+    uint16_t race_id = 0u;
+    uint32_t host_id = 0u;
+    std::vector<RaceRoomMember> members;
+    uint64_t updated_ms = 0u;
+};
+
+std::mutex g_race_room_mu;
+std::unordered_map<uint16_t, RaceLobbyEntry> g_race_lobbies;
+uint16_t g_local_race_lobby_id = 0u;
+bool g_has_pending_race_launch = false;
+PendingRaceLaunch g_pending_race_launch{};
+std::atomic<bool> g_online_race_session_active{false};
+std::atomic<uint16_t> g_online_race_session_id{0u};
+std::unordered_set<uint32_t> g_online_race_member_ids;
+std::atomic<bool> g_use_state_race_fallback{false};
+uint64_t g_last_fallback_sync_ms = 0u;
+
+std::mutex g_chat_mu;
+std::vector<ChatMessage> g_chat_history;
+constexpr size_t kMaxChatHistory = 24u;
+
+constexpr const char* kQuickChatPresets[] = {
+    "Ready to race!",
+    "Follow me!",
+    "Wait up!",
+    "Nice ride!",
+    "Let's race!",
+    "Good race!",
+    "Rematch?",
+    "Sorry!",
+};
+constexpr int kQuickChatPresetCount =
+    static_cast<int>(sizeof(kQuickChatPresets) / sizeof(kQuickChatPresets[0]));
+
+std::string SanitizeWireNick(const std::string& raw, uint32_t fallback_pid) {
+    std::string out;
+    out.reserve(std::min<size_t>(raw.size(), 24u));
+    for (unsigned char c : raw) {
+        if (c < 0x20u || c == ',' || c == ':') continue;
+        out.push_back(c == ' ' ? '_' : static_cast<char>(c));
+        if (out.size() >= 24u) break;
+    }
+    if (out.empty()) {
+        out = "Player" + std::to_string(fallback_pid);
+    }
+    return out;
+}
+
+std::string DecodeWireNick(const std::string& raw) {
+    std::string out = raw;
+    for (char& c : out) {
+        if (c == '_') c = ' ';
+    }
+    return out;
+}
+
+std::string LocalNicknameSafe() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_last_user.empty() ? "Player" : g_last_user;
+}
+
+std::string FormatLobbyMembersCsv(const std::vector<RaceRoomMember>& members) {
+    std::string csv;
+    for (size_t i = 0; i < members.size(); ++i) {
+        if (i > 0) csv.push_back(',');
+        csv += std::to_string(members[i].player_id);
+        csv.push_back(':');
+        csv += SanitizeWireNick(members[i].nickname, members[i].player_id);
+    }
+    return csv;
+}
+
+void ParseLobbyMembersCsv(const std::string& csv, std::vector<RaceRoomMember>& out) {
+    out.clear();
+    size_t pos = 0;
+    while (pos < csv.size()) {
+        size_t comma = csv.find(',', pos);
+        if (comma == std::string::npos) comma = csv.size();
+        const std::string item = csv.substr(pos, comma - pos);
+        pos = (comma < csv.size()) ? (comma + 1) : csv.size();
+        const size_t colon = item.find(':');
+        if (colon == std::string::npos || colon == 0) continue;
+        const uint32_t pid = static_cast<uint32_t>(std::strtoul(item.substr(0, colon).c_str(), nullptr, 10));
+        if (pid == 0u) continue;
+        std::string nick = DecodeWireNick(item.substr(colon + 1));
+        if (nick.empty()) nick = "Player " + std::to_string(pid);
+        bool dup = false;
+        for (const auto& m : out) {
+            if (m.player_id == pid) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            out.push_back(RaceRoomMember{pid, std::move(nick)});
+        }
+    }
+}
+
+void PushChatLocked(uint32_t pid, std::string sender, std::string text, bool is_system) {
+    if (text.empty()) return;
+    if (text.size() > 140u) text.resize(140u);
+    if (sender.size() > 28u) sender.resize(28u);
+    ChatMessage cm{};
+    cm.player_id = pid;
+    cm.sender = std::move(sender);
+    cm.text = std::move(text);
+    cm.timestamp_ms = SteadyNowMs();
+    cm.is_system = is_system;
+    g_chat_history.push_back(std::move(cm));
+    if (g_chat_history.size() > kMaxChatHistory) {
+        g_chat_history.erase(g_chat_history.begin(),
+                             g_chat_history.begin() + (g_chat_history.size() - kMaxChatHistory));
+    }
+}
+
+void ClearAllRaceLobbiesState(bool clear_active_race_session) {
+    std::lock_guard<std::mutex> lock(g_race_room_mu);
+    g_race_lobbies.clear();
+    g_local_race_lobby_id = 0u;
+    g_has_pending_race_launch = false;
+    g_pending_race_launch = PendingRaceLaunch{};
+    if (clear_active_race_session) {
+        g_online_race_session_active.store(false, std::memory_order_release);
+        g_online_race_session_id.store(0u, std::memory_order_release);
+        g_online_race_member_ids.clear();
+    }
+}
+
+void RemovePeerFromRaceLobbiesLocked(uint32_t pid) {
+    if (pid == 0u) return;
+    for (auto it = g_race_lobbies.begin(); it != g_race_lobbies.end();) {
+        auto& members = it->second.members;
+        members.erase(std::remove_if(members.begin(), members.end(),
+                                     [pid](const RaceRoomMember& m) { return m.player_id == pid; }),
+                      members.end());
+        if (members.empty()) {
+            if (g_local_race_lobby_id == it->first) g_local_race_lobby_id = 0u;
+            it = g_race_lobbies.erase(it);
+        } else {
+            if (it->second.host_id == pid) {
+                it->second.host_id = members[0].player_id;
+            }
+            ++it;
+        }
+    }
+}
+
+void RemovePeerFromRaceLobbies(uint32_t pid) {
+    if (pid == 0u) return;
+    std::lock_guard<std::mutex> lock(g_race_room_mu);
+    RemovePeerFromRaceLobbiesLocked(pid);
+}
+
 std::mutex g_uid_mu;
 std::string g_local_user_id;
 
@@ -785,6 +940,7 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
             g_joined_room_tag.clear();
             g_peers.clear();
             g_peer_names.clear();
+            g_peer_user_ids.clear();
             g_peer_vehicles.clear();
             g_peer_bot_modes.clear();
             g_bot_tx_last_ms.clear();
@@ -796,6 +952,7 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
     }
 
     if (do_join) {
+        ClearAllRaceLobbiesState(false);
         LogNet("INFO", "CRUISE",
                "Entered Career Cruise in %s (city_id=%u, room='%s') | my_id=%u | pos=(%.1f, %.1f, %.1f)",
                join_city_name.c_str(), city_id, cur_room.empty() ? "public" : cur_room.c_str(),
@@ -805,12 +962,34 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
             SendText(send_veh_cmd);
         }
     } else if (do_leave) {
+        ClearAllRaceLobbiesState(true);
         LogNet("INFO", "CRUISE", "Left Career Cruise -> sending LEAVE");
         LeaveCity();
     }
 
     if (do_send_pkt) {
         SendBinary(pkt, kVehiclePacketV2Bytes);
+    }
+
+    // In peer-replicated fallback mode (when connected to an older server without RACE_* commands),
+    // broadcast a 2s heartbeat while hosting a race lobby so newly arriving players see the green smoke.
+    if (in_career_cruise && g_use_state_race_fallback.load(std::memory_order_relaxed)) {
+        std::string sync_cmd;
+        {
+            std::lock_guard<std::mutex> rlock(g_race_room_mu);
+            if (g_local_race_lobby_id != 0u && now_ms >= g_last_fallback_sync_ms + 2000ull) {
+                auto it = g_race_lobbies.find(g_local_race_lobby_id);
+                if (it != g_race_lobbies.end() && it->second.host_id == my_id && !it->second.members.empty()) {
+                    g_last_fallback_sync_ms = now_ms;
+                    sync_cmd = "STATE RL_SYNC " + std::to_string(it->second.race_id) + " " +
+                               std::to_string(it->second.host_id) + " " +
+                               FormatLobbyMembersCsv(it->second.members);
+                }
+            }
+        }
+        if (!sync_cmd.empty()) {
+            SendText(sync_cmd);
+        }
     }
 
     if (do_summary) {
@@ -1142,6 +1321,256 @@ bool IsServerStatusScreenOpen() {
     return g_server_status_screen_open.load(std::memory_order_acquire);
 }
 
+void RaceRoomJoinOrCreate(uint16_t race_id) {
+    if (race_id == 0u || !g_online_enabled.load(std::memory_order_relaxed) || !IsConnected()) return;
+    const uint32_t my_id = PlayerId();
+    if (my_id == 0u) return;
+    const std::string my_nick = LocalNicknameSafe();
+    bool created_new = false;
+    bool already_in = false;
+    std::string fallback_cmd;
+    {
+        std::lock_guard<std::mutex> lock(g_race_room_mu);
+        if (g_local_race_lobby_id != 0u && g_local_race_lobby_id != race_id) {
+            auto old_it = g_race_lobbies.find(g_local_race_lobby_id);
+            if (old_it != g_race_lobbies.end()) {
+                auto& om = old_it->second.members;
+                om.erase(std::remove_if(om.begin(), om.end(),
+                                        [my_id](const RaceRoomMember& m) { return m.player_id == my_id; }),
+                         om.end());
+                if (om.empty()) {
+                    g_race_lobbies.erase(old_it);
+                } else if (old_it->second.host_id == my_id) {
+                    old_it->second.host_id = om[0].player_id;
+                }
+            }
+        }
+        auto it = g_race_lobbies.find(race_id);
+        if (it == g_race_lobbies.end() || it->second.members.empty()) {
+            RaceLobbyEntry e{};
+            e.race_id = race_id;
+            e.host_id = my_id;
+            e.members.push_back(RaceRoomMember{my_id, my_nick});
+            e.updated_ms = SteadyNowMs();
+            g_race_lobbies[race_id] = std::move(e);
+            created_new = true;
+        } else {
+            for (const auto& m : it->second.members) {
+                if (m.player_id == my_id) {
+                    already_in = true;
+                    break;
+                }
+            }
+            if (!already_in && it->second.members.size() < 8u) {
+                it->second.members.push_back(RaceRoomMember{my_id, my_nick});
+                it->second.updated_ms = SteadyNowMs();
+            }
+        }
+        g_local_race_lobby_id = race_id;
+        if (g_use_state_race_fallback.load(std::memory_order_relaxed)) {
+            fallback_cmd = "STATE RL_JOIN " + std::to_string(race_id) + " " + SanitizeWireNick(my_nick, my_id);
+        }
+    }
+    if (!already_in) {
+        PushLocalSystemChat(created_new ? "Race room created! Hold Flash to start."
+                                        : "Joined race room! Waiting for host...");
+    }
+    if (!fallback_cmd.empty()) {
+        SendText(fallback_cmd);
+    } else {
+        SendText("RACE_JOIN " + std::to_string(race_id));
+    }
+    LogNet("INFO", "RACE_ROOM", "JoinOrCreate race_id=%u created=%d", unsigned(race_id), created_new ? 1 : 0);
+}
+
+void RaceRoomLeave(uint16_t race_id) {
+    const uint32_t my_id = PlayerId();
+    uint16_t target_id = race_id;
+    bool had_local = false;
+    {
+        std::lock_guard<std::mutex> lock(g_race_room_mu);
+        if (target_id == 0u) target_id = g_local_race_lobby_id;
+        if (target_id == 0u) return;
+        if (g_local_race_lobby_id == target_id) {
+            g_local_race_lobby_id = 0u;
+            had_local = true;
+        }
+        auto it = g_race_lobbies.find(target_id);
+        if (it != g_race_lobbies.end()) {
+            auto& members = it->second.members;
+            members.erase(std::remove_if(members.begin(), members.end(),
+                                         [my_id](const RaceRoomMember& m) { return m.player_id == my_id; }),
+                          members.end());
+            if (members.empty()) {
+                g_race_lobbies.erase(it);
+            } else if (it->second.host_id == my_id) {
+                it->second.host_id = members[0].player_id;
+            }
+        }
+    }
+    if (had_local) {
+        PushLocalSystemChat("Left race room.");
+    }
+    if (IsConnected()) {
+        if (g_use_state_race_fallback.load(std::memory_order_relaxed)) {
+            SendText("STATE RL_LEAVE " + std::to_string(target_id));
+        } else {
+            SendText("RACE_LEAVE " + std::to_string(target_id));
+        }
+    }
+}
+
+void RaceRoomStart(uint16_t race_id) {
+    if (race_id == 0u || !IsConnected()) return;
+    const uint32_t my_id = PlayerId();
+    bool is_host = false;
+    std::vector<uint32_t> member_ids;
+    {
+        std::lock_guard<std::mutex> lock(g_race_room_mu);
+        auto it = g_race_lobbies.find(race_id);
+        if (it != g_race_lobbies.end() && it->second.host_id == my_id) {
+            is_host = true;
+            for (const auto& m : it->second.members) {
+                member_ids.push_back(m.player_id);
+            }
+        }
+    }
+    if (!is_host) return;
+    PushLocalSystemChat("Starting online race...");
+    if (g_use_state_race_fallback.load(std::memory_order_relaxed)) {
+        std::string ids_csv;
+        for (size_t i = 0; i < member_ids.size(); ++i) {
+            if (i > 0) ids_csv.push_back(',');
+            ids_csv += std::to_string(member_ids[i]);
+        }
+        SendText("STATE RL_START " + std::to_string(race_id) + " " + std::to_string(my_id) + " " + ids_csv);
+        // Trigger local launch immediately in peer-fallback mode since STATE does not echo to sender.
+        {
+            std::lock_guard<std::mutex> lock(g_race_room_mu);
+            g_race_lobbies.erase(race_id);
+            if (g_local_race_lobby_id == race_id) g_local_race_lobby_id = 0u;
+            g_pending_race_launch = PendingRaceLaunch{race_id, my_id, member_ids};
+            g_has_pending_race_launch = true;
+            g_online_race_member_ids.clear();
+            for (uint32_t pid : member_ids) g_online_race_member_ids.insert(pid);
+            g_online_race_session_id.store(race_id, std::memory_order_release);
+            g_online_race_session_active.store(true, std::memory_order_release);
+        }
+    } else {
+        SendText("RACE_START " + std::to_string(race_id));
+    }
+    LogNet("INFO", "RACE_ROOM", "Host requested RACE_START race_id=%u members=%zu",
+           unsigned(race_id), member_ids.size());
+}
+
+bool GetRaceRoomInfo(uint16_t race_id, RaceRoomInfo& out) {
+    out = RaceRoomInfo{};
+    if (race_id == 0u) return false;
+    const uint32_t my_id = PlayerId();
+    std::lock_guard<std::mutex> lock(g_race_room_mu);
+    auto it = g_race_lobbies.find(race_id);
+    if (it == g_race_lobbies.end() || it->second.members.empty()) return false;
+    out.race_id = it->second.race_id;
+    out.host_id = it->second.host_id;
+    out.members = it->second.members;
+    out.local_is_host = (my_id != 0u && out.host_id == my_id);
+    for (const auto& m : out.members) {
+        if (m.player_id == my_id) {
+            out.local_joined = true;
+            break;
+        }
+    }
+    return true;
+}
+
+uint16_t GetLocalJoinedRaceId() {
+    std::lock_guard<std::mutex> lock(g_race_room_mu);
+    return g_local_race_lobby_id;
+}
+
+bool ConsumePendingRaceLaunch(PendingRaceLaunch& out) {
+    std::lock_guard<std::mutex> lock(g_race_room_mu);
+    if (!g_has_pending_race_launch) return false;
+    out = std::move(g_pending_race_launch);
+    g_pending_race_launch = PendingRaceLaunch{};
+    g_has_pending_race_launch = false;
+    return true;
+}
+
+bool IsInOnlineRaceSession() {
+    return g_online_race_session_active.load(std::memory_order_acquire);
+}
+
+uint16_t GetOnlineRaceSessionRaceId() {
+    return g_online_race_session_id.load(std::memory_order_acquire);
+}
+
+void SetOnlineRaceSession(bool active, uint16_t race_id, const std::vector<uint32_t>& member_ids) {
+    std::lock_guard<std::mutex> lock(g_race_room_mu);
+    g_online_race_session_active.store(active, std::memory_order_release);
+    g_online_race_session_id.store(active ? race_id : 0u, std::memory_order_release);
+    g_online_race_member_ids.clear();
+    if (active) {
+        for (uint32_t pid : member_ids) {
+            g_online_race_member_ids.insert(pid);
+        }
+    }
+}
+
+bool IsPeerInActiveOnlineRace(uint32_t player_id) {
+    if (!g_online_race_session_active.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lock(g_race_room_mu);
+    if (g_online_race_member_ids.empty()) return true;
+    return g_online_race_member_ids.find(player_id) != g_online_race_member_ids.end();
+}
+
+int QuickChatPresetCount() {
+    return kQuickChatPresetCount;
+}
+
+const char* QuickChatPresetText(int index) {
+    if (index < 0 || index >= kQuickChatPresetCount) return "";
+    return kQuickChatPresets[index];
+}
+
+void SendQuickChat(int preset_index) {
+    if (preset_index < 0 || preset_index >= kQuickChatPresetCount) return;
+    SendChatMessage(kQuickChatPresets[preset_index]);
+}
+
+void SendChatMessage(const std::string& text) {
+    if (text.empty() || !g_online_enabled.load(std::memory_order_relaxed) || !IsConnected()) return;
+    std::string clean;
+    clean.reserve(std::min<size_t>(text.size(), 140u));
+    for (unsigned char c : text) {
+        if (c >= 0x20u && c < 0x7Fu) {
+            clean.push_back(static_cast<char>(c));
+            if (clean.size() >= 140u) break;
+        }
+    }
+    if (clean.empty()) return;
+    SendText("CHAT " + clean);
+}
+
+void PushLocalSystemChat(const std::string& text) {
+    std::lock_guard<std::mutex> lock(g_chat_mu);
+    PushChatLocked(0u, "ONLINE", text, true);
+}
+
+void CollectRecentChatMessages(std::vector<ChatMessage>& out, uint64_t max_age_ms) {
+    out.clear();
+    const uint64_t now_ms = SteadyNowMs();
+    std::lock_guard<std::mutex> lock(g_chat_mu);
+    for (const auto& cm : g_chat_history) {
+        if (now_ms >= cm.timestamp_ms && (now_ms - cm.timestamp_ms) <= max_age_ms) {
+            out.push_back(cm);
+        }
+    }
+    if (out.size() > 5u) {
+        out.erase(out.begin(), out.begin() + (out.size() - 5u));
+    }
+}
+
 }  // namespace online
 
 extern "C" JNIEXPORT void JNICALL
@@ -1172,6 +1601,8 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineStatu
     online::g_status_changed.store(true, std::memory_order_release);
 
     if (state != static_cast<int>(online::State::Connected)) {
+        online::g_use_state_race_fallback.store(false, std::memory_order_relaxed);
+        online::ClearAllRaceLobbiesState(true);
         std::lock_guard<std::mutex> clock(online::g_cruise_mu);
         online::g_in_cruise_room = false;
         online::g_joined_city_id = 0xFFFFFFFFu;
@@ -1301,6 +1732,7 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
     } else if (msg.rfind("PLAYER_LEFT ", 0) == 0) {
         const uint32_t left_id = static_cast<uint32_t>(std::strtoul(msg.c_str() + 12, nullptr, 10));
         if (left_id != 0u) {
+            online::RemovePeerFromRaceLobbies(left_id);
             std::lock_guard<std::mutex> lock(online::g_cruise_mu);
             online::g_peer_names.erase(left_id);
             online::g_peer_user_ids.erase(left_id);
@@ -1309,6 +1741,260 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
             online::g_bot_tx_last_ms.erase(left_id);
             if (online::g_peers.erase(left_id) > 0u) {
                 online::LogNet("INFO", "CRUISE", "Removed remote peer #%u on PLAYER_LEFT", left_id);
+            }
+        }
+    } else if (msg.rfind("RACE_LOBBY ", 0) == 0) {
+        const char* p = msg.c_str() + 11;
+        char* end1 = nullptr;
+        const unsigned rid_raw = static_cast<unsigned>(std::strtoul(p, &end1, 10));
+        char* end2 = nullptr;
+        const uint32_t host_id = end1 ? static_cast<uint32_t>(std::strtoul(end1, &end2, 10)) : 0u;
+        if (rid_raw > 0u && rid_raw <= 0xFFFFu && end2 != nullptr) {
+            while (*end2 == ' ' || *end2 == '\t') ++end2;
+            std::vector<online::RaceRoomMember> members;
+            online::ParseLobbyMembersCsv(end2, members);
+            const uint16_t race_id = static_cast<uint16_t>(rid_raw);
+            const uint32_t my_id = online::PlayerId();
+            std::lock_guard<std::mutex> lock(online::g_race_room_mu);
+            if (members.empty()) {
+                online::g_race_lobbies.erase(race_id);
+                if (online::g_local_race_lobby_id == race_id) online::g_local_race_lobby_id = 0u;
+            } else {
+                online::RaceLobbyEntry e{};
+                e.race_id = race_id;
+                e.host_id = host_id;
+                e.members = std::move(members);
+                e.updated_ms = online::SteadyNowMs();
+                bool am_in = false;
+                for (const auto& m : e.members) {
+                    if (m.player_id == my_id) {
+                        am_in = true;
+                        break;
+                    }
+                }
+                if (am_in) {
+                    online::g_local_race_lobby_id = race_id;
+                } else if (online::g_local_race_lobby_id == race_id) {
+                    online::g_local_race_lobby_id = 0u;
+                }
+                online::g_race_lobbies[race_id] = std::move(e);
+            }
+        }
+    } else if (msg.rfind("RACE_LOBBY_CLOSED ", 0) == 0) {
+        const unsigned rid_raw = static_cast<unsigned>(std::strtoul(msg.c_str() + 18, nullptr, 10));
+        if (rid_raw > 0u && rid_raw <= 0xFFFFu) {
+            const uint16_t race_id = static_cast<uint16_t>(rid_raw);
+            std::lock_guard<std::mutex> lock(online::g_race_room_mu);
+            online::g_race_lobbies.erase(race_id);
+            if (online::g_local_race_lobby_id == race_id) {
+                online::g_local_race_lobby_id = 0u;
+            }
+        }
+    } else if (msg.rfind("RACE_START ", 0) == 0) {
+        const char* p = msg.c_str() + 11;
+        char* end1 = nullptr;
+        const unsigned rid_raw = static_cast<unsigned>(std::strtoul(p, &end1, 10));
+        char* end2 = nullptr;
+        const uint32_t host_id = end1 ? static_cast<uint32_t>(std::strtoul(end1, &end2, 10)) : 0u;
+        if (rid_raw > 0u && rid_raw <= 0xFFFFu && end2 != nullptr) {
+            const uint16_t race_id = static_cast<uint16_t>(rid_raw);
+            while (*end2 == ' ' || *end2 == '\t') ++end2;
+            std::vector<uint32_t> ids;
+            const std::string csv(end2);
+            size_t pos = 0;
+            while (pos < csv.size()) {
+                size_t comma = csv.find(',', pos);
+                if (comma == std::string::npos) comma = csv.size();
+                const uint32_t pid = static_cast<uint32_t>(std::strtoul(csv.substr(pos, comma - pos).c_str(), nullptr, 10));
+                if (pid != 0u) ids.push_back(pid);
+                pos = (comma < csv.size()) ? (comma + 1) : csv.size();
+            }
+            const uint32_t my_id = online::PlayerId();
+            bool includes_me = false;
+            for (uint32_t pid : ids) {
+                if (pid == my_id) {
+                    includes_me = true;
+                    break;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(online::g_race_room_mu);
+                online::g_race_lobbies.erase(race_id);
+                if (online::g_local_race_lobby_id == race_id) online::g_local_race_lobby_id = 0u;
+                if (includes_me) {
+                    online::g_pending_race_launch = online::PendingRaceLaunch{race_id, host_id, ids};
+                    online::g_has_pending_race_launch = true;
+                    online::g_online_race_member_ids.clear();
+                    for (uint32_t pid : ids) online::g_online_race_member_ids.insert(pid);
+                    online::g_online_race_session_id.store(race_id, std::memory_order_release);
+                    online::g_online_race_session_active.store(true, std::memory_order_release);
+                }
+            }
+            if (includes_me) {
+                online::PushLocalSystemChat("Race starting now!");
+            }
+        }
+    } else if (msg.rfind("ERR unknown_command RACE_", 0) == 0) {
+        // Older server without RACE_JOIN/RACE_LEAVE/RACE_START: seamlessly activate STATE peer fallback.
+        const bool first_fallback = !online::g_use_state_race_fallback.exchange(true, std::memory_order_acq_rel);
+        if (first_fallback) {
+            online::LogNet("INFO", "RACE_ROOM", "Server lacks RACE_* commands; switching to STATE peer-sync fallback");
+            uint16_t cur_rid = 0u;
+            {
+                std::lock_guard<std::mutex> lock(online::g_race_room_mu);
+                cur_rid = online::g_local_race_lobby_id;
+            }
+            if (cur_rid != 0u) {
+                const uint32_t my_id = online::PlayerId();
+                online::SendText("STATE RL_JOIN " + std::to_string(cur_rid) + " " +
+                                 online::SanitizeWireNick(online::LocalNicknameSafe(), my_id));
+            }
+        }
+    } else if (msg.rfind("STATE ", 0) == 0) {
+        // Peer-replicated fallback protocol for race rooms over STATE <sender_pid> RL_*
+        const char* p = msg.c_str() + 6;
+        char* end1 = nullptr;
+        const uint32_t sender_pid = static_cast<uint32_t>(std::strtoul(p, &end1, 10));
+        if (sender_pid != 0u && end1 != nullptr) {
+            while (*end1 == ' ' || *end1 == '\t') ++end1;
+            const std::string sub(end1);
+            if (sub.rfind("RL_JOIN ", 0) == 0) {
+                char* e2 = nullptr;
+                const unsigned rid_raw = static_cast<unsigned>(std::strtoul(sub.c_str() + 8, &e2, 10));
+                if (rid_raw > 0u && rid_raw <= 0xFFFFu && e2 != nullptr) {
+                    while (*e2 == ' ' || *e2 == '\t') ++e2;
+                    std::string nick = online::DecodeWireNick(e2);
+                    if (nick.empty()) nick = "Player " + std::to_string(sender_pid);
+                    const uint16_t race_id = static_cast<uint16_t>(rid_raw);
+                    std::string sync_reply;
+                    {
+                        std::lock_guard<std::mutex> lock(online::g_race_room_mu);
+                        online::RemovePeerFromRaceLobbiesLocked(sender_pid);
+                        auto& entry = online::g_race_lobbies[race_id];
+                        if (entry.members.empty()) {
+                            entry.race_id = race_id;
+                            entry.host_id = sender_pid;
+                        }
+                        bool found = false;
+                        for (const auto& m : entry.members) {
+                            if (m.player_id == sender_pid) {
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found && entry.members.size() < 8u) {
+                            entry.members.push_back(online::RaceRoomMember{sender_pid, nick});
+                        }
+                        entry.updated_ms = online::SteadyNowMs();
+                        if (entry.host_id == online::PlayerId()) {
+                            sync_reply = "STATE RL_SYNC " + std::to_string(race_id) + " " +
+                                         std::to_string(entry.host_id) + " " +
+                                         online::FormatLobbyMembersCsv(entry.members);
+                        }
+                    }
+                    if (!sync_reply.empty()) online::SendText(sync_reply);
+                }
+            } else if (sub.rfind("RL_LEAVE ", 0) == 0) {
+                online::RemovePeerFromRaceLobbies(sender_pid);
+            } else if (sub.rfind("RL_SYNC ", 0) == 0) {
+                char* e2 = nullptr;
+                const unsigned rid_raw = static_cast<unsigned>(std::strtoul(sub.c_str() + 8, &e2, 10));
+                char* e3 = nullptr;
+                const uint32_t host_id = e2 ? static_cast<uint32_t>(std::strtoul(e2, &e3, 10)) : 0u;
+                if (rid_raw > 0u && rid_raw <= 0xFFFFu && e3 != nullptr) {
+                    while (*e3 == ' ' || *e3 == '\t') ++e3;
+                    std::vector<online::RaceRoomMember> members;
+                    online::ParseLobbyMembersCsv(e3, members);
+                    if (!members.empty()) {
+                        const uint16_t race_id = static_cast<uint16_t>(rid_raw);
+                        std::lock_guard<std::mutex> lock(online::g_race_room_mu);
+                        online::RaceLobbyEntry e{};
+                        e.race_id = race_id;
+                        e.host_id = host_id;
+                        e.members = std::move(members);
+                        e.updated_ms = online::SteadyNowMs();
+                        online::g_race_lobbies[race_id] = std::move(e);
+                    }
+                }
+            } else if (sub.rfind("RL_START ", 0) == 0) {
+                char* e2 = nullptr;
+                const unsigned rid_raw = static_cast<unsigned>(std::strtoul(sub.c_str() + 9, &e2, 10));
+                char* e3 = nullptr;
+                const uint32_t host_id = e2 ? static_cast<uint32_t>(std::strtoul(e2, &e3, 10)) : 0u;
+                if (rid_raw > 0u && rid_raw <= 0xFFFFu && e3 != nullptr) {
+                    const uint16_t race_id = static_cast<uint16_t>(rid_raw);
+                    while (*e3 == ' ' || *e3 == '\t') ++e3;
+                    std::vector<uint32_t> ids;
+                    const std::string csv(e3);
+                    size_t pos = 0;
+                    while (pos < csv.size()) {
+                        size_t comma = csv.find(',', pos);
+                        if (comma == std::string::npos) comma = csv.size();
+                        const uint32_t pid = static_cast<uint32_t>(std::strtoul(csv.substr(pos, comma - pos).c_str(), nullptr, 10));
+                        if (pid != 0u) ids.push_back(pid);
+                        pos = (comma < csv.size()) ? (comma + 1) : csv.size();
+                    }
+                    const uint32_t my_id = online::PlayerId();
+                    bool includes_me = false;
+                    for (uint32_t pid : ids) {
+                        if (pid == my_id) {
+                            includes_me = true;
+                            break;
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(online::g_race_room_mu);
+                        online::g_race_lobbies.erase(race_id);
+                        if (online::g_local_race_lobby_id == race_id) online::g_local_race_lobby_id = 0u;
+                        if (includes_me) {
+                            online::g_pending_race_launch = online::PendingRaceLaunch{race_id, host_id, ids};
+                            online::g_has_pending_race_launch = true;
+                            online::g_online_race_member_ids.clear();
+                            for (uint32_t pid : ids) online::g_online_race_member_ids.insert(pid);
+                            online::g_online_race_session_id.store(race_id, std::memory_order_release);
+                            online::g_online_race_session_active.store(true, std::memory_order_release);
+                        }
+                    }
+                    if (includes_me) {
+                        online::PushLocalSystemChat("Race starting now!");
+                    }
+                }
+            }
+        }
+    } else if (msg.rfind("CHAT ", 0) == 0) {
+        const char* p = msg.c_str() + 5;
+        char* end = nullptr;
+        const uint32_t sender_pid = static_cast<uint32_t>(std::strtoul(p, &end, 10));
+        if (sender_pid != 0u && end != nullptr) {
+            while (*end == ' ' || *end == '\t') ++end;
+            std::string rest(end);
+            std::string known_nick;
+            if (sender_pid == online::PlayerId()) {
+                known_nick = online::LocalNicknameSafe();
+            } else {
+                std::lock_guard<std::mutex> clock(online::g_cruise_mu);
+                auto nit = online::g_peer_names.find(sender_pid);
+                if (nit != online::g_peer_names.end()) known_nick = nit->second;
+            }
+            std::string sender;
+            std::string chat_text;
+            if (!known_nick.empty() && rest.size() > known_nick.size() + 1u &&
+                rest.compare(0, known_nick.size(), known_nick) == 0 && rest[known_nick.size()] == ' ') {
+                sender = known_nick;
+                chat_text = rest.substr(known_nick.size() + 1u);
+            } else {
+                const size_t sp = rest.find(' ');
+                if (sp != std::string::npos && sp + 1u < rest.size()) {
+                    sender = rest.substr(0, sp);
+                    chat_text = rest.substr(sp + 1u);
+                } else {
+                    sender = known_nick.empty() ? ("Player " + std::to_string(sender_pid)) : known_nick;
+                    chat_text = rest;
+                }
+            }
+            if (!chat_text.empty()) {
+                std::lock_guard<std::mutex> lock(online::g_chat_mu);
+                online::PushChatLocked(sender_pid, std::move(sender), std::move(chat_text), false);
             }
         }
     }

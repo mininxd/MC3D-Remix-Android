@@ -125,6 +125,52 @@ struct RemoteVehicleState {
     int bot_mode = -1;  // -1 = real player, 0 = stationary bot (--bot), 1 = autobot (--autobot)
 };
 
+struct RaceRoomMember {
+    uint32_t player_id = 0u;
+    std::string nickname;
+};
+
+struct RaceRoomInfo {
+    uint16_t race_id = 0u;
+    uint32_t host_id = 0u;
+    std::vector<RaceRoomMember> members;
+    bool local_joined = false;
+    bool local_is_host = false;
+};
+
+struct PendingRaceLaunch {
+    uint16_t race_id = 0u;
+    uint32_t host_id = 0u;
+    std::vector<uint32_t> member_ids;
+};
+
+struct ChatMessage {
+    uint32_t player_id = 0u;
+    std::string sender;
+    std::string text;
+    uint64_t timestamp_ms = 0u;
+    bool is_system = false;
+};
+
+void RaceRoomJoinOrCreate(uint16_t race_id);
+void RaceRoomLeave(uint16_t race_id = 0u);
+void RaceRoomStart(uint16_t race_id);
+bool GetRaceRoomInfo(uint16_t race_id, RaceRoomInfo& out);
+uint16_t GetLocalJoinedRaceId();
+bool ConsumePendingRaceLaunch(PendingRaceLaunch& out);
+bool IsInOnlineRaceSession();
+uint16_t GetOnlineRaceSessionRaceId();
+void SetOnlineRaceSession(bool active, uint16_t race_id = 0u,
+                          const std::vector<uint32_t>& member_ids = {});
+bool IsPeerInActiveOnlineRace(uint32_t player_id);
+
+int QuickChatPresetCount();
+const char* QuickChatPresetText(int index);
+void SendQuickChat(int preset_index);
+void SendChatMessage(const std::string& text);
+void PushLocalSystemChat(const std::string& text);
+void CollectRecentChatMessages(std::vector<ChatMessage>& out, uint64_t max_age_ms = 9000ull);
+
 void SyncConfig(bool enabled, const std::string& server_url, const std::string& username,
                 const std::string& room_name);
 void ReconnectNow();

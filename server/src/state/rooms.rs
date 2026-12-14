@@ -7,10 +7,235 @@ use crate::protocol::{
     format_peer_veh, is_valid_user_id, sanitize_token, Transport,
 };
 
-use super::{Room, ServerState};
+use super::{RaceLobby, Room, ServerState};
+
+const MAX_RACE_LOBBY_PLAYERS: usize = 8;
+
+fn sanitize_lobby_nick(raw: &str, fallback_id: u32) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != ',' && *c != ':')
+        .map(|c| if c.is_whitespace() { '_' } else { c })
+        .take(24)
+        .collect();
+    if cleaned.is_empty() {
+        format!("Player{fallback_id}")
+    } else {
+        cleaned
+    }
+}
 
 impl ServerState {
+    fn format_race_lobby_line(&self, lobby: &RaceLobby) -> String {
+        let member_str: String = self
+            .players
+            .lock()
+            .map(|players| {
+                lobby
+                    .members
+                    .iter()
+                    .map(|&pid| {
+                        let nick = players
+                            .get(&pid)
+                            .map(|p| sanitize_lobby_nick(&p.nickname, pid))
+                            .unwrap_or_else(|| format!("Player{pid}"));
+                        format!("{pid}:{nick}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_else(|_| {
+                lobby
+                    .members
+                    .iter()
+                    .map(|&pid| format!("{pid}:Player{pid}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            });
+        format!("RACE_LOBBY {} {} {}", lobby.race_id, lobby.host_id, member_str)
+    }
+
+    pub(crate) fn remove_player_from_race_lobbies(&self, player_id: u32, only_race_id: Option<u16>) {
+        let mut updates: Vec<(u32, String)> = Vec::new();
+        if let Ok(mut lobbies) = self.race_lobbies.lock() {
+            let mut closed_keys: Vec<(u32, u16)> = Vec::new();
+            let mut changed_lobbies: Vec<RaceLobby> = Vec::new();
+            for (&key, lobby) in lobbies.iter_mut() {
+                if let Some(target_rid) = only_race_id {
+                    if lobby.race_id != target_rid {
+                        continue;
+                    }
+                }
+                if let Some(pos) = lobby.members.iter().position(|&id| id == player_id) {
+                    lobby.members.remove(pos);
+                    if lobby.members.is_empty() {
+                        closed_keys.push(key);
+                    } else {
+                        if lobby.host_id == player_id {
+                            lobby.host_id = lobby.members[0];
+                        }
+                        changed_lobbies.push(lobby.clone());
+                    }
+                }
+            }
+            for key in closed_keys {
+                lobbies.remove(&key);
+                updates.push((key.0, format!("RACE_LOBBY_CLOSED {}", key.1)));
+            }
+            drop(lobbies);
+            for lobby in changed_lobbies {
+                let line = self.format_race_lobby_line(&lobby);
+                updates.push((lobby.room_id, line));
+            }
+        }
+        for (room_id, line) in updates {
+            self.broadcast_room(room_id, None, &line);
+        }
+    }
+
+    pub(crate) fn join_or_create_race_lobby(&self, player_id: u32, race_id: u16) {
+        if race_id == 0 {
+            self.send_to_player(player_id, "ERR invalid_race_id");
+            return;
+        }
+        let room_id = match self
+            .players
+            .lock()
+            .ok()
+            .and_then(|p| p.get(&player_id).and_then(|pl| pl.room_id))
+        {
+            Some(rid) => rid,
+            None => {
+                self.send_to_player(player_id, "ERR not_in_city");
+                return;
+            }
+        };
+
+        // Leave any OTHER race lobby first so a player can only wait in one race room at a time.
+        let mut old_updates: Vec<(u32, String)> = Vec::new();
+        let lobby_snap = {
+            let mut lobbies = match self.race_lobbies.lock() {
+                Ok(l) => l,
+                Err(_) => return,
+            };
+            let mut closed_keys: Vec<(u32, u16)> = Vec::new();
+            let mut changed_old: Vec<RaceLobby> = Vec::new();
+            for (&key, lobby) in lobbies.iter_mut() {
+                if key == (room_id, race_id) {
+                    continue;
+                }
+                if let Some(pos) = lobby.members.iter().position(|&id| id == player_id) {
+                    lobby.members.remove(pos);
+                    if lobby.members.is_empty() {
+                        closed_keys.push(key);
+                    } else {
+                        if lobby.host_id == player_id {
+                            lobby.host_id = lobby.members[0];
+                        }
+                        changed_old.push(lobby.clone());
+                    }
+                }
+            }
+            for key in closed_keys {
+                lobbies.remove(&key);
+                old_updates.push((key.0, format!("RACE_LOBBY_CLOSED {}", key.1)));
+            }
+
+            let entry = lobbies
+                .entry((room_id, race_id))
+                .or_insert_with(|| RaceLobby {
+                    room_id,
+                    race_id,
+                    host_id: player_id,
+                    members: Vec::new(),
+                });
+            if !entry.members.contains(&player_id) {
+                if entry.members.len() >= MAX_RACE_LOBBY_PLAYERS {
+                    drop(lobbies);
+                    self.send_to_player(player_id, "ERR race_room_full");
+                    return;
+                }
+                entry.members.push(player_id);
+                if entry.members.len() == 1 {
+                    entry.host_id = player_id;
+                }
+            }
+            let snap = entry.clone();
+            drop(lobbies);
+            for old in changed_old {
+                old_updates.push((old.room_id, self.format_race_lobby_line(&old)));
+            }
+            snap
+        };
+
+        for (rid, line) in old_updates {
+            self.broadcast_room(rid, None, &line);
+        }
+        let line = self.format_race_lobby_line(&lobby_snap);
+        println!(
+            "[RACE_LOBBY room={room_id} race={race_id}] host=#{} members={:?}",
+            lobby_snap.host_id, lobby_snap.members
+        );
+        self.broadcast_room(room_id, None, &line);
+    }
+
+    pub(crate) fn start_race_lobby(&self, player_id: u32, race_id: u16) {
+        let room_id = match self
+            .players
+            .lock()
+            .ok()
+            .and_then(|p| p.get(&player_id).and_then(|pl| pl.room_id))
+        {
+            Some(rid) => rid,
+            None => {
+                self.send_to_player(player_id, "ERR not_in_city");
+                return;
+            }
+        };
+
+        let started_lobby = {
+            let mut lobbies = match self.race_lobbies.lock() {
+                Ok(l) => l,
+                Err(_) => return,
+            };
+            match lobbies.get(&(room_id, race_id)) {
+                Some(l) if l.host_id == player_id => lobbies.remove(&(room_id, race_id)),
+                Some(_) => {
+                    drop(lobbies);
+                    self.send_to_player(player_id, "ERR not_race_host");
+                    return;
+                }
+                None => {
+                    drop(lobbies);
+                    self.send_to_player(player_id, "ERR race_lobby_not_found");
+                    return;
+                }
+            }
+        };
+
+        if let Some(lobby) = started_lobby {
+            let ids_csv: String = lobby
+                .members
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            println!(
+                "[RACE_START room={room_id} race={race_id}] host=#{} starting for members={ids_csv}",
+                lobby.host_id
+            );
+            self.broadcast_room(
+                room_id,
+                None,
+                &format!("RACE_START {} {} {}", lobby.race_id, lobby.host_id, ids_csv),
+            );
+            self.broadcast_room(room_id, None, &format!("RACE_LOBBY_CLOSED {}", lobby.race_id));
+        }
+    }
+
     pub(crate) fn leave_room(&self, player_id: u32) -> Option<u32> {
+        self.remove_player_from_race_lobbies(player_id, None);
         let room_id = {
             let mut players = self.players.lock().ok()?;
             let pl = players.get_mut(&player_id)?;
@@ -198,6 +423,21 @@ impl ServerState {
             .unwrap_or_default();
         for (bpid, is_auto) in room_bots {
             self.send_to_player(player_id, &format!("BOT_MODE {bpid} {}", if is_auto { 1 } else { 0 }));
+        }
+        let existing_lobbies: Vec<RaceLobby> = self
+            .race_lobbies
+            .lock()
+            .map(|lobbies| {
+                lobbies
+                    .values()
+                    .filter(|l| l.room_id == room_id && !l.members.is_empty())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for lobby in existing_lobbies {
+            let line = self.format_race_lobby_line(&lobby);
+            self.send_to_player(player_id, &line);
         }
         self.broadcast_room(
             room_id,
