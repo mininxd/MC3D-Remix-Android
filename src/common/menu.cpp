@@ -103,9 +103,6 @@ const char* const kScreenFilterNames[] = {"Off",  "CRT Light", "CRT Strong",   "
 constexpr uint32_t kAudioOutputs[] = {audio::kOutputAuto, audio::kOutputMono, audio::kOutputStereo,
                                       audio::kOutputSurround};
 const char* const kAudioOutputNames[] = {"AUTOMATIC", "MONO", "2.0 STEREO", "5.1 SURROUND"};
-constexpr uint32_t kAudioEngines[] = {audio::kEngineAuto, audio::kEngineAudioTrack, audio::kEngineAAudio,
-                                      audio::kEngineOpenSLES};
-const char* const kAudioEngineNames[] = {"AUTOMATIC", "AUDIOTRACK", "AAUDIO", "OPENSL ES"};
 const char* const kLanguageNames[] = {"ENGLISH", "FRENCH", "GERMAN", "ITALIAN", "SPANISH",
                                       "INDONESIAN"};  // as game::kLanguages
 constexpr uint32_t kFpsCaps[] = {30, 60, 90, 120, 144};
@@ -166,7 +163,6 @@ void SyncDynamicResolutionBounds(game::Options& o, uint32_t fps_cap) {
 void Changed() {
     game::Options& o = game::Opt();
     audio::SetOutputMode(o.audio_output);
-    audio::SetAudioEngine(o.audio_engine);
     online::SetPlayerRenderLimit(o.online_player_limit);
     online::SyncConfig(o.online_mode, o.online_server, game::cheats::EffectiveOnlineNickname(), o.online_room);
     Save();
@@ -191,7 +187,6 @@ constexpr Row kDisplayRows[] = {
     {Kind::Value, kRenderResolution, "Render Scale"},
     {Kind::Value, kDynamicRes, "Dynamic Resolution"},
     {Kind::Value, kMaxFps, "Max FPS"},
-    {Kind::Value, kFrameskip, "Frameskip"},
     {Kind::Value, kScreenFilter, "Screen Filter"},
     {Kind::Value, kDisplayLogs, "Display Logs"},
     {Kind::Value, kVsync, "VSync"},
@@ -407,14 +402,13 @@ bool StepDisplayRow(int id, int step, Settings& s, char (&text)[64]) {
     game::Options& o = game::Opt();
     switch (id) {
         case kRenderResolution: {
-            // 5 to 125 in steps of 5 (default 75); adjusting switches Dynamic Resolution off cleanly
-            // (Dynamic Resolution keeps its own 30% minimum floor in native/dynamic_resolution.cpp).
+            // 30 to 125 in steps of 5 (default 75); adjusting switches Dynamic Resolution off cleanly
             if (step) {
                 if (o.dynamic_resolution) o.dynamic_resolution = false;
-                s.render_percent = uint32_t(StepRange(int(s.render_percent), 5, 125, 5, step));
+                s.render_percent = uint32_t(StepRange(int(s.render_percent), 30, 125, 5, step));
             }
             const uint32_t shown = o.dynamic_resolution ? dynres::Percent()
-                                                        : std::clamp(s.render_percent, 5u, 125u);
+                                                        : std::clamp(s.render_percent, 30u, 125u);
             std::snprintf(text, sizeof(text), "%u", shown);
             return true;
         }
@@ -928,16 +922,6 @@ bool rows::SyncNetworkingEdits() {
     if (has_room) o.online_room = room;
     Changed();
     return true;
-}
-
-std::string rows::AudioEngineValue(int step) {
-    game::Options& o = game::Opt();
-    const int idx = StepTable(kAudioEngines, o.audio_engine, step);
-    if (step) Changed();
-    if (kAudioEngines[idx] == audio::kEngineAudioTrack) return "AudioTrack";
-    if (kAudioEngines[idx] == audio::kEngineOpenSLES) return "OpenSL ES";
-    if (kAudioEngines[idx] == audio::kEngineAAudio) return "AAudio";
-    return "Auto";
 }
 
 bool MenuOpen() { return false; }

@@ -26,7 +26,7 @@ struct Options {
     bool bloom = true;
     uint32_t motion_blur = 1;   // 0 Off, 1 On (Low reduced native blur, default On)
     uint32_t reflections = 1;   // 0 Off, 1 On (full dynamic cubemap)
-    bool debug_logging = false; // opt-in heavy per-draw diagnostics (off by default for full FPS & thermals)
+    bool debug_logging = true;  // object_logs.txt telemetry for rendering & audio accuracy analysis
     uint32_t anti_aliasing = 0;  // 0 Off, 1 FXAA, 2 MSAA, 4 SSAA
     uint32_t volumetric = 0;     // 0 Off, 1 Low, 2 High
     uint32_t draw_distance = 1;
@@ -48,7 +48,6 @@ struct Options {
     float left_sensitivity = 1.0f;
     float right_sensitivity = 1.0f;
     uint32_t audio_output = 0;
-    uint32_t audio_engine = 0;
     std::string language = "int";
     bool infinite_ammo = false;
     uint32_t rapid_fire = 1;

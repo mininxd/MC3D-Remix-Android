@@ -3,7 +3,6 @@
 #include <cstdio>
 
 #include "common/options.h"
-#include "game/audio_diag.h"
 #include "game/object_logger.h"
 #include "sound/sound.h"
 
@@ -250,8 +249,6 @@ Gains Levels(const Voice& v, const Place& at) {
     uint32_t step = v.channels == 1 ? 1 : 2;
     bool speakers = false;
     bool has_speaker_bins = false;
-    bool has_xtalk_bins = false;
-    bool has_i3dl2_send = false;
     // Track both whether speaker bins exist at all and whether any directional speaker bin is unmuted.
     // A voice whose directional speaker bins (FL/FR/C/BL/BR or speaker-copy 19..24) are all muted
     // to -10000 must stay muted rather than falling back and blasting LFE (bin 3) or I3DL2 (bin 10)
@@ -261,27 +258,10 @@ Gains Levels(const Voice& v, const Place& at) {
         bool speaker = (b < 10 && b != 3) || (SpeakerCopy(b) && b != kSpeakerCopy + 3);
         has_speaker_bins |= speaker || b == 3 || b == kSpeakerCopy + 3;
         speakers |= speaker && v.bin_mb[b] > -10000;
-        has_xtalk_bins |= (b >= kCrosstalkFrontLeft && b <= kCrosstalkBackRight);
-        has_i3dl2_send |= (b == kI3dl2Send && v.bin_mb[b] > -2400);
     }
     Gains g;
     if (v.volume <= 0.0f || v.headroom <= 0.0f) return g;
     const float base_gain = v.volume * v.headroom;
-    // Own-car 48 kHz mono synth layers can arrive with directional crosstalk bins muted while
-    // keeping an unmuted I3DL2 send (bin 10). When reverb is off that wet path is dropped;
-    // provide a restrained -12 dB stereo dry send so the engine voice does not vanish.
-    float max_dir_bin = 0.0f;
-    for (uint32_t c = 0; c < v.channels && c < 2; c++) {
-        for (uint32_t s = c; s < per && s < n; s += step) {
-            const uint32_t b = bin[s];
-            if (b <= 9 && b != audio::Sub && v.bin_mb[b] > -10000) {
-                max_dir_bin = std::max(max_dir_bin, FastDb(v.bin_mb[b]));
-            }
-        }
-    }
-    const bool i3dl2_dry_fallback =
-        (!speakers || max_dir_bin < 0.01f) && has_i3dl2_send &&
-        (!g_reverb.on || max_dir_bin < 0.002f) && (has_xtalk_bins || !speakers || max_dir_bin < 0.01f);
     for (uint32_t c = 0; c < v.channels && c < 2; c++) {
         for (uint32_t s = c; s < per && s < n; s += step) {
             uint32_t b = bin[s];
@@ -291,12 +271,6 @@ Gains Levels(const Voice& v, const Place& at) {
             uint32_t r = RowOf(at, v, c, b);
             if (kSends >> b & 1) {
                 g.send[r] += std::ldexp(x, -g_bin_headroom[b]);
-                if (b == kI3dl2Send && i3dl2_dry_fallback) {
-                    const float base_scale = g_reverb.on ? 0.30f : 0.44f;
-                    const float dry = x * (v.channels == 2 ? base_scale * 0.707f : base_scale);
-                    g.out[r][audio::FrontLeft] = std::max(g.out[r][audio::FrontLeft], dry);
-                    g.out[r][audio::FrontRight] = std::max(g.out[r][audio::FrontRight], dry);
-                }
                 continue;
             }
             if (b > 9 && !SpeakerCopy(b)) continue;  // I3DL2 / unimplemented DSP send bins never leak dry
@@ -537,7 +511,7 @@ bool BufferFrameFast(Voice& v, const Region& region, BufferCursor& cur, float s[
 }
 
 // one voice's block into the mix and the reverb send
-void MixVoice(Voice& v, float* out, float* send, uint32_t frames, game::audio_diag::BlockCounts* diag) {
+void MixVoice(Voice& v, float* out, float* send, uint32_t frames) {
     Place at = Locate(v);
     Gains g = Levels(v, at);
     bool ears = at.on && v.channels == 1;
@@ -548,68 +522,6 @@ void MixVoice(Voice& v, float* out, float* send, uint32_t frames, game::audio_di
     Lanes lanes = AudibleLanes(v.gain, dg);
     Region region = RegionOf(v);
     double step = double(v.freq ? v.freq : v.rate) / audio::kRate;
-
-    if (!v.stream && diag) {
-        if (v.looping) ++diag->looping_buffers;
-        const bool bad_data = (!v.data || region.end <= region.start);
-        const bool silent_lanes = (lanes.outs == 0 && lanes.sends == 0);
-        if (bad_data) {
-            ++diag->null_data;
-            game::audio_diag::ReportSilentVoiceRT(
-                game::audio_diag::SilentReason::NullData, v.obj, v.looping, v.is3d,
-                v.channels, v.rate, v.freq, v.nbins, v.volume, 0.0f, v.min_dist, v.max_dist);
-        } else if (silent_lanes) {
-            if (v.volume <= 0.0f || v.headroom <= 0.0f) {
-                ++diag->mute_vol;
-            } else {
-                float dist = 0.0f;
-                bool nan3d = false;
-                if (at.on) {
-                    const bool rel = (v.mode == 1);
-                    const float dx = v.p[0] - (rel ? 0.0f : g_listener[0]);
-                    const float dy = v.p[1] - (rel ? 0.0f : g_listener[1]);
-                    const float dz = v.p[2] - (rel ? 0.0f : g_listener[2]);
-                    dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-                    nan3d = !std::isfinite(dist) || !std::isfinite(at.att) || !std::isfinite(at.room);
-                }
-                if (nan3d) {
-                    ++diag->mute_3d;
-                    game::audio_diag::ReportSilentVoiceRT(
-                        game::audio_diag::SilentReason::Mute3dNan, v.obj, v.looping, v.is3d,
-                        v.channels, v.rate, v.freq, v.nbins, v.volume, dist, v.min_dist, v.max_dist);
-                } else if (at.on && at.att <= 1e-5f && at.room <= 1e-5f) {
-                    ++diag->mute_3d;
-                    if (v.looping) {
-                        game::audio_diag::ReportSilentVoiceRT(
-                            game::audio_diag::SilentReason::Mute3dDist, v.obj, v.looping, v.is3d,
-                            v.channels, v.rate, v.freq, v.nbins, v.volume, dist, v.min_dist, v.max_dist);
-                    }
-                } else {
-                    bool has_spk = false, any_spk_on = false;
-                    const uint32_t n = v.nbins ? v.nbins : 2u;
-                    for (uint32_t s = 0; s < n && v.nbins; ++s) {
-                        const uint32_t b = v.bin[s];
-                        const bool spk = (b < 10u && b != 3u) || (SpeakerCopy(b) && b != kSpeakerCopy + 3u);
-                        has_spk |= spk || b == 3u || b == kSpeakerCopy + 3u;
-                        any_spk_on |= spk && v.bin_mb[b] > -10000;
-                    }
-                    if (has_spk && !any_spk_on) {
-                        ++diag->mute_bin;
-                        game::audio_diag::ReportSilentVoiceRT(
-                            game::audio_diag::SilentReason::MuteMixBin, v.obj, v.looping, v.is3d,
-                            v.channels, v.rate, v.freq, v.nbins, v.volume, dist, v.min_dist, v.max_dist);
-                    } else if (v.looping) {
-                        game::audio_diag::ReportSilentVoiceRT(
-                            game::audio_diag::SilentReason::ZeroLanes, v.obj, v.looping, v.is3d,
-                            v.channels, v.rate, v.freq, v.nbins, v.volume, dist, v.min_dist, v.max_dist);
-                    }
-                }
-            }
-        } else {
-            ++diag->audible_buffers;
-            if (v.looping) ++diag->audible_looping;
-        }
-    }
     if (lanes.outs == 0 && lanes.sends == 0) {
         if (v.stream) {
             SkipStreamBlock(v, frames, step);
@@ -671,20 +583,19 @@ void Render(float* out, uint32_t frames) {
     send.assign(frames, 0.0f);
     uint32_t active_streams = 0;
     uint32_t active_buffers = 0;
-    game::audio_diag::BlockCounts diag{};
     float rev_peak = 0.0f;
     {
         std::unique_lock<SoundMutex> lock(g_lock, std::defer_lock);
-        if (lock.try_lock_for(std::chrono::milliseconds(8))) {
+        if (lock.try_lock_for(std::chrono::milliseconds(2))) {
             const int64_t now_ms = NowMs();
             for (auto& slot : g_voices) {
                 Voice& v = *slot.voice;
                 if (v.paused || v.sync || (!v.stream && !v.playing)) continue;
                 if (v.stream) {
                     if (v.rebuffering) {
-                        const uint32_t target_pkts = std::min<uint32_t>(v.max_packets, 2u);
+                        const uint32_t target_pkts = std::min<uint32_t>(v.max_packets, 3u);
                         if (v.packets.size() >= target_pkts || v.ending || v.max_packets < 2u ||
-                            (v.rebuffer_start_ms != 0 && (now_ms - v.rebuffer_start_ms) >= 90)) {
+                            (v.rebuffer_start_ms != 0 && (now_ms - v.rebuffer_start_ms) >= 180)) {
                             v.rebuffering = false;
                             v.rebuffer_start_ms = 0;
                         } else {
@@ -694,13 +605,9 @@ void Render(float* out, uint32_t frames) {
                     if (!v.packets.empty()) ++active_streams;
                 } else {
                     ++active_buffers;
-                    ++diag.active_buffers;
                 }
-                MixVoice(v, out, send.data(), frames, &diag);
+                MixVoice(v, out, send.data(), frames);
             }
-            game::audio_diag::RecordBlock(diag);
-        } else {
-            game::audio_diag::RecordLockMiss();
         }
     }
     // Run 14-delay-line I3DL2 reverb DSP outside sound::g_lock so game-thread DirectSound calls never stall.
@@ -734,7 +641,7 @@ void Start() {
     // gameplay frames (16-33ms) never race guest XACT/radio callbacks while loading-screen stalls
     // recover quickly without stream underruns.
     StartHostThread("dsound", [](X86Context& ctx) {
-        constexpr int64_t kStalePumpMs = 4;
+        constexpr int64_t kStalePumpMs = 18;
         for (;;) {
             std::vector<Done> done;
             {

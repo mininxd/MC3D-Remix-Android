@@ -12,7 +12,6 @@
 
 #include "common/options.h"
 #include "core/log.h"
-#include "game/audio_diag.h"
 #include "game/effect_probe.h"
 #include "game/guest_mem_safe.h"
 #include "game/log_severity.h"
@@ -89,8 +88,6 @@ std::atomic<uint32_t> g_audio_pitch_logs{0};
 std::atomic<uint32_t> g_audio_issue_logs{0};
 uint64_t g_prev_audio_underruns = 0;
 uint64_t g_prev_audio_clips = 0;
-uint64_t g_prev_output_stalls = 0;
-uint64_t g_prev_audio_lock_misses = 0;
 
 // Online multiplayer telemetry state (updated from game thread, dumped in OnSwapSummary).
 std::mutex g_online_snap_mu;
@@ -700,21 +697,12 @@ void OnSwapSummary() {
     const float peak_l = g_audio_peak_l_milli.exchange(0u, std::memory_order_relaxed) / 1000.0f;
     const float peak_r = g_audio_peak_r_milli.exchange(0u, std::memory_order_relaxed) / 1000.0f;
     const float rev_pk = g_audio_reverb_peak_milli.exchange(0u, std::memory_order_relaxed) / 1000.0f;
-    game::audio_diag::FlushPendingWarnings();
-    const game::audio_diag::SummarySnapshot ad = game::audio_diag::ReadSummary();
-    const uint64_t d_output_stalls = ad.output_stalls - g_prev_output_stalls;
-    const uint64_t d_lock_misses = ad.lock_misses - g_prev_audio_lock_misses;
-    g_prev_output_stalls = ad.output_stalls;
-    g_prev_audio_lock_misses = ad.lock_misses;
     const logfmt::Severity audio_lv =
-        (nans > 0u || ad.null_data > 0u) ? logfmt::Severity::Error :
-        (d_underruns >= 3u || ad.mute_bin > 0u || d_output_stalls > 0u || d_lock_misses > 0u)
-            ? logfmt::Severity::Warn
-            : logfmt::Severity::Info;
+        (nans > 0u) ? logfmt::Severity::Error :
+        (d_underruns >= 3u) ? logfmt::Severity::Warn : logfmt::Severity::Info;
     detail::WriteLineLocked(
         audio_lv, true,
         "[AUDIO_SUMMARY] swap=%llu active=(str=%u,buf=%u) created=(str=%llu,buf=%llu) "
-        "buf=(aud=%u,loop=%u/%u,mVol=%u,mBin=%u,m3d=%u,null=%u) lockMiss=%llu out=(reopen=%llu,stall=%llu) online=%u "
         "pkts=(sub=%llu,done=%llu,flush=%llu,misalign=%llu,underrun=%llu(+%llu)) "
         "pumps=(doWork=%llu,bg=%llu) mix=(blocks=%llu,peakL=%.2f,peakR=%.2f,revPeak=%.2f,limited=%llu(+%llu),nan=%llu)",
         static_cast<unsigned long long>(f),
@@ -722,17 +710,6 @@ void OnSwapSummary() {
         g_audio_active_buffers.load(std::memory_order_relaxed),
         static_cast<unsigned long long>(g_audio_streams_created.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_audio_buffers_created.load(std::memory_order_relaxed)),
-        ad.audible_buffers,
-        ad.audible_looping,
-        ad.looping_buffers,
-        ad.mute_vol,
-        ad.mute_bin,
-        ad.mute_3d,
-        ad.null_data,
-        static_cast<unsigned long long>(ad.lock_misses),
-        static_cast<unsigned long long>(ad.output_reopens),
-        static_cast<unsigned long long>(ad.output_stalls),
-        game::Opt().online_mode ? 1u : 0u,
         static_cast<unsigned long long>(g_audio_pkts_submitted.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_audio_pkts_completed.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_audio_pkts_flushed.load(std::memory_order_relaxed)),

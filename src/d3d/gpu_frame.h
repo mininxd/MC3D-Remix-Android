@@ -21,5 +21,4 @@ enum StateDirtyBits : uint32_t {
 };
 void MarkStateDirty(uint32_t bits);
 uint32_t ConsumeStateDirty();
-bool LastPresentSkipped();
 }  // namespace gpu
