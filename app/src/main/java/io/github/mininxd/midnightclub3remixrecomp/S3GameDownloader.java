@@ -198,6 +198,7 @@ final class S3GameDownloader {
                 "default.xbe".equalsIgnoreCase(o.key) ? 1 : 0).thenComparing(o -> o.key));
 
         final int missingCount = missing.size();
+        final long totalBytesToDownload = bytesTotal;
         int repaired = 0;
         long bytesDone = 0L;
         long startNs = System.nanoTime();
@@ -209,7 +210,7 @@ final class S3GameDownloader {
         for (RemoteObject obj : missing) {
             if (cancelled.get()) {
                 emit(listener, new Progress(STATE_ERROR, totalFiles, totalFiles, missingCount, repaired,
-                        bytesDone, bytesTotal, 0f, obj.key, "CANCELLED"));
+                        bytesDone, totalBytesToDownload, 0f, obj.key, "CANCELLED"));
                 return;
             }
             File dst = safeResolve(targetDir, obj.key);
@@ -239,9 +240,9 @@ final class S3GameDownloader {
                         speedNsRef[0] = nowNs;
                         speedBytesRef[0] = curTotalDone;
                     }
-                    int pct = bytesTotal > 0L ? (int) Math.min(100L, (curTotalDone * 100L) / bytesTotal) : 0;
+                    int pct = totalBytesToDownload > 0L ? (int) Math.min(100L, (curTotalDone * 100L) / totalBytesToDownload) : 0;
                     emit(listener, new Progress(STATE_DOWNLOADING, totalFiles, totalFiles, missingCount, curRepaired,
-                            curTotalDone, bytesTotal, speedRef[0], obj.key,
+                            curTotalDone, totalBytesToDownload, speedRef[0], obj.key,
                             "DOWNLOADING " + pct + "% (" + (curRepaired + 1) + "/" + missingCount + ")"));
                 }
             });
@@ -252,9 +253,9 @@ final class S3GameDownloader {
             bytesDone += written;
             repaired++;
 
-            int pct = bytesTotal > 0L ? (int) Math.min(100L, (bytesDone * 100L) / bytesTotal) : 100;
+            int pct = totalBytesToDownload > 0L ? (int) Math.min(100L, (bytesDone * 100L) / totalBytesToDownload) : 100;
             emit(listener, new Progress(STATE_DOWNLOADING, totalFiles, totalFiles, missingCount, repaired,
-                    bytesDone, bytesTotal, speedMBps, obj.key,
+                    bytesDone, totalBytesToDownload, speedMBps, obj.key,
                     "DOWNLOADING " + pct + "% (" + repaired + "/" + missingCount + ")"));
         }
 
