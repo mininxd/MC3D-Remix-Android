@@ -1,5 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <circle cx="128" cy="128" r="116" fill="#27272A" stroke="#71717A" stroke-width="10"/>
-  <circle cx="128" cy="128" r="94" fill="none" stroke="#52525B" stroke-width="6"/>
-  <text x="128" y="169" text-anchor="middle" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-weight="900" font-size="114" letter-spacing="-2" fill="#FFFFFF">RS</text>
-</svg>

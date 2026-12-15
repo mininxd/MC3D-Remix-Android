@@ -1,4 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <path d="M 182 22 C 146 16, 68 20, 48 40 C 36 52, 32 72, 32 108 L 32 198 C 32 220, 50 234, 72 234 L 188 234 C 210 234, 222 218, 220 196 L 210 82 C 206 48, 200 26, 182 22 Z" fill="#1F1F23" stroke="#A1A1AA" stroke-width="10" stroke-linejoin="round"/>
-  <text x="128" y="176" text-anchor="middle" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-weight="900" font-size="116" letter-spacing="-2" fill="#FFFFFF">R2</text>
-</svg>

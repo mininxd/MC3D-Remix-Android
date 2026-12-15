@@ -1,4 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <path d="M 180 22 C 146 16, 70 20, 50 38 C 38 49, 34 68, 34 104 L 34 198 C 34 220, 52 234, 74 234 L 188 234 C 210 234, 222 218, 220 196 L 210 82 C 206 48, 198 26, 180 22 Z" fill="#27272A" stroke="#71717A" stroke-width="10" stroke-linejoin="round"/>
-  <text x="128" y="176" text-anchor="middle" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-weight="900" font-size="114" letter-spacing="-2" fill="#FFFFFF">RT</text>
-</svg>
