@@ -1133,7 +1133,7 @@ void DrawNativeServerStatusScreen(X86Context& ctx, uint8_t* base) {
     sub_00413150(ctx, base);
     if (game::safe_mem::CanAccess(0x005590F0u, 8u)) {
         kernel::W32(0x005590F4u, 0u);
-        kernel::W8(0x005590F0u, 1u);
+        X86_MEM8(0x005590F0u) = 1u;
     }
     if (game::safe_mem::Read32(0x005594A0u, 0u) != 0x1C4u) {
         ctx.esp = call_esp;
