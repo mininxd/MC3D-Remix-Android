@@ -22,6 +22,7 @@ bool ShouldSkipOnlineRemoteGlowDraw();
 std::string ActiveSaveName();
 std::string EffectiveOnlineNickname();
 bool HasGameplayCheatsActive();
+bool IsPublicRoomName(const std::string& raw);
 std::string EffectiveOnlineRoom();
 void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base);
 

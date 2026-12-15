@@ -2021,15 +2021,8 @@ X86_FUNC(sub_00332EF0) {
         g_envmap_frame = 0u;
     }
     const uint32_t frame = g_envmap_frame++;
-    const auto& tel = game::Telemetry();
-    const bool in_city_map = tel.in_city_map.load(std::memory_order_relaxed);
-    const bool in_gameplay =
-        static_cast<game::UiContext>(tel.ui_context.load(std::memory_order_relaxed)) == game::UiContext::Gameplay;
-    // Amortize dynamic cubemap updates to every 2nd frame during high-FPS gameplay (>38 FPS) to halve
-    // reflection pass GPU/CPU load while keeping smooth 30+ Hz car reflections (always full rate in Garage).
-    const bool amortize_skip = enabled && in_gameplay && frame >= 4u &&
-                               game::g_fps.load(std::memory_order_relaxed) > 38.0f && ((frame & 1u) != 0u);
-    g_envmap_run_pass = !in_city_map && !amortize_skip && (enabled || (frame < 2u));
+    const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
+    g_envmap_run_pass = !in_city_map && (enabled || (frame < 2u));
     if (!g_envmap_run_pass) {
         ctx.esp += 4u;  // __thiscall ret 0
         return;
@@ -2040,7 +2033,7 @@ X86_FUNC(sub_00332EF0) {
 X86_EXTERN_FUNC(__imp__sub_00332460);
 X86_FUNC(sub_00332460) {
     if (game::Telemetry().in_city_map.load(std::memory_order_relaxed) ||
-        (ctx.ecx == g_envmap_last_mgr && !g_envmap_run_pass)) {
+        (game::Opt().reflections == 0u && ctx.ecx == g_envmap_last_mgr && !g_envmap_run_pass)) {
         ctx.esp += 4u;  // __thiscall ret 0
         return;
     }

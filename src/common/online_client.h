@@ -136,12 +136,14 @@ struct RaceRoomInfo {
     std::vector<RaceRoomMember> members;
     bool local_joined = false;
     bool local_is_host = false;
+    bool arcade_mode = false;
 };
 
 struct PendingRaceLaunch {
     uint16_t race_id = 0u;
     uint32_t host_id = 0u;
     std::vector<uint32_t> member_ids;
+    bool arcade_mode = false;
 };
 
 struct ChatMessage {
@@ -152,19 +154,22 @@ struct ChatMessage {
     bool is_system = false;
 };
 
-void RaceRoomJoinOrCreate(uint16_t race_id);
+void RaceRoomJoinOrCreate(uint16_t race_id, bool local_arcade_mode = false);
 void RaceRoomLeave(uint16_t race_id = 0u);
 void RaceRoomStart(uint16_t race_id);
+void SetLocalArcadeMode(bool enabled);
 bool GetRaceRoomInfo(uint16_t race_id, RaceRoomInfo& out);
 void CollectActiveRaceRoomIds(std::vector<uint16_t>& out);
 uint16_t GetLocalJoinedRaceId();
 bool ConsumePendingRaceLaunch(PendingRaceLaunch& out);
 bool IsInOnlineRaceSession();
 bool IsOnlineRaceHost();
+bool IsOnlineRaceArcadeMode();
 uint16_t GetOnlineRaceSessionRaceId();
 void SetOnlineRaceSession(bool active, uint16_t race_id = 0u,
                           const std::vector<uint32_t>& member_ids = {},
-                          bool local_is_host = false);
+                          bool local_is_host = false,
+                          bool arcade_mode = false);
 bool IsPeerInActiveOnlineRace(uint32_t player_id);
 
 int QuickChatPresetCount();

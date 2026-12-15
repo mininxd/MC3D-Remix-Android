@@ -642,14 +642,16 @@ void StepInputRow(int id, int step, char (&text)[64]) {
             if (step) host::PromptOnlineServer(o.online_server);
             std::snprintf(text, sizeof(text), "%s", o.online_server.empty() ? "server-mc3dr.mininxd.tech" : o.online_server.c_str());
             break;
-        case kOnlineRoom:
-            if (game::cheats::HasGameplayCheatsActive()) {
-                std::snprintf(text, sizeof(text), "PublicCheat (Cheats)");
+        case kOnlineRoom: {
+            const std::string eff = game::cheats::EffectiveOnlineRoom();
+            if (step) host::PromptOnlineRoom(eff);
+            if (game::cheats::HasGameplayCheatsActive() && eff == "PublicCheat") {
+                std::snprintf(text, sizeof(text), "PublicCheat (No Public)");
             } else {
-                if (step) host::PromptOnlineRoom(o.online_room);
-                std::snprintf(text, sizeof(text), "%s", o.online_room.empty() ? "Public" : o.online_room.c_str());
+                std::snprintf(text, sizeof(text), "%s", eff.empty() ? "Public" : eff.c_str());
             }
             break;
+        }
         case kServerStatus:
             text[0] = '\0';
             break;
@@ -924,7 +926,16 @@ bool rows::SyncNetworkingEdits() {
         }
     }
     if (has_server) o.online_server = server.empty() ? "server-mc3dr.mininxd.tech" : server;
-    if (has_room) o.online_room = room;
+    if (has_room) {
+        if (game::cheats::IsPublicRoomName(room)) {
+            o.online_room.clear();
+            if (game::cheats::HasGameplayCheatsActive()) {
+                online::PushLocalSystemChat("Public room locked while cheats are active (using PublicCheat)");
+            }
+        } else {
+            o.online_room = room;
+        }
+    }
     Changed();
     return true;
 }

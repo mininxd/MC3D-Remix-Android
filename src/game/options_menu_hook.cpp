@@ -1255,7 +1255,7 @@ void DrawNativeServerStatusScreen(X86Context& ctx, uint8_t* base) {
     const std::string raw_uid = online::LocalUserId();
     const std::string my_uid = std::string("#") + raw_uid;
     const std::string eff_room = game::cheats::EffectiveOnlineRoom();
-    const bool cheat_room = game::cheats::HasGameplayCheatsActive();
+    const bool cheat_room = (eff_room == "PublicCheat");
     const std::string room = ToUpperAscii(eff_room.empty() ? "PUBLIC" : eff_room);
     const bool recently_copied = online::WasUserIdRecentlyCopied();
 

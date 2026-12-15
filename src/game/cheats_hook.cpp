@@ -727,11 +727,13 @@ void RestoreTrafficSettings() {
 }
 
 bool IsArcadeCheatEffective() {
-    if (!g_state.arcade_powerups.load(std::memory_order_relaxed)) return false;
-    // In live multiplayer races, "arcade" only takes effect when the race room host has it enabled.
+    // In live multiplayer races, "arcade" is controlled strictly by the race room host:
+    // if the host created an Arcade Mode race, powerups activate for everyone in that race;
+    // otherwise guests' local "arcade" cheat has no effect.
     if (online::IsInOnlineRaceSession()) {
-        return online::IsOnlineRaceHost();
+        return online::IsOnlineRaceArcadeMode();
     }
+    if (!g_state.arcade_powerups.load(std::memory_order_relaxed)) return false;
     // In Online Career Cruise (multiplayer session), only the room/city host activates "arcade".
     if (game::Opt().online_mode && online::IsConnected() &&
         g_online_cruise_active.load(std::memory_order_relaxed)) {
@@ -1224,21 +1226,40 @@ std::string EffectiveOnlineNickname() {
     return "Player";
 }
 
+bool IsLocalArcadeCheatEnabled() {
+    return g_state.arcade_powerups.load(std::memory_order_relaxed);
+}
+
 bool HasGameplayCheatsActive() {
     if (g_state.full_throttle.load(std::memory_order_relaxed)) return true;
     if (g_state.no_traffic.load(std::memory_order_relaxed)) return true;
-    if (g_state.arcade_powerups.load(std::memory_order_relaxed)) return true;
+    // "arcade" (Career Powerups) is excluded from PublicCheat so players can host Arcade Mode races in Public.
     if (safe_mem::Read8(kNativeNoDamageAddr, 0u) != 0u) return true;
     if (safe_mem::Read8(kNativeHyperAgroAddr, 0u) != 0u) return true;
     if (safe_mem::Read32(kNativeSpecialAddr, 0xFFFFFFFFu) != 0xFFFFFFFFu) return true;
     return false;
 }
 
+bool IsPublicRoomName(const std::string& raw) {
+    const std::string t = TrimString(raw);
+    if (t.empty()) return true;
+    return UpperTrim(t) == "PUBLIC";
+}
+
 std::string EffectiveOnlineRoom() {
+    const std::string raw = TrimString(game::Opt().online_room);
     if (HasGameplayCheatsActive()) {
-        return "PublicCheat";
+        // Lock players with active gameplay cheats out of the default Public room,
+        // while still allowing them to join any custom-named room.
+        if (IsPublicRoomName(raw)) {
+            return "PublicCheat";
+        }
+        return raw;
     }
-    return game::Opt().online_room;
+    if (IsPublicRoomName(raw)) {
+        return {};
+    }
+    return raw;
 }
 
 uint64_t SteadyNowMs() {
@@ -3843,27 +3864,25 @@ void TickOnlineCruise() {
         return;
     }
 
-    // Keep default username & cheat-isolated room ("PublicCheat") synced automatically.
+    // Keep default username, local Arcade Mode state & cheat-locked room synced automatically.
+    online::SetLocalArcadeMode(g_state.arcade_powerups.load(std::memory_order_relaxed));
     static std::string s_last_effective_nick;
     static std::string s_last_effective_room;
     static bool s_room_synced_once = false;
-    static bool s_last_cheat_active = false;
     const std::string eff_nick = EffectiveOnlineNickname();
-    const bool cheats_active = HasGameplayCheatsActive();
     const std::string eff_room = EffectiveOnlineRoom();
     if (!s_room_synced_once || eff_nick != s_last_effective_nick || eff_room != s_last_effective_room) {
-        const bool entered_cheat_room = cheats_active && !s_last_cheat_active;
+        const bool moved_to_public_cheat = (eff_room == "PublicCheat") && (s_last_effective_room != "PublicCheat");
         s_room_synced_once = true;
         s_last_effective_nick = eff_nick;
         s_last_effective_room = eff_room;
-        s_last_cheat_active = cheats_active;
         const game::Options& o = game::Opt();
-        if (entered_cheat_room && online::GetLocalJoinedRaceId() != 0u) {
+        if (moved_to_public_cheat && online::GetLocalJoinedRaceId() != 0u) {
             online::RaceRoomLeave();
         }
         online::SyncConfig(true, o.online_server, eff_nick, eff_room);
-        if (entered_cheat_room && g_online_cruise_active.load(std::memory_order_relaxed)) {
-            online::PushLocalSystemChat("Cheats active: moved to PublicCheat room");
+        if (moved_to_public_cheat && g_online_cruise_active.load(std::memory_order_relaxed)) {
+            online::PushLocalSystemChat("Cheats active: Public room locked (PublicCheat)");
         }
     }
 
@@ -6525,14 +6544,14 @@ constexpr uint32_t kOptRaceGreenRgbOff = 0x000u;     // float[3] = {0.25f, 1.0f,
 constexpr uint32_t kOptRaceLine1Off = 0x020u;        // wchar_t[64] (128 bytes)
 constexpr uint32_t kOptRaceLine3Off = 0x0A0u;        // wchar_t[96] (192 bytes)
 constexpr uint32_t kOptRaceLine4Off = 0x160u;        // wchar_t[96] (192 bytes)
-constexpr uint32_t kOptRaceExtraLinesOff = 0x220u;   // 7 x wchar_t[64] (896 bytes)
+constexpr uint32_t kOptRaceExtraLinesOff = 0x220u;   // 8 x wchar_t[64] (1024 bytes)
 constexpr uint32_t kOptRaceExtraLineStride = 128u;
-constexpr uint32_t kOptRaceMaxExtraLines = 7u;
-constexpr uint32_t kOptRaceExtraStyleOff = 0x5C0u;   // 0x40-byte MC3 txtStringStyle for extra native lines
-constexpr uint32_t kNativeChatStyleOff = 0x600u;     // 0x40-byte MC3 txtStringStyle for native HUD chat text
-constexpr uint32_t kNativeChatShadowOff = 0x640u;    // 0x40-byte MC3 txtStringStyle for native HUD chat shadow
-constexpr uint32_t kNativeChatTextOff = 0x680u;      // wchar_t[80] (160 bytes)
-constexpr uint32_t kOptRaceMapGreenRgbaOff = 0x740u; // float[4] RGBA for green career map circles
+constexpr uint32_t kOptRaceMaxExtraLines = 8u;
+constexpr uint32_t kOptRaceExtraStyleOff = 0x640u;   // 0x40-byte MC3 txtStringStyle for extra native lines
+constexpr uint32_t kNativeChatStyleOff = 0x680u;     // 0x40-byte MC3 txtStringStyle for native HUD chat text
+constexpr uint32_t kNativeChatShadowOff = 0x6C0u;    // 0x40-byte MC3 txtStringStyle for native HUD chat shadow
+constexpr uint32_t kNativeChatTextOff = 0x700u;      // wchar_t[80] (160 bytes)
+constexpr uint32_t kOptRaceMapGreenRgbaOff = 0x7C0u; // float[4] RGBA for green career map circles
 constexpr uint32_t kFlareGreenPresetIdx = 9u;        // MC3 native 'greencp' table entry (also green circle in sub_000C2040!)
 constexpr uint32_t kFlareFillerOptPresetIdx = 12u;   // MC3 native 'fillercp' (0x0C): red-circle optional races ONLY
 constexpr uint32_t kFlareGreenPresetPtrAddr = 0x00533E64u;
@@ -6563,6 +6582,7 @@ thread_local uint64_t t_opt_hold_start_ms = 0ull;
 thread_local float t_opt_hold_progress = 0.0f;
 thread_local uint16_t t_pending_launch_race_id = 0u;
 thread_local uint32_t t_pending_launch_host_id = 0u;
+thread_local bool t_pending_launch_arcade = false;
 thread_local uint64_t t_pending_launch_expire_ms = 0ull;
 thread_local std::vector<uint32_t> t_pending_launch_members;
 thread_local float t_opt_joined_origin_x = 0.0f;
@@ -6811,6 +6831,7 @@ void SyncOptionalRaceFlaresAndLaunch(X86Context& ctx, uint8_t* base, uint32_t ho
     if (online::ConsumePendingRaceLaunch(launch) && launch.race_id != 0u) {
         t_pending_launch_race_id = launch.race_id;
         t_pending_launch_host_id = launch.host_id;
+        t_pending_launch_arcade = launch.arcade_mode;
         t_pending_launch_expire_ms = now_ms + 6000ull;
         t_pending_launch_members = std::move(launch.member_ids);
         t_opt_hold_race_id = 0u;
@@ -7314,8 +7335,10 @@ X86_FUNC(sub_001D1550) {
     if (t_pending_launch_race_id != 0u && is_red_opt_race && race_id == t_pending_launch_race_id) {
         const std::vector<uint32_t> members = t_pending_launch_members;
         const uint32_t launch_host_id = t_pending_launch_host_id;
+        const bool launch_arcade = t_pending_launch_arcade;
         t_pending_launch_race_id = 0u;
         t_pending_launch_host_id = 0u;
+        t_pending_launch_arcade = false;
         t_pending_launch_expire_ms = 0ull;
         t_pending_launch_members.clear();
         const uint32_t my_id = online::PlayerId();
@@ -7324,9 +7347,10 @@ X86_FUNC(sub_001D1550) {
             if (pid != 0u && pid != my_id) ++other_players;
         }
         if (other_players > 0u) {
-            online::SetOnlineRaceSession(true, race_id, members, launch_host_id != 0u && launch_host_id == my_id);
+            online::SetOnlineRaceSession(true, race_id, members, launch_host_id != 0u && launch_host_id == my_id,
+                                         launch_arcade);
         } else {
-            online::SetOnlineRaceSession(false, 0u, {}, false);
+            online::SetOnlineRaceSession(false, 0u, {}, false, false);
         }
         if (game::safe_mem::CanAccess(hookmen_va + 0x1250u, 1u)) {
             game::cheats::WriteByteFlag(hookmen_va + 0x1250u, 1u);
@@ -7366,7 +7390,7 @@ X86_FUNC(sub_001D1550) {
         if (!t_opt_flash_was_down) {
             t_opt_flash_was_down = true;
             if (!has_room || !room.local_joined) {
-                online::RaceRoomJoinOrCreate(race_id);
+                online::RaceRoomJoinOrCreate(race_id, game::cheats::IsLocalArcadeCheatEnabled());
                 t_opt_joined_at_ms = now_ms;
                 if (game::cheats::g_local_car_valid.load(std::memory_order_relaxed)) {
                     t_opt_joined_origin_x = game::cheats::g_local_car_x.load(std::memory_order_relaxed);
@@ -7629,9 +7653,15 @@ X86_FUNC(sub_001DB0D0) {
                 WriteGuestUtf16Ascii(scratch + kOptRaceLine1Off, 64u, hdr_buf);
                 kernel::W32(entry_esp + 0x1Cu, scratch + kOptRaceLine1Off);
 
-                // Build ordered player list with host first and "(host)" label
+                // Build ordered lines: optional "Arcade Mode" header right before the player list,
+                // then host first with "(host)" label, followed by joined guests.
+                const bool arcade_mode =
+                    room.local_is_host ? game::cheats::IsLocalArcadeCheatEnabled() : room.arcade_mode;
                 std::vector<std::string> player_lines;
-                player_lines.reserve(room.members.size());
+                player_lines.reserve(room.members.size() + (arcade_mode ? 1u : 0u));
+                if (arcade_mode) {
+                    player_lines.push_back("Arcade Mode");
+                }
                 for (const auto& m : room.members) {
                     if (m.player_id == room.host_id) {
                         player_lines.push_back(m.nickname + " (host)");
@@ -7642,11 +7672,11 @@ X86_FUNC(sub_001DB0D0) {
                         player_lines.push_back(m.nickname);
                     }
                 }
-                if (player_lines.empty()) {
+                if (player_lines.empty() || (arcade_mode && player_lines.size() == 1u)) {
                     player_lines.push_back("Player (host)");
                 }
 
-                // Line 3: Host player name with "(host)" right inside MC3's native mini-box!
+                // Line 3: "Arcade Mode" (if host has arcade enabled) or host player name with "(host)"!
                 WriteGuestUtf16Ascii(scratch + kOptRaceLine3Off, 96u, player_lines[0]);
                 kernel::W32(entry_esp + 0x24u, scratch + kOptRaceLine3Off);
 
