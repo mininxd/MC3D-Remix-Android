@@ -1,0 +1,10 @@
+[
+  { "code": "AMSSRBLHGSHARK", "effect": "add 5000 cash" },
+  { "code": "FULLTHROTTLE", "effect": "Auto generate NOS once empty" },
+  { "code": "SECRETDEALER", "effect": "locked REMIX cars can be purchased" },
+  { "code": "GHOSTTOWN", "effect": "No traffic" },
+  { "code": "GENOSIDA", "effect": "No traffic" },
+  { "code": "ZEROCOST", "effect": "Shop Always Free" },
+  { "code": "ARCADE", "effect": "Power pickup available in normal race" },
+  { "code": "DELIVERY", "effect": "Unlock all cities in career" }
+]

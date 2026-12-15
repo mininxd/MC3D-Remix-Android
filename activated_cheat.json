@@ -1,0 +1,168 @@
+[
+  {
+    "cheat_code": "fullthrottle",
+    "label": "NOS Auto Refill",
+    "desc": "NOS auto refilled once empty",
+    "source": "custom",
+    "mode": "toggle",
+    "grouped": null
+  },
+  {
+    "cheat_code": "amssrblhgshark",
+    "label": "+$5,000 Cash",
+    "desc": "Adds $5,000 cash to the active career profile (clamped at $999,999,999)",
+    "source": "custom",
+    "mode": "action",
+    "grouped": null
+  },
+  {
+    "cheat_code": "secretdealer",
+    "label": "Unlock REMIX Cars",
+    "desc": "Reveals and unlocks Special Edition (REMIX) vehicles for purchase in the Showroom",
+    "source": "custom",
+    "mode": "toggle",
+    "grouped": null
+  },
+  {
+    "cheat_code": "ghosttown",
+    "aliases": ["genosida"],
+    "label": "No Traffic",
+    "desc": "Disables civilian street traffic in both Arcade and Career races",
+    "source": "custom",
+    "mode": "toggle",
+    "grouped": null
+  },
+  {
+    "cheat_code": "zerocost",
+    "label": "Free Shop",
+    "desc": "Temporarily boosts cash during vehicle purchases and upgrades so shop items cost nothing",
+    "source": "custom",
+    "mode": "toggle",
+    "grouped": null
+  },
+  {
+    "cheat_code": "arcade",
+    "label": "Career Powerups",
+    "desc": "Spawns randomized Arcade powerup pickups during normal Career races (~3 pickups every 4-5 checkpoints)",
+    "source": "custom",
+    "mode": "toggle",
+    "grouped": null
+  },
+  {
+    "cheat_code": "delivery",
+    "label": "Unlock All Cities",
+    "desc": "Unlocks all cities (including Tokyo / Career cities) for free selection",
+    "source": "custom",
+    "mode": "toggle",
+    "grouped": null
+  },
+  {
+    "cheat_code": "roadtrip",
+    "aliases": ["crosscountry", "urbansprawl"],
+    "label": "Unlock All Cities & Events",
+    "desc": "Native cheat that unlocks all cities and Arcade/Cruise events in game memory",
+    "source": "native",
+    "mode": "enable",
+    "grouped": null
+  },
+  {
+    "cheat_code": "ontheroad",
+    "label": "No Damage",
+    "desc": "Native cheat that disables vehicle collision damage outside Career races that enforce damage",
+    "source": "native",
+    "mode": "enable",
+    "grouped": null
+  },
+  {
+    "cheat_code": "trythisathome",
+    "label": "Flaming Head",
+    "desc": "Native cheat that toggles the flaming head effect on motorcycle riders (replaces active head preset)",
+    "source": "native",
+    "mode": "set",
+    "grouped": "head"
+  },
+  {
+    "cheat_code": "hyperagro",
+    "label": "Hyper Agro Physics",
+    "desc": "Native cheat that boosts Agro special ramming impulse and launch force in Arcade and Cruise",
+    "source": "native",
+    "mode": "enable",
+    "grouped": null
+  },
+  {
+    "cheat_code": "allin",
+    "label": "Force Use Zone",
+    "desc": "Native cheat that equips the Zone (slow-motion) special ability onto your vehicle (replaces active special)",
+    "source": "native",
+    "mode": "set",
+    "grouped": "special"
+  },
+  {
+    "cheat_code": "dfens",
+    "label": "Force Use Agro",
+    "desc": "Native cheat that equips the Agro (ram/armor) special ability onto your vehicle (replaces active special)",
+    "source": "native",
+    "mode": "set",
+    "grouped": "special"
+  },
+  {
+    "cheat_code": "Rjnr",
+    "label": "Force Use Roar",
+    "desc": "Native cheat that equips the Roar (shockwave) special ability onto your vehicle (case-sensitive 'R'; replaces active special)",
+    "source": "native",
+    "mode": "set",
+    "grouped": "special"
+  },
+  {
+    "cheat_code": "kubmir",
+    "label": "+$1 Cash",
+    "desc": "Native cheat that adds $1 to active profile cash while below $100,000",
+    "source": "native",
+    "mode": "action",
+    "grouped": null
+  },
+  {
+    "cheat_code": "rimbuk",
+    "label": "-$1 Cash",
+    "desc": "Native cheat that subtracts $1 from active profile cash while above $0",
+    "source": "native",
+    "mode": "action",
+    "grouped": null
+  },
+  {
+    "cheat_code": "getheadj",
+    "aliases": ["gethead0"],
+    "label": "Rider Head as Smiley",
+    "desc": "Native cheat that sets the motorcycle rider head model override to Yellow Smiley Face (replaces active head preset)",
+    "source": "native",
+    "mode": "set",
+    "grouped": "head"
+  },
+  {
+    "cheat_code": "getheadk",
+    "aliases": ["gethead1"],
+    "label": "Rider Head as Pumpkin",
+    "desc": "Native cheat that sets the motorcycle rider head model override to Pumpkin / Jack-o'-lantern (replaces active head preset)",
+    "source": "native",
+    "mode": "set",
+    "grouped": "head"
+  },
+  {
+    "cheat_code": "getheadl",
+    "aliases": ["gethead2"],
+    "label": "Rider Head as Bunny",
+    "desc": "Native cheat that sets the motorcycle rider head model override to Bunny Ears (replaces active head preset)",
+    "source": "native",
+    "mode": "set",
+    "grouped": "head"
+  },
+  {
+    "cheat_code": "getheadm",
+    "aliases": ["gethead3"],
+    "label": "Rider Head as Snowman",
+    "desc": "Native cheat that sets the motorcycle rider head model override to Snowman (replaces active head preset)",
+    "source": "native",
+    "mode": "set",
+    "grouped": "head"
+  }
+]

@@ -2,8 +2,11 @@ import * as React from "react";
 import {
   CHEAT_LIST,
   DOC_SECTIONS,
+  GAMEPAD_CONTROLS,
   QUICK_CHAT_BANK_1,
   QUICK_CHAT_BANK_2,
+  TOUCH_CONTEXT_CONTROLS,
+  TOUCH_DRIVING_CONTROLS,
   TROUBLESHOOTING_ITEMS,
 } from "@/data/docsData";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -186,24 +189,31 @@ export function DocsPage({ activeSection, onSelectSection }: DocsPageProps) {
 
                 <Card>
                   <CardHeader>
-                    <CardTitle>Folder Placement &amp; Verify Files</CardTitle>
+                    <CardTitle>First-Launch Setup &amp; Verify Files</CardTitle>
                     <CardDescription>
-                      The engine discovers `.iso` images and extracted Xbox game assets automatically.
+                      Choose Download Data or Import .ISO directly on first launch. No manual file
+                      copying required.
                     </CardDescription>
                   </CardHeader>
                   <CardContent className="flex flex-col gap-3 text-sm text-muted-foreground">
-                    <div className="overflow-x-auto rounded-sm border border-border bg-secondary p-3 font-mono text-xs text-foreground">
-                      /storage/emulated/0/mc3dr/
-                      <br />
-                      &nbsp;&nbsp;default.xbe (or MC3DR.iso)
-                      <br />
-                      &nbsp;&nbsp;assets_x.dat
-                    </div>
+                    <ol className="flex flex-col gap-2.5 text-foreground">
+                      <li>
+                        <strong>1. Grant Storage Permission:</strong> Allow &quot;All files access&quot;
+                        (Manage External Storage) when prompted on first launch.
+                      </li>
+                      <li>
+                        <strong>2. Choose Setup Method:</strong> Select <strong>Download Data</strong>{" "}
+                        to download game assets directly, or <strong>Import .ISO</strong> to pick
+                        your Midnight Club 3: DUB Edition Remix `.iso` / `.xiso` from anywhere on
+                        your phone storage. The app extracts everything automatically into its
+                        managed game folder.
+                      </li>
+                    </ol>
                     <p>
-                      Open <strong className="text-foreground">Main Menu &gt; Options &gt; Verify Files</strong>{" "}
-                      (placed directly before Credits, available only in Main Menu Settings and not
-                      during in-game pause). The native screen checks asset completeness while
-                      explicitly excluding your local game options file.
+                      To check or repair game files anytime later, open{" "}
+                      <strong className="text-foreground">Main Menu &gt; Options &gt; Verify Files</strong>{" "}
+                      (available in Main Menu Settings, right before Credits). Your saved game
+                      options and profiles are automatically excluded and preserved.
                     </p>
                   </CardContent>
                 </Card>
@@ -214,14 +224,37 @@ export function DocsPage({ activeSection, onSelectSection }: DocsPageProps) {
               <div className="flex flex-col gap-4">
                 <Card>
                   <CardHeader>
+                    <CardTitle>Connecting to Online Career Cruise</CardTitle>
+                    <CardDescription>
+                      Cruise San Diego, Atlanta, Detroit, and Tokyo live with other players directly
+                      inside Career mode.
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="flex flex-col gap-2.5 text-sm leading-relaxed text-foreground">
+                    <p>
+                      Open <strong>Options &gt; Networking</strong> to enable <strong>Online Mode</strong>,
+                      set your display <strong>Nickname</strong>, and pick a <strong>Room Name</strong>{" "}
+                      (leave as <code className="font-mono text-xs">Public</code> for open lobbies or
+                      enter any shared custom room name to cruise privately with friends).
+                    </p>
+                    <p className="text-muted-foreground">
+                      Once you enter Cruise in Career mode, nearby players appear on your radar and
+                      in the city with full vehicle collisions, custom visual modifications, and live
+                      top-right HUD Quick Chat.
+                    </p>
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader>
                     <div className="flex flex-wrap gap-2">
                       <Badge variant="room">Green Map Circle</Badge>
-                      <Badge variant="arcade">Gold Arcade Line 5</Badge>
+                      <Badge variant="arcade">Gold Arcade Mode</Badge>
                     </div>
-                    <CardTitle>Optional Race Room Lifecycle</CardTitle>
+                    <CardTitle>Hosting &amp; Joining Race Rooms</CardTitle>
                     <CardDescription>
-                      Multiplayer racing operates exclusively on optional races (red circles) during
-                      Online Career Cruise.
+                      Multiplayer races use Career optional races (red circles on the map). Story,
+                      Club, and Tournament progression races remain untouched single-player events.
                     </CardDescription>
                   </CardHeader>
                   <CardContent>
@@ -229,27 +262,29 @@ export function DocsPage({ activeSection, onSelectSection }: DocsPageProps) {
                       <li>
                         <span className="font-semibold">1. Create a Room:</span> Drive to any red
                         optional race circle and tap <code className="font-mono text-xs">Flash Headlights</code>.
-                        The map circle and 3D smoke flare turn green for every player in the city, even
-                        for guests who do not yet have that red circle unlocked in their own career save.
+                        The map circle and 3D smoke flare turn green for everyone in the city, even
+                        for players who have not unlocked that race in their own career save yet.
                       </li>
                       <li>
-                        <span className="font-semibold">2. Join a Room:</span> Other players drive into
-                        the green flare and tap <code className="font-mono text-xs">Flash Headlights</code>{" "}
-                        to join. The native flare displays Online Room, the race name, host prompt, a
-                        multi-line player list with <code className="font-mono text-xs">(host)</code>, and
-                        a gold <code className="font-mono text-xs">Arcade Mode</code> banner on Line 5 if active.
+                        <span className="font-semibold">2. Join a Room:</span> Pull up to the green
+                        flare and tap <code className="font-mono text-xs">Flash Headlights</code> to
+                        join. The in-world flare shows the race name, each joined player on its own
+                        line with <code className="font-mono text-xs">(host)</code>, and a gold{" "}
+                        <code className="font-mono text-xs">Arcade Mode</code> line when enabled by
+                        the host.
                       </li>
                       <li>
-                        <span className="font-semibold">3. Start the Race:</span> The host holds{" "}
-                        <code className="font-mono text-xs">Flash Headlights</code> to launch. If nobody else
-                        joined, the race starts as a regular single-player race so pausing works normally.
+                        <span className="font-semibold">3. Start the Race:</span> Hold{" "}
+                        <code className="font-mono text-xs">Flash Headlights</code> as host to launch
+                        everyone together. If no one else joined, it launches as a normal solo race
+                        so you can pause freely.
                       </li>
                       <li>
-                        <span className="font-semibold">4. Synchronized Grid &amp; Countdown:</span>{" "}
-                        Joined racers take road-probed staggered grid positions (`vehCarSim::PlaceOnRoad`),
-                        wait together on MC3&apos;s native loading screen, and hold before 3-2-1-GO! with
-                        a centered native <code className="font-mono text-xs">Waiting for players (1/2)</code>{" "}
-                        banner until everyone exits the pre-race preview camera.
+                        <span className="font-semibold">4. Synchronized Start &amp; Finish:</span>{" "}
+                        Racers spawn on staggered starting grid slots, wait together while loading,
+                        and hold at <code className="font-mono text-xs">Waiting for players (1/2)</code>{" "}
+                        until everyone finishes the race preview before 3-2-1-GO! Podium times and
+                        gaps post automatically to HUD chat as racers cross the finish line.
                       </li>
                     </ol>
                   </CardContent>
@@ -257,13 +292,12 @@ export function DocsPage({ activeSection, onSelectSection }: DocsPageProps) {
 
                 <Card>
                   <CardHeader>
-                    <CardTitle>Native Server Status Window</CardTitle>
+                    <CardTitle>Checking Server Status &amp; User ID</CardTitle>
                   </CardHeader>
                   <CardContent className="text-sm leading-relaxed text-muted-foreground">
-                    Inside <strong className="text-foreground">Options &gt; Networking &gt; Server Status</strong>,
-                    connection details render natively in MC3&apos;s red-header Credits layout with
-                    left-right key/value rows. Tap the center of the Server Status window to copy
-                    your User ID directly to the Android clipboard.
+                    Open <strong className="text-foreground">Options &gt; Networking &gt; Server Status</strong>{" "}
+                    to view live connection state, active room, and city player counts. Tap the
+                    center of the Server Status screen to copy your User ID to the Android clipboard.
                   </CardContent>
                 </Card>
               </div>
@@ -276,44 +310,118 @@ export function DocsPage({ activeSection, onSelectSection }: DocsPageProps) {
                   <TabsTrigger value="gamepad">Xbox / Bluetooth Gamepad</TabsTrigger>
                 </TabsList>
 
-                <TabsContent value="touch">
+                <TabsContent value="touch" className="flex flex-col gap-4">
                   <Card>
                     <CardHeader>
-                      <CardTitle>Touchscreen Layout</CardTitle>
+                      <CardTitle>Driving Touch Controls</CardTitle>
                       <CardDescription>
-                        Customize positions and visibility inside Options &gt; Touchscreen Options.
+                        Contextual controls appear only when relevant to your current car and mode.
+                        Touch buttons fade out automatically when you press a physical gamepad.
                       </CardDescription>
                     </CardHeader>
-                    <CardContent className="flex flex-col gap-3 text-sm text-foreground">
-                      <ul className="flex flex-col gap-2">
-                        <li>
-                          <strong>Quick Chat button:</strong> Outline button placed on the touch layer;
-                          tap to pick any of the 8 quick chat messages rendered natively at top-right HUD.
-                        </li>
-                        <li>
-                          <strong>Hydraulics button:</strong> Dedicated outline touch control for
-                          equipped vehicles.
-                        </li>
-                        <li>
-                          <strong>Brake cancels Lock Gas:</strong> Hold Brake for 200ms to release
-                          locked accelerator immediately.
-                        </li>
-                        <li>
-                          <strong>Auto-Weight:</strong> Disabled by default in Touchscreen Options for
-                          predictable bike and car handling.
-                        </li>
-                      </ul>
+                    <CardContent>
+                      <div className="divide-y divide-border rounded-sm border border-border">
+                        {TOUCH_DRIVING_CONTROLS.map((row) => (
+                          <div
+                            key={row.control}
+                            className="grid gap-1 p-3 sm:grid-cols-[190px_1fr] sm:items-baseline sm:gap-4"
+                          >
+                            <div className="font-mono text-xs font-semibold text-foreground">
+                              {row.control}
+                            </div>
+                            <div className="text-sm text-foreground">
+                              <span className="font-medium">{row.action}</span>
+                              {row.notes && (
+                                <p className="mt-0.5 text-xs text-muted-foreground">{row.notes}</p>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </CardContent>
+                  </Card>
+
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Menus, Garage &amp; Customization</CardTitle>
+                      <CardDescription>
+                        Open Options &gt; Touchscreen Options or tap the top-right Layout Settings
+                        button to tailor controls to your phone screen.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent className="flex flex-col gap-4">
+                      <div className="divide-y divide-border rounded-sm border border-border">
+                        {TOUCH_CONTEXT_CONTROLS.map((row) => (
+                          <div
+                            key={row.control}
+                            className="grid gap-1 p-3 sm:grid-cols-[190px_1fr] sm:items-baseline sm:gap-4"
+                          >
+                            <div className="font-mono text-xs font-semibold text-foreground">
+                              {row.control}
+                            </div>
+                            <div className="text-sm text-foreground">
+                              <span className="font-medium">{row.action}</span>
+                              {row.notes && (
+                                <p className="mt-0.5 text-xs text-muted-foreground">{row.notes}</p>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="rounded-sm border border-border bg-secondary/50 p-3.5 text-xs leading-relaxed text-muted-foreground sm:text-sm">
+                        <strong className="text-foreground">Touchscreen Options:</strong> Configure{" "}
+                        <span className="text-foreground">Steering Mode</span> (Arrow Buttons or
+                        Virtual Analog Stick),{" "}
+                        <span className="text-foreground">Controls Opacity</span>,{" "}
+                        <span className="text-foreground">Modified HUD</span> (top radar),{" "}
+                        <span className="text-foreground">Auto Burnout</span>,{" "}
+                        <span className="text-foreground">Auto Weight Transfer</span>, and{" "}
+                        <span className="text-foreground">Edit Control Layout</span> to drag and
+                        resize buttons freely.
+                      </div>
                     </CardContent>
                   </Card>
                 </TabsContent>
 
-                <TabsContent value="gamepad">
+                <TabsContent value="gamepad" className="flex flex-col gap-4">
                   <Card>
                     <CardHeader>
-                      <CardTitle>Right-Stick Native Quick Chat</CardTitle>
+                      <CardTitle>Default Controller Bindings</CardTitle>
                       <CardDescription>
-                        Flick Right Stick Up or Down to open a 4-way native HUD bank. A 350ms open
-                        grace period lets you rotate to your message before release-to-send triggers.
+                        Works plug-and-play with Xbox and standard Bluetooth gamepads via SDL3.
+                        Custom remaps, stick deadzones, and sensitivity can be tuned in Options &gt;
+                        Controller and persist automatically.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                      <div className="divide-y divide-border rounded-sm border border-border">
+                        {GAMEPAD_CONTROLS.map((row) => (
+                          <div
+                            key={row.control}
+                            className="grid gap-1 p-3 sm:grid-cols-[190px_1fr] sm:items-baseline sm:gap-4"
+                          >
+                            <div className="font-mono text-xs font-semibold text-foreground">
+                              {row.control}
+                            </div>
+                            <div className="text-sm text-foreground">
+                              <span className="font-medium">{row.action}</span>
+                              {row.notes && (
+                                <p className="mt-0.5 text-xs text-muted-foreground">{row.notes}</p>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </CardContent>
+                  </Card>
+
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Online Quick Chat Radial (Right Stick)</CardTitle>
+                      <CardDescription>
+                        During online driving (when not using Hydraulics), flick Right Stick Up or
+                        Down to open a 4-way native HUD bank. Move the stick to choose a message
+                        and release
                       </CardDescription>
                     </CardHeader>
                     <CardContent className="grid gap-4 sm:grid-cols-2">
@@ -535,30 +643,47 @@ export function DocsPage({ activeSection, onSelectSection }: DocsPageProps) {
               <div className="flex flex-col gap-4">
                 <Card>
                   <CardHeader>
-                    <CardTitle>SPSC OpenSL ES / AAudio Engine</CardTitle>
+                    <CardTitle>Display &amp; Graphics Quality</CardTitle>
+                    <CardDescription>
+                      Tune sharpness and frame rate inside Options &gt; Display / Quality Options.
+                    </CardDescription>
                   </CardHeader>
-                  <CardContent className="text-sm leading-relaxed text-muted-foreground">
-                    Oboe has been replaced with a lock-free SPSC audio pipeline supporting native
-                    OpenSL ES and AAudio. The <strong className="text-foreground">Audio Engine</strong>{" "}
-                    selector sits at the top of Audio Options, with <strong className="text-foreground">Auto</strong>{" "}
-                    prioritizing OpenSL ES to avoid crackling and buffer underruns on mobile chipsets.
+                  <CardContent className="flex flex-col gap-2.5 text-sm leading-relaxed text-muted-foreground">
+                    <p>
+                      <strong className="text-foreground">Render Scale:</strong> Scales 3D
+                      resolution, geometry detail distance, and reflection buffers while keeping 2D
+                      menus, HUD gauges, and minimap sharp at full native screen resolution. Lower
+                      Render Scale on midrange GPUs for steadier frame rates.
+                    </p>
+                    <p>
+                      <strong className="text-foreground">Vulkan 1.1 Renderer:</strong> Translates
+                      the Xbox Direct3D 8 pipeline natively to Vulkan on a dedicated render thread,
+                      preserving full car modifications and front/rear bumpers even in crowded
+                      multiplayer sessions.
+                    </p>
                   </CardContent>
                 </Card>
 
                 <Card>
                   <CardHeader>
-                    <CardTitle>Vulkan 1.1 Renderer &amp; Multi-Car Models</CardTitle>
+                    <CardTitle>Audio Options &amp; Engine Selector</CardTitle>
+                    <CardDescription>
+                      Located inside Options &gt; Audio Options.
+                    </CardDescription>
                   </CardHeader>
                   <CardContent className="flex flex-col gap-2.5 text-sm leading-relaxed text-muted-foreground">
                     <p>
-                      Direct3D 8 draw calls translate to Vulkan 1.1 on a dedicated render thread.
-                      Player vehicle modifications are shown by default, and the renderer preserves
-                      front/rear bumpers, skirts, hoods, and spoilers across multiple cars by
-                      preventing MC3&apos;s native LOD2 bodykit skip and stale part-cull masks.
+                      <strong className="text-foreground">Audio Engine:</strong> Choose between{" "}
+                      <code className="font-mono text-xs text-foreground">Auto</code>,{" "}
+                      <code className="font-mono text-xs text-foreground">OpenSL ES</code>, and{" "}
+                      <code className="font-mono text-xs text-foreground">AAudio</code> at the top
+                      of Audio Options. <strong className="text-foreground">Auto</strong> selects
+                      OpenSL ES first for consistent low-latency sound without crackling.
                     </p>
                     <p>
-                      Verbose debug logging stays disabled by default until you explicitly enable
-                      Debug in Display Logs.
+                      <strong className="text-foreground">Display Logs:</strong> Detailed debug
+                      logging stays turned off by default to minimize overhead and only activates
+                      when you select <strong>Debug</strong> under Display Logs.
                     </p>
                   </CardContent>
                 </Card>

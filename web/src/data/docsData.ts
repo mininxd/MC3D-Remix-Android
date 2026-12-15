@@ -12,51 +12,51 @@ export const DOC_SECTIONS: DocSection[] = [
   {
     id: "install",
     shortTitle: "Install",
-    title: "Installation & Game Files",
-    summary: "Requirements, folder placement, storage permission, and Verify Files.",
-    keywords: ["apk", "sdcard", "mc3dr", "iso", "xbe", "verify files", "storage", "android 10", "arm64", "vulkan"],
-  },
-  {
-    id: "multiplayer",
-    shortTitle: "Online MP",
-    title: "Online Cruise & Race Rooms",
-    summary: "Green optional race circles, headlights room flow, countdown sync, and Server Status.",
-    keywords: ["multiplayer", "online", "room", "host", "green circle", "flare", "headlights", "countdown", "waiting for players", "server status", "user id"],
+    title: "Installation & Setup",
+    summary: "Device requirements, first-launch Download Data or Import .ISO setup, and Verify Files.",
+    keywords: ["apk", "sdcard", "mc3dr", "iso", "xiso", "xbe", "download data", "import iso", "verify files", "storage", "android 10", "arm64", "vulkan"],
   },
   {
     id: "controls",
     shortTitle: "Controls",
     title: "Touchscreen & Gamepad Controls",
-    summary: "On-screen touch controls, Hydraulics, Quick Chat, and Xbox / Bluetooth gamepad radial.",
-    keywords: ["controls", "touch", "touchscreen", "gamepad", "controller", "xbox", "quick chat", "right stick", "hydraulics", "brake", "lock gas"],
+    summary: "Full driving, menu, camera, Quick Chat, and customization guide for touch and controllers.",
+    keywords: ["controls", "touch", "touchscreen", "gamepad", "controller", "xbox", "steer", "gas", "brake", "handbrake", "burnout", "nitro", "special", "weight transfer", "headlights", "quick chat", "right stick", "hydraulics", "deadzone", "layout"],
+  },
+  {
+    id: "multiplayer",
+    shortTitle: "Online MP",
+    title: "Online Cruise & Race Rooms",
+    summary: "Connecting online, cruising cities, hosting green optional race rooms, and Server Status.",
+    keywords: ["multiplayer", "online", "room", "host", "green circle", "flare", "headlights", "countdown", "waiting for players", "server status", "user id"],
   },
   {
     id: "cheats",
     shortTitle: "Cheats",
-    title: "Cheats & Fair Play Rules",
-    summary: "PublicCheat room isolation, Arcade Mode host rule, and Zone special fair-play lock.",
-    keywords: ["cheats", "publiccheat", "arcade", "zone", "roar", "agro", "specials", "custom room", "fair play"],
+    title: "Cheat Codes & Fair Play",
+    summary: "How to enter cheats, Cheat Collection, fair-play multiplayer rules, and all 20 codes.",
+    keywords: ["cheats", "arcade", "zone", "roar", "agro", "specials", "custom room", "fair play", "zerocost", "ghosttown", "fullthrottle"],
   },
   {
     id: "audio-graphics",
     shortTitle: "Audio & GPU",
-    title: "Audio Engine & Vulkan Renderer",
-    summary: "SPSC OpenSL ES / AAudio selector, Vulkan 1.1 D3D8 translation, and multi-car rendering.",
-    keywords: ["audio", "opensl es", "aaudio", "stutter", "vulkan", "d3d8", "bumpers", "lod", "debug", "logs"],
+    title: "Graphics, Audio & Performance",
+    summary: "Render Scale, Vulkan 1.1 visuals, OpenSL ES / AAudio engine selector, and Display Logs.",
+    keywords: ["audio", "opensl es", "aaudio", "stutter", "vulkan", "render scale", "reflections", "bumpers", "lod", "debug", "logs"],
   },
   {
     id: "build",
     shortTitle: "Architecture",
     title: "Project Layout & Building",
-    summary: "Static recompilation partitions, Android host modules, and building from source.",
+    summary: "Static recompilation modules, native Android host architecture, and building from source.",
     keywords: ["architecture", "gradle", "build", "cmake", "xdk 5849", "recomp", "sdl3", "server", "rust"],
   },
   {
     id: "troubleshooting",
     shortTitle: "Fixes",
     title: "Troubleshooting",
-    summary: "Solutions for missing files, audio stutter, locked public rooms, and room sync.",
-    keywords: ["troubleshoot", "fix", "error", "missing", "stuttering", "crash", "cannot join", "public"],
+    summary: "Answers for setup errors, audio crackling, controller input, and online room issues.",
+    keywords: ["troubleshoot", "fix", "error", "missing", "stuttering", "crash", "cannot join", "controller"],
   },
 ];
 
@@ -182,6 +182,52 @@ export const CHEAT_LIST: CheatEntry[] = [
   },
 ];
 
+export interface ControlBindingRow {
+  control: string;
+  action: string;
+  notes?: string;
+}
+
+export const TOUCH_DRIVING_CONTROLS: ControlBindingRow[] = [
+  { control: "Steer Left / Right (or Analog Stick)", action: "Steer vehicle / Bike lean", notes: "Switch between buttons and virtual stick anytime via Steer Mode." },
+  { control: "Gas Pedal", action: "Accelerate", notes: "Supports Lock Gas for long highway runs." },
+  { control: "Brake Pedal", action: "Brake / Reverse", notes: "Hold Brake for 200ms to cancel Lock Gas." },
+  { control: "Handbrake", action: "Powerslide / Drift", notes: "Tap before tight corners to kick the rear out." },
+  { control: "Weight Transfer", action: "Two-wheel drive / Tight cornering", notes: "Available on cars; Auto Weight Transfer is Off by default." },
+  { control: "Burnout", action: "Launch burnout", notes: "Applies Gas + Handbrake together for clean starts and spinouts." },
+  { control: "Nitro / Turbo", action: "Fire NOS or Slipstream Turbo", notes: "Appears when your vehicle has Nitrous or a filled Slipstream bar." },
+  { control: "Special", action: "Activate Zone / Agro / Roar", notes: "Appears when Special gauge is ready (auto-hidden if disabled in MP)." },
+  { control: "Hydraulics", action: "Bounce / Air ride", notes: "Appears automatically on vehicles equipped with hydraulics." },
+  { control: "Flash", action: "Flash Headlights", notes: "Accept Career races, or tap/hold to create, join, and start online rooms." },
+  { control: "Camera / Look Back", action: "Switch view / Rear mirror", notes: "Cycle bumper, hood, and chase cameras or glance behind." },
+  { control: "Map / Pause", action: "City Map / Pause Menu", notes: "Open full city overview or adjust in-game settings." },
+  { control: "Quick Chat", action: "Open 8-preset online chat picker", notes: "Appears in Online mode; messages render at top-right HUD." },
+];
+
+export const TOUCH_CONTEXT_CONTROLS: ControlBindingRow[] = [
+  { control: "Menus & Garage", action: "D-Pad + wide OK / Back buttons", notes: "Driving pedals hide automatically outside gameplay." },
+  { control: "City Map", action: "Prev City / Next City", notes: "Switch between unlocked cities directly from the map view." },
+  { control: "Garage Custom Color", action: "Brightness - / +", notes: "Fine-tune paint lightness when mixing custom colors." },
+  { control: "Top-Right Utility", action: "Steer Mode & Layout Settings", notes: "Swap steering style or drag and resize any touch button live." },
+];
+
+export const GAMEPAD_CONTROLS: ControlBindingRow[] = [
+  { control: "Left Stick", action: "Steer vehicle / Bike lean" },
+  { control: "A", action: "Gas / Accelerate", notes: "Also confirms selections in menus." },
+  { control: "X", action: "Brake / Reverse" },
+  { control: "RB", action: "Handbrake (Powerslide / Drift)" },
+  { control: "LB", action: "Weight Transfer (Two-wheel drive / Tight cornering)" },
+  { control: "RT", action: "Nitrous (NOS) / Slipstream Turbo" },
+  { control: "LT", action: "Look Back" },
+  { control: "Y", action: "Change Camera View" },
+  { control: "B", action: "Flash Headlights", notes: "Accept Career races, skip preview / back in menus, or tap/hold for online race rooms." },
+  { control: "L3 (LS Click)", action: "Activate Special Ability (Zone / Agro / Roar)" },
+  { control: "D-Pad Down", action: "Hydraulics (on equipped vehicles)" },
+  { control: "Back", action: "Open City Map" },
+  { control: "Start", action: "Pause Menu" },
+  { control: "Right Stick Up / Down", action: "Native Online Quick Chat (Bank 1/2 & Bank 2/2)", notes: "Rotate RS to pick" },
+];
+
 export const QUICK_CHAT_BANK_1 = [
   { dir: "Up", text: "Ready to race!" },
   { dir: "Right", text: "Follow me!" },
@@ -201,7 +247,7 @@ export const TROUBLESHOOTING_ITEMS: AccordionItemData[] = [
     id: "missing-files",
     question: "Game fails to boot or reports missing assets",
     answer:
-      "Confirm that 'All files access' (Manage External Storage) is granted in Android settings and your legal Midnight Club 3: DUB Edition Remix ISO or extracted files (default.xbe, assets_x.dat) are inside /storage/emulated/0/mc3dr/. From the Main Menu Options screen, open Verify Files to inspect file integrity without touching your saved game options.",
+      "Confirm that 'All files access' (Manage External Storage) is granted in Android settings. On first launch, choose Download Data or Import .ISO to pick your disc image from anywhere on your phone. From Main Menu > Options, open Verify Files anytime to check and repair missing assets without touching your saved game options.",
   },
   {
     id: "audio-stutter",

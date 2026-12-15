@@ -200,8 +200,9 @@ export function HomePage({ onNavigateDocs, onNavigateAbout }: HomePageProps) {
             Quick Setup on Android
           </h2>
           <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
-            This repository ships zero copyrighted Xbox files. Supply your own legal Midnight Club 3:
-            DUB Edition Remix disc image or extracted folder on device storage.
+            Choose Download Data on first launch or select your Midnight Club 3: DUB Edition Remix
+            .iso / .xiso from anywhere on device storage. Extracted game data is managed
+            automatically in the folder below.
           </p>
           <div className="mt-4 flex flex-col gap-2">
             <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
@@ -247,8 +248,8 @@ export function HomePage({ onNavigateDocs, onNavigateAbout }: HomePageProps) {
             },
             {
               step: "03",
-              title: "Copy Your Xbox Game Files",
-              detail: "Place your .iso or extracted files (default.xbe, assets_x.dat) inside /storage/emulated/0/mc3dr/.",
+              title: "Download Data or Import .ISO",
+              detail: "Choose Download Data or tap Import .ISO to pick your .iso / .xiso from anywhere on your phone; extraction runs automatically.",
             },
             {
               step: "04",

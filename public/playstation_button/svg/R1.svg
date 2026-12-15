@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <rect x="16" y="54" width="224" height="148" rx="44" ry="44" fill="#1F1F23" stroke="#A1A1AA" stroke-width="10"/>
+  <text x="128" y="170" text-anchor="middle" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-weight="900" font-size="114" letter-spacing="-2" fill="#FFFFFF">R1</text>
+</svg>
