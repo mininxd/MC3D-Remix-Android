@@ -48,7 +48,7 @@ void Load(const void* table) {
     if (known) o.language = language;
     o.online_mode = t["online_mode"].value_or(false);
     o.online_show_names = t["online_show_names"].value_or(o.online_show_names);
-    o.online_show_mods = t["online_show_mods"].value_or(o.online_show_mods);
+    o.online_show_mods = true;  // Always enabled (hidden from Networking / Online Options UI)
     // Auto-disable Online Mode if the previous session crashed while Online Mode was active.
     {
         const char* const kCrashFlags[] = {

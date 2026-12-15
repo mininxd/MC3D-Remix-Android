@@ -6510,11 +6510,13 @@ constexpr uint32_t kNativeChatShadowOff = 0x640u;    // 0x40-byte MC3 txtStringS
 constexpr uint32_t kNativeChatTextOff = 0x680u;      // wchar_t[80] (160 bytes)
 constexpr uint32_t kOptRaceMapGreenRgbaOff = 0x740u; // float[4] RGBA for green career map circles
 constexpr uint32_t kFlareGreenPresetIdx = 9u;        // MC3 native 'greencp' table entry (also green circle in sub_000C2040!)
+constexpr uint32_t kFlareFillerOptPresetIdx = 12u;   // MC3 native 'fillercp' (0x0C): red-circle optional races ONLY
 constexpr uint32_t kFlareGreenPresetPtrAddr = 0x00533E64u;
 constexpr uint64_t kOptRaceHoldToStartMs = 1000ull;
 
 struct SavedOptFlareSmoke {
     uint32_t hookmen_va = 0u;
+    uint16_t race_id = 0u;
     uint32_t orig_idx = 0u;
     uint32_t orig_ptr = 0u;
     bool is_green = false;
@@ -6607,6 +6609,51 @@ void RestoreAllGreenOptFlares(uint32_t hookmen_va) {
     }
 }
 
+// Returns true ONLY for MC3 red-circle optional races (career entry [+0x09] < 0 && [+0x0A] < 0),
+// excluding Story/Character races ([+0x09] >= 0) and Club races ([+0x0A] >= 0).
+bool IsRedCircleOptionalRaceId(uint16_t race_id) {
+    if (race_id == 0u) return false;
+    const uint32_t prof_mgr = game::safe_mem::Read32(0x00557F0Cu, 0u);
+    const uint32_t career_mgr = prof_mgr ? game::safe_mem::Read32(prof_mgr + 0x0Cu, 0u) : 0u;
+    if (!career_mgr || !game::safe_mem::CanAccess(career_mgr + 0xA5Cu, 8u)) return false;
+
+    const uint32_t arr_begin = game::safe_mem::Read32(career_mgr + 0xA5Cu, 0u);
+    const uint32_t arr_end = game::safe_mem::Read32(career_mgr + 0xA60u, 0u);
+    if (!arr_begin || arr_end <= arr_begin || (arr_end - arr_begin) > 0x4Cu * 512u) return false;
+
+    const uint32_t count = (arr_end - arr_begin) / 0x4Cu;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t entry_va = arr_begin + i * 0x4Cu;
+        if (!game::safe_mem::CanAccess(entry_va, 0x0Cu)) break;
+        if (game::safe_mem::Read16(entry_va + 0x04u, 0u) != race_id) continue;
+        const int8_t story_id = static_cast<int8_t>(game::safe_mem::Read8(entry_va + 0x09u, 0xFFu));
+        const int8_t club_id = static_cast<int8_t>(game::safe_mem::Read8(entry_va + 0x0Au, 0xFFu));
+        return story_id < 0 && club_id < 0;
+    }
+    return false;
+}
+
+// Strict check for a live hookmen flare slot: must be a red-circle optional race (fillercp, preset 0x0C),
+// excluding Story/Character (0x07), Club (0x0A), and pre-completion Tokyo Challenge (0x0D) races.
+bool IsRedCircleOptionalFlareSlot(uint32_t hookmen_va, uint32_t slot, uint16_t race_id) {
+    if (!IsRedCircleOptionalRaceId(race_id)) return false;
+    if (!hookmen_va || slot >= 16u || !game::safe_mem::CanAccess(hookmen_va + 0x2Cu, 4u)) return false;
+    const uint32_t flare_count = std::min<uint32_t>(game::safe_mem::Read32(hookmen_va + 0x24u, 0u), 16u);
+    const uint32_t flares_arr = game::safe_mem::Read32(hookmen_va + 0x28u, 0u);
+    if (!flares_arr || slot >= flare_count) return false;
+    const uint32_t flare_sub = flares_arr + slot * 0x120u + 0x04u;
+    if (!game::safe_mem::CanAccess(flare_sub + 0x64u, 8u)) return false;
+
+    const auto& saved = t_saved_opt_flares[slot];
+    const uint32_t cur_idx = game::safe_mem::Read32(flare_sub + 0x68u, 0u);
+    if (cur_idx == kFlareFillerOptPresetIdx) return true;
+    if (cur_idx == kFlareGreenPresetIdx && saved.is_green &&
+        saved.hookmen_va == hookmen_va && saved.race_id == race_id) {
+        return saved.orig_idx == kFlareFillerOptPresetIdx;
+    }
+    return false;
+}
+
 uint32_t ForceOptFlareSlotGreenIfRoom(uint32_t hookmen_va, uint32_t slot) {
     if (!hookmen_va || slot >= 16u || !game::safe_mem::CanAccess(hookmen_va + 0x1320u, 4u)) return 0u;
     const bool online_cruise_ready =
@@ -6621,7 +6668,7 @@ uint32_t ForceOptFlareSlotGreenIfRoom(uint32_t hookmen_va, uint32_t slot) {
     if (!flares_arr || slot >= flare_count) return 0u;
 
     const uint16_t race_id = game::safe_mem::Read16(hookmen_va + 0x1300u + slot * 2u, 0u);
-    if (race_id == 0u) return 0u;
+    if (race_id == 0u || !IsRedCircleOptionalFlareSlot(hookmen_va, slot, race_id)) return 0u;
 
     online::RaceRoomInfo room{};
     if (!online::GetRaceRoomInfo(race_id, room)) return 0u;
@@ -6631,15 +6678,16 @@ uint32_t ForceOptFlareSlotGreenIfRoom(uint32_t hookmen_va, uint32_t slot) {
 
     const uint32_t green_ptr = game::safe_mem::Read32(kFlareGreenPresetPtrAddr, 0u);
     auto& saved = t_saved_opt_flares[slot];
-    if (saved.hookmen_va != hookmen_va) {
+    if (saved.hookmen_va != hookmen_va || saved.race_id != race_id) {
         saved = SavedOptFlareSmoke{};
         saved.hookmen_va = hookmen_va;
+        saved.race_id = race_id;
     }
     const uint32_t cur_idx = game::safe_mem::Read32(flare_sub + 0x68u, 0u);
     const uint32_t cur_ptr = game::safe_mem::Read32(flare_sub + 0x64u, 0u);
     if (!saved.is_green) {
-        saved.orig_idx = (cur_idx != kFlareGreenPresetIdx) ? cur_idx : 7u;
-        saved.orig_ptr = (cur_ptr != green_ptr) ? cur_ptr : game::safe_mem::Read32(0x00533E5Cu, 0u);
+        saved.orig_idx = (cur_idx != kFlareGreenPresetIdx) ? cur_idx : kFlareFillerOptPresetIdx;
+        saved.orig_ptr = (cur_ptr != green_ptr) ? cur_ptr : game::safe_mem::Read32(0x00533E70u, 0u);
         saved.is_green = true;
     }
     if (cur_idx != kFlareGreenPresetIdx) {
@@ -6673,19 +6721,21 @@ void SyncOptionalRaceFlareColorsOnly(uint32_t hookmen_va) {
         if (!game::safe_mem::CanAccess(flare_sub + 0x64u, 8u)) continue;
 
         auto& saved = t_saved_opt_flares[slot];
-        if (saved.hookmen_va != hookmen_va) {
+        if (saved.hookmen_va != hookmen_va || saved.race_id != race_id) {
             saved = SavedOptFlareSmoke{};
             saved.hookmen_va = hookmen_va;
+            saved.race_id = race_id;
         }
 
         online::RaceRoomInfo room{};
-        const bool has_room = (race_id != 0u && online::GetRaceRoomInfo(race_id, room));
+        const bool is_red_opt = (race_id != 0u && IsRedCircleOptionalFlareSlot(hookmen_va, slot, race_id));
+        const bool has_room = (is_red_opt && online::GetRaceRoomInfo(race_id, room));
         if (has_room) {
             const uint32_t cur_idx = game::safe_mem::Read32(flare_sub + 0x68u, 0u);
             const uint32_t cur_ptr = game::safe_mem::Read32(flare_sub + 0x64u, 0u);
             if (!saved.is_green) {
-                saved.orig_idx = (cur_idx != kFlareGreenPresetIdx) ? cur_idx : 7u;
-                saved.orig_ptr = (cur_ptr != green_ptr) ? cur_ptr : game::safe_mem::Read32(0x00533E5Cu, 0u);
+                saved.orig_idx = (cur_idx != kFlareGreenPresetIdx) ? cur_idx : kFlareFillerOptPresetIdx;
+                saved.orig_ptr = (cur_ptr != green_ptr) ? cur_ptr : game::safe_mem::Read32(0x00533E70u, 0u);
                 saved.is_green = true;
             }
             // Index 9 turns the minimap/city map circle GREEN (sub_000C2040); green_ptr turns 3D flare & smoke GREEN.
@@ -6902,8 +6952,8 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
     const uint32_t race_timer = game::safe_mem::Read32(0x00557EECu, 0u);
     const uint32_t race_state = race_timer ? game::safe_mem::Read32(race_timer + 0x04u, 0u) : 0u;
     const bool in_race_hud = online::IsInOnlineRaceSession() || race_state == 2u || race_state == 4u;
-    const uint32_t sx_bits = FloatToBits(0.85f);
-    const uint32_t sy_bits = FloatToBits(0.85f);
+    const uint32_t sx_bits = FloatToBits(0.43f);
+    const uint32_t sy_bits = FloatToBits(0.43f);
     const float base_x = 318.0f;
     float cur_y = in_race_hud ? 64.0f : 26.0f;
 
@@ -6923,7 +6973,7 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
         if (line.size() > 64u) line.resize(64u);
         WriteGuestUtf16Ascii(text_va, 80u, line);
 
-        // 1px black drop shadow for crisp readability over headlights/sky with zero box backdrop
+        // Subtle black drop shadow for crisp readability over headlights/sky with zero box backdrop
         const uint32_t shadow_a = (a_byte * 210u) / 255u;
         kernel::W32(shadow_va + 0x04u, 0u);
         kernel::W32(shadow_va + 0x08u, 0u);
@@ -6935,8 +6985,8 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
         X86_PUSH32(sy_bits);
         X86_PUSH32(sx_bits);
         X86_PUSH32(text_va);
-        X86_PUSH32(FloatToBits(cur_y + 1.2f));
-        X86_PUSH32(FloatToBits(base_x + 1.2f));
+        X86_PUSH32(FloatToBits(cur_y + 0.8f));
+        X86_PUSH32(FloatToBits(base_x + 0.8f));
         ctx.ecx = font_va;
         X86_PUSH32(0u);
         __imp__sub_000EAE40(ctx, base);
@@ -6959,7 +7009,7 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
         X86_PUSH32(0u);
         __imp__sub_000EAE40(ctx, base);
 
-        cur_y += 17.0f;
+        cur_y += 9.0f;
     }
     t_in_native_chat_draw = false;
     saved.Restore(ctx);
@@ -7007,6 +7057,9 @@ void CollectActiveRoomMapPositions(X86Context& ctx, uint8_t* base) {
                 if (!game::safe_mem::CanAccess(entry_va, 0x10u)) break;
                 const uint16_t rid = game::safe_mem::Read16(entry_va + 0x04u, 0u);
                 if (rid == 0u || !has_id(rid)) continue;
+                const int8_t story_id = static_cast<int8_t>(game::safe_mem::Read8(entry_va + 0x09u, 0xFFu));
+                const int8_t club_id = static_cast<int8_t>(game::safe_mem::Read8(entry_va + 0x0Au, 0xFFu));
+                if (story_id >= 0 || club_id >= 0) continue;
                 const int8_t city = static_cast<int8_t>(game::safe_mem::Read8(entry_va + 0x08u, 0xFFu));
                 const int16_t loc_idx = static_cast<int16_t>(game::safe_mem::Read16(entry_va + 0x06u, 0xFFFFu));
                 if (city < 0 || city >= 8 || loc_idx < 0) continue;
@@ -7033,7 +7086,7 @@ void CollectActiveRoomMapPositions(X86Context& ctx, uint8_t* base) {
         if (flares_arr != 0u) {
             for (uint32_t slot = 0u; slot < flare_count; ++slot) {
                 const uint16_t rid = game::safe_mem::Read16(hookmen_va + 0x1300u + slot * 2u, 0u);
-                if (rid == 0u || !has_id(rid)) continue;
+                if (rid == 0u || !has_id(rid) || !IsRedCircleOptionalFlareSlot(hookmen_va, slot, rid)) continue;
                 const uint32_t pos_va = flares_arr + slot * 0x120u + 0xFCu;
                 if (!game::safe_mem::CanAccess(pos_va, 12u)) continue;
                 const float wx = game::cheats::ReadGuestFloat(pos_va + 0x00u, 0.0f);
@@ -7194,11 +7247,12 @@ X86_FUNC(sub_001D1550) {
          game::safe_mem::CanAccess(hookmen_va + 0x1300u + flare_idx * 2u, 2u))
             ? game::safe_mem::Read16(hookmen_va + 0x1300u + flare_idx * 2u, 0u)
             : 0u;
+    const bool is_red_opt_race = (race_id != 0u && IsRedCircleOptionalFlareSlot(hookmen_va, flare_idx, race_id));
 
     // 1. Simultaneous launch triggered by room host -> let MC3 launch natively!
     // If at least 1 other player joined the room, run as a live Multiplayer Race;
     // if nobody else joined (solo/own race), treat as a Singleplayer Race so Pause freezes the game normally.
-    if (t_pending_launch_race_id != 0u && race_id != 0u && race_id == t_pending_launch_race_id) {
+    if (t_pending_launch_race_id != 0u && is_red_opt_race && race_id == t_pending_launch_race_id) {
         const std::vector<uint32_t> members = t_pending_launch_members;
         t_pending_launch_race_id = 0u;
         t_pending_launch_expire_ms = 0ull;
@@ -7227,7 +7281,9 @@ X86_FUNC(sub_001D1550) {
         !online::IsInOnlineRaceSession() &&
         online::IsConnected();
 
-    if (!intercept_online) {
+    // Online race rooms apply exclusively to red-circle optional races (fillercp);
+    // Story/Character, Club, and Tokyo Challenge progression races pass through natively.
+    if (!intercept_online || !is_red_opt_race) {
         __imp__sub_001D1550(ctx, base);
         return;
     }
@@ -7476,9 +7532,15 @@ X86_FUNC(sub_001DB0D0) {
             }
         }
 
+        const bool is_red_opt =
+            (race_id != 0u) &&
+            ((hookmen_va != 0u && slot_idx < 16u)
+                 ? IsRedCircleOptionalFlareSlot(hookmen_va, slot_idx, race_id)
+                 : IsRedCircleOptionalRaceId(race_id));
+
         // Cache flare world coordinates for auto-leave distance check
         const uint32_t target_pos_va = game::safe_mem::Read32(entry_esp + 0x08u, 0u);
-        if (race_id != 0u && target_pos_va != 0u && game::safe_mem::CanAccess(target_pos_va, 12u)) {
+        if (is_red_opt && target_pos_va != 0u && game::safe_mem::CanAccess(target_pos_va, 12u)) {
             CachedFlarePos fp{};
             fp.x = read_f32(target_pos_va, 0x00u);
             fp.y = read_f32(target_pos_va, 0x04u);
@@ -7489,7 +7551,7 @@ X86_FUNC(sub_001DB0D0) {
             }
         }
 
-        const uint32_t scratch = (race_id != 0u) ? EnsureOptRaceUiScratch(ctx, base) : 0u;
+        const uint32_t scratch = is_red_opt ? EnsureOptRaceUiScratch(ctx, base) : 0u;
         if (scratch != 0u && game::safe_mem::CanAccess(entry_esp + 0x04u, 0x28u)) {
             online::RaceRoomInfo room{};
             const bool has_room = online::GetRaceRoomInfo(race_id, room);
