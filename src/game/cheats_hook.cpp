@@ -172,6 +172,7 @@ std::atomic<uint32_t> g_full_map_obj{0};
 std::atomic<bool> g_full_map_open{false};
 std::atomic<uint32_t> g_button_prompts_table_va{0};
 std::atomic<uint64_t> g_flash_challenge_ms{0};
+extern std::atomic<bool> g_online_cruise_active;
 
 bool IsControllerPromptClip(uint32_t name_va) {
     if (!name_va || !safe_mem::CanAccess(name_va, 2u)) return false;
