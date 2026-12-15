@@ -133,7 +133,7 @@ final class S3GameDownloader {
     private void runInternal(File targetDir, Listener listener) throws Exception {
         if (!isConfigured()) {
             emit(listener, new Progress(STATE_ERROR, 0, 0, 0, 0, 0L, 0L, 0f, "",
-                    "S3 storage is not configured in this build"));
+                    "Game server is not configured in this build"));
             return;
         }
         if (targetDir == null) {
@@ -154,7 +154,7 @@ final class S3GameDownloader {
             return;
         }
         if (objects.isEmpty()) {
-            throw new IOException("Remote S3 bucket returned 0 game files");
+            throw new IOException("Server returned 0 game files");
         }
 
         final int totalFiles = objects.size();
@@ -346,7 +346,7 @@ final class S3GameDownloader {
             try {
                 int code = conn.getResponseCode();
                 if (code != HttpURLConnection.HTTP_OK) {
-                    throw new IOException("HTTP " + code + " listing S3 bucket");
+                    throw new IOException("HTTP " + code + " connecting to server");
                 }
                 try (InputStream in = new BufferedInputStream(conn.getInputStream(), 65536)) {
                     token = parseListObjectsXml(in, out);

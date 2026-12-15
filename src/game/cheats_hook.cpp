@@ -6640,6 +6640,8 @@ constexpr uint32_t kOptRaceLine1Off = 0x020u;        // wchar_t[64] (128 bytes)
 constexpr uint32_t kOptRaceLine3Off = 0x0A0u;        // wchar_t[96] (192 bytes)
 constexpr uint32_t kOptRaceLine4Off = 0x160u;        // wchar_t[320] (640 bytes, 0x160..0x3E0, native '\n' multi-line)
 constexpr uint32_t kOptRaceLine4Chars = 320u;
+constexpr uint32_t kOptRaceArcadeLineOff = 0x400u;   // wchar_t[32] (64 bytes) for gold "Arcade Mode" line
+constexpr uint32_t kOptRaceArcadeStyleOff = 0x440u;  // 0x40-byte MC3 txtStringStyle for gold "Arcade Mode" line
 constexpr uint32_t kNativeChatStyleOff = 0x680u;     // 0x40-byte MC3 txtStringStyle for native HUD chat text
 constexpr uint32_t kNativeChatShadowOff = 0x6C0u;    // 0x40-byte MC3 txtStringStyle for native HUD chat shadow
 constexpr uint32_t kNativeChatTextOff = 0x700u;      // wchar_t[80] (160 bytes)
@@ -6682,6 +6684,10 @@ thread_local float t_opt_joined_origin_x = 0.0f;
 thread_local float t_opt_joined_origin_z = 0.0f;
 thread_local bool t_opt_joined_origin_valid = false;
 thread_local uint64_t t_opt_joined_at_ms = 0ull;
+thread_local uint32_t t_opt_race_arcade_trigger_va = 0u;
+thread_local uint32_t t_opt_race_arcade_text_va = 0u;
+thread_local uint32_t t_opt_race_arcade_style_va = 0u;
+thread_local uint32_t t_opt_race_arcade_lines = 0u;
 thread_local bool t_in_opt_flare_minibox = false;
 thread_local bool t_in_native_chat_draw = false;
 thread_local uint32_t t_hud_2d_font_va = 0u;
@@ -7014,6 +7020,8 @@ void ResetOptionalRaceRoomUiState(X86Context& ctx, uint8_t* base) {
     t_pending_launch_members.clear();
     t_opt_joined_origin_valid = false;
     t_opt_joined_at_ms = 0ull;
+    t_opt_race_arcade_trigger_va = 0u;
+    t_opt_race_arcade_lines = 0u;
     if (!online::IsInOnlineRaceSession() && online::GetLocalJoinedRaceId() != 0u) {
         online::RaceRoomLeave();
     }
@@ -7037,12 +7045,10 @@ uint32_t FindLiveHud2dFont() {
 }
 
 void ProcessGamepadQuickChat(input::Pad& pad) {
-    static bool s_need_center_before_open = false;
     static bool s_returned_to_center = false;
     static bool s_moved_off_open_dir = false;
     static int s_open_dir = -1;
-    static int s_hold_dir = -1;
-    static uint64_t s_hold_start_ms = 0ull;
+    static uint64_t s_opened_ms = 0ull;
     static uint64_t s_last_activity_ms = 0ull;
 
     const auto& tel = game::Telemetry();
@@ -7058,12 +7064,10 @@ void ProcessGamepadQuickChat(input::Pad& pad) {
     if (!eligible) {
         g_pad_qc_bank.store(0, std::memory_order_release);
         g_pad_qc_sel.store(-1, std::memory_order_release);
-        s_need_center_before_open = false;
         s_returned_to_center = false;
         s_moved_off_open_dir = false;
         s_open_dir = -1;
-        s_hold_dir = -1;
-        s_hold_start_ms = 0ull;
+        s_opened_ms = 0ull;
         return;
     }
 
@@ -7074,27 +7078,20 @@ void ProcessGamepadQuickChat(input::Pad& pad) {
     constexpr int kTriggerThresh = 20000;
     constexpr int kSelectMinSq = 11000 * 11000;
     constexpr int kReleaseMaxSq = 7200 * 7200;
-    constexpr uint64_t kHoldAutoSelectMs = 350ull;
+    constexpr uint64_t kOpenGraceMs = 350ull;
     constexpr uint64_t kIdleAutoCloseMs = 4000ull;
 
     int bank = g_pad_qc_bank.load(std::memory_order_relaxed);
     if (bank == 0) {
-        if (s_need_center_before_open) {
-            if (mag_sq <= kReleaseMaxSq) {
-                s_need_center_before_open = false;
-            }
-            return;
-        }
         // Trigger Bank 1 (Chats 1-4) on Right Stick UP; Bank 2 (Chats 5-8) on Right Stick DOWN.
-        // Never auto-selects on the initial open flick — releasing keeps the menu open to pick.
+        // 350 ms open-grace window prevents instant auto-select when flicking RS to open.
         if (ry > kTriggerThresh && ry * 10 > std::abs(rx) * 14) {
             g_pad_qc_bank.store(1, std::memory_order_release);
             g_pad_qc_sel.store(-1, std::memory_order_release);
             s_open_dir = 0;
             s_returned_to_center = false;
             s_moved_off_open_dir = false;
-            s_hold_dir = -1;
-            s_hold_start_ms = 0ull;
+            s_opened_ms = now;
             s_last_activity_ms = now;
             pad.rx = 0;
             pad.ry = 0;
@@ -7104,8 +7101,7 @@ void ProcessGamepadQuickChat(input::Pad& pad) {
             s_open_dir = 2;
             s_returned_to_center = false;
             s_moved_off_open_dir = false;
-            s_hold_dir = -1;
-            s_hold_start_ms = 0ull;
+            s_opened_ms = now;
             s_last_activity_ms = now;
             pad.rx = 0;
             pad.ry = 0;
@@ -7113,23 +7109,13 @@ void ProcessGamepadQuickChat(input::Pad& pad) {
         return;
     }
 
-    // While open: releasing RS never auto-selects; rotating picks Up/Right/Down/Left,
-    // and holding a choice for >= 350 ms auto-selects & sends it (no B cancel intercept).
-    if (mag_sq <= kReleaseMaxSq) {
-        if (!s_returned_to_center) {
-            s_returned_to_center = true;
-            s_last_activity_ms = now;
-        }
-        s_hold_dir = -1;
-        s_hold_start_ms = 0ull;
-        g_pad_qc_sel.store(-1, std::memory_order_release);
-        if (now >= s_last_activity_ms + kIdleAutoCloseMs) {
-            g_pad_qc_bank.store(0, std::memory_order_release);
-            s_returned_to_center = false;
-            s_moved_off_open_dir = false;
-            s_open_dir = -1;
-        }
-    } else if (mag_sq >= kSelectMinSq) {
+    // While open (no B cancel intercept):
+    // - During the first 350 ms after opening, releasing RS does NOT auto-select — it leaves the
+    //   menu open so the player can move RS to choose a Quick Chat.
+    // - Once >= 350 ms has elapsed (or after returning to center and moving RS again to pick),
+    //   releasing RS back to center sends the highlighted Quick Chat immediately.
+    const bool grace_elapsed = (now >= s_opened_ms + kOpenGraceMs);
+    if (mag_sq >= kSelectMinSq) {
         int dir = 0;
         if (std::abs(ry) >= std::abs(rx)) {
             dir = (ry >= 0) ? 0 : 2;  // 0=Up, 2=Down
@@ -7137,36 +7123,38 @@ void ProcessGamepadQuickChat(input::Pad& pad) {
             dir = (rx >= 0) ? 1 : 3;  // 1=Right, 3=Left
         }
         s_last_activity_ms = now;
-
-        // Ignore the opening direction until the stick either returns to center or rotates to another slot.
-        if (!s_returned_to_center && !s_moved_off_open_dir && dir == s_open_dir) {
-            s_hold_dir = -1;
-            s_hold_start_ms = 0ull;
-            g_pad_qc_sel.store(-1, std::memory_order_release);
-        } else {
-            if (!s_returned_to_center && dir != s_open_dir) {
-                s_moved_off_open_dir = true;
-            }
+        if (!s_returned_to_center && dir != s_open_dir) {
+            s_moved_off_open_dir = true;
+        }
+        if (s_returned_to_center || s_moved_off_open_dir || grace_elapsed) {
             g_pad_qc_sel.store(dir, std::memory_order_release);
-            if (dir != s_hold_dir) {
-                s_hold_dir = dir;
-                s_hold_start_ms = now;
-            } else if (now >= s_hold_start_ms + kHoldAutoSelectMs) {
-                online::SendQuickChat((bank - 1) * 4 + dir);
+        } else {
+            g_pad_qc_sel.store(-1, std::memory_order_release);
+        }
+    } else if (mag_sq <= kReleaseMaxSq) {
+        const int sel = g_pad_qc_sel.load(std::memory_order_relaxed);
+        if (sel >= 0 && sel < 4 && (s_returned_to_center || grace_elapsed)) {
+            online::SendQuickChat((bank - 1) * 4 + sel);
+            g_pad_qc_bank.store(0, std::memory_order_release);
+            g_pad_qc_sel.store(-1, std::memory_order_release);
+            s_returned_to_center = false;
+            s_moved_off_open_dir = false;
+            s_open_dir = -1;
+            s_opened_ms = 0ull;
+        } else {
+            if (!s_returned_to_center) {
+                s_returned_to_center = true;
+                s_last_activity_ms = now;
+            }
+            g_pad_qc_sel.store(-1, std::memory_order_release);
+            if (now >= s_last_activity_ms + kIdleAutoCloseMs) {
                 g_pad_qc_bank.store(0, std::memory_order_release);
-                g_pad_qc_sel.store(-1, std::memory_order_release);
-                s_need_center_before_open = true;
                 s_returned_to_center = false;
                 s_moved_off_open_dir = false;
                 s_open_dir = -1;
-                s_hold_dir = -1;
-                s_hold_start_ms = 0ull;
+                s_opened_ms = 0ull;
             }
         }
-    } else {
-        s_hold_dir = -1;
-        s_hold_start_ms = 0ull;
-        g_pad_qc_sel.store(-1, std::memory_order_release);
     }
 
     // Suppress camera look while Quick Chat radial is open so rotating RS doesn't spin the camera.
@@ -7337,7 +7325,7 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
 
         init_style(style_va, 0x02u, 260u);
         init_style(shadow_va, 0x02u, 260u);
-        draw_hud_line(190.0f, cy + 40.0f, 0.34f, 0xB8A8B4C4u, "ROTATE RS · HOLD TO SEND");
+        draw_hud_line(190.0f, cy + 40.0f, 0.34f, 0xB8A8B4C4u, "ROTATE RS · RELEASE TO SEND");
     }
     t_in_native_chat_draw = false;
     saved.Restore(ctx);
@@ -7867,14 +7855,90 @@ X86_FUNC(sub_001D1550) {
 }
 
 // Hook MC3's native UTF-16 text draw (__thiscall sub_000EAE40(x, y, text, sx, sy, style_ptr, a6, a7) [ret 0x20]):
-// Captures MC3's native 2D screen-space HUD font object for borderless native Quick Chat rendering.
+// 1. Captures MC3's native 2D screen-space HUD font object for borderless native Quick Chat rendering.
+// 2. When drawing Line 4 of an active Arcade Mode optional race flare (a6 == 0, skipping sub_000EC0F0's a6 == 1
+//    measure-only call), draws "Arcade Mode" directly below the player list in gold (0xFFD048)!
 X86_FUNC(sub_000EAE40) {
     if (!t_in_opt_flare_minibox && !t_in_native_chat_draw && ctx.ecx != 0u &&
         game::safe_mem::CanAccess(ctx.ecx + 0x60u, 1u) &&
         game::safe_mem::Read8(ctx.ecx + 0x60u, 0u) != 0u) {
         t_hud_2d_font_va = ctx.ecx;
     }
+
+    const uint32_t trigger_va = t_opt_race_arcade_trigger_va;
+    if (trigger_va == 0u) {
+        __imp__sub_000EAE40(ctx, base);
+        return;
+    }
+
+    const uint32_t text_va = game::safe_mem::Read32(ctx.esp + 0x0Cu, 0u);
+    const uint32_t a6 = game::safe_mem::Read32(ctx.esp + 0x1Cu, 0u);
+    // CRITICAL: Skip sub_000EC0F0's measure-only dry-run (a6 != 0)! Only fire during the real render pass (a6 == 0).
+    if (text_va != trigger_va || a6 != 0u || t_opt_race_arcade_lines == 0u) {
+        __imp__sub_000EAE40(ctx, base);
+        return;
+    }
+
+    const uint32_t font_va = ctx.ecx;
+    const uint32_t x_bits = game::safe_mem::Read32(ctx.esp + 0x04u, 0u);
+    const uint32_t y_bits = game::safe_mem::Read32(ctx.esp + 0x08u, 0u);
+    const uint32_t sx_bits = game::safe_mem::Read32(ctx.esp + 0x10u, 0u);
+    const uint32_t sy_bits = game::safe_mem::Read32(ctx.esp + 0x14u, 0u);
+    const uint32_t orig_style_ptr = game::safe_mem::Read32(ctx.esp + 0x18u, 0u);
+    const uint32_t a7 = game::safe_mem::Read32(ctx.esp + 0x20u, 0u);
+
+    const uint32_t arcade_text_va = t_opt_race_arcade_text_va;
+    const uint32_t arcade_style_va = t_opt_race_arcade_style_va;
+    const uint32_t player_lines = t_opt_race_arcade_lines;
+
+    uint32_t alpha_hi = 0xFF000000u;
+    bool style_copied = false;
+    if (arcade_style_va != 0u && game::safe_mem::CanAccess(arcade_style_va, 0x40u)) {
+        if (orig_style_ptr != 0u && game::safe_mem::CanAccess(orig_style_ptr, 0x40u)) {
+            std::memcpy(base + arcade_style_va, base + orig_style_ptr, 0x40u);
+            alpha_hi = game::safe_mem::Read32(orig_style_ptr + 0x38u, 0xFFFFFFFFu) & 0xFF000000u;
+            style_copied = true;
+        }
+    }
+
+    t_opt_race_arcade_trigger_va = 0u;
     __imp__sub_000EAE40(ctx, base);
+
+    if (font_va != 0u && arcade_text_va != 0u && style_copied && alpha_hi != 0u) {
+        float base_y = 0.0f;
+        float sy = 1.0f;
+        std::memcpy(&base_y, &y_bits, sizeof(float));
+        std::memcpy(&sy, &sy_bits, sizeof(float));
+        const int32_t raw_pitch = game::safe_mem::CanAccess(font_va + 0x28u, 4u)
+                                      ? static_cast<int32_t>(game::safe_mem::Read32(font_va + 0x28u, 16u))
+                                      : 16;
+        const float line_pitch = static_cast<float>(std::max<int32_t>(raw_pitch, 8)) * sy;
+        const float arcade_y = base_y + line_pitch * static_cast<float>(player_lines);
+
+        kernel::W32(arcade_style_va + 0x04u, 0u);
+        kernel::W32(arcade_style_va + 0x08u, 0u);
+        kernel::W16(arcade_style_va + 0x1Cu, 0u);
+        kernel::W32(arcade_style_va + 0x20u, 0x7FFFFFFFu);
+        kernel::W32(arcade_style_va + 0x38u, alpha_hi | 0x00FFD048u);  // Gold
+
+        const game::cheats::SavedGuestRegs saved = game::cheats::SavedGuestRegs::Save(ctx);
+        const uint32_t call_esp = (saved.esp - 128u) & ~0xFu;
+        if (call_esp >= 0x10000u && game::safe_mem::CanAccess(call_esp - 0x1000u, 0x1080u)) {
+            ctx.esp = call_esp;
+            X86_PUSH32(a7);
+            X86_PUSH32(0u);
+            X86_PUSH32(arcade_style_va);
+            X86_PUSH32(sy_bits);
+            X86_PUSH32(sx_bits);
+            X86_PUSH32(arcade_text_va);
+            X86_PUSH32(game::cheats::FloatToBits(arcade_y));
+            X86_PUSH32(x_bits);
+            ctx.ecx = font_va;
+            X86_PUSH32(0u);
+            __imp__sub_000EAE40(ctx, base);
+        }
+        saved.Restore(ctx);
+    }
 }
 
 // Detect when MC3D is actively rendering the 3D world "flash to begin" mini-box (via sub_001DB557 after
@@ -7965,6 +8029,8 @@ X86_FUNC(sub_001DB0D0) {
     // - Line 2: Native MC3 race name (untouched)
     // - Line 3: Room action prompt ("Hold headlights to start race" / progress / "Waiting..." / "Flash headlights to join")
     // - Line 4+: Native '\n'-broken player list (host first with "(host)"), followed by "Arcade Mode" on its own line if enabled
+    t_opt_race_arcade_trigger_va = 0u;
+    t_opt_race_arcade_lines = 0u;
     if (is_optional_race && game::Opt().online_mode &&
         game::cheats::g_online_cruise_active.load(std::memory_order_relaxed) &&
         !online::IsInOnlineRaceSession() && online::IsConnected()) {
@@ -8038,14 +8104,16 @@ X86_FUNC(sub_001DB0D0) {
                 kernel::W32(entry_esp + 0x24u, scratch + kOptRaceLine3Off);
 
                 // Line 4+ (native UTF-16 '\n' multi-line in sub_000EAE40 / sub_000EC0F0):
-                // Break every player onto its own line (host first with "(host)"), followed by "Arcade Mode" if active.
+                // Break every player onto its own line (host first with "(host)"), followed by gold "Arcade Mode" if active.
                 const bool arcade_mode =
                     room.local_is_host ? game::cheats::IsLocalArcadeCheatEnabled() : room.arcade_mode;
                 std::string line4;
                 line4.reserve(256u);
+                uint32_t player_lines = 0u;
                 auto append_line = [&](const std::string& s) {
                     if (!line4.empty()) line4.push_back('\n');
                     line4 += s;
+                    ++player_lines;
                 };
                 for (const auto& m : room.members) {
                     if (m.player_id == room.host_id) {
@@ -8060,11 +8128,15 @@ X86_FUNC(sub_001DB0D0) {
                 if (line4.empty()) {
                     append_line("Player (host)");
                 }
-                if (arcade_mode) {
-                    append_line("Arcade Mode");
-                }
                 WriteGuestUtf16Ascii(scratch + kOptRaceLine4Off, kOptRaceLine4Chars, line4);
                 kernel::W32(entry_esp + 0x28u, scratch + kOptRaceLine4Off);
+                if (arcade_mode) {
+                    WriteGuestUtf16Ascii(scratch + kOptRaceArcadeLineOff, 32u, "Arcade Mode");
+                    t_opt_race_arcade_trigger_va = scratch + kOptRaceLine4Off;
+                    t_opt_race_arcade_text_va = scratch + kOptRaceArcadeLineOff;
+                    t_opt_race_arcade_style_va = scratch + kOptRaceArcadeStyleOff;
+                    t_opt_race_arcade_lines = player_lines;
+                }
             }
         }
     }
@@ -8074,6 +8146,8 @@ X86_FUNC(sub_001DB0D0) {
     __imp__sub_001DB0D0(ctx, base);
     t_in_opt_flare_minibox = false;
     t_flash_box_candidate = false;
+    t_opt_race_arcade_trigger_va = 0u;
+    t_opt_race_arcade_lines = 0u;
 }
 
 // Online Career Cruise Slipstream Turbo: __thiscall bool vehTurbo::CheckSlipstream(float* out_strength, vehCar** out_target) [ret 0x08].

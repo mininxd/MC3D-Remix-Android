@@ -653,7 +653,7 @@ public class MC3DActivity extends SDLActivity {
             divLp.bottomMargin = Math.round(14 * d);
             card.addView(divider, divLp);
 
-            final TextView statusVal = addStatRow(card, "STATUS", "CONNECTING TO S3...", bold, reg, d);
+            final TextView statusVal = addStatRow(card, "STATUS", "CONNECTING TO SERVER...", bold, reg, d);
             final TextView filesVal = addStatRow(card, "FILES", "0 / 0", bold, reg, d);
             final TextView bytesVal = addStatRow(card, "DOWNLOADED", "--", bold, reg, d);
             final TextView speedVal = addStatRow(card, "SPEED", "--", bold, reg, d);
@@ -689,7 +689,7 @@ public class MC3DActivity extends SDLActivity {
             retryBtn.setOnClickListener(v -> {
                 retryBtn.setVisibility(View.GONE);
                 bar.setIndeterminate(true);
-                statusVal.setText("CONNECTING TO S3...");
+                statusVal.setText("CONNECTING TO SERVER...");
                 statusVal.setTextColor(Color.rgb(250, 210, 92));
                 msgView.setText("RECONNECTING...");
                 launchS3StartupWorker(targetDir, statusVal, filesVal, bytesVal, speedVal, fileVal, bar, msgView, retryBtn);
@@ -756,7 +756,7 @@ public class MC3DActivity extends SDLActivity {
             runOnUiThread(() -> {
                 if (s3StartupOverlay == null) return;
                 if (p.state == S3GameDownloader.STATE_LISTING) {
-                    statusVal.setText("CONNECTING TO S3");
+                    statusVal.setText("CONNECTING TO SERVER");
                     statusVal.setTextColor(Color.rgb(250, 210, 92));
                     bar.setIndeterminate(true);
                 } else if (p.state == S3GameDownloader.STATE_VERIFYING) {

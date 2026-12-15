@@ -1760,6 +1760,21 @@ void FingerDown(SDL_FingerID id, float x, float y) {
         }
     }
 
+    // Native Verify Files screen: tapping the center window re-runs verification when idle/complete/failed.
+    if (host::IsVerifyScreenOpen() && Width() > 0.0f && Height() > 0.0f) {
+        const float nx = x / Width();
+        const float ny = y / Height();
+        if (nx >= 0.28f && nx <= 0.72f && ny >= 0.12f && ny <= 0.90f) {
+            const host::VerifyStatusSnapshot vst = host::GetVerifyStatus();
+            if (vst.state == 0 || vst.state == 4 || vst.state == 5) {
+                host::StartVerifyFiles();
+            }
+            f.role = Role::None;
+            g_fingers.push_back(f);
+            return;
+        }
+    }
+
     // Online Quick Chat button & preset picker tap handling (consumes tap cleanly before driving controls)
     {
         int send_preset = -1;
@@ -2441,18 +2456,14 @@ void EmitVerifyFilesOverlay(std::vector<Quad>& out, float w, float h, uint64_t n
     if (!g_skin_ready.load(std::memory_order_relaxed)) return;
     const host::VerifyStatusSnapshot st = host::GetVerifyStatus();
 
-    auto format_bytes = [](uint64_t bytes, char* buf, size_t n) {
-        if (bytes >= (1024ull * 1024ull * 1024ull)) {
-            std::snprintf(buf, n, "%.2f GB", double(bytes) / (1024.0 * 1024.0 * 1024.0));
-        } else {
-            std::snprintf(buf, n, "%.1f MB", double(bytes) / (1024.0 * 1024.0));
-        }
-    };
+    // Options -> Verify Files renders 100% natively inside MC3's menu pass (DrawNativeVerifyFilesScreen);
+    // never draw an overlay box while the native Verify Files screen is open!
+    if (st.screen_open) return;
 
     const char* state_label = "IDLE";
     float sr = 0.78f, sg = 0.80f, sb = 0.84f;
     if (st.state == 1) {
-        state_label = "CONNECTING TO S3";
+        state_label = "CONNECTING TO SERVER";
         sr = 0.98f; sg = 0.82f; sb = 0.36f;
     } else if (st.state == 2) {
         state_label = "VERIFYING FILES";
@@ -2468,110 +2479,7 @@ void EmitVerifyFilesOverlay(std::vector<Quad>& out, float w, float h, uint64_t n
         sr = 0.98f; sg = 0.44f; sb = 0.44f;
     }
 
-    // 1. Full Credits-style Verify Files stats panel when Options -> Verify Files screen is open
-    if (st.screen_open) {
-        const float stage_w = std::min(w, h * (4.0f / 3.0f));
-        const float panel_w = std::clamp(stage_w * 0.80f, w * 0.44f, w * 0.86f);
-        const float cx = w * 0.5f;
-        const float x0 = cx - panel_w * 0.5f;
-        const float x1 = cx + panel_w * 0.5f;
-
-        const float title_h = std::clamp(h * 0.032f, 17.0f, 38.0f);
-        const float line_h = std::clamp(h * 0.025f, 14.0f, 30.0f);
-        const float sub_h = std::clamp(h * 0.020f, 12.0f, 24.0f);
-        const float row_step = line_h * 1.62f;
-        const float pad_x = panel_w * 0.075f;
-        const float pad_y = line_h * 1.15f;
-
-        const float content_h = title_h * 1.35f + line_h * 0.65f + row_step * 6.0f +
-                                line_h * 1.4f + sub_h * 1.6f;
-        const float panel_h = content_h + pad_y * 2.0f;
-        const float y0 = std::max(h * 0.10f, h * 0.47f - panel_h * 0.5f);
-        const float y1 = y0 + panel_h;
-
-        EmitPanel(out, x0, y0, x1, y1, 0.03f, 0.04f, 0.06f, 0.78f, std::max(4.0f, h * 0.008f),
-                  1.0f, 1.0f, 1.0f, 1.0f, 0.14f);
-
-        const float left_x = x0 + pad_x;
-        const float right_x = x1 - pad_x;
-        float y = y0 + pad_y + title_h * 0.5f;
-
-        EmitTextCentered(out, cx, y, title_h, 0.96f, 0.97f, 1.0f, 0.98f, "VERIFY GAME FILES");
-        y += title_h * 0.85f;
-        EmitPanel(out, left_x, y, right_x, y + std::max(1.0f, h * 0.002f), 1.0f, 1.0f, 1.0f, 0.22f, 0.0f);
-        y += line_h * 0.95f;
-
-        auto emit_pair = [&](const char* label, const char* value, float vr, float vg, float vb) {
-            EmitTextLeft(out, left_x, y, line_h, 0.72f, 0.77f, 0.84f, 0.94f, label);
-            EmitTextRight(out, right_x, y, line_h, vr, vg, vb, 0.98f, value);
-            y += row_step;
-        };
-
-        char files_buf[48], miss_buf[48], bytes_buf[64], speed_buf[32], file_buf[48];
-        if (st.total_files > 0) {
-            std::snprintf(files_buf, sizeof(files_buf), "%d / %d", st.checked_files, st.total_files);
-        } else {
-            std::snprintf(files_buf, sizeof(files_buf), "%d", st.checked_files);
-        }
-        std::snprintf(miss_buf, sizeof(miss_buf), "%d / %d", st.repaired_files, st.missing_files);
-        if (st.bytes_total > 0ull) {
-            char b1[24], b2[24];
-            format_bytes(st.bytes_done, b1, sizeof(b1));
-            format_bytes(st.bytes_total, b2, sizeof(b2));
-            std::snprintf(bytes_buf, sizeof(bytes_buf), "%s / %s", b1, b2);
-        } else {
-            std::snprintf(bytes_buf, sizeof(bytes_buf), "--");
-        }
-        if (st.state == 3 && st.speed_mbps > 0.01f) {
-            std::snprintf(speed_buf, sizeof(speed_buf), "%.1f MB/S", double(st.speed_mbps));
-        } else {
-            std::snprintf(speed_buf, sizeof(speed_buf), "--");
-        }
-        if (!st.current_file.empty()) {
-            std::string cf = st.current_file;
-            if (cf.size() > 30u) cf = "..." + cf.substr(cf.size() - 27u);
-            std::snprintf(file_buf, sizeof(file_buf), "%s", cf.c_str());
-        } else {
-            std::snprintf(file_buf, sizeof(file_buf), "--");
-        }
-
-        emit_pair("STATUS", state_label, sr, sg, sb);
-        emit_pair("FILES CHECKED", files_buf, 0.96f, 0.97f, 1.0f);
-        emit_pair("REPAIRED / MISSING", miss_buf,
-                  st.missing_files > 0 ? 0.98f : 0.45f,
-                  st.missing_files > 0 ? 0.85f : 0.96f,
-                  st.missing_files > 0 ? 0.40f : 0.62f);
-        emit_pair("DOWNLOADED", bytes_buf, 0.95f, 0.97f, 1.0f);
-        emit_pair("SPEED", speed_buf, 0.55f, 0.88f, 1.0f);
-        emit_pair("CURRENT FILE", file_buf, 0.86f, 0.90f, 0.95f);
-
-        // Progress bar
-        float frac = 0.0f;
-        if (st.state == 4) {
-            frac = 1.0f;
-        } else if (st.state == 3 && st.bytes_total > 0ull) {
-            frac = std::clamp(float(double(st.bytes_done) / double(st.bytes_total)), 0.0f, 1.0f);
-        } else if (st.state == 2 && st.total_files > 0) {
-            frac = std::clamp(float(st.checked_files) / float(st.total_files), 0.0f, 1.0f);
-        }
-        const float bar_h = std::max(5.0f, h * 0.009f);
-        const float bar_y = y + line_h * 0.10f;
-        EmitPanel(out, left_x, bar_y, right_x, bar_y + bar_h, 1.0f, 1.0f, 1.0f, 0.14f, bar_h * 0.5f);
-        if (frac > 0.005f) {
-            EmitPanel(out, left_x, bar_y, left_x + (right_x - left_x) * frac, bar_y + bar_h,
-                      sr, sg, sb, 0.95f, bar_h * 0.5f);
-        }
-
-        const char* foot = !st.message.empty()
-                               ? st.message.c_str()
-                               : ((st.state >= 1 && st.state <= 3) ? "PRESS BACK TO CONTINUE IN BACKGROUND" : "");
-        if (foot[0]) {
-            EmitTextCentered(out, cx, bar_y + bar_h + sub_h * 1.15f, sub_h, sr, sg, sb, 0.92f, foot);
-        }
-        return;
-    }
-
-    // 2. Compact pure native text status banner while verifying/downloading in background (or 6s after finish)
+    // Compact background status line while verifying/downloading in background (or 6s after finish)
     const bool active = (st.state >= 1 && st.state <= 3);
     const bool recent_done = (st.state == 4 || st.state == 5) &&
                              st.updated_ms > 0ull && now_ms >= st.updated_ms &&
@@ -2580,7 +2488,7 @@ void EmitVerifyFilesOverlay(std::vector<Quad>& out, float w, float h, uint64_t n
 
     char banner[160]{};
     if (st.state == 1) {
-        std::snprintf(banner, sizeof(banner), "VERIFY FILES: CONNECTING TO STORAGE...");
+        std::snprintf(banner, sizeof(banner), "VERIFY FILES: CONNECTING TO SERVER...");
     } else if (st.state == 2) {
         std::snprintf(banner, sizeof(banner), "VERIFYING FILES: %d / %d", st.checked_files, st.total_files);
     } else if (st.state == 3) {

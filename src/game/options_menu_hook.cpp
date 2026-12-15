@@ -18,8 +18,25 @@
 #include "kernel/memory.h"
 
 namespace host {
+struct VerifyStatusSnapshot {
+    int state = 0;           // 0=Idle, 1=Listing, 2=Verifying, 3=Downloading, 4=Complete, 5=Error
+    int checked_files = 0;
+    int total_files = 0;
+    int missing_files = 0;
+    int repaired_files = 0;
+    uint64_t bytes_done = 0;
+    uint64_t bytes_total = 0;
+    float speed_mbps = 0.0f;
+    uint64_t updated_ms = 0;
+    bool screen_open = false;
+    bool configured = false;
+    std::string current_file;
+    std::string message;
+};
 void StartVerifyFiles();
 void SetVerifyScreenOpen(bool open);
+bool IsVerifyScreenOpen();
+VerifyStatusSnapshot GetVerifyStatus();
 }  // namespace host
 
 extern "C" void __imp__sub_00154E40(X86Context& ctx, uint8_t* base);
@@ -1051,15 +1068,11 @@ extern "C" void sub_00186A30(X86Context& ctx, uint8_t* base) {
     if (const uint32_t flash_mc = GetOptionsFlashMc()) {
         SetFlashStrVar(ctx, base, flash_mc, kFlashVarSystem, kFlashValXbox);
         SetFlashStrVar(ctx, base, flash_mc, kFlashVarVideo, kFlashEmptyString);
-        if (page == NativePage::ServerStatus) {
-            // Keep MC3's native Options screen (MenuOptionScreen=1) with its real red title bar!
-            SetFlashIntVar(ctx, base, flash_mc, kFlashVarShowCredits, 0u);
-            SetFlashIntVar(ctx, base, flash_mc, kFlashVarMenuOptionScreen, 1u);
-        }
+        // Keep MC3's native Options screen (MenuOptionScreen=1) with its real red title bar for both Server Status & Verify Files!
+        SetFlashIntVar(ctx, base, flash_mc, kFlashVarShowCredits, 0u);
+        SetFlashIntVar(ctx, base, flash_mc, kFlashVarMenuOptionScreen, 1u);
     }
-    if (page == NativePage::ServerStatus) {
-        ApplyNativeScreenTitle(ctx, base, NativePage::ServerStatus);
-    }
+    ApplyNativeScreenTitle(ctx, base, page);
 }
 
 // mcMenuCredits::Update (__thiscall ret 0)
@@ -1094,24 +1107,17 @@ extern "C" void sub_00186A80(X86Context& ctx, uint8_t* base) {
     }
 
     const bool ready_to_show = (game::safe_mem::Read8(owner_va + 0x222u, 1u) == 0u);
+    if (flash_mc) {
+        SetFlashStrVar(ctx, base, flash_mc, kFlashVarSystem, kFlashValXbox);
+        SetFlashStrVar(ctx, base, flash_mc, kFlashVarVideo, kFlashEmptyString);
+        SetFlashIntVar(ctx, base, flash_mc, kFlashVarShowCredits, 0u);
+        SetFlashIntVar(ctx, base, flash_mc, kFlashVarMenuOptionScreen, 1u);
+    }
+    ApplyNativeScreenTitle(ctx, base, page);
     if (page == NativePage::ServerStatus) {
-        if (flash_mc) {
-            SetFlashStrVar(ctx, base, flash_mc, kFlashVarSystem, kFlashValXbox);
-            SetFlashStrVar(ctx, base, flash_mc, kFlashVarVideo, kFlashEmptyString);
-            SetFlashIntVar(ctx, base, flash_mc, kFlashVarShowCredits, 0u);
-            SetFlashIntVar(ctx, base, flash_mc, kFlashVarMenuOptionScreen, 1u);
-        }
-        ApplyNativeScreenTitle(ctx, base, NativePage::ServerStatus);
         online::SetServerStatusScreenOpen(ready_to_show);
         host::SetVerifyScreenOpen(false);
     } else {
-        if (flash_mc) {
-            SetFlashStrVar(ctx, base, flash_mc, kFlashVarSystem, kFlashValXbox);
-            SetFlashStrVar(ctx, base, flash_mc, kFlashVarVideo, kFlashEmptyString);
-            if (ready_to_show) {
-                SetFlashIntVar(ctx, base, flash_mc, kFlashVarShowCredits, 1u);
-            }
-        }
         online::SetServerStatusScreenOpen(false);
         host::SetVerifyScreenOpen(ready_to_show);
     }
@@ -1313,18 +1319,200 @@ void DrawNativeServerStatusScreen(X86Context& ctx, uint8_t* base) {
 
     saved.Restore(ctx);
 }
+
+// Render Main Menu -> Options -> Verify Files 100% natively into MC3's 512x480 options render target
+// directly underneath MC3's own native red "Verify Files" title bar (MenuOptionScreen=1), zero overlays!
+void DrawNativeVerifyFilesScreen(X86Context& ctx, uint8_t* base) {
+    const uint32_t font_va = FindNativeMenu2dFont();
+    if (!font_va) return;
+
+    const SavedRegs saved = SavedRegs::Save(ctx);
+    const uint32_t scratch_va = (saved.esp - 384u) & ~0xFu;
+    const uint32_t call_esp = (scratch_va - 32u) & ~0xFu;
+    if (call_esp < 0x10000u || !game::safe_mem::CanAccess(call_esp - 0x1200u, 0x1400u)) {
+        return;
+    }
+
+    const uint32_t style_va = scratch_va + 0x00u;
+    const uint32_t shadow_va = scratch_va + 0x40u;
+    const uint32_t text_va = scratch_va + 0x80u;  // up to 96 UTF-16 chars (192 bytes)
+
+    ctx.esp = call_esp;
+    X86_PUSH32(0u);
+    sub_002D3FD0(ctx, base);
+
+    auto draw_text = [&](float x, float y, float scale, uint32_t flags, uint32_t box_w,
+                         uint32_t argb, const char* text) {
+        if (!text || !text[0]) return;
+        WriteGuestUtf16Ascii(text_va, text, 96u);
+        const uint32_t s_bits = MenuFloatToBits(scale);
+
+        std::memset(base + shadow_va, 0, 0x40u);
+        kernel::W32(shadow_va + 0x00u, flags);
+        kernel::W32(shadow_va + 0x10u, 48u);
+        kernel::W32(shadow_va + 0x18u, box_w);
+        kernel::W16(shadow_va + 0x1Cu, 0u);
+        kernel::W32(shadow_va + 0x20u, 0x7FFFFFFFu);
+        kernel::W32(shadow_va + 0x30u, MenuFloatToBits(1.0f));
+        kernel::W32(shadow_va + 0x34u, MenuFloatToBits(1.0f));
+        kernel::W32(shadow_va + 0x38u, 0xB8000000u);
+        ctx.esp = call_esp;
+        X86_PUSH32(0u);
+        X86_PUSH32(0u);
+        X86_PUSH32(shadow_va);
+        X86_PUSH32(s_bits);
+        X86_PUSH32(s_bits);
+        X86_PUSH32(text_va);
+        X86_PUSH32(MenuFloatToBits(y + 1.0f));
+        X86_PUSH32(MenuFloatToBits(x + 1.0f));
+        ctx.ecx = font_va;
+        X86_PUSH32(0u);
+        __imp__sub_000EAE40(ctx, base);
+
+        std::memset(base + style_va, 0, 0x40u);
+        kernel::W32(style_va + 0x00u, flags);
+        kernel::W32(style_va + 0x10u, 48u);
+        kernel::W32(style_va + 0x18u, box_w);
+        kernel::W16(style_va + 0x1Cu, 0u);
+        kernel::W32(style_va + 0x20u, 0x7FFFFFFFu);
+        kernel::W32(style_va + 0x30u, MenuFloatToBits(1.0f));
+        kernel::W32(style_va + 0x34u, MenuFloatToBits(1.0f));
+        kernel::W32(style_va + 0x38u, argb);
+        ctx.esp = call_esp;
+        X86_PUSH32(0u);
+        X86_PUSH32(0u);
+        X86_PUSH32(style_va);
+        X86_PUSH32(s_bits);
+        X86_PUSH32(s_bits);
+        X86_PUSH32(text_va);
+        X86_PUSH32(MenuFloatToBits(y));
+        X86_PUSH32(MenuFloatToBits(x));
+        ctx.ecx = font_va;
+        X86_PUSH32(0u);
+        __imp__sub_000EAE40(ctx, base);
+    };
+
+    auto format_bytes = [](uint64_t bytes, char* buf, size_t n) {
+        if (bytes >= (1024ull * 1024ull * 1024ull)) {
+            std::snprintf(buf, n, "%.2f GB", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
+        } else {
+            std::snprintf(buf, n, "%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+        }
+    };
+
+    const host::VerifyStatusSnapshot st = host::GetVerifyStatus();
+    const char* status_text = "IDLE";
+    uint32_t status_col = 0xFFA2AAB6u;
+    if (st.state == 1) {
+        status_text = "CONNECTING TO SERVER";
+        status_col = 0xFFE6C86Eu;
+    } else if (st.state == 2) {
+        status_text = "VERIFYING FILES";
+        status_col = 0xFF7CD4FAu;
+    } else if (st.state == 3) {
+        status_text = "DOWNLOADING FILES";
+        status_col = 0xFF7CD99Eu;
+    } else if (st.state == 4) {
+        status_text = (st.repaired_files > 0) ? "REPAIRED OK" : "ALL FILES OK";
+        status_col = 0xFF7CD99Eu;
+    } else if (st.state == 5) {
+        status_text = "FAILED";
+        status_col = 0xFFE07A7Au;
+    }
+
+    char prog_buf[32], files_buf[48], miss_buf[48], bytes_buf[64], speed_buf[32], file_buf[48];
+    if (st.state == 4) {
+        std::snprintf(prog_buf, sizeof(prog_buf), "100%%");
+    } else if (st.state == 3 && st.bytes_total > 0ull) {
+        const int pct = std::clamp(static_cast<int>((static_cast<double>(st.bytes_done) * 100.0) /
+                                                    static_cast<double>(st.bytes_total)),
+                                   0, 100);
+        std::snprintf(prog_buf, sizeof(prog_buf), "%d%%", pct);
+    } else if (st.state == 2 && st.total_files > 0) {
+        const int pct = std::clamp((st.checked_files * 100) / st.total_files, 0, 100);
+        std::snprintf(prog_buf, sizeof(prog_buf), "%d%%", pct);
+    } else {
+        std::snprintf(prog_buf, sizeof(prog_buf), "--");
+    }
+
+    if (st.total_files > 0) {
+        std::snprintf(files_buf, sizeof(files_buf), "%d / %d", st.checked_files, st.total_files);
+    } else {
+        std::snprintf(files_buf, sizeof(files_buf), "%d", st.checked_files);
+    }
+    std::snprintf(miss_buf, sizeof(miss_buf), "%d / %d", st.repaired_files, st.missing_files);
+    if (st.bytes_total > 0ull) {
+        char b1[24], b2[24];
+        format_bytes(st.bytes_done, b1, sizeof(b1));
+        format_bytes(st.bytes_total, b2, sizeof(b2));
+        std::snprintf(bytes_buf, sizeof(bytes_buf), "%s / %s", b1, b2);
+    } else {
+        std::snprintf(bytes_buf, sizeof(bytes_buf), "--");
+    }
+    if (st.state == 3 && st.speed_mbps > 0.01f) {
+        std::snprintf(speed_buf, sizeof(speed_buf), "%.1f MB/S", static_cast<double>(st.speed_mbps));
+    } else {
+        std::snprintf(speed_buf, sizeof(speed_buf), "--");
+    }
+    if (!st.current_file.empty()) {
+        std::string cf = st.current_file;
+        if (cf.size() > 26u) cf = "..." + cf.substr(cf.size() - 23u);
+        std::snprintf(file_buf, sizeof(file_buf), "%s", ToUpperAscii(cf).c_str());
+    } else {
+        std::snprintf(file_buf, sizeof(file_buf), "--");
+    }
+
+    constexpr float kLeftX = 28.0f;
+    constexpr float kRightBoxX = 184.0f;
+    constexpr uint32_t kRightBoxW = 300u;
+    constexpr float kBodyScale = 0.56f;
+    constexpr float kRowStep = 26.0f;
+    constexpr uint32_t kLeftColColor = 0xFFD4DAE2u;
+    constexpr uint32_t kRightColColor = 0xFFF2F5FAu;
+    constexpr uint32_t kHintColor = 0xFF98A0ACu;
+
+    float y = 122.0f;
+    auto draw_pair = [&](const char* label, const char* val, uint32_t val_col) {
+        draw_text(kLeftX, y, kBodyScale, 0x00u, 0u, kLeftColColor, label);
+        draw_text(kRightBoxX, y, kBodyScale, 0x04u, kRightBoxW, val_col, val);
+        y += kRowStep;
+    };
+
+    draw_pair("STATUS", status_text, status_col);
+    draw_pair("PROGRESS", prog_buf, status_col);
+    draw_pair("FILES CHECKED", files_buf, kRightColColor);
+    draw_pair("REPAIRED / MISSING", miss_buf, st.missing_files > 0 ? 0xFFE6C86Eu : 0xFF7CD99Eu);
+    draw_pair("DOWNLOADED", bytes_buf, kRightColColor);
+    draw_pair("SPEED", speed_buf, 0xFF7CD4FAu);
+    draw_pair("CURRENT FILE", file_buf, 0xFFDCE4EEu);
+
+    if (!st.message.empty()) {
+        std::string msg = ToUpperAscii(st.message);
+        if (msg.size() > 54u) msg = msg.substr(0u, 51u) + "...";
+        draw_text(kLeftX, 344.0f, 0.50f, 0x00u, 0u, status_col, msg.c_str());
+    }
+
+    const bool running = (st.state >= 1 && st.state <= 3);
+    draw_text(kLeftX, 386.0f, 0.50f, 0x00u, 0u, kHintColor,
+              running ? "PRESS B TO CONTINUE IN BACKGROUND" : "TAP WINDOW TO RE-VERIFY");
+
+    saved.Restore(ctx);
+}
 }  // namespace
 
 // uiScreen::Draw (__thiscall ret 0, vtable +0x20 on mcMenuCredits 0x004617B8):
-// Draws native MC3 Server Status text directly inside the menu render pass without Flash or overlays.
+// Draws native MC3 Server Status & Verify Files text directly inside the menu render pass without Flash or overlays.
 extern "C" void sub_00200C00(X86Context& ctx, uint8_t* base) {
     const uint32_t screen_va = ctx.ecx;
     __imp__sub_00200C00(ctx, base);
-    if (online::IsServerStatusScreenOpen() &&
-        screen_va != 0u &&
+    if (screen_va != 0u &&
         game::safe_mem::Read32(screen_va, 0u) == 0x004617B8u &&
         (game::safe_mem::Read8(screen_va + 0x44u, 0u) & 0x01u) != 0u) {
-        DrawNativeServerStatusScreen(ctx, base);
+        if (online::IsServerStatusScreenOpen()) {
+            DrawNativeServerStatusScreen(ctx, base);
+        } else if (host::IsVerifyScreenOpen()) {
+            DrawNativeVerifyFilesScreen(ctx, base);
+        }
     }
 }
 
