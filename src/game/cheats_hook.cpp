@@ -77,7 +77,6 @@ X86_EXTERN_FUNC(__imp__sub_0006CC90);
 X86_EXTERN_FUNC(__imp__sub_00080C10);
 X86_EXTERN_FUNC(__imp__sub_00080D10);
 X86_EXTERN_FUNC(__imp__sub_000BFFB0);
-X86_EXTERN_FUNC(__imp__sub_000FC6B0);
 X86_EXTERN_FUNC(__imp__sub_000FDC60);
 X86_EXTERN_FUNC(__imp__sub_00113500);
 X86_EXTERN_FUNC(__imp__sub_00122A80);
@@ -6503,18 +6502,6 @@ X86_FUNC(sub_00113500) {
         game::cheats::WriteByteFlag(ctx.ecx + 0x419u, 0u);
     }
     __imp__sub_00113500(ctx, base);
-}
-
-// vehCarModel::UpdatePartCull (__thiscall void sub_000FC6B0() [ret 0]):
-// MC3's native Networking mode ([0x0053F2D4] == 5, verified at 0x000FE395 in sub_000FDC60) EXPLICITLY
-// skips sub_000FC6B0 so angle/distance part-culling never hides front/rear bumpers, skirts, hoods, or
-// spoilers in multiplayer! Mirror that exact native networking behavior in Career Cruise Multiplayer.
-X86_FUNC(sub_000FC6B0) {
-    if (game::Opt().online_mode || game::cheats::g_online_extra_slot_count > 0u) {
-        ctx.esp += 4u;  // __thiscall ret 0
-        return;
-    }
-    __imp__sub_000FC6B0(ctx, base);
 }
 
 // vehCarModel::Draw (__thiscall void sub_000FDC60(uint32_t pass_flags) [ret 0x04]):

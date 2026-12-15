@@ -104,45 +104,6 @@ uint64_t HashDetectionBody(const char* body) {
     return h;
 }
 
-bool IsSummarySection(const char* body) {
-    return std::strncmp(body, "[SUMMARY]", 9u) == 0 ||
-           std::strncmp(body, "[AUDIO_SUMMARY]", 15u) == 0 ||
-           std::strncmp(body, "[RENDER_SUMMARY]", 16u) == 0 ||
-           std::strncmp(body, "[ONLINE_SUMMARY]", 16u) == 0;
-}
-
-void SeedPersistedKeysLocked(std::FILE* fp) {
-    if (!fp) return;
-    std::fseek(fp, 0, SEEK_SET);
-    char line[2048];
-    while (std::fgets(line, sizeof(line), fp) != nullptr) {
-        size_t len = std::strlen(line);
-        const bool complete = (len == 0u || line[len - 1u] == '\n');
-        if (!complete) {
-            int ch;
-            while ((ch = std::fgetc(fp)) != EOF && ch != '\n') {}
-        }
-        while (len > 0u && (line[len - 1u] == '\n' || line[len - 1u] == '\r')) {
-            line[--len] = '\0';
-        }
-        if (len < 16u || line[0] != '[') continue;
-
-        // Format: "[   42.750] [LEVEL ] [SECTION] ..."
-        const char* p = std::strstr(line, "] [");
-        if (!p) continue;
-        p = std::strstr(p + 3u, "] [");
-        if (!p) continue;
-        const char* body = p + 2u;  // points to "[SECTION] ..."
-        if (body[0] != '[' || IsSummarySection(body)) continue;
-
-        if (g_persisted_keys.size() < kMaxPersistedKeys) {
-            g_persisted_keys.insert(HashDetectionBody(body));
-        }
-    }
-    std::clearerr(fp);
-    std::fseek(fp, 0, SEEK_END);
-}
-
 void PutBounded(std::unordered_map<uint32_t, std::string>& map, uint32_t key, const char* name) {
     if (!key || !name || !name[0]) return;
     if (map.size() >= kMaxRegistryEntries && map.find(key) == map.end()) return;
@@ -154,8 +115,7 @@ void PutBounded(std::unordered_map<uint32_t, std::string>& map, uint32_t key, co
 std::mutex& IoMutex() { return g_io_mu; }
 
 void EnsureOpenLocked() {
-    if (g_fp || g_open_attempted) return;
-    g_open_attempted = true;
+    if (g_fp) return;
 
     const char* candidates[] = {
         "/sdcard/mc3dr/object_logs.txt",
@@ -163,37 +123,30 @@ void EnsureOpenLocked() {
         "object_logs.txt",
     };
     const char* chosen = nullptr;
-    bool can_read_existing = false;
     for (const char* path : candidates) {
-        g_fp = std::fopen(path, "a+");
-        if (g_fp) {
-            chosen = path;
-            can_read_existing = true;
-            break;
-        }
-        g_fp = std::fopen(path, "a");
+        // Fresh log per session (matching app_logs.txt & network_log.txt) so new runs are never
+        // hidden by stale cross-session dedup hashes from older builds.
+        g_fp = std::fopen(path, "w");
         if (g_fp) {
             chosen = path;
             break;
         }
     }
     if (!g_fp) {
-        LOGE("object_logs: failed to open object_logs.txt for writing");
+        if (!g_open_attempted) {
+            g_open_attempted = true;
+            LOGE("object_logs: failed to open object_logs.txt for writing (will retry)");
+        }
         return;
     }
+    g_open_attempted = true;
+    g_persisted_keys.clear();
 
-    std::fseek(g_fp, 0, SEEK_END);
-    const long existing_bytes = std::ftell(g_fp);
-    if (existing_bytes > 0L && can_read_existing) {
-        SeedPersistedKeysLocked(g_fp);
-    }
-    if (existing_bytes <= 0L) {
-        std::fprintf(g_fp, "=== MC3D-Remix Android 3D Object, Particle, Neon & Audio Accuracy Log ===\n");
-        std::fprintf(g_fp, "# Format: [SSSSS.MMM] [LEVEL ] [SECTION] key=value ...\n");
-        std::fprintf(g_fp, "# Levels: [INFO  ] asset/summary  [OK    ] clean draw  [WARN  ] minor  [ERROR ] broken draw  [DANGER] critical\n");
-        std::fprintf(g_fp, "# Sections: [LOAD_MOD] [LOAD_TEX] [PAGE_TEX] [PAGE_SHDR] [OBJ3D] [UI2D] [NEON] [PARTICLE] [RENDER_AUDIT] [AUDIO_VOICE] [AUDIO_PITCH] [AUDIO_WARN] [AUDIO_ERROR] [ONLINE_EVENT] [ONLINE_WARN] [SUMMARY] [RENDER_SUMMARY] [AUDIO_SUMMARY] [ONLINE_SUMMARY]\n");
-        std::fprintf(g_fp, "# Filter examples: grep '\\[NEON' / grep '\\[PARTICLE' / grep '\\[AUDIO' / grep '\\[ERROR' / grep '\\[WARN'\n\n");
-    }
+    std::fprintf(g_fp, "=== MC3D-Remix Android 3D Object, Particle, Neon & Audio Accuracy Log ===\n");
+    std::fprintf(g_fp, "# Format: [SSSSS.MMM] [LEVEL ] [SECTION] key=value ...\n");
+    std::fprintf(g_fp, "# Levels: [INFO  ] asset/summary  [OK    ] clean draw  [WARN  ] minor  [ERROR ] broken draw  [DANGER] critical\n");
+    std::fprintf(g_fp, "# Sections: [LOAD_MOD] [LOAD_TEX] [PAGE_TEX] [PAGE_SHDR] [OBJ3D] [UI2D] [NEON] [PARTICLE] [RENDER_AUDIT] [AUDIO_VOICE] [AUDIO_PITCH] [AUDIO_WARN] [AUDIO_ERROR] [ONLINE_EVENT] [ONLINE_WARN] [SUMMARY] [RENDER_SUMMARY] [AUDIO_SUMMARY] [ONLINE_SUMMARY]\n");
+    std::fprintf(g_fp, "# Filter examples: grep '\\[NEON' / grep '\\[PARTICLE' / grep '\\[AUDIO' / grep '\\[ERROR' / grep '\\[WARN'\n\n");
 
     const std::time_t now = std::time(nullptr);
     std::tm tm_buf{};
@@ -201,10 +154,9 @@ void EnsureOpenLocked() {
     if (localtime_r(&now, &tm_buf)) {
         std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_buf);
     }
-    std::fprintf(g_fp, "\n=== SESSION START %s (dedup=%zu existing) ===\n", ts, g_persisted_keys.size());
+    std::fprintf(g_fp, "=== SESSION START %s ===\n", ts);
     std::fflush(g_fp);
-    LOGR("[OK] object_logs: opened %s (append mode, dedup=%zu existing detections skipped)",
-         chosen, g_persisted_keys.size());
+    LOGR("[OK] object_logs: opened %s (fresh session log)", chosen);
 }
 
 void WriteRawBodyLocked(logfmt::Severity lv, bool flush_now, const char* body) {

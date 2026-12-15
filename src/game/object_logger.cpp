@@ -28,8 +28,8 @@ namespace objlog {
 
 namespace {
 
-constexpr size_t kMaxLoggedLoads = 1024;
-constexpr size_t kMaxLoggedDraws = 1536;
+constexpr size_t kMaxLoggedLoads = 2048;
+constexpr size_t kMaxLoggedDraws = 4096;
 constexpr size_t kMaxLoggedEffects = 384;
 constexpr size_t kMaxLoggedAnomalies = 512;
 constexpr size_t kMaxLoggedAudio = 384;

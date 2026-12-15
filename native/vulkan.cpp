@@ -3389,7 +3389,11 @@ bool VulkanBackend::CreateDevice() {
             swap_bgra_to_rgba_ = false;
         }
         tex_copy_align_ = std::max<VkDeviceSize>(16, props_.limits.optimalBufferCopyOffsetAlignment);
-        tex_row_pitch_align_ = std::max<VkDeviceSize>(4, props_.limits.optimalBufferCopyRowPitchAlignment);
+        // Only pad bufferRowLength on PowerVR; tightly packed (bufferRowLength = 0) is spec-legal everywhere
+        // and avoids Mali Valhall driver bugs on small mipmaps / LUTs where bufferRowLength > imageExtent.width.
+        tex_row_pitch_align_ = is_powervr_
+            ? std::max<VkDeviceSize>(4, props_.limits.optimalBufferCopyRowPitchAlignment)
+            : 4;
     }
     LOGR("vulkan: features bc=%d dynamic=%d timeline=%d memBudget=%d displayTiming=%d powervr=%d colorFmt=%s copyAlign=%llu rowAlign=%llu",
          bc_ ? 1 : 0, dynamic_ ? 1 : 0, timeline_ok_ ? 1 : 0,
