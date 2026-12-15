@@ -47,6 +47,10 @@ extern "C" void sub_00348950(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00348AF0(X86Context& ctx, uint8_t* base);
 extern "C" void sub_00349A40(X86Context& ctx, uint8_t* base);
 extern "C" void sub_0018D610(X86Context& ctx, uint8_t* base);
+extern "C" void sub_00413150(X86Context& ctx, uint8_t* base);
+extern "C" void sub_00415530(X86Context& ctx, uint8_t* base);
+extern "C" void sub_00416390(X86Context& ctx, uint8_t* base);
+extern "C" void sub_004163B0(X86Context& ctx, uint8_t* base);
 
 namespace {
 
@@ -1097,9 +1101,10 @@ uint32_t FindNativeMenu2dFont() {
     return 0u;
 }
 
-// Render Networking -> Server Status 100% natively via MC3's own 2D text engine (sub_000EAE40)
-// directly over MC3's dark skyscraper wall in the exact Credits two-column center-split layout
-// (no Flash player, no dark box, no Android overlay).
+// Render Networking -> Server Status 100% natively into MC3's 512x480 3D skyscraper LED
+// billboard render target (no Flash player, no Android overlay) matching MC3's real Credits:
+// dark billboard glass backdrop, left translucent grey cap + translucent deep crimson header
+// banner + crisp white bottom rule, and exact two-column split (right-aligned x=211 / left x=226).
 void DrawNativeServerStatusScreen(X86Context& ctx, uint8_t* base) {
     const uint32_t font_va = FindNativeMenu2dFont();
     if (!font_va) return;
@@ -1115,10 +1120,67 @@ void DrawNativeServerStatusScreen(X86Context& ctx, uint8_t* base) {
     const uint32_t shadow_va = scratch_va + 0x40u;
     const uint32_t text_va = scratch_va + 0x80u;  // up to 96 UTF-16 chars (192 bytes)
 
-    // Ensure MC3's native 2D ortho render state is active before drawing text.
+    // Bind MC3's native 2D alpha-blended state (SRCALPHA/INVSRCALPHA, ZDisable, CullNone, Tex0=NULL).
     ctx.esp = call_esp;
     X86_PUSH32(0u);
     sub_002D3FD0(ctx, base);
+
+    // Ensure Texture0 is unbound & FVF 0x1C4 (XYZRHW|DIFFUSE|SPECULAR|TEX1, stride 0x20) is active
+    // so our 2D quads use the exact same billboard-space NV2A push path as sub_002D1F00.
+    ctx.esp = call_esp;
+    X86_PUSH32(0u);
+    X86_PUSH32(0u);
+    sub_00413150(ctx, base);
+    if (game::safe_mem::CanAccess(0x005590F0u, 8u)) {
+        kernel::W32(0x005590F4u, 0u);
+        kernel::W8(0x005590F0u, 1u);
+    }
+    if (game::safe_mem::Read32(0x005594A0u, 0u) != 0x1C4u) {
+        ctx.esp = call_esp;
+        X86_PUSH32(0x1C4u);
+        X86_PUSH32(0u);
+        sub_00415530(ctx, base);
+        if (game::safe_mem::CanAccess(0x005594A0u, 4u)) {
+            kernel::W32(0x005594A0u, 0x1C4u);
+        }
+    }
+
+    auto draw_quad = [&](float x0, float y0, float x1, float y1, uint32_t argb) {
+        ctx.esp = call_esp;
+        X86_PUSH32(0x25u);
+        X86_PUSH32(0u);
+        sub_00416390(ctx, base);
+        const uint32_t p = ctx.eax;
+        if (!p || !game::safe_mem::CanAccess(p, 0x98u)) return;
+
+        kernel::W32(p + 0x00u, 0x000417FCu);  // NV2A BEGIN_END (1 dword)
+        kernel::W32(p + 0x04u, 0x00000006u);  // D3DPT_TRIANGLESTRIP
+        kernel::W32(p + 0x08u, 0x40801818u);  // NV2A INLINE_ARRAY (32 dwords = 4 x 8 dwords)
+
+        const float vx[4] = {x0, x0, x1, x1};
+        const float vy[4] = {y0, y1, y0, y1};
+        const uint32_t zero_bits = 0u;
+        const uint32_t one_bits = 0x3F800000u;
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t v = p + 0x0Cu + static_cast<uint32_t>(i) * 0x20u;
+            kernel::W32(v + 0x00u, MenuFloatToBits(vx[i]));
+            kernel::W32(v + 0x04u, MenuFloatToBits(vy[i]));
+            kernel::W32(v + 0x08u, zero_bits);
+            kernel::W32(v + 0x0Cu, one_bits);
+            kernel::W32(v + 0x10u, argb);
+            kernel::W32(v + 0x14u, 0xFFFFFFFFu);
+            kernel::W32(v + 0x18u, zero_bits);
+            kernel::W32(v + 0x1Cu, zero_bits);
+        }
+
+        kernel::W32(p + 0x8Cu, 0x000417FCu);  // NV2A BEGIN_END (1 dword)
+        kernel::W32(p + 0x90u, 0x00000000u);  // END
+
+        ctx.esp = call_esp;
+        X86_PUSH32(p + 0x94u);
+        X86_PUSH32(0u);
+        sub_004163B0(ctx, base);
+    };
 
     auto draw_text = [&](float x, float y, float scale, uint32_t flags, uint32_t box_w,
                          uint32_t argb, const char* text) {
@@ -1126,7 +1188,7 @@ void DrawNativeServerStatusScreen(X86Context& ctx, uint8_t* base) {
         WriteGuestUtf16Ascii(text_va, text, 96u);
         const uint32_t s_bits = MenuFloatToBits(scale);
 
-        // 1px black drop shadow
+        // Subtle 1px dark drop shadow
         std::memset(base + shadow_va, 0, 0x40u);
         kernel::W32(shadow_va + 0x00u, flags);
         kernel::W32(shadow_va + 0x10u, 48u);
@@ -1135,7 +1197,7 @@ void DrawNativeServerStatusScreen(X86Context& ctx, uint8_t* base) {
         kernel::W32(shadow_va + 0x20u, 0x7FFFFFFFu);
         kernel::W32(shadow_va + 0x30u, MenuFloatToBits(1.0f));
         kernel::W32(shadow_va + 0x34u, MenuFloatToBits(1.0f));
-        kernel::W32(shadow_va + 0x38u, 0xD0000000u);
+        kernel::W32(shadow_va + 0x38u, 0xB8000000u);
         ctx.esp = call_esp;
         X86_PUSH32(0u);
         X86_PUSH32(0u);
@@ -1143,8 +1205,8 @@ void DrawNativeServerStatusScreen(X86Context& ctx, uint8_t* base) {
         X86_PUSH32(s_bits);
         X86_PUSH32(s_bits);
         X86_PUSH32(text_va);
-        X86_PUSH32(MenuFloatToBits(y + 1.3f));
-        X86_PUSH32(MenuFloatToBits(x + 1.3f));
+        X86_PUSH32(MenuFloatToBits(y + 1.0f));
+        X86_PUSH32(MenuFloatToBits(x + 1.0f));
         ctx.ecx = font_va;
         X86_PUSH32(0u);
         __imp__sub_000EAE40(ctx, base);
@@ -1176,8 +1238,9 @@ void DrawNativeServerStatusScreen(X86Context& ctx, uint8_t* base) {
     const online::CityStats st = online::CurrentCityStats();
     const std::string status = ToUpperAscii(online::StatusText());
     const std::string my_uid = std::string("#") + online::LocalUserId();
-    const game::Options& o = game::Opt();
-    const std::string room = ToUpperAscii(o.online_room.empty() ? "PUBLIC" : o.online_room);
+    const std::string eff_room = game::cheats::EffectiveOnlineRoom();
+    const bool cheat_room = game::cheats::HasGameplayCheatsActive();
+    const std::string room = ToUpperAscii(eff_room.empty() ? "PUBLIC" : eff_room);
 
     char total_buf[32], sd_buf[32], atl_buf[32], det_buf[32], tok_buf[32];
     std::snprintf(total_buf, sizeof(total_buf), "%u", st.total);
@@ -1187,35 +1250,54 @@ void DrawNativeServerStatusScreen(X86Context& ctx, uint8_t* base) {
     std::snprintf(tok_buf, sizeof(tok_buf), "%u", st.tokyo);
 
     const online::State st_enum = online::CurrentState();
-    uint32_t status_col = 0xFFC8CED8u;
-    if (st_enum == online::State::Connected) status_col = 0xFF72F59Eu;
-    else if (st_enum == online::State::Connecting) status_col = 0xFFFAD15Cu;
-    else if (st_enum == online::State::Error) status_col = 0xFFFA7070u;
+    uint32_t status_col = 0xFFA2AAB6u;
+    if (st_enum == online::State::Connected) status_col = 0xFF7CD99Eu;
+    else if (st_enum == online::State::Connecting) status_col = 0xFFE6C86Eu;
+    else if (st_enum == online::State::Error) status_col = 0xFFE07A7Au;
 
-    // Credits-style placement directly over the center dark skyscraper wall (640x480 virtual coords):
-    // Left column right-aligned to x=300 (120 + 180), right column left-aligned at x=314.
-    draw_text(226.0f, 82.0f, 1.28f, 0x00u, 0u, 0xFFFFFFFFu, "SERVER STATUS");
+    // Pass 1 (all untextured quads while Texture0 == NULL):
+    // 1) Dark glass backdrop over the 512x480 skyscraper billboard so no video reflection bleeds through.
+    draw_quad(0.0f, 0.0f, 512.0f, 480.0f, 0xDA040507u);
 
-    float y = 128.0f;
+    // 2) Authentic MC3 Credits top header banner (x=13..499, y=8..75):
+    //    left translucent grey cap + translucent deep crimson bar + crisp white bottom rule.
+    draw_quad(13.0f, 8.0f, 61.0f, 72.0f, 0xA83E434Au);
+    draw_quad(64.0f, 8.0f, 499.0f, 72.0f, 0xC87A0C10u);
+    draw_quad(13.0f, 72.0f, 499.0f, 75.0f, 0xF0FFFFFFu);
+
+    // 3) Matching compact MC3 Credits section banner for "ACTIVE PLAYERS BY CITY" (y=222..268).
+    draw_quad(13.0f, 222.0f, 61.0f, 265.0f, 0xA83E434Au);
+    draw_quad(64.0f, 222.0f, 499.0f, 265.0f, 0xC87A0C10u);
+    draw_quad(13.0f, 265.0f, 499.0f, 268.0f, 0xF0FFFFFFu);
+
+    // Pass 2 (all native MC3 text inside 0..512 billboard space):
+    draw_text(74.0f, 22.0f, 1.38f, 0x00u, 0u, 0xFFF4F6FAu, "SERVER STATUS");
+
+    // Exact Credits two-column split: left labels right-aligned to x=211, right values start at x=226.
+    constexpr float kBodyScale = 0.56f;
+    constexpr float kRowStep = 28.0f;
+    constexpr uint32_t kLeftColColor = 0xFFD4DAE2u;
+    constexpr uint32_t kRightColColor = 0xFFA2AAB6u;
+
+    float y = 94.0f;
     auto draw_pair = [&](const char* label, const char* val, uint32_t val_col) {
-        draw_text(120.0f, y, 0.86f, 0x04u, 180u, 0xFFC8CFD8u, label);
-        draw_text(314.0f, y, 0.86f, 0x00u, 0u, val_col, val);
-        y += 22.0f;
+        draw_text(14.0f, y, kBodyScale, 0x04u, 197u, kLeftColColor, label);
+        draw_text(226.0f, y, kBodyScale, 0x00u, 0u, val_col, val);
+        y += kRowStep;
     };
 
     draw_pair("CONNECTION", status.c_str(), status_col);
-    draw_pair("USER ID", my_uid.c_str(), 0xFF8CE0FFu);
-    draw_pair("ROOM", room.c_str(), 0xFFF2F6FCu);
-    draw_pair("TOTAL ONLINE", total_buf, 0xFFFAEB73u);
+    draw_pair("USER ID", my_uid.c_str(), kRightColColor);
+    draw_pair("ROOM", room.c_str(), cheat_room ? 0xFFE6C86Eu : kRightColColor);
+    draw_pair("TOTAL ONLINE", total_buf, kRightColColor);
 
-    y += 14.0f;
-    draw_text(226.0f, y, 1.00f, 0x00u, 0u, 0xFFE84848u, "ACTIVE PLAYERS BY CITY");
-    y += 30.0f;
+    draw_text(74.0f, 232.0f, 0.94f, 0x00u, 0u, 0xFFF4F6FAu, "ACTIVE PLAYERS BY CITY");
 
-    draw_pair("SAN DIEGO", sd_buf, 0xFFF2F6FCu);
-    draw_pair("ATLANTA", atl_buf, 0xFFF2F6FCu);
-    draw_pair("DETROIT", det_buf, 0xFFF2F6FCu);
-    draw_pair("TOKYO", tok_buf, 0xFFF2F6FCu);
+    y = 286.0f;
+    draw_pair("SAN DIEGO", sd_buf, kRightColColor);
+    draw_pair("ATLANTA", atl_buf, kRightColColor);
+    draw_pair("DETROIT", det_buf, kRightColColor);
+    draw_pair("TOKYO", tok_buf, kRightColColor);
 
     saved.Restore(ctx);
 }

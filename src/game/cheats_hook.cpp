@@ -132,6 +132,10 @@ X86_EXTERN_FUNC(__imp__sub_00184770);
 X86_EXTERN_FUNC(__imp__sub_00269CA0);
 X86_EXTERN_FUNC(__imp__sub_00264730);
 X86_EXTERN_FUNC(__imp__sub_000EAE40);
+X86_EXTERN_FUNC(__imp__sub_000BBA40);
+X86_EXTERN_FUNC(__imp__sub_000BE9C0);
+X86_EXTERN_FUNC(__imp__sub_000C02C0);
+X86_EXTERN_FUNC(__imp__sub_000C1080);
 X86_EXTERN_FUNC(__imp__sub_000C2040);
 X86_EXTERN_FUNC(__imp__sub_001C7860);
 X86_EXTERN_FUNC(__imp__sub_001D1550);
@@ -1197,6 +1201,23 @@ std::string EffectiveOnlineNickname() {
     const std::string save_name = ActiveSaveName();
     if (!save_name.empty()) return save_name;
     return "Player";
+}
+
+bool HasGameplayCheatsActive() {
+    if (g_state.full_throttle.load(std::memory_order_relaxed)) return true;
+    if (g_state.no_traffic.load(std::memory_order_relaxed)) return true;
+    if (g_state.arcade_powerups.load(std::memory_order_relaxed)) return true;
+    if (safe_mem::Read8(kNativeNoDamageAddr, 0u) != 0u) return true;
+    if (safe_mem::Read8(kNativeHyperAgroAddr, 0u) != 0u) return true;
+    if (safe_mem::Read32(kNativeSpecialAddr, 0xFFFFFFFFu) != 0xFFFFFFFFu) return true;
+    return false;
+}
+
+std::string EffectiveOnlineRoom() {
+    if (HasGameplayCheatsActive()) {
+        return "PublicCheat";
+    }
+    return game::Opt().online_room;
 }
 
 uint64_t SteadyNowMs() {
@@ -3800,13 +3821,28 @@ void TickOnlineCruise() {
         return;
     }
 
-    // Keep default username synced when the active savefile name loads or switches.
+    // Keep default username & cheat-isolated room ("PublicCheat") synced automatically.
     static std::string s_last_effective_nick;
+    static std::string s_last_effective_room;
+    static bool s_room_synced_once = false;
+    static bool s_last_cheat_active = false;
     const std::string eff_nick = EffectiveOnlineNickname();
-    if (eff_nick != s_last_effective_nick) {
+    const bool cheats_active = HasGameplayCheatsActive();
+    const std::string eff_room = EffectiveOnlineRoom();
+    if (!s_room_synced_once || eff_nick != s_last_effective_nick || eff_room != s_last_effective_room) {
+        const bool entered_cheat_room = cheats_active && !s_last_cheat_active;
+        s_room_synced_once = true;
         s_last_effective_nick = eff_nick;
+        s_last_effective_room = eff_room;
+        s_last_cheat_active = cheats_active;
         const game::Options& o = game::Opt();
-        online::SyncConfig(true, o.online_server, eff_nick, o.online_room);
+        if (entered_cheat_room && online::GetLocalJoinedRaceId() != 0u) {
+            online::RaceRoomLeave();
+        }
+        online::SyncConfig(true, o.online_server, eff_nick, eff_room);
+        if (entered_cheat_room && g_online_cruise_active.load(std::memory_order_relaxed)) {
+            online::PushLocalSystemChat("Cheats active: moved to PublicCheat room");
+        }
     }
 
     const uint32_t car_mgr = safe_mem::Read32(0x00558814u, 0u);
@@ -6472,6 +6508,7 @@ constexpr uint32_t kOptRaceExtraStyleOff = 0x5C0u;   // 0x40-byte MC3 txtStringS
 constexpr uint32_t kNativeChatStyleOff = 0x600u;     // 0x40-byte MC3 txtStringStyle for native HUD chat text
 constexpr uint32_t kNativeChatShadowOff = 0x640u;    // 0x40-byte MC3 txtStringStyle for native HUD chat shadow
 constexpr uint32_t kNativeChatTextOff = 0x680u;      // wchar_t[80] (160 bytes)
+constexpr uint32_t kOptRaceMapGreenRgbaOff = 0x740u; // float[4] RGBA for green career map circles
 constexpr uint32_t kFlareGreenPresetIdx = 9u;        // MC3 native 'greencp' table entry (also green circle in sub_000C2040!)
 constexpr uint32_t kFlareGreenPresetPtrAddr = 0x00533E64u;
 constexpr uint64_t kOptRaceHoldToStartMs = 1000ull;
@@ -6512,6 +6549,12 @@ thread_local uint32_t t_opt_race_extra_style_va = 0u;
 thread_local bool t_in_opt_flare_minibox = false;
 thread_local bool t_in_native_chat_draw = false;
 thread_local uint32_t t_hud_2d_font_va = 0u;
+thread_local bool t_in_career_opt_map_draw = false;
+struct ActiveRoomMapPos {
+    float x = 0.0f;
+    float z = 0.0f;
+};
+thread_local std::vector<ActiveRoomMapPos> t_active_room_map_xz;
 
 void WriteGuestUtf16Ascii(uint32_t dst_va, uint32_t max_chars, const std::string& text) {
     if (!dst_va || max_chars == 0u || !game::safe_mem::CanAccess(dst_va, max_chars * 2u)) return;
@@ -6922,6 +6965,166 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
     saved.Restore(ctx);
 }
 }  // namespace game::cheats
+
+// Populate world (x, z) positions of all optional races that currently have an active multiplayer room
+// so career HUD minimap & full Pause City Map circle renderers (sub_000C02C0 / sub_000C1080) draw
+// green circles instead of red circles.
+void CollectActiveRoomMapPositions(X86Context& ctx, uint8_t* base) {
+    t_active_room_map_xz.clear();
+    const bool online_cruise_ready =
+        game::Opt().online_mode &&
+        game::cheats::g_online_cruise_active.load(std::memory_order_relaxed) &&
+        !online::IsInOnlineRaceSession() &&
+        online::IsConnected();
+    if (!online_cruise_ready) return;
+
+    std::vector<uint16_t> active_ids;
+    online::CollectActiveRaceRoomIds(active_ids);
+    if (active_ids.empty()) return;
+
+    // Ensure scratch buffer is ready before sub_000BE9C0 / sub_000BBA40 runs.
+    (void)EnsureOptRaceUiScratch(ctx, base);
+
+    auto has_id = [&](uint16_t rid) -> bool {
+        for (uint16_t a : active_ids) {
+            if (a == rid) return true;
+        }
+        return false;
+    };
+
+    // Source 1: Career race list ([career_mgr + 0xA5C .. +0xA60], stride 0x4C) -> world road table ([0x00557EE4]).
+    // Covers EVERY optional race across the entire city (both HUD minimap and full Pause City Map).
+    const uint32_t prof_mgr = game::safe_mem::Read32(0x00557F0Cu, 0u);
+    const uint32_t career_mgr = prof_mgr ? game::safe_mem::Read32(prof_mgr + 0x0Cu, 0u) : 0u;
+    const uint32_t world_tbl = game::safe_mem::Read32(0x00557EE4u, 0u);
+    if (career_mgr != 0u && world_tbl != 0u && game::safe_mem::CanAccess(career_mgr + 0xA5Cu, 8u)) {
+        const uint32_t arr_begin = game::safe_mem::Read32(career_mgr + 0xA5Cu, 0u);
+        const uint32_t arr_end = game::safe_mem::Read32(career_mgr + 0xA60u, 0u);
+        if (arr_begin != 0u && arr_end > arr_begin && (arr_end - arr_begin) <= 0x4Cu * 512u) {
+            const uint32_t count = (arr_end - arr_begin) / 0x4Cu;
+            for (uint32_t i = 0u; i < count; ++i) {
+                const uint32_t entry_va = arr_begin + i * 0x4Cu;
+                if (!game::safe_mem::CanAccess(entry_va, 0x10u)) break;
+                const uint16_t rid = game::safe_mem::Read16(entry_va + 0x04u, 0u);
+                if (rid == 0u || !has_id(rid)) continue;
+                const int8_t city = static_cast<int8_t>(game::safe_mem::Read8(entry_va + 0x08u, 0xFFu));
+                const int16_t loc_idx = static_cast<int16_t>(game::safe_mem::Read16(entry_va + 0x06u, 0xFFFFu));
+                if (city < 0 || city >= 8 || loc_idx < 0) continue;
+                const uint32_t city_off = static_cast<uint32_t>(city) * 0x50u + 0x20u;
+                const uint32_t loc_arr = game::safe_mem::Read32(world_tbl + city_off, 0u);
+                if (!loc_arr) continue;
+                const uint32_t pos_va = loc_arr + static_cast<uint32_t>(loc_idx) * 0x30u + 0x14u;
+                if (!game::safe_mem::CanAccess(pos_va, 12u)) continue;
+                const float wx = game::cheats::ReadGuestFloat(pos_va + 0x00u, 0.0f);
+                const float wz = game::cheats::ReadGuestFloat(pos_va + 0x08u, 0.0f);
+                if (std::isfinite(wx) && std::isfinite(wz)) {
+                    t_active_room_map_xz.push_back({wx, wz});
+                }
+            }
+        }
+    }
+
+    // Source 2: Live hookmen flare slots as fallback.
+    const uint32_t hookmen_wrap = game::safe_mem::Read32(0x00533E24u, 0u);
+    const uint32_t hookmen_va = hookmen_wrap ? game::safe_mem::Read32(hookmen_wrap + 0x04u, 0u) : 0u;
+    if (hookmen_va != 0u && game::safe_mem::CanAccess(hookmen_va + 0x1320u, 4u)) {
+        const uint32_t flare_count = std::min<uint32_t>(game::safe_mem::Read32(hookmen_va + 0x24u, 0u), 16u);
+        const uint32_t flares_arr = game::safe_mem::Read32(hookmen_va + 0x28u, 0u);
+        if (flares_arr != 0u) {
+            for (uint32_t slot = 0u; slot < flare_count; ++slot) {
+                const uint16_t rid = game::safe_mem::Read16(hookmen_va + 0x1300u + slot * 2u, 0u);
+                if (rid == 0u || !has_id(rid)) continue;
+                const uint32_t pos_va = flares_arr + slot * 0x120u + 0xFCu;
+                if (!game::safe_mem::CanAccess(pos_va, 12u)) continue;
+                const float wx = game::cheats::ReadGuestFloat(pos_va + 0x00u, 0.0f);
+                const float wz = game::cheats::ReadGuestFloat(pos_va + 0x08u, 0.0f);
+                if (std::isfinite(wx) && std::isfinite(wz)) {
+                    t_active_room_map_xz.push_back({wx, wz});
+                }
+            }
+        }
+    }
+}
+
+bool MaybeOverrideCareerMapCircleGreen(X86Context& ctx, uint32_t world_mat_stack_off, uint32_t* out_orig_rgba_va) {
+    if (!t_in_career_opt_map_draw || t_active_room_map_xz.empty()) return false;
+    if (t_opt_race_ui_scratch_va == 0u ||
+        !game::safe_mem::CanAccess(t_opt_race_ui_scratch_va + kOptRaceMapGreenRgbaOff, 16u)) {
+        return false;
+    }
+    const uint32_t mat_va = game::safe_mem::Read32(ctx.esp + world_mat_stack_off, 0u);
+    if (!mat_va || !game::safe_mem::CanAccess(mat_va + 0x24u, 12u)) return false;
+
+    const float wx = game::cheats::ReadGuestFloat(mat_va + 0x24u, 0.0f);
+    const float wz = game::cheats::ReadGuestFloat(mat_va + 0x2Cu, 0.0f);
+    if (!std::isfinite(wx) || !std::isfinite(wz)) return false;
+
+    bool matched = false;
+    for (const auto& rp : t_active_room_map_xz) {
+        const float dx = wx - rp.x;
+        const float dz = wz - rp.z;
+        if (dx * dx + dz * dz <= 9.0f) {
+            matched = true;
+            break;
+        }
+    }
+    if (!matched) return false;
+
+    const uint32_t orig_rgba_va = game::safe_mem::Read32(ctx.esp + 0x04u, 0u);
+    float orig_r = 1.0f;
+    float orig_g = 0.0f;
+    float orig_a = 1.0f;
+    if (orig_rgba_va != 0u && game::safe_mem::CanAccess(orig_rgba_va, 16u)) {
+        orig_r = game::cheats::ReadGuestFloat(orig_rgba_va + 0x00u, 1.0f);
+        orig_g = game::cheats::ReadGuestFloat(orig_rgba_va + 0x04u, 0.0f);
+        orig_a = game::cheats::ReadGuestFloat(orig_rgba_va + 0x0Cu, 1.0f);
+        if (!std::isfinite(orig_a) || orig_a <= 0.0f) orig_a = 1.0f;
+    }
+
+    // Preserve hover-pulse brightness when selected on the Pause City Map while shifting red -> vivid green.
+    const bool bright_pulse = (orig_r > 0.65f && orig_g > 0.35f);
+    const uint32_t green_va = t_opt_race_ui_scratch_va + kOptRaceMapGreenRgbaOff;
+    game::cheats::WriteGuestFloat(green_va + 0x00u, bright_pulse ? 0.38f : 0.08f);
+    game::cheats::WriteGuestFloat(green_va + 0x04u, 1.00f);
+    game::cheats::WriteGuestFloat(green_va + 0x08u, bright_pulse ? 0.48f : 0.22f);
+    game::cheats::WriteGuestFloat(green_va + 0x0Cu, orig_a);
+
+    if (out_orig_rgba_va) *out_orig_rgba_va = orig_rgba_va;
+    kernel::W32(ctx.esp + 0x04u, green_va);
+    return true;
+}
+
+// Hook Career Optional Race map circle renderer (sub_000C02C0, __thiscall ret 0x0C) &
+// active/selected Career Optional Race map circle renderer (sub_000C1080, __thiscall ret 0x04).
+X86_FUNC(sub_000C02C0) {
+    const bool prev = t_in_career_opt_map_draw;
+    CollectActiveRoomMapPositions(ctx, base);
+    t_in_career_opt_map_draw = !t_active_room_map_xz.empty();
+    __imp__sub_000C02C0(ctx, base);
+    t_in_career_opt_map_draw = prev;
+}
+
+X86_FUNC(sub_000C1080) {
+    const bool prev = t_in_career_opt_map_draw;
+    CollectActiveRoomMapPositions(ctx, base);
+    t_in_career_opt_map_draw = !t_active_room_map_xz.empty();
+    __imp__sub_000C1080(ctx, base);
+    t_in_career_opt_map_draw = prev;
+}
+
+// Hook map circle icon blit (sub_000BE9C0: [esp+0x04]=rgba_ptr, [esp+0x0C]=world_mat_ptr)
+X86_FUNC(sub_000BE9C0) {
+    uint32_t orig_rgba_va = 0u;
+    (void)MaybeOverrideCareerMapCircleGreen(ctx, 0x0Cu, &orig_rgba_va);
+    __imp__sub_000BE9C0(ctx, base);
+}
+
+// Hook Tokyo map circle icon blit (sub_000BBA40: [esp+0x04]=rgba_ptr, [esp+0x08]=world_mat_ptr)
+X86_FUNC(sub_000BBA40) {
+    uint32_t orig_rgba_va = 0u;
+    (void)MaybeOverrideCareerMapCircleGreen(ctx, 0x08u, &orig_rgba_va);
+    __imp__sub_000BBA40(ctx, base);
+}
 
 // Hook minimap/map optional race circle renderer (sub_000C2040) so active race rooms ALWAYS show a green circle on map!
 X86_FUNC(sub_000C2040) {

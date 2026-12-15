@@ -156,6 +156,7 @@ void RaceRoomJoinOrCreate(uint16_t race_id);
 void RaceRoomLeave(uint16_t race_id = 0u);
 void RaceRoomStart(uint16_t race_id);
 bool GetRaceRoomInfo(uint16_t race_id, RaceRoomInfo& out);
+void CollectActiveRaceRoomIds(std::vector<uint16_t>& out);
 uint16_t GetLocalJoinedRaceId();
 bool ConsumePendingRaceLaunch(PendingRaceLaunch& out);
 bool IsInOnlineRaceSession();

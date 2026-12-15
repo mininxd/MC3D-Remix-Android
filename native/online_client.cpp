@@ -1479,6 +1479,17 @@ bool GetRaceRoomInfo(uint16_t race_id, RaceRoomInfo& out) {
     return true;
 }
 
+void CollectActiveRaceRoomIds(std::vector<uint16_t>& out) {
+    out.clear();
+    std::lock_guard<std::mutex> lock(g_race_room_mu);
+    out.reserve(g_race_lobbies.size());
+    for (const auto& [rid, lobby] : g_race_lobbies) {
+        if (rid != 0u && !lobby.members.empty()) {
+            out.push_back(rid);
+        }
+    }
+}
+
 uint16_t GetLocalJoinedRaceId() {
     std::lock_guard<std::mutex> lock(g_race_room_mu);
     return g_local_race_lobby_id;

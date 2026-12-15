@@ -164,7 +164,7 @@ void Changed() {
     game::Options& o = game::Opt();
     audio::SetOutputMode(o.audio_output);
     online::SetPlayerRenderLimit(o.online_player_limit);
-    online::SyncConfig(o.online_mode, o.online_server, game::cheats::EffectiveOnlineNickname(), o.online_room);
+    online::SyncConfig(o.online_mode, o.online_server, game::cheats::EffectiveOnlineNickname(), game::cheats::EffectiveOnlineRoom());
     Save();
 }
 
@@ -644,8 +644,12 @@ void StepInputRow(int id, int step, char (&text)[64]) {
             std::snprintf(text, sizeof(text), "%s", o.online_server.empty() ? "server-mc3dr.mininxd.tech" : o.online_server.c_str());
             break;
         case kOnlineRoom:
-            if (step) host::PromptOnlineRoom(o.online_room);
-            std::snprintf(text, sizeof(text), "%s", o.online_room.empty() ? "Public" : o.online_room.c_str());
+            if (game::cheats::HasGameplayCheatsActive()) {
+                std::snprintf(text, sizeof(text), "PublicCheat (Cheats)");
+            } else {
+                if (step) host::PromptOnlineRoom(o.online_room);
+                std::snprintf(text, sizeof(text), "%s", o.online_room.empty() ? "Public" : o.online_room.c_str());
+            }
             break;
         case kServerStatus:
             text[0] = '\0';
@@ -679,10 +683,12 @@ void StepInputRow(int id, int step, char (&text)[64]) {
             if (step && o.online_mode) online::RequestCityStats();
             std::snprintf(text, sizeof(text), "Official");
             break;
-        case kStatRoom:
+        case kStatRoom: {
             if (step && o.online_mode) online::RequestCityStats();
-            std::snprintf(text, sizeof(text), "%s", o.online_room.empty() ? "Public" : o.online_room.c_str());
+            const std::string eff_room = game::cheats::EffectiveOnlineRoom();
+            std::snprintf(text, sizeof(text), "%s", eff_room.empty() ? "Public" : eff_room.c_str());
             break;
+        }
         case kStatTotal:
         case kStatSanDiego:
         case kStatAtlanta:

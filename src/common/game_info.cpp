@@ -94,7 +94,7 @@ void Init() {
     }
     const bool online_enabled = Opt().online_mode;
     online::SetPlayerRenderLimit(Opt().online_player_limit);
-    online::SyncConfig(online_enabled, Opt().online_server, cheats::EffectiveOnlineNickname(), Opt().online_room);
+    online::SyncConfig(online_enabled, Opt().online_server, cheats::EffectiveOnlineNickname(), cheats::EffectiveOnlineRoom());
 }
 
 void Save(void* table) {
