@@ -137,6 +137,15 @@ struct RaceRoomInfo {
     bool local_joined = false;
     bool local_is_host = false;
     bool arcade_mode = false;
+    bool any_zone_special = false;
+    int8_t city = -1;
+    int16_t loc_idx = -1;
+};
+
+struct ActiveRaceRoomMeta {
+    uint16_t race_id = 0u;
+    int8_t city = -1;
+    int16_t loc_idx = -1;
 };
 
 struct PendingRaceLaunch {
@@ -144,6 +153,7 @@ struct PendingRaceLaunch {
     uint32_t host_id = 0u;
     std::vector<uint32_t> member_ids;
     bool arcade_mode = false;
+    bool disable_all_specials = false;
 };
 
 struct ChatMessage {
@@ -154,22 +164,32 @@ struct ChatMessage {
     bool is_system = false;
 };
 
-void RaceRoomJoinOrCreate(uint16_t race_id, bool local_arcade_mode = false);
+void RaceRoomJoinOrCreate(uint16_t race_id, bool local_arcade_mode = false,
+                          int8_t city = -1, int16_t loc_idx = -1, bool local_zone_special = false);
 void RaceRoomLeave(uint16_t race_id = 0u);
 void RaceRoomStart(uint16_t race_id);
 void SetLocalArcadeMode(bool enabled);
+void SetLocalZoneSpecial(bool has_zone_special);
+void SetLocalNoTraffic(bool enabled, bool in_public_cheat_room);
+bool GetEffectiveOnlineNoTraffic(bool local_no_traffic, bool in_public_cheat_room);
 bool GetRaceRoomInfo(uint16_t race_id, RaceRoomInfo& out);
 void CollectActiveRaceRoomIds(std::vector<uint16_t>& out);
+void CollectActiveRaceRoomMetas(std::vector<ActiveRaceRoomMeta>& out);
 uint16_t GetLocalJoinedRaceId();
 bool ConsumePendingRaceLaunch(PendingRaceLaunch& out);
 bool IsInOnlineRaceSession();
 bool IsOnlineRaceHost();
 bool IsOnlineRaceArcadeMode();
+bool IsOnlineRaceAllSpecialsDisabled();
 uint16_t GetOnlineRaceSessionRaceId();
 void SetOnlineRaceSession(bool active, uint16_t race_id = 0u,
                           const std::vector<uint32_t>& member_ids = {},
                           bool local_is_host = false,
-                          bool arcade_mode = false);
+                          bool arcade_mode = false,
+                          bool disable_all_specials = false);
+void NotifyOnlineRaceLoaded(uint16_t race_id);
+bool IsOnlineRaceStartBarrierWaiting();
+void NotifyOnlineRaceFinished(uint16_t race_id, uint32_t finish_ms);
 bool IsPeerInActiveOnlineRace(uint32_t player_id);
 
 int QuickChatPresetCount();

@@ -15,6 +15,7 @@
 #include "app/app.h"
 #include "common/options.h"
 #include "core/log.h"
+#include "game/cheats_hook.h"
 #include "host.h"
 
 namespace input {
@@ -215,6 +216,7 @@ Pad Poll(int port) {
     ShapeSticks(p);
     bool analog = std::any_of(std::begin(p.analog), std::end(p.analog), [](uint8_t a) { return a > 0x40; });
     if (p.buttons || analog || pushed(p.lx) || pushed(p.ly) || pushed(p.rx) || pushed(p.ry)) touch::PadUsed();
+    if (port == 0 && p.connected) game::cheats::ProcessGamepadQuickChat(p);
     touch::Apply(port, p);
     if (app::kGame.pad) app::kGame.pad(port, p);
     return p;

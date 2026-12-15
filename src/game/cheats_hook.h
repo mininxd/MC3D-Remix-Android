@@ -7,6 +7,9 @@
 #include "common/menu.h"
 
 struct X86Context;
+namespace input {
+struct Pad;
+}
 
 namespace game::cheats {
 
@@ -25,5 +28,6 @@ bool HasGameplayCheatsActive();
 bool IsPublicRoomName(const std::string& raw);
 std::string EffectiveOnlineRoom();
 void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base);
+void ProcessGamepadQuickChat(input::Pad& pad);
 
 }  // namespace game::cheats
