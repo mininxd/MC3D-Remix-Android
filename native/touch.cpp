@@ -877,7 +877,7 @@ bool g_controls_hidden = false;
 bool g_edit_moved = false;
 bool g_auto_gas = false;
 uint64_t g_auto_gas_brake_start_ms = 0;
-constexpr uint64_t kAutoGasBrakeCancelMs = 1000u;
+constexpr uint64_t kAutoGasBrakeCancelMs = 200u;
 bool g_auto_gas_editing_drag = false;
 constexpr float kMinAutoGasDist = 0.06f;
 constexpr float kMaxAutoGasDist = 0.45f;
@@ -2944,7 +2944,7 @@ void UpdateAutoGasBrakeCancelLocked(uint64_t now) {
     if (g_pressed[kIdxBrake]) {
         if (g_auto_gas_brake_start_ms == 0) {
             g_auto_gas_brake_start_ms = now;
-        } else if (now - g_auto_gas_brake_start_ms > kAutoGasBrakeCancelMs) {
+        } else if (now - g_auto_gas_brake_start_ms >= kAutoGasBrakeCancelMs) {
             ClearAutoGasLocked();
         }
     } else {

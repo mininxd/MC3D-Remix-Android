@@ -141,6 +141,7 @@ X86_EXTERN_FUNC(__imp__sub_001C7860);
 X86_EXTERN_FUNC(__imp__sub_001D1550);
 X86_EXTERN_FUNC(__imp__sub_001D71C0);
 X86_EXTERN_FUNC(__imp__sub_001D8F20);
+X86_EXTERN_FUNC(__imp__sub_002C8DC0);
 X86_EXTERN_FUNC(sub_002D3FD0);
 
 namespace game::cheats {
@@ -1414,7 +1415,8 @@ void UpdateTouchTelemetry() {
             const uint32_t sfill_bits = kernel::R32(player_car + 0xD4u);
             float sfill = 0.0f;
             std::memcpy(&sfill, &sfill_bits, sizeof(sfill));
-            if (stype >= 0 && stype <= 2) {
+            const bool zone_blocked = (stype == 0) && online::IsInOnlineRaceSession();
+            if (stype >= 0 && stype <= 2 && !zone_blocked) {
                 special_type = static_cast<int8_t>(stype);
                 special_ready = true;
                 special_full = (sstate != 3) && std::isfinite(sfill) && (sfill >= 0.99f);
@@ -7224,6 +7226,39 @@ X86_FUNC(sub_001C7860) {
             }
         }
     }
+}
+
+// Disable Zone slow-motion special (stype == 0) during live 2+ player multiplayer races
+// so time dilation cannot desync racers; Agro (1), Roar (2), powerups, and solo races stay enabled.
+X86_FUNC(sub_002C8DC0) {
+    if (online::IsInOnlineRaceSession()) {
+        const uint32_t car_mgr = game::safe_mem::Read32(0x00558814u, 0u);
+        const uint32_t player_car = car_mgr ? game::safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
+        const int32_t stype = (player_car && game::safe_mem::CanAccess(player_car + 0xF8u, 4u))
+                                  ? static_cast<int32_t>(game::safe_mem::Read32(player_car + 0xF8u, 0xFFFFFFFFu))
+                                  : -1;
+        if (stype == 0) {
+            const uint32_t veh_p14 = game::safe_mem::Read32(player_car + 0x14u, 0u);
+            const uint32_t powerup = veh_p14 ? game::safe_mem::Read32(veh_p14 + 0x44u, 0u) : 0u;
+            bool powerup_ready = false;
+            if (powerup != 0u && game::safe_mem::CanAccess(powerup + 0x3Cu, 0x48u)) {
+                const uint32_t held_id = game::safe_mem::Read32(powerup + 0x3Cu, 0x10u);
+                const uint32_t active1 = game::safe_mem::Read32(powerup + 0x78u, 0u);
+                const uint32_t active2 = game::safe_mem::Read32(powerup + 0x80u, 0u);
+                powerup_ready = (held_id < 0x10u && active1 == 0u && active2 == 0u);
+            }
+            if (!powerup_ready) {
+                const uint32_t input_va = ctx.ecx;
+                if (input_va != 0u && game::safe_mem::CanAccess(input_va + 0x28u, 4u)) {
+                    const uint32_t flags = game::safe_mem::Read32(input_va + 0x28u, 0u);
+                    kernel::W32(input_va + 0x28u, flags & 0xFFFFE7EFu);
+                }
+                ctx.esp += 4u;  // __thiscall ret 0
+                return;
+            }
+        }
+    }
+    __imp__sub_002C8DC0(ctx, base);
 }
 
 // Hook optional race update (sub_001D8F20) to sync green smoke flares & poll simultaneous race launch.
