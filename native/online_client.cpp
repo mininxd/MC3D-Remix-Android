@@ -1920,7 +1920,9 @@ void RaceRoomStart(uint16_t race_id) {
     }
     // Always broadcast STATE RL_START to peers as redundant delivery alongside RACE_START so guests
     // never miss a start event even if server lobby state diverged or runs an older binary.
-    SendText("STATE RL_START " + std::to_string(race_id) + " " + std::to_string(my_id) + " " + ids_csv);
+    // Append explicit disable_specials bit (0|1) so every guest immediately honors the Zone fair-play lock!
+    SendText("STATE RL_START " + std::to_string(race_id) + " " + std::to_string(my_id) + " " + ids_csv +
+             (disable_specials ? " 1" : " 0"));
     if (g_use_state_race_fallback.load(std::memory_order_relaxed)) {
         // Trigger local launch immediately in peer-fallback mode since STATE does not echo to sender.
         {
@@ -2936,6 +2938,12 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                     const bool has_zone = (std::strtoul(e2, nullptr, 10) != 0u);
                     std::lock_guard<std::mutex> lock(online::g_race_room_mu);
                     online::g_peer_zone_flags[sender_pid] = has_zone;
+                    if (has_zone &&
+                        online::g_online_race_session_active.load(std::memory_order_acquire) &&
+                        online::g_online_race_session_id.load(std::memory_order_relaxed) == static_cast<uint16_t>(rid_raw) &&
+                        online::g_online_race_session_members.find(sender_pid) != online::g_online_race_session_members.end()) {
+                        online::g_online_race_session_disable_specials.store(true, std::memory_order_release);
+                    }
                 }
             } else if (sub.rfind("RL_LOADED ", 0) == 0) {
                 const unsigned rid_raw = static_cast<unsigned>(std::strtoul(sub.c_str() + 10, nullptr, 10));
@@ -2989,7 +2997,14 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                     const uint16_t race_id = static_cast<uint16_t>(rid_raw);
                     while (*e3 == ' ' || *e3 == '\t') ++e3;
                     std::vector<uint32_t> ids;
-                    const std::string csv(e3);
+                    std::string rest_str(e3);
+                    bool host_disable_specials = false;
+                    const size_t sp_pos = rest_str.find(' ');
+                    std::string csv = rest_str;
+                    if (sp_pos != std::string::npos) {
+                        csv = rest_str.substr(0, sp_pos);
+                        host_disable_specials = (std::strtoul(rest_str.c_str() + sp_pos + 1, nullptr, 10) != 0u);
+                    }
                     size_t pos = 0;
                     while (pos < csv.size()) {
                         size_t comma = csv.find(',', pos);
@@ -3032,7 +3047,8 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                         if (afit != online::g_race_arcade_flags.end() && afit->second.first == host_id) {
                             room_arcade = afit->second.second;
                         }
-                        const bool disable_specials = online::AnyMemberUsesZoneLocked(ids, my_id);
+                        const bool disable_specials =
+                            host_disable_specials || online::AnyMemberUsesZoneLocked(ids, my_id);
                         online::g_race_lobbies.erase(race_id);
                         online::g_race_arcade_flags.erase(race_id);
                         if (online::g_local_race_lobby_id == race_id) online::g_local_race_lobby_id = 0u;

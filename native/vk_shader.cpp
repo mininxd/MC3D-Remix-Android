@@ -2,6 +2,7 @@
 #include "vk_shader.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -42,6 +43,8 @@ std::deque<PendingSpv> g_io_queue;
 bool g_io_started = false;
 bool g_io_busy = false;
 bool g_io_flush_req = false;
+
+std::atomic<bool> g_relaxed_precision{true};
 
 // bumped when the translation below changes, so older cached modules are not used
 constexpr uint32_t kCacheVersion = 4;
@@ -390,6 +393,10 @@ void Init(const std::filesystem::path& cache_dir) {
     LoadPackIntoMemory();
 }
 
+void SetRelaxedPrecisionEnabled(bool enabled) {
+    g_relaxed_precision.store(enabled, std::memory_order_relaxed);
+}
+
 bool Compile(const std::string& hlsl, const char* entry, Stage stage, uint64_t hash, std::vector<uint32_t>& spirv) {
     if (Load(hash, spirv)) return true;
     std::lock_guard lock(g_lock);
@@ -427,7 +434,8 @@ bool Compile(const std::string& hlsl, const char* entry, Stage stage, uint64_t h
     spirv.clear();
     glslang::GlslangToSpv(*program.getIntermediate(lang), spirv, &options);
     if (spirv.empty()) return false;
-    if (stage == Stage::Pixel &&
+    if (g_relaxed_precision.load(std::memory_order_relaxed) &&
+        stage == Stage::Pixel &&
         hlsl.find("SV_Depth") == std::string::npos &&
         hlsl.find("step(float4(128.0") == std::string::npos &&
         hlsl.find("gwh") == std::string::npos) {

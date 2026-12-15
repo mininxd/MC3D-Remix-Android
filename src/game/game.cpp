@@ -1942,17 +1942,19 @@ X86_FUNC(sub_0020B6F0) {
     const bool replaying =
         game::safe_mem::Read32(0x00534AC4u, 0u) != 0u &&
         game::safe_mem::Read8(0x00534A9Cu, 0u) != 0u;
-    if (!replaying) {
-        X86_MEM32(0x00534770u) = 0u;
-        X86_MEM8(0x00534776u) = 0u;
-        float min_dt = 0.0f;
-        if (ReadGuestFloat(base, 0x004B2D60u, min_dt) && (!std::isfinite(min_dt) || min_dt > 0.001f)) {
-            WriteGuestFloat(base, 0x004B2D60u, 0.0001f);
-        }
-        float max_dt = 0.0f;
-        if (ReadGuestFloat(base, 0x004B2D5Cu, max_dt) && (!std::isfinite(max_dt) || max_dt < 0.25f)) {
-            WriteGuestFloat(base, 0x004B2D5Cu, 0.25f);
-        }
+    // Keep variable-timestep mode ([0x00534770]=0, [0x00534776]=0) consistent across BOTH replay
+    // recording and replay playback: sub_000212E0/sub_00020260 resets [0x00534770]=1 on replay start,
+    // which caused sub_0020B6F0 to skip reading the recorded per-frame dt (sub_0020E340/sub_0020E2D0)
+    // and immediately desync/abort replay playback on frame 1!
+    X86_MEM32(0x00534770u) = 0u;
+    X86_MEM8(0x00534776u) = 0u;
+    float min_dt = 0.0f;
+    if (ReadGuestFloat(base, 0x004B2D60u, min_dt) && (!std::isfinite(min_dt) || min_dt > 0.001f)) {
+        WriteGuestFloat(base, 0x004B2D60u, 0.0001f);
+    }
+    float max_dt = 0.0f;
+    if (ReadGuestFloat(base, 0x004B2D5Cu, max_dt) && (!std::isfinite(max_dt) || max_dt < 0.25f)) {
+        WriteGuestFloat(base, 0x004B2D5Cu, 0.25f);
     }
     uint32_t saved_ts_bits = 0u;
     bool scaled_ts = false;
@@ -1973,9 +1975,7 @@ X86_FUNC(sub_0020B6F0) {
     if (scaled_ts && game::safe_mem::CanAccess(0x004B2D6Cu, 4u)) {
         X86_MEM32(0x004B2D6Cu) = saved_ts_bits;
     }
-    if (!replaying) {
-        UpdateSpecialRechargeForDifficulty(base);
-    }
+    UpdateSpecialRechargeForDifficulty(base);
     game::cheats::OnFrameTick();
     game::cheats::SyncPromptVisibility(ctx, base);
 }

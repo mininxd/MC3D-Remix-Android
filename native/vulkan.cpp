@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -60,6 +61,38 @@ constexpr VkDeviceSize kUploadSize = 32ull << 20;  // per frame: vertices, indic
 constexpr VkDeviceSize kUboRange = 3072;           // b0 and b1: 192 vertex constants, DrawConstants under it
 constexpr VkDeviceSize kUboAlign = 256;
 constexpr VkFormat kBgra = VK_FORMAT_B8G8R8A8_UNORM;
+
+inline bool IsPowerVrGpu(const VkPhysicalDeviceProperties& p) {
+    if (p.vendorID == 0x1010u) return true;  // Imagination Technologies (PowerVR Rogue / B-Series)
+    std::string lower;
+    for (const char* s = p.deviceName; *s; ++s) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*s))));
+    }
+    return lower.find("powervr") != std::string::npos ||
+           lower.find("rogue") != std::string::npos ||
+           lower.find("img ") != std::string::npos;
+}
+
+inline void CopyPixelsBgraOrSwap(uint8_t* dst, const uint8_t* src, uint32_t texel_count, bool swap_rb) {
+    if (!swap_rb) {
+        std::memcpy(dst, src, size_t(texel_count) * 4u);
+        return;
+    }
+    const auto* s = reinterpret_cast<const uint32_t*>(src);
+    auto* d = reinterpret_cast<uint32_t*>(dst);
+    for (uint32_t i = 0; i < texel_count; ++i) {
+        const uint32_t v = s[i];
+        d[i] = (v & 0xFF00FF00u) | ((v & 0x00FF0000u) >> 16) | ((v & 0x000000FFu) << 16);
+    }
+}
+
+inline void SwapRbInPlace(uint8_t* px, size_t texel_count) {
+    auto* p = reinterpret_cast<uint32_t*>(px);
+    for (size_t i = 0; i < texel_count; ++i) {
+        const uint32_t v = p[i];
+        p[i] = (v & 0xFF00FF00u) | ((v & 0x00FF0000u) >> 16) | ((v & 0x000000FFu) << 16);
+    }
+}
 constexpr uint32_t kSetsPerPool = 1024;
 static_assert(sizeof(DrawConstants) <= kUboRange);
 
@@ -2872,6 +2905,11 @@ private:
     VkQueue queue_ = VK_NULL_HANDLE;
     std::vector<const char*> dev_exts_;
     bool bc_ = false;
+    bool is_powervr_ = false;
+    bool swap_bgra_to_rgba_ = false;
+    VkFormat color_fmt_ = kBgra;
+    VkDeviceSize tex_copy_align_ = 16;
+    VkDeviceSize tex_row_pitch_align_ = 4;
     VkSampleCountFlags msaa_caps_ = VK_SAMPLE_COUNT_1_BIT;
     VkSampleCountFlags depth_msaa_sample_caps_ = 0;
     VkSampleCountFlagBits msaa_samples_ = VK_SAMPLE_COUNT_1_BIT;
@@ -3331,9 +3369,33 @@ bool VulkanBackend::CreateDevice() {
     feats_.fillModeNonSolid = f2.features.fillModeNonSolid;
     feats_.textureCompressionBC = f2.features.textureCompressionBC;
     bc_ = feats_.textureCompressionBC;
-    LOGR("vulkan: features bc=%d dynamic=%d timeline=%d memBudget=%d displayTiming=%d",
+    is_powervr_ = IsPowerVrGpu(props_);
+    // Imagination PowerVR Rogue drivers have known USC FP16 register-packing & BGRA8 texture/twiddler
+    // channel-mix bugs: force native RGBA8 + full FP32 pixel combiners + exact HW buffer copy alignments.
+    vkshader::SetRelaxedPrecisionEnabled(!is_powervr_);
+    {
+        VkFormatProperties bgra_fp{};
+        vkGetPhysicalDeviceFormatProperties(pd_, kBgra, &bgra_fp);
+        constexpr VkFormatFeatureFlags kColorNeed =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        const bool bgra_ok = (bgra_fp.optimalTilingFeatures & kColorNeed) == kColorNeed;
+        if (is_powervr_ || !bgra_ok) {
+            color_fmt_ = VK_FORMAT_R8G8B8A8_UNORM;
+            swap_bgra_to_rgba_ = true;
+        } else {
+            color_fmt_ = kBgra;
+            swap_bgra_to_rgba_ = false;
+        }
+        tex_copy_align_ = std::max<VkDeviceSize>(16, props_.limits.optimalBufferCopyOffsetAlignment);
+        tex_row_pitch_align_ = std::max<VkDeviceSize>(4, props_.limits.optimalBufferCopyRowPitchAlignment);
+    }
+    LOGR("vulkan: features bc=%d dynamic=%d timeline=%d memBudget=%d displayTiming=%d powervr=%d colorFmt=%s copyAlign=%llu rowAlign=%llu",
          bc_ ? 1 : 0, dynamic_ ? 1 : 0, timeline_ok_ ? 1 : 0,
-         mem_budget_ok_ ? 1 : 0, display_timing_ok_ ? 1 : 0);
+         mem_budget_ok_ ? 1 : 0, display_timing_ok_ ? 1 : 0, is_powervr_ ? 1 : 0,
+         color_fmt_ == VK_FORMAT_R8G8B8A8_UNORM ? "RGBA8" : "BGRA8",
+         (unsigned long long)tex_copy_align_, (unsigned long long)tex_row_pitch_align_);
     VkPhysicalDeviceFeatures2 on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, chain()};
     on.features = feats_;
     dr.dynamicRendering = VK_TRUE;
@@ -3387,7 +3449,7 @@ bool VulkanBackend::CreateDevice() {
     constexpr VkFormatFeatureFlags kFxNeed = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
                                              VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
                                              VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-    postfx_fmt_ = ((fp.optimalTilingFeatures & kFxNeed) == kFxNeed) ? VK_FORMAT_R16G16B16A16_SFLOAT : kBgra;
+    postfx_fmt_ = ((fp.optimalTilingFeatures & kFxNeed) == kFxNeed) ? VK_FORMAT_R16G16B16A16_SFLOAT : color_fmt_;
     msaa_caps_ = props_.limits.framebufferColorSampleCounts & props_.limits.framebufferDepthSampleCounts;
     VkImageFormatProperties ifp{};
     if (vkGetPhysicalDeviceImageFormatProperties(pd_, depth_fmt_, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
@@ -3432,12 +3494,23 @@ bool VulkanBackend::CreateSwapchain() {
     vkGetPhysicalDeviceSurfaceFormatsKHR(pd_, surface_, &n, formats.data());
     if (formats.empty()) return false;
     VkSurfaceFormatKHR chosen = formats[0];
-    for (const auto& f : formats)
-        if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
-            f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+    const VkFormat pref_swap = swap_bgra_to_rgba_ ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
+    bool found_pref = false;
+    for (const auto& f : formats) {
+        if (f.format == pref_swap && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
             chosen = f;
+            found_pref = true;
             break;
         }
+    }
+    if (!found_pref) {
+        for (const auto& f : formats)
+            if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
+                f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                chosen = f;
+                break;
+            }
+    }
     // Honor Android SurfaceFlinger's currentTransform (pre-rotation) with physical panel imageExtent
     // so SurfaceFlinger / HWC uses direct overlay scanout while logical UI & game stay landscape.
     VkSurfaceTransformFlagBitsKHR pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -3647,7 +3720,8 @@ void VulkanBackend::WarmShaderAndPipelineCache() {
     std::ifstream f(p, std::ios::binary);
     if (f) {
         PsoCacheHeader hdr{};
-        const uint32_t want_flags = (dynamic_ ? 1u : 0u) | (feats_.fillModeNonSolid ? 2u : 0u);
+        const uint32_t want_flags = (dynamic_ ? 1u : 0u) | (feats_.fillModeNonSolid ? 2u : 0u) |
+                                    (swap_bgra_to_rgba_ ? 4u : 0u) | (is_powervr_ ? 8u : 0u);
         if (f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr)) && hdr.magic == kPsoCacheMagic &&
             hdr.version == kPsoCacheVersion && hdr.key_size == sizeof(PsoKey) &&
             hdr.depth_fmt == uint32_t(depth_fmt_) && hdr.vendor_id == props_.vendorID &&
@@ -3741,10 +3815,10 @@ bool VulkanBackend::CreateFrames() {
 
 bool VulkanBackend::CreateFixedImages() {
     constexpr VkImageUsageFlags kSampled = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (!CreateImage(lut_, kBgra, 256, 1, 1, 1, 1, kSampled, VK_IMAGE_VIEW_TYPE_2D) ||
-        !CreateImage(dummy_[0], kBgra, 1, 1, 1, 1, 1, kSampled, VK_IMAGE_VIEW_TYPE_2D) ||
-        !CreateImage(dummy_[1], kBgra, 1, 1, 1, 1, 1, kSampled, VK_IMAGE_VIEW_TYPE_3D) ||
-        !CreateImage(dummy_[2], kBgra, 1, 1, 1, 6, 1, kSampled, VK_IMAGE_VIEW_TYPE_CUBE, true))
+    if (!CreateImage(lut_, color_fmt_, 256, 1, 1, 1, 1, kSampled, VK_IMAGE_VIEW_TYPE_2D) ||
+        !CreateImage(dummy_[0], color_fmt_, 1, 1, 1, 1, 1, kSampled, VK_IMAGE_VIEW_TYPE_2D) ||
+        !CreateImage(dummy_[1], color_fmt_, 1, 1, 1, 1, 1, kSampled, VK_IMAGE_VIEW_TYPE_3D) ||
+        !CreateImage(dummy_[2], color_fmt_, 1, 1, 1, 6, 1, kSampled, VK_IMAGE_VIEW_TYPE_CUBE, true))
         return false;
     VkSamplerCreateInfo sc{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sc.magFilter = sc.minFilter = VK_FILTER_LINEAR;
@@ -4762,6 +4836,9 @@ void VulkanBackend::BindSet(VkDescriptorSet set, VkDeviceSize vc, VkDeviceSize d
 
 VkShaderModule VulkanBackend::Module(const std::string& src, const char* entry, vkshader::Stage stage, uint64_t& hash) {
     uint64_t seed = Hash(entry, std::strlen(entry), stage == vkshader::Stage::Vertex ? 1 : 2);
+    if (is_powervr_ && stage == vkshader::Stage::Pixel) {
+        seed ^= 0x50565231ull;  // Distinct FP32 cache key on PowerVR so stale FP16 SPIR-V is never reused
+    }
     hash = Hash(src.data(), src.size(), seed);
     if (auto it = modules_.find(hash); it != modules_.end()) return it->second;
     std::vector<uint32_t> spirv;
@@ -5267,7 +5344,7 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     t.h = std::max(1u, uint32_t(std::lround(gh * target_scale)));
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                               (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
-    if (!CreateImage(t.img, depth ? depth_fmt_ : kBgra, t.w, t.h, 1, 1, 1, usage, VK_IMAGE_VIEW_TYPE_2D)) {
+    if (!CreateImage(t.img, depth ? depth_fmt_ : color_fmt_, t.w, t.h, 1, 1, 1, usage, VK_IMAGE_VIEW_TYPE_2D)) {
         LOGE("vulkan: no %ux%u target", t.w, t.h);
         return nullptr;
     }
@@ -5288,7 +5365,7 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
             ? (VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
                ((depth_msaa_sample_caps_ & msaa_samples_) ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u))
             : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        if (CreateImage(t.msaa, depth ? depth_fmt_ : kBgra, t.w, t.h, 1, 1, 1, ms_usage,
+        if (CreateImage(t.msaa, depth ? depth_fmt_ : color_fmt_, t.w, t.h, 1, 1, 1, ms_usage,
                         VK_IMAGE_VIEW_TYPE_2D, false, msaa_samples_)) {
             const float zero[4] = {0, 0, 0, 0};
             if (depth) {
@@ -5376,16 +5453,24 @@ void VulkanBackend::UpgradeTargetSigned(Target& t) {
     LOGR("[OK] vulkan: upgraded target 0x%08X (%ux%u) to RGBA16F for signed blend ops", t.data, t.gw, t.gh);
 }
 
-// BGRA pixels into a new w x h image, left readable
+// BGRA pixels into a new w x h image, left readable (respects hardware copy alignments & RGBA8 fallback on PowerVR)
 bool VulkanBackend::PixelImage(Image& im, const std::vector<uint8_t>& px, uint32_t pitch, uint32_t w, uint32_t h) {
-    if (!CreateImage(im, kBgra, w, h, 1, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+    if (!CreateImage(im, color_fmt_, w, h, 1, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                      VK_IMAGE_VIEW_TYPE_2D))
         return false;
-    Alloc a = Upload(VkDeviceSize(w) * h * 4, 16);
+    const uint32_t row_bytes = w * 4u;
+    const uint32_t row_align = uint32_t(std::max<VkDeviceSize>(4, tex_row_pitch_align_));
+    const uint32_t dst_pitch = ((row_bytes + row_align - 1u) / row_align) * row_align;
+    Alloc a = Upload(VkDeviceSize(dst_pitch) * h, tex_copy_align_);
     if (!a.cpu) return false;
-    for (uint32_t y = 0; y < h; y++) std::memcpy(a.cpu + size_t(y) * w * 4, &px[size_t(y) * pitch], w * 4);
+    for (uint32_t y = 0; y < h; y++) {
+        uint8_t* dst = a.cpu + size_t(y) * dst_pitch;
+        CopyPixelsBgraOrSwap(dst, &px[size_t(y) * pitch], w, swap_bgra_to_rgba_);
+        if (dst_pitch > row_bytes) std::memset(dst + row_bytes, 0, dst_pitch - row_bytes);
+    }
     Transition(im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkBufferImageCopy c{a.off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
+    const uint32_t buf_row_len = (dst_pitch != row_bytes) ? (dst_pitch / 4u) : 0u;
+    VkBufferImageCopy c{a.off, buf_row_len, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
     vkCmdCopyBufferToImage(Cb(), a.buf, im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
     Transition(im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     return true;
@@ -5483,7 +5568,7 @@ bool VulkanBackend::DepthCopy(const State& s) {
 bool VulkanBackend::Shrink(Image& src, uint32_t w, uint32_t h, Image& down, uint32_t taps) {
     if (!down || down.w != w || down.h != h) {
         Retire(down);
-        if (!CreateImage(down, kBgra, w, h, 1, 1, 1,
+        if (!CreateImage(down, color_fmt_, w, h, 1, 1, 1,
                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_VIEW_TYPE_2D))
             return false;
     }
@@ -5496,7 +5581,7 @@ bool VulkanBackend::Shrink(Image& src, uint32_t w, uint32_t h, Image& down, uint
 // the target as a guest sized BGRA copy source: itself, or shrunk into down
 Image* VulkanBackend::CopySource(Target& t, Image& down) {
     if (t.depth) return nullptr;
-    if (t.w != t.gw || t.h != t.gh || t.img.fmt != kBgra) {
+    if (t.w != t.gw || t.h != t.gh || t.img.fmt != color_fmt_) {
         uint32_t taps = uint32_t(std::ceil(float(t.w) / t.gw - 1e-3f));
         return Shrink(t.img, t.gw, t.gh, down, std::max(taps, 1u)) ? &down : nullptr;
     }
@@ -5516,6 +5601,9 @@ bool VulkanBackend::ReadBack(Image& im, uint32_t w, uint32_t h, std::vector<uint
     vkCmdPipelineBarrier(Cb(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     Submit(true, false);
     out.assign(rb.mem.map, rb.mem.map + size_t(w) * h * 4);
+    if (im.fmt == VK_FORMAT_R8G8B8A8_UNORM) {
+        SwapRbInPlace(out.data(), size_t(w) * h);
+    }
     Destroy(rb);
     return true;
 }
@@ -5666,9 +5754,9 @@ bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInf
         case Host::BC2: tx.fmt = VK_FORMAT_BC2_UNORM_BLOCK; break;
         case Host::BC3: tx.fmt = VK_FORMAT_BC3_UNORM_BLOCK; break;
         case Host::R32F: tx.fmt = VK_FORMAT_R32_SFLOAT; break;
-        default: tx.fmt = kBgra; break;
+        default: tx.fmt = color_fmt_; break;
     }
-    if (tx.decode) tx.fmt = kBgra;
+    if (tx.decode) tx.fmt = color_fmt_;
     uint32_t w = d.width, h = d.height;
     tx.levels = d.levels;
     if (bc && ((w & 3) || (h & 3))) {
@@ -5707,25 +5795,41 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInf
                 pitch = mw * 4;
                 src = &decoded;
             }
-            // rows as Vulkan reads them packed: block rows for DXT, texel rows else
+            // rows as Vulkan reads them: block rows for DXT, texel rows else (aligned to HW copy pitch limits!)
+            const bool swap_rb = !bc && swap_bgra_to_rgba_ && (tx.fmt == VK_FORMAT_R8G8B8A8_UNORM);
             uint32_t row = bc ? std::max(1u, (mw + 3) / 4) * block : mw * 4;
             uint32_t rows = bc ? std::max(1u, (mh + 3) / 4) : mh;
+            const uint32_t pitch_align = bc ? block : uint32_t(std::max<VkDeviceSize>(4, tex_row_pitch_align_));
+            const uint32_t dst_row = ((row + pitch_align - 1u) / pitch_align) * pitch_align;
+            const uint32_t buf_row_len =
+                (dst_row != row) ? (bc ? ((dst_row / block) * 4u) : (dst_row / 4u)) : 0u;
             size_t src_rows = pitch ? src->size() / pitch / md : 0;
-            const VkDeviceSize total_bytes = VkDeviceSize(row) * rows * md;
-            Alloc a = Upload(total_bytes, 16);
+            const VkDeviceSize total_bytes = VkDeviceSize(dst_row) * rows * md;
+            Alloc a = Upload(total_bytes, tex_copy_align_);
             if (!a.cpu) continue;
-            if (pitch == row && src_rows >= rows && size_t(total_bytes) <= src->size()) {
+            if (!swap_rb && dst_row == row && pitch == row && src_rows >= rows && size_t(total_bytes) <= src->size()) {
                 // Single sequential streaming copy saturates ARM64 write-combining buffers.
                 std::memcpy(a.cpu, src->data(), size_t(total_bytes));
+            } else if (swap_rb && dst_row == row && pitch == row && src_rows >= rows && size_t(total_bytes) <= src->size()) {
+                CopyPixelsBgraOrSwap(a.cpu, src->data(), mw * mh * md, true);
             } else {
                 for (uint32_t z = 0; z < md; z++)
                     for (uint32_t y = 0; y < rows; y++) {
-                        uint8_t* dst = a.cpu + (size_t(z) * rows + y) * row;
-                        if (y < src_rows) std::memcpy(dst, &(*src)[(size_t(z) * src_rows + y) * pitch], std::min(pitch, row));
-                        else std::memset(dst, 0, row);
+                        uint8_t* dst = a.cpu + (size_t(z) * rows + y) * dst_row;
+                        if (y < src_rows) {
+                            const uint32_t copy_b = std::min(pitch, row);
+                            if (swap_rb) {
+                                CopyPixelsBgraOrSwap(dst, &(*src)[(size_t(z) * src_rows + y) * pitch], copy_b / 4u, true);
+                            } else {
+                                std::memcpy(dst, &(*src)[(size_t(z) * src_rows + y) * pitch], copy_b);
+                            }
+                            if (dst_row > copy_b) std::memset(dst + copy_b, 0, dst_row - copy_b);
+                        } else {
+                            std::memset(dst, 0, dst_row);
+                        }
                     }
             }
-            VkBufferImageCopy c{a.off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, l, f, 1}, {0, 0, 0}, {mw, mh, md}};
+            VkBufferImageCopy c{a.off, buf_row_len, 0, {VK_IMAGE_ASPECT_COLOR_BIT, l, f, 1}, {0, 0, 0}, {mw, mh, md}};
             vkCmdCopyBufferToImage(Cb(), a.buf, tx.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
         }
     Transition(tx.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -5750,13 +5854,13 @@ bool VulkanBackend::UploadXboxFontPage(Tex& tx, const TextureDesc& d, const uint
     texture_bytes_ -= std::min<VkDeviceSize>(texture_bytes_, tx.mem_bytes);
     tx.mem_bytes = 0;
     Retire(tx.img);
-    if (!CreateImage(tx.img, kBgra, kDstDim, kDstDim, 1, 1, 1,
+    if (!CreateImage(tx.img, color_fmt_, kDstDim, kDstDim, 1, 1, 1,
                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_VIEW_TYPE_2D)) {
         return false;
     }
     tx.mem_bytes = tx.img.mem.size;
     texture_bytes_ += tx.mem_bytes;
-    tx.fmt = kBgra;
+    tx.fmt = color_fmt_;
     tx.levels = 1u;
 
     std::vector<uint8_t> hd(kDstBytes, 0u);
@@ -5849,9 +5953,9 @@ bool VulkanBackend::UploadXboxFontPage(Tex& tx, const TextureDesc& d, const uint
         ++patched;
     }
 
-    Alloc a = Upload(kDstBytes, 16);
+    Alloc a = Upload(kDstBytes, tex_copy_align_);
     if (!a.cpu) return false;
-    std::memcpy(a.cpu, hd.data(), kDstBytes);
+    CopyPixelsBgraOrSwap(a.cpu, hd.data(), kDstDim * kDstDim, swap_bgra_to_rgba_);
     Transition(tx.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy c{a.off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {kDstDim, kDstDim, 1}};
     vkCmdCopyBufferToImage(Cb(), a.buf, tx.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
@@ -5956,7 +6060,7 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     stages.gw[stage] = 0;
     stages.k[stage] = 1;
     stages.wide[stage] = 0;
-    stages.fmt[stage] = kBgra;
+    stages.fmt[stage] = color_fmt_;
     stages.levels[stage] = 1;
     TextureDesc d;
     if (!s.textures[size_t(stage)] || !Describe(s.textures[size_t(stage)], d)) return VK_NULL_HANDLE;
@@ -7014,9 +7118,9 @@ bool VulkanBackend::EnsurePostFxTargets(uint32_t w, uint32_t h) {
     }
     const uint32_t qw = std::max(1u, hw / 2u);
     const uint32_t qh = std::max(1u, hh / 2u);
-    if (!fx_vol_ || fx_vol_.w != qw || fx_vol_.h != qh || fx_vol_.fmt != kBgra) {
+    if (!fx_vol_ || fx_vol_.w != qw || fx_vol_.h != qh || fx_vol_.fmt != color_fmt_) {
         Retire(fx_vol_);
-        if (!CreateImage(fx_vol_, kBgra, qw, qh, 1, 1, 1, fx_usage, VK_IMAGE_VIEW_TYPE_2D)) return false;
+        if (!CreateImage(fx_vol_, color_fmt_, qw, qh, 1, 1, 1, fx_usage, VK_IMAGE_VIEW_TYPE_2D)) return false;
     }
     return true;
 }
@@ -7431,13 +7535,19 @@ void VulkanBackend::RenderUi() {
 
 void VulkanBackend::UploadGammaRamp() {
     ramp_dirty_ = false;
-    Alloc a = Upload(256 * 4, 16);
+    Alloc a = Upload(256 * 4, tex_copy_align_);
     bool identity = true;
     for (int i = 0; i < 256; i++) {
         uint8_t* p = a.cpu + i * 4;
-        p[0] = ramp_[512 + i];
-        p[1] = ramp_[256 + i];
-        p[2] = ramp_[i];
+        if (swap_bgra_to_rgba_) {
+            p[0] = ramp_[i];
+            p[1] = ramp_[256 + i];
+            p[2] = ramp_[512 + i];
+        } else {
+            p[0] = ramp_[512 + i];
+            p[1] = ramp_[256 + i];
+            p[2] = ramp_[i];
+        }
         p[3] = 255;
         identity &= ramp_[i] == i && ramp_[256 + i] == i && ramp_[512 + i] == i;
     }
@@ -7456,14 +7566,26 @@ void VulkanBackend::UploadSkin() {
     if (!touch::LoadSkin(rgba, w, h)) return;
     constexpr VkImageUsageFlags kSampled = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (!CreateImage(skin_, VK_FORMAT_R8G8B8A8_UNORM, w, h, 1, 1, 1, kSampled, VK_IMAGE_VIEW_TYPE_2D)) return;
-    Alloc a = Upload(rgba.size(), 16);
+    const uint32_t row_bytes = w * 4u;
+    const uint32_t row_align = uint32_t(std::max<VkDeviceSize>(4, tex_row_pitch_align_));
+    const uint32_t dst_pitch = ((row_bytes + row_align - 1u) / row_align) * row_align;
+    Alloc a = Upload(VkDeviceSize(dst_pitch) * h, tex_copy_align_);
     if (!a.cpu) {
         Destroy(skin_);
         return;
     }
-    std::memcpy(a.cpu, rgba.data(), rgba.size());
+    if (dst_pitch == row_bytes) {
+        std::memcpy(a.cpu, rgba.data(), rgba.size());
+    } else {
+        for (uint32_t y = 0; y < h; ++y) {
+            uint8_t* dst = a.cpu + size_t(y) * dst_pitch;
+            std::memcpy(dst, rgba.data() + size_t(y) * row_bytes, row_bytes);
+            std::memset(dst + row_bytes, 0, dst_pitch - row_bytes);
+        }
+    }
     Transition(skin_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkBufferImageCopy c{a.off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
+    const uint32_t buf_row_len = (dst_pitch != row_bytes) ? (dst_pitch / 4u) : 0u;
+    VkBufferImageCopy c{a.off, buf_row_len, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
     vkCmdCopyBufferToImage(Cb(), a.buf, skin_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
     Transition(skin_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     touch::SetSkinReady(true);
@@ -7491,7 +7613,7 @@ void VulkanBackend::UploadXboxButtons() {
                 SDL_free(data);
                 continue;
             }
-            Alloc a = Upload(kBtnBytes, 16);
+            Alloc a = Upload(kBtnBytes, tex_copy_align_);
             if (!a.cpu) {
                 Destroy(xbox_btns_[st][i]);
                 SDL_free(data);
@@ -7768,7 +7890,8 @@ void VulkanBackend::SavePsoKeys(bool sync) {
     hdr.vendor_id = props_.vendorID;
     hdr.device_id = props_.deviceID;
     hdr.driver_ver = props_.driverVersion;
-    hdr.flags = (dynamic_ ? 1u : 0u) | (feats_.fillModeNonSolid ? 2u : 0u);
+    hdr.flags = (dynamic_ ? 1u : 0u) | (feats_.fillModeNonSolid ? 2u : 0u) |
+                (swap_bgra_to_rgba_ ? 4u : 0u) | (is_powervr_ ? 8u : 0u);
 
     const std::filesystem::path p = app::ExeDir() / "shadercache" / "pso_cache_v1.bin";
     auto write_fn = [p, hdr, keys = std::move(snap)]() mutable {

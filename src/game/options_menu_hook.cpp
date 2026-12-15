@@ -47,6 +47,7 @@ extern "C" void __imp__sub_0018D610(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00163830(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00163C40(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_001642C0(X86Context& ctx, uint8_t* base);
+extern "C" void __imp__sub_0016A810(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_0018DD50(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_0018DB10(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_0018F160(X86Context& ctx, uint8_t* base);
@@ -682,21 +683,37 @@ extern "C" void sub_0018C770(X86Context& ctx, uint8_t* base) {
     __imp__sub_0018C770(ctx, base);
 }
 
+constexpr uint32_t kFnPausePostAction = 0x001642C0u;
 constexpr uint32_t kActionPauseRestartRace = 0x0Cu;
+constexpr uint32_t kActionPauseRestartTournament = 0x0Du;
 constexpr uint32_t kActionPostRaceRestart = 0x33u;
 thread_local uint32_t g_mp_restart_skipped_list_va = 0u;
+thread_local uint32_t g_mp_restart_skipped_count = 0u;
 
 // Block MC3's Restart Race action callback (sub_001642C0: __thiscall ret 0x04) during active 2+ player
 // multiplayer races so players cannot desync or reset the race independently (solo races work normally).
 extern "C" void sub_001642C0(X86Context& ctx, uint8_t* base) {
     const uint32_t action_param = game::safe_mem::Read32(ctx.esp + 4u, 0u);
     if (online::IsInOnlineRaceSession() &&
-        (action_param == kActionPauseRestartRace || action_param == kActionPostRaceRestart)) {
+        (action_param == kActionPauseRestartRace ||
+         action_param == kActionPauseRestartTournament ||
+         action_param == kActionPostRaceRestart)) {
         online::PushLocalSystemChat("Restart Race is disabled in multiplayer");
         ctx.esp += 8u;  // __thiscall ret 0x04
         return;
     }
     __imp__sub_001642C0(ctx, base);
+}
+
+// Ironclad backstop on MC3's native Restart Race executor (sub_0016A810: __thiscall ret 0) so no
+// confirmation dialog or hotkey path can restart a live 2+ player multiplayer race.
+extern "C" void sub_0016A810(X86Context& ctx, uint8_t* base) {
+    if (online::IsInOnlineRaceSession()) {
+        online::PushLocalSystemChat("Restart Race is disabled in multiplayer");
+        ctx.esp += 4u;  // __thiscall ret 0
+        return;
+    }
+    __imp__sub_0016A810(ctx, base);
 }
 
 // Intercept CMenuList::AddItem (sub_00348BE0: __thiscall ret 0x1C):
@@ -796,26 +813,37 @@ extern "C" void sub_00348BE0(X86Context& ctx, uint8_t* base) {
         }
         return;
     }
-    // Hide "Restart Race" from the in-race Pause Menu & Post-Race menu during 2+ player multiplayer races.
+    // Hide "Restart Race" / "Restart Tournament" from BOTH the in-race Pause Menu and Post-Race menu
+    // during 2+ player multiplayer races (MC3 pushes cb_fn = 0x001642C0 for Pause/Post-Race actions).
     {
         const uint32_t list_va = ctx.ecx;
         const uint32_t cb_fn = game::safe_mem::Read32(ctx.esp + 20u, 0u);
         const uint32_t stored_param = game::safe_mem::Read32(ctx.esp + 24u, 0u);
         const uint32_t raw_idx = game::safe_mem::Read32(ctx.esp + 4u, 0u);
-        if (raw_idx == 0u && list_va == g_mp_restart_skipped_list_va) {
-            g_mp_restart_skipped_list_va = 0u;
+        if (raw_idx == 0u || (list_va != 0u && list_va != g_mp_restart_skipped_list_va)) {
+            if (raw_idx == 0u && list_va == g_mp_restart_skipped_list_va) {
+                g_mp_restart_skipped_list_va = 0u;
+                g_mp_restart_skipped_count = 0u;
+            }
         }
-        if (online::IsInOnlineRaceSession() &&
-            cb_fn == kFnMenuAction &&
-            (stored_param == kActionPauseRestartRace || stored_param == kActionPostRaceRestart)) {
-            g_mp_restart_skipped_list_va = list_va;
+        const bool is_restart_cb = (cb_fn == kFnPausePostAction || cb_fn == kFnMenuAction);
+        const bool is_restart_param = (stored_param == kActionPauseRestartRace ||
+                                       stored_param == kActionPauseRestartTournament ||
+                                       stored_param == kActionPostRaceRestart);
+        if (online::IsInOnlineRaceSession() && is_restart_cb && is_restart_param) {
+            if (g_mp_restart_skipped_list_va != list_va) {
+                g_mp_restart_skipped_list_va = list_va;
+                g_mp_restart_skipped_count = 0u;
+            }
+            ++g_mp_restart_skipped_count;
             ctx.eax = 0u;
             ctx.esp += 32u;  // return address + 0x1C args
             return;
         }
         if (list_va != 0u && list_va == g_mp_restart_skipped_list_va &&
-            raw_idx > 0u && game::safe_mem::CanAccess(ctx.esp + 4u, 4u)) {
-            X86_MEM32(ctx.esp + 4u) = raw_idx - 1u;
+            g_mp_restart_skipped_count > 0u && raw_idx >= g_mp_restart_skipped_count &&
+            game::safe_mem::CanAccess(ctx.esp + 4u, 4u)) {
+            X86_MEM32(ctx.esp + 4u) = raw_idx - g_mp_restart_skipped_count;
         }
     }
     __imp__sub_00348BE0(ctx, base);

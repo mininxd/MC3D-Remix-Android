@@ -30,6 +30,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -97,6 +98,7 @@ X86_EXTERN_FUNC(__imp__sub_002A7A30);
 X86_EXTERN_FUNC(__imp__sub_002AA2A0);
 X86_EXTERN_FUNC(__imp__sub_002AAA60);
 X86_EXTERN_FUNC(__imp__sub_002C0C60);
+X86_EXTERN_FUNC(__imp__sub_002BE7A0);
 X86_EXTERN_FUNC(__imp__sub_002C1040);
 X86_EXTERN_FUNC(__imp__sub_002C1520);
 X86_EXTERN_FUNC(__imp__sub_002C79E0);
@@ -1319,9 +1321,22 @@ bool IsUnskippableMovieName(const std::string& raw_name) {
            name.find("esrb") != std::string::npos;
 }
 
+bool IsNativeReplayPlaybackActive() {
+    if (safe_mem::Read32(0x00534AC4u, 0u) != 0u && safe_mem::Read8(0x00534A9Cu, 0u) != 0u) {
+        return true;
+    }
+    const uint32_t state_mgr = safe_mem::Read32(0x00557ED0u, 0u);
+    if (state_mgr != 0u && safe_mem::CanAccess(state_mgr + 0x04u, 4u) &&
+        safe_mem::Read32(state_mgr + 0x04u, 0u) == 0x03u) {
+        return true;
+    }
+    return false;
+}
+
 bool IsLocalSpecialDisabledInOnlineRace() {
     if (!online::IsInOnlineRaceSession()) return false;
     if (online::IsOnlineRaceAllSpecialsDisabled()) return true;
+    if (safe_mem::Read32(kNativeSpecialAddr, 0xFFFFFFFFu) == 0u) return true;  // Force Zone cheat
     const uint32_t car_mgr = safe_mem::Read32(0x00558814u, 0u);
     const uint32_t player_car = car_mgr ? safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
     const int32_t stype = (player_car && safe_mem::CanAccess(player_car + 0xF8u, 4u))
@@ -1768,6 +1783,7 @@ void GuestFree(X86Context& ctx, uint8_t* base, uint32_t ptr) {
 }
 
 void ResetOnlineExtraSlotTable();
+void MarkOnlineExtraSlotsSleeping();
 void RefreshOnlineExtraSlotTable();
 bool IsModelSuvOrHeavyLuxury(const std::string& model);
 uint8_t ComputeDynamicAmbientRemoteLod(float dist_player, float remote_speed_kmh);
@@ -1882,6 +1898,7 @@ bool IsOnlineExtraRacerPtr(uint32_t racer_va) {
 void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     CleanupOnlineCruiseRacerPatch(ctx, base);
     if (!game::Opt().online_mode) return;
+    if (IsNativeReplayPlaybackActive()) return;  // Never modify race roster during native Replay playback
     if (safe_mem::Read32(0x0053F2D4u, 0u) != 2u) return;  // Career mode only
 
     const uint32_t cfg = safe_mem::Read32(0x0053F2E0u, 0u);
@@ -2336,9 +2353,79 @@ void WriteRawMat34(uint32_t raw_mat_va, const float in[12]) {
     }
 }
 
+// Exact AGE phCollider::UpdateMatrixFromICS (sub_002A37B0) CG offset math:
+//   phBound = [collider + 0x0C]; if ([phBound + 0x07] != 0):
+//     world_cg = R * phBound->m_CGOffset (+0x2C, +0x30, +0x34)
+//     inst->m_Matrix.d = ics->m_Matrix.d - world_cg   (and conversely ics = inst + world_cg)
+// Writing inst->m_Matrix directly into ics+0x5C without +world_cg lowered the physics CG by ~0.4-0.6m,
+// causing remote wheels/suspension to collapse and cars to sink into the asphalt!
+bool ReadColliderCgOffset(uint32_t collider_va, float out_cg[3]) {
+    out_cg[0] = out_cg[1] = out_cg[2] = 0.0f;
+    if (!collider_va || !safe_mem::CanAccess(collider_va + 0x10u, 4u)) return false;
+    const uint32_t bound_va = safe_mem::Read32(collider_va + 0x0Cu, 0u);
+    if (!bound_va || !safe_mem::CanAccess(bound_va, 0x38u)) return false;
+    if (safe_mem::Read8(bound_va + 0x07u, 0u) == 0u) return false;
+    const uint32_t bx = safe_mem::Read32(bound_va + 0x2Cu, 0u);
+    const uint32_t by = safe_mem::Read32(bound_va + 0x30u, 0u);
+    const uint32_t bz = safe_mem::Read32(bound_va + 0x34u, 0u);
+    std::memcpy(&out_cg[0], &bx, sizeof(float));
+    std::memcpy(&out_cg[1], &by, sizeof(float));
+    std::memcpy(&out_cg[2], &bz, sizeof(float));
+    if (!std::isfinite(out_cg[0]) || !std::isfinite(out_cg[1]) || !std::isfinite(out_cg[2])) {
+        out_cg[0] = out_cg[1] = out_cg[2] = 0.0f;
+        return false;
+    }
+    return true;
+}
+
+void ComputeIcsMatFromInstMat(uint32_t collider_va, const float inst_mat[12], float out_ics_mat[12]) {
+    std::memcpy(out_ics_mat, inst_mat, 12u * sizeof(float));
+    float cg[3]{};
+    if (!ReadColliderCgOffset(collider_va, cg)) return;
+    // Matches sub_002A37B0 (x86_recomp.39.cpp:42455-42533) row-vector transform:
+    //   wx = m[0]*cg.x + m[3]*cg.y + m[6]*cg.z
+    //   wy = m[1]*cg.x + m[4]*cg.y + m[7]*cg.z
+    //   wz = m[2]*cg.x + m[5]*cg.y + m[8]*cg.z
+    const float wx = inst_mat[0] * cg[0] + inst_mat[3] * cg[1] + inst_mat[6] * cg[2];
+    const float wy = inst_mat[1] * cg[0] + inst_mat[4] * cg[1] + inst_mat[7] * cg[2];
+    const float wz = inst_mat[2] * cg[0] + inst_mat[5] * cg[1] + inst_mat[8] * cg[2];
+    out_ics_mat[9]  += wx;
+    out_ics_mat[10] += wy;
+    out_ics_mat[11] += wz;
+}
+
+void ComputeInstMatFromIcsMat(uint32_t collider_va, const float ics_mat[12], float out_inst_mat[12]) {
+    std::memcpy(out_inst_mat, ics_mat, 12u * sizeof(float));
+    float cg[3]{};
+    if (!ReadColliderCgOffset(collider_va, cg)) return;
+    const float wx = ics_mat[0] * cg[0] + ics_mat[3] * cg[1] + ics_mat[6] * cg[2];
+    const float wy = ics_mat[1] * cg[0] + ics_mat[4] * cg[1] + ics_mat[7] * cg[2];
+    const float wz = ics_mat[2] * cg[0] + ics_mat[5] * cg[1] + ics_mat[8] * cg[2];
+    out_inst_mat[9]  -= wx;
+    out_inst_mat[10] -= wy;
+    out_inst_mat[11] -= wz;
+}
+
+float ReadVehInstRestClearance(uint32_t veh_sim_va, uint32_t collider_va) {
+    float cg[3]{};
+    const bool has_cg = ReadColliderCgOffset(collider_va, cg);
+    float sim_h = 0.0f;
+    if (veh_sim_va && safe_mem::CanAccess(veh_sim_va + 0x58u, 4u)) {
+        const uint32_t bits = safe_mem::Read32(veh_sim_va + 0x54u, 0u);
+        std::memcpy(&sim_h, &bits, sizeof(float));
+    }
+    if (std::isfinite(sim_h) && sim_h > 0.05f && sim_h < 2.5f) {
+        const float rest = has_cg ? (sim_h - cg[1]) : sim_h;
+        if (std::isfinite(rest) && rest >= 0.05f && rest <= 1.6f) {
+            return rest;
+        }
+    }
+    return 0.30f;
+}
+
 // Atomically move BOTH a mcRacer's visual matrix (veh_mat+0x10) AND its rigid-body physics ICS
-// ([collider+0x10]+0x5C) while zeroing linear/angular velocity so phCollider::Update (sub_002A37B0)
-// never snaps the car back to its old spawn position on the next frame!
+// ([collider+0x10]+0x5C, including exact phBound->m_CGOffset) while zeroing linear/angular velocity
+// so phCollider::Update (sub_002A37B0) never snaps or sinks the car on the next frame!
 void TeleportVehCarPhysicsAndMat(uint32_t veh_car_va, uint32_t veh_mat_va, const float mat34[12]) {
     if (veh_mat_va != 0u) {
         WriteRawMat34(veh_mat_va + 0x10u, mat34);
@@ -2351,11 +2438,20 @@ void TeleportVehCarPhysicsAndMat(uint32_t veh_car_va, uint32_t veh_mat_va, const
     const uint32_t ics = (collider && safe_mem::CanAccess(collider + 0x14u, 4u))
                              ? safe_mem::Read32(collider + 0x10u, 0u)
                              : 0u;
-    if (ics && safe_mem::CanAccess(ics + 0x44u, 0x48u)) {
-        for (uint32_t off = 0x44u; off < 0x5Cu; off += 4u) {
+    if (collider && safe_mem::CanAccess(collider + 0x48u, 48u)) {
+        const uint32_t col_inst = safe_mem::Read32(collider + 0x04u, 0u);
+        if (col_inst != 0u && col_inst != veh_mat_va && safe_mem::CanAccess(col_inst + 0x10u, 48u)) {
+            WriteRawMat34(col_inst + 0x10u, mat34);
+        }
+        WriteRawMat34(collider + 0x18u, mat34);
+    }
+    if (ics && safe_mem::CanAccess(ics + 0x2Cu, 0x60u)) {
+        for (uint32_t off = 0x2Cu; off < 0x5Cu; off += 4u) {
             WriteGuestFloat(ics + off, 0.0f);
         }
-        WriteRawMat34(ics + 0x5Cu, mat34);
+        float ics_mat[12]{};
+        ComputeIcsMatFromInstMat(collider, mat34, ics_mat);
+        WriteRawMat34(ics + 0x5Cu, ics_mat);
     }
 }
 
@@ -2462,7 +2558,13 @@ void ClearRemoteCarBindings() {
     g_amb_to_peer.clear();
     g_racer_to_peer.clear();
     g_has_hijacked_cars.store(false, std::memory_order_relaxed);
-    ResetOnlineExtraSlotTable();
+    // Keep extra online slots sleeping (never drop g_online_extra_slot_count to 0 while the online racer
+    // patch is still active, or unbound mcRacer slots would immediately wake up as AI NPC racers!).
+    if (!g_online_racer_patch.active) {
+        ResetOnlineExtraSlotTable();
+    } else {
+        MarkOnlineExtraSlotsSleeping();
+    }
 }
 
 // Drive remote peer's live steering, brake lights, throttle, burnout smoke, horn, headlight flash,
@@ -2597,7 +2699,9 @@ void ApplyRemoteVehCarVisuals(X86Context& ctx, uint8_t* base, uint32_t veh_car_v
             WriteGuestFloat(ics + 0x50u, 0.0f);
             WriteGuestFloat(ics + 0x54u, std::isfinite(peer.yaw_rate) ? peer.yaw_rate : 0.0f);
             WriteGuestFloat(ics + 0x58u, 0.0f);
-            WriteRawMat34(ics + 0x5Cu, hc.smoothed_mat34);
+            float ics_mat[12]{};
+            ComputeIcsMatFromInstMat(collider, hc.smoothed_mat34, ics_mat);
+            WriteRawMat34(ics + 0x5Cu, ics_mat);
             g_online_ics_sync_count.fetch_add(1u, std::memory_order_relaxed);
         }
 
@@ -3075,6 +3179,12 @@ void SyncRemoteColliderForSolidCollision(X86Context& ctx, uint8_t* base,
     if (col_inst != 0u && col_inst != veh_mat_va && safe_mem::CanAccess(col_inst + 0x10u, 48u)) {
         WriteRawMat34(col_inst + 0x10u, cur_mat34);
     }
+    const uint32_t ics = safe_mem::Read32(collider + 0x10u, 0u);
+    if (ics && safe_mem::CanAccess(ics + 0x5Cu, 48u)) {
+        float ics_mat[12]{};
+        ComputeIcsMatFromInstMat(collider, cur_mat34, ics_mat);
+        WriteRawMat34(ics + 0x5Cu, ics_mat);
+    }
 
     auto sync_collider_state = [&]() {
         const float dx = cur_mat34[9] - prev_mat34[9];
@@ -3190,6 +3300,28 @@ void ReleaseAmbientCrashCollider(X86Context& ctx, uint8_t* base, uint32_t amb_va
     saved.Restore(ctx);
 }
 
+// Immediately park a released/disconnected online mcRacer slot far below the map (Y=-500) with zero
+// velocity, cleared transient FX, and updated PHLEVEL/vis-grid so it disappears cleanly and NEVER stays
+// on the road or wakes up as an AI NPC racer!
+void ParkReleasedOnlineRacerSlot(X86Context& ctx, uint8_t* base,
+                                 uint32_t ph_level, uint32_t vis_grid,
+                                 uint32_t racer_va, uint32_t veh_car_va, uint32_t veh_mat_va) {
+    if (veh_car_va != 0u) {
+        ResetRemoteVehCarTransientFx(veh_car_va);
+    }
+    static constexpr float kHiddenMat[12] = {
+        1.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 1.0f,
+        0.0f, -500.0f, 0.0f
+    };
+    TeleportVehCarPhysicsAndMat(veh_car_va, veh_mat_va, kHiddenMat);
+    if (racer_va != 0u && veh_mat_va != 0u && safe_mem::CanAccess(veh_mat_va + 0x08u, 2u)) {
+        const uint16_t level_idx = safe_mem::Read16(veh_mat_va + 0x08u, 0xFFFFu);
+        UpdateAmbientCollisionAndVis(ctx, base, ph_level, vis_grid, racer_va + 0x0Cu, level_idx);
+    }
+}
+
 void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mgr) {
     if (!g_online_cruise_active.load(std::memory_order_relaxed) || !game::Opt().online_mode) {
         if (g_has_hijacked_cars.load(std::memory_order_relaxed)) {
@@ -3197,6 +3329,9 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
         }
         return;
     }
+
+    const uint32_t ph_level_pre = safe_mem::Read32(kPhLevelGlobalPtr, 0u);
+    const uint32_t vis_grid_pre = safe_mem::Read32(kRenderVisGridPtr, 0u);
 
     static thread_local std::vector<online::RemoteVehicleState> s_peers;
     online::CollectRemoteVehicles(s_peers);
@@ -3209,8 +3344,20 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
             s_peers.end());
     }
     if (s_peers.empty()) {
+        std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> to_park;
         if (g_has_hijacked_cars.load(std::memory_order_relaxed)) {
+            {
+                std::lock_guard<std::mutex> lock(g_remote_cars_mu);
+                for (const auto& [pid, hc] : g_peer_cars) {
+                    if (hc.is_racer && hc.amb_va != 0u) {
+                        to_park.emplace_back(hc.amb_va, hc.veh_car_va, hc.veh_mat_va);
+                    }
+                }
+            }
             ClearRemoteCarBindings();
+            for (const auto& [rva, vc, vm] : to_park) {
+                ParkReleasedOnlineRacerSlot(ctx, base, ph_level_pre, vis_grid_pre, rva, vc, vm);
+            }
         }
         RefreshOnlineExtraSlotTable();
         return;
@@ -3275,6 +3422,7 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
     const uint32_t first_online_racer_slot =
         online_racer_slots_ready ? live_orig_count : racer_count;
     std::vector<std::pair<uint32_t, uint32_t>> teleported_racers;  // (racer_va, veh_mat_va) needing vis-grid update
+    std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> released_racers;  // (racer_va, veh_car_va, veh_mat_va) to park
     if (online_racer_slots_ready || pool_ready) {
         std::lock_guard<std::mutex> lock(g_remote_cars_mu);
         std::vector<uint32_t> used_road_ambs;
@@ -3308,8 +3456,8 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
             // Allow a 400ms grace window on transient packet/sort misses so cars & radar never flicker!
             const bool expired = !still_here && (now_ms > it->second.last_seen_peer_ms + 400ull);
             if (expired || !valid_ptr) {
-                if (it->second.is_racer && it->second.nos_fx_active && it->second.veh_car_va != 0u) {
-                    SetVehCarNosFlames(it->second.veh_car_va, false);
+                if (it->second.is_racer && it->second.veh_car_va != 0u) {
+                    released_racers.emplace_back(a, it->second.veh_car_va, it->second.veh_mat_va);
                 }
                 online::LogNet("INFO", it->second.is_racer ? "RACER" : "AMBIENT",
                                "Released %s slot #%u (0x%08X) from peer #%u",
@@ -3651,6 +3799,35 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
         g_has_hijacked_cars.store(!g_peer_cars.empty(), std::memory_order_relaxed);
     }
 
+    // Park any released/disconnected mcRacer slots immediately below the map so they vanish cleanly.
+    for (const auto& [rva, vc, vm] : released_racers) {
+        ParkReleasedOnlineRacerSlot(ctx, base, ph_level, vis_grid, rva, vc, vm);
+    }
+    // Sweep any unbound online mcRacer slots that are still sitting above Y=-200 (e.g. left behind after
+    // disconnect or race grid reset) and park them cleanly underground so they never linger as NPCs!
+    if (online_racer_slots_ready) {
+        std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> stray_unbound;
+        {
+            std::lock_guard<std::mutex> lock(g_remote_cars_mu);
+            for (uint32_t slot = first_online_racer_slot; slot < racer_count; ++slot) {
+                const uint32_t rva = roam_entries + slot * kRacerStride;
+                if (g_racer_to_peer.find(rva) != g_racer_to_peer.end()) continue;
+                if (!safe_mem::CanAccess(rva + 0x18u, 4u)) continue;
+                const uint32_t vc = safe_mem::Read32(rva + 0x14u, 0u);
+                const uint32_t vm = (vc && safe_mem::CanAccess(vc + 0x20u, 4u)) ? safe_mem::Read32(vc + 0x1Cu, 0u) : 0u;
+                if (vm && safe_mem::CanAccess(vm + 0x38u, 4u)) {
+                    const float ry = ReadGuestFloat(vm + 0x38u, -500.0f);
+                    if (std::isfinite(ry) && ry > -200.0f) {
+                        stray_unbound.emplace_back(rva, vc, vm);
+                    }
+                }
+            }
+        }
+        for (const auto& [rva, vc, vm] : stray_unbound) {
+            ParkReleasedOnlineRacerSlot(ctx, base, ph_level, vis_grid, rva, vc, vm);
+        }
+    }
+
     // Update physics broadphase + render visibility grid for any newly road-teleported mcRacer outside the mutex.
     for (const auto& [racer_va, vm_va] : teleported_racers) {
         const uint16_t level_idx = safe_mem::Read16(vm_va + 0x08u, 0xFFFFu);
@@ -3742,6 +3919,27 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                 }
                 if (peer.bot_mode >= 0) {
                     EnforceGravityAndBuildingCollision(ctx, base, hc, prev_x, prev_y, prev_z, dt);
+                } else {
+                    // Floor-only road anti-sink guard for remote human cars: compensates for fallback-model
+                    // CG/wheel height differences, slope extrapolation, and bridge decks without ever pulling
+                    // airborne/jumping cars downward!
+                    const uint32_t vsim = safe_mem::Read32(hc.veh_car_va + 0x08u, 0u);
+                    const uint32_t vcol = (vsim && safe_mem::CanAccess(vsim + 0x6Cu, 4u))
+                                              ? safe_mem::Read32(vsim + 0x68u, 0u)
+                                              : 0u;
+                    const float rest_clear = ReadVehInstRestClearance(vsim, vcol);
+                    float gnd_pos[3]{}, gnd_nrm[3]{};
+                    const float px = hc.smoothed_mat34[9];
+                    const float py = hc.smoothed_mat34[10];
+                    const float pz = hc.smoothed_mat34[11];
+                    if (std::isfinite(px) && std::isfinite(py) && std::isfinite(pz) &&
+                        CastStaticWorldRay(ctx, base, px, py + 1.25f, pz, px, py - 1.50f, pz, gnd_pos, gnd_nrm) &&
+                        gnd_nrm[1] > 0.45f) {
+                        const float min_inst_y = gnd_pos[1] + rest_clear;
+                        if (py < min_inst_y - 0.02f && (min_inst_y - py) < 1.35f) {
+                            hc.smoothed_mat34[10] = min_inst_y;
+                        }
+                    }
                 }
                 const float r_ref_x = have_cam_eye ? cam_eye[0] : lx;
                 const float r_ref_y = have_cam_eye ? cam_eye[1] : ly;
@@ -4077,6 +4275,14 @@ void DrawOnlineArrowsOnMap(X86Context& ctx, uint8_t* base, uint32_t hud_map_va) 
 
     static thread_local std::vector<online::RemoteVehicleState> s_peers;
     online::CollectRemoteVehicles(s_peers);
+    if (online::IsInOnlineRaceSession() && !s_peers.empty()) {
+        s_peers.erase(
+            std::remove_if(s_peers.begin(), s_peers.end(),
+                           [](const online::RemoteVehicleState& p) {
+                               return (p.bot_mode >= 0) || !online::IsPeerInActiveOnlineRace(p.player_id);
+                           }),
+            s_peers.end());
+    }
     if (s_peers.empty()) return;
 
     if (!safe_mem::CanAccess(hud_map_va, 4u)) return;
@@ -4172,9 +4378,10 @@ void DrawOnlineArrowsOnMap(X86Context& ctx, uint8_t* base, uint32_t hud_map_va) 
 // vertical PHLEVEL probe snaps exact road height + slope + that car's wheel/suspension rest height,
 // then syncs ICS, phInst, col_inst, collider m_LastMatrix (preventing frame-0 swept collision slam
 // into the ground!), and calls phLevel::SetMatrix ([vtbl + 0x8C]) identically to sub_001D01E0!
-void SyncColliderNoSweepAfterPlace(uint32_t veh_sim, uint32_t veh_mat_va, const float mat34[12]) {
+void SyncColliderNoSweepAfterPlace(uint32_t veh_sim, uint32_t veh_mat_va,
+                                   const float inst_mat34[12], const float ics_mat34[12]) {
     if (veh_mat_va != 0u && safe_mem::CanAccess(veh_mat_va + 0x10u, 48u)) {
-        WriteRawMat34(veh_mat_va + 0x10u, mat34);
+        WriteRawMat34(veh_mat_va + 0x10u, inst_mat34);
     }
     const uint32_t collider = (veh_sim && safe_mem::CanAccess(veh_sim + 0x6Cu, 4u))
                                   ? safe_mem::Read32(veh_sim + 0x68u, 0u)
@@ -4182,18 +4389,18 @@ void SyncColliderNoSweepAfterPlace(uint32_t veh_sim, uint32_t veh_mat_va, const 
     if (!collider || !safe_mem::CanAccess(collider, 0x78u)) return;
     const uint32_t col_inst = safe_mem::Read32(collider + 0x04u, 0u);
     if (col_inst != 0u && col_inst != veh_mat_va && safe_mem::CanAccess(col_inst + 0x10u, 48u)) {
-        WriteRawMat34(col_inst + 0x10u, mat34);
+        WriteRawMat34(col_inst + 0x10u, inst_mat34);
     }
     const uint32_t ics = safe_mem::Read32(collider + 0x10u, 0u);
     if (ics && safe_mem::CanAccess(ics + 0x2Cu, 0x60u)) {
         for (uint32_t off = 0x2Cu; off < 0x5Cu; off += 4u) {
             WriteGuestFloat(ics + off, 0.0f);
         }
-        WriteRawMat34(ics + 0x5Cu, mat34);
+        WriteRawMat34(ics + 0x5Cu, ics_mat34);
     }
-    // Critical: match collider->m_LastMatrix (+0x18) to the placed matrix and zero m_LastVel/m_MaxDisp
+    // Critical: match collider->m_LastMatrix (+0x18) to the placed inst matrix and zero m_LastVel/m_MaxDisp
     // so phSimulator never computes a huge frame-0 swept collision from Grid 0 -> Grid N that punches into the road!
-    WriteRawMat34(collider + 0x18u, mat34);
+    WriteRawMat34(collider + 0x18u, inst_mat34);
     for (uint32_t off = 0x48u; off <= 0x68u; off += 4u) {
         WriteGuestFloat(collider + off, 0.0f);
     }
@@ -4235,19 +4442,23 @@ bool PlaceVehCarOnRoad(X86Context& ctx, uint8_t* base, uint32_t veh_car_va, uint
                              ? safe_mem::Read32(collider + 0x10u, 0u)
                              : 0u;
     if (ics && safe_mem::CanAccess(ics + 0x5Cu, 48u)) {
-        float grounded[12]{};
-        ReadRawMat34(ics + 0x5Cu, grounded);
+        float grounded_ics[12]{};
+        ReadRawMat34(ics + 0x5Cu, grounded_ics);
         bool ok = true;
         for (int i = 0; i < 12; ++i) {
-            if (!std::isfinite(grounded[i])) ok = false;
+            if (!std::isfinite(grounded_ics[i])) ok = false;
         }
-        if (ok && grounded[10] > -100.0f) {
+        if (ok && grounded_ics[10] > -100.0f) {
+            float grounded_inst[12]{};
+            ComputeInstMatFromIcsMat(collider, grounded_ics, grounded_inst);
             // Guard against probes hitting a lower tunnel/underpass layer below the track deck:
-            if (grounded[10] < ref_y - 2.5f) {
-                grounded[10] = ref_y + 0.15f;
+            if (grounded_inst[10] < ref_y - 2.5f) {
+                const float lift = (ref_y + 0.15f) - grounded_inst[10];
+                grounded_inst[10] += lift;
+                grounded_ics[10] += lift;
             }
-            std::memcpy(mat34_io, grounded, sizeof(grounded));
-            SyncColliderNoSweepAfterPlace(veh_sim, veh_mat_va, grounded);
+            std::memcpy(mat34_io, grounded_inst, sizeof(grounded_inst));
+            SyncColliderNoSweepAfterPlace(veh_sim, veh_mat_va, grounded_inst, grounded_ics);
 
             // Call MC3's native phLevel::SetMatrix ([vtbl + 0x8C]) identically to sub_001D01E0 @ 001D042D
             const uint32_t ph_level = safe_mem::Read32(kPhLevelGlobalPtr, 0u);
@@ -4262,7 +4473,7 @@ bool PlaceVehCarOnRoad(X86Context& ctx, uint8_t* base, uint32_t veh_car_va, uint
                     const uint32_t m_va = (s2.esp - 128u) & ~0xFu;
                     const uint32_t e2 = (m_va - 64u) & ~0xFu;
                     if (e2 >= 0x10000u && safe_mem::CanAccess(e2 - 0x200u, 0x300u)) {
-                        WriteRawMat34(m_va, grounded);
+                        WriteRawMat34(m_va, grounded_inst);
                         ctx.esp = e2;
                         X86_PUSH32(m_va);
                         X86_PUSH32(static_cast<uint32_t>(level_idx));
@@ -4276,7 +4487,9 @@ bool PlaceVehCarOnRoad(X86Context& ctx, uint8_t* base, uint32_t veh_car_va, uint
             return true;
         }
     }
-    SyncColliderNoSweepAfterPlace(veh_sim, veh_mat_va, mat34_io);
+    float fallback_ics[12]{};
+    ComputeIcsMatFromInstMat(collider, mat34_io, fallback_ics);
+    SyncColliderNoSweepAfterPlace(veh_sim, veh_mat_va, mat34_io, fallback_ics);
     return false;
 }
 
@@ -4580,7 +4793,7 @@ void TickOnlineCruise() {
 
     const game::online_session::StateSnapshot session =
         game::online_session::Evaluate(veh_phys, has_car, city_id);
-    const bool in_career_cruise = session.allow_cruise_sync;
+    const bool in_career_cruise = session.allow_cruise_sync && !IsNativeReplayPlaybackActive();
     g_online_cruise_active.store(in_career_cruise, std::memory_order_relaxed);
     const float speed_mps = game::Telemetry().speed_kmh.load(std::memory_order_relaxed) / 3.6f;
 
@@ -4936,6 +5149,14 @@ void ResetOnlineExtraSlotTable() {
     g_online_ambient_ghost_count = 0u;
     g_remote_lod_tier = 0u;
     g_dynamic_remote_lod.Reset();
+}
+
+void MarkOnlineExtraSlotsSleeping() {
+    for (uint32_t i = 0u; i < g_online_extra_slot_count; ++i) {
+        g_online_extra_slots[i].bound = false;
+        g_online_extra_slots[i].sim_sleep = true;
+        g_online_extra_slots[i].culled_far = true;
+    }
 }
 
 bool IsModelSuvOrHeavyLuxury(const std::string& model) {
@@ -5757,7 +5978,8 @@ bool BeginOnlineLivePauseFrame(X86Context& ctx, uint8_t* base) {
     if (!state_mgr || !safe_mem::CanAccess(state_mgr, 0x10u)) return false;
     const uint32_t app_state = safe_mem::Read32(state_mgr + 0x04u, 0u);
     const bool sim_paused = (safe_mem::Read8(state_mgr + 0x09u, 0u) != 0u);
-    if (!sim_paused || (app_state != 0x02u && app_state != 0x03u)) return false;
+    // Only live-unpause during live gameplay (app_state == 2), NEVER during Replay playback (app_state == 3)!
+    if (!sim_paused || app_state != 0x02u || IsNativeReplayPlaybackActive()) return false;
 
     // Brake-lock player's vehCar input before physics runs so Pause Menu navigation never drives the car
     const uint32_t car_mgr = safe_mem::Read32(0x00558814u, 0u);
@@ -5862,7 +6084,9 @@ void PostUpdateHijackedRacer(X86Context& ctx, uint8_t* base, uint32_t racer_va) 
                                  ? safe_mem::Read32(collider + 0x10u, 0u)
                                  : 0u;
         if (ics && safe_mem::CanAccess(ics + 0x5Cu, 48u)) {
-            WriteRawMat34(ics + 0x5Cu, hc.smoothed_mat34);
+            float ics_mat[12]{};
+            ComputeIcsMatFromInstMat(collider, hc.smoothed_mat34, ics_mat);
+            WriteRawMat34(ics + 0x5Cu, ics_mat);
         }
     }
 }
@@ -5870,7 +6094,9 @@ void PostUpdateHijackedRacer(X86Context& ctx, uint8_t* base, uint32_t racer_va) 
 bool ClampOnlineExtraRacersForMapDraw(uint32_t& out_roam_mgr, uint32_t& out_orig_count) {
     out_roam_mgr = 0u;
     out_orig_count = 0u;
-    if (!g_online_racer_patch.active || g_online_racer_patch.is_online_race_session) return false;
+    // Clamp online extra racer slots in BOTH Online Cruise AND 2+ player Online Races so MC3 NEVER draws
+    // native blue opponent arrows for online slots (live connected peers render bright yellow arrows only!).
+    if (!g_online_racer_patch.active) return false;
     const uint32_t city_mgr = safe_mem::Read32(0x00533E24u, 0u);
     const uint32_t cur_ev = (city_mgr && safe_mem::CanAccess(city_mgr, 0x08u))
                                 ? safe_mem::Read32(city_mgr + 0x04u, 0u)
@@ -5971,12 +6197,39 @@ X86_FUNC(sub_002C0C60) {
     }
 }
 
+// mcPlayerSpecial::Activate (__thiscall void sub_002BE7A0(uint32_t arg) [ret 0x04]):
+// Hard-block Special activation (Zone/Agro/Roar) at the lowest engine layer whenever fair-play rules
+// disable specials in a 2+ player online race (Zone is always blocked; all specials blocked if any Zone car is in room).
+X86_FUNC(sub_002BE7A0) {
+    if (game::cheats::IsLocalSpecialDisabledInOnlineRace()) {
+        const uint32_t special_va = ctx.ecx;
+        if (special_va != 0u && game::safe_mem::CanAccess(special_va + 0x10u, 0x24u)) {
+            game::cheats::WriteGuestFloat(special_va + 0x10u, 0.0f);
+            kernel::W32(special_va + 0x2Cu, 0u);
+        }
+        ctx.esp += 8u;  // __thiscall ret 0x04
+        return;
+    }
+    __imp__sub_002BE7A0(ctx, base);
+}
+
 // mcPlayerSpecial::Update (__thiscall void sub_002C1040(float dt) [ret 0x04]):
-// In Online Cruise, temporarily scale [0x004B2D70] (and dt arg) by the local Zone timescale so Zone
-// usage duration/meter drain slows with the player's car instead of draining at 1.0x world speed.
+// 1. In 2+ player online races with specials disabled, continuously zero special meter fill and clear active state.
+// 2. In Online Cruise, temporarily scale [0x004B2D70] (and dt arg) by the local Zone timescale so Zone
+//    usage duration/meter drain slows with the player's car instead of draining at 1.0x world speed.
 X86_FUNC(sub_002C1040) {
+    const uint32_t special_va = ctx.ecx;
+    const bool blocked = game::cheats::IsLocalSpecialDisabledInOnlineRace();
+    if (blocked && special_va != 0u && game::safe_mem::CanAccess(special_va + 0x10u, 0x24u)) {
+        game::cheats::WriteGuestFloat(special_va + 0x10u, 0.0f);
+        kernel::W32(special_va + 0x2Cu, 0u);
+    }
     game::cheats::ScopedLocalZoneSpecialDt scoped(ctx);
     __imp__sub_002C1040(ctx, base);
+    if (blocked && special_va != 0u && game::safe_mem::CanAccess(special_va + 0x10u, 0x24u)) {
+        game::cheats::WriteGuestFloat(special_va + 0x10u, 0.0f);
+        kernel::W32(special_va + 0x2Cu, 0u);
+    }
 }
 
 // mcPlayer::Update (__thiscall void sub_002C1520() [ret 0]):
