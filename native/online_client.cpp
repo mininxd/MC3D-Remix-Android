@@ -1861,7 +1861,10 @@ void RecordAndAnnounceRaceFinishLocked(uint32_t pid, const std::string& nick, ui
         std::snprintf(buf, sizeof(buf), "%zu%s %s (+%u.%02us)",
                       pos_idx + 1u, suffix, nick.c_str(), d_s, d_cs);
     }
-    PushChatInternal(0u, "System", buf, true);
+    {
+        std::lock_guard<std::mutex> clk(g_chat_mu);
+        PushChatLocked(0u, "System", buf, true);
+    }
 }
 
 void NotifyOnlineRaceFinished(uint16_t race_id, uint32_t finish_ms) {
