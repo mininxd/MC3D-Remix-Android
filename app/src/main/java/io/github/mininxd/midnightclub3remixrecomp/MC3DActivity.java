@@ -67,9 +67,8 @@ public class MC3DActivity extends SDLActivity {
     private UpdateChecker.Release update;  // a newer release not shown yet
     private final GameImporter importer = new GameImporter(this);
     private final S3GameDownloader s3Downloader = new S3GameDownloader();
-    private boolean importing;  // the file picker, extraction, or S3 auto-download is up
+    private boolean importing;  // the file picker, extraction, or data download is up
     private boolean checking;   // a check asked from the menu is under way
-    private boolean s3AutoTried; // startup S3 auto-download already started or switched to manual ISO
     private View s3StartupOverlay;
     private final OnlineClient onlineClient = new OnlineClient();
 
@@ -582,12 +581,7 @@ public class MC3DActivity extends SDLActivity {
             return;
         }
 
-        // 4. mc3dr folder or game does not exist: auto-download from S3 if configured, otherwise pick ISO
-        if (S3GameDownloader.isConfigured() && !s3AutoTried) {
-            s3AutoTried = true;
-            startS3AutoDownload(shared);
-            return;
-        }
+        // 4. mc3dr folder or game does not exist: let the user choose "Download Data" or "Import .ISO"
         promptPickIso();
     }
 
@@ -697,7 +691,7 @@ public class MC3DActivity extends SDLActivity {
             btnRow.addView(retryBtn);
 
             final Button isoBtn = new Button(this);
-            isoBtn.setText("SELECT ISO INSTEAD");
+            isoBtn.setText("IMPORT .ISO INSTEAD");
             isoBtn.setOnClickListener(v -> {
                 s3Downloader.cancel();
                 dismissS3StartupOverlay();
@@ -897,23 +891,29 @@ public class MC3DActivity extends SDLActivity {
     }
 
     private void promptPickIso() {
+        final boolean canDownload = S3GameDownloader.isConfigured();
         AlertDialog.Builder b = new AlertDialog.Builder(this)
-                .setTitle("Select Game ISO")
-                .setMessage("Please select your Midnight Club 3: DUB Edition Remix (.iso) disc image to extract and install the game.")
                 .setCancelable(false)
-                .setPositiveButton("Select ISO", (d, w) -> startImport())
                 .setNegativeButton("Exit", (d, w) -> {
                     finishAffinity();
                     System.exit(0);
                 })
                 .setOnDismissListener(d -> tellOfUpdate());
-        if (S3GameDownloader.isConfigured()) {
-            b.setNeutralButton("Auto Download", (d, w) -> {
-                File target = hasStorageAccess()
-                        ? new File(Environment.getExternalStorageDirectory(), SHARED)
-                        : new File(getExternalFilesDir(null), "assets");
-                startS3AutoDownload(target);
-            });
+        if (canDownload) {
+            b.setTitle("Game Data Required")
+                    .setMessage("Midnight Club 3: DUB Edition Remix game files were not found in /storage/emulated/0/"
+                            + SHARED + ".\n\nChoose how you want to set up the game:")
+                    .setPositiveButton("Download Data", (d, w) -> {
+                        File target = hasStorageAccess()
+                                ? new File(Environment.getExternalStorageDirectory(), SHARED)
+                                : new File(getExternalFilesDir(null), "assets");
+                        startS3AutoDownload(target);
+                    })
+                    .setNeutralButton("Import .ISO", (d, w) -> startImport());
+        } else {
+            b.setTitle("Import Game ISO")
+                    .setMessage("Please select your Midnight Club 3: DUB Edition Remix (.iso) disc image to extract and install the game.")
+                    .setPositiveButton("Import .ISO", (d, w) -> startImport());
         }
         dialog = b.show();
     }
