@@ -4379,7 +4379,7 @@ void DrawOnlineArrowsOnMap(X86Context& ctx, uint8_t* base, uint32_t hud_map_va) 
 // then syncs ICS, phInst, col_inst, collider m_LastMatrix (preventing frame-0 swept collision slam
 // into the ground!), and calls phLevel::SetMatrix ([vtbl + 0x8C]) identically to sub_001D01E0!
 void SyncColliderNoSweepAfterPlace(uint32_t veh_sim, uint32_t veh_mat_va,
-                                   const float inst_mat34[12], const float ics_mat34[12]) {
+                                   const float inst_mat34[12], const float ics_mat34[12] = nullptr) {
     if (veh_mat_va != 0u && safe_mem::CanAccess(veh_mat_va + 0x10u, 48u)) {
         WriteRawMat34(veh_mat_va + 0x10u, inst_mat34);
     }
@@ -4396,7 +4396,13 @@ void SyncColliderNoSweepAfterPlace(uint32_t veh_sim, uint32_t veh_mat_va,
         for (uint32_t off = 0x2Cu; off < 0x5Cu; off += 4u) {
             WriteGuestFloat(ics + off, 0.0f);
         }
-        WriteRawMat34(ics + 0x5Cu, ics_mat34);
+        if (ics_mat34 != nullptr) {
+            WriteRawMat34(ics + 0x5Cu, ics_mat34);
+        } else {
+            float computed_ics[12]{};
+            ComputeIcsMatFromInstMat(collider, inst_mat34, computed_ics);
+            WriteRawMat34(ics + 0x5Cu, computed_ics);
+        }
     }
     // Critical: match collider->m_LastMatrix (+0x18) to the placed inst matrix and zero m_LastVel/m_MaxDisp
     // so phSimulator never computes a huge frame-0 swept collision from Grid 0 -> Grid N that punches into the road!
