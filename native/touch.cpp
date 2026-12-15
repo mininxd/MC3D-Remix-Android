@@ -1876,10 +1876,10 @@ void FingerDown(SDL_FingerID id, float x, float y) {
                 game::Opt().tutorial_seen |= kTutBitGarage;
                 g_tut_save_pending.store(true, std::memory_order_relaxed);
             }
-            // Native 1:1 direct-touch Garage car rotation (or 2-finger pinch-to-zoom!)
+            // Native 1:1 direct-touch Garage/Pause camera rotation (or 2-finger pinch-to-zoom!)
             const Finger* existing_orbit = nullptr;
             for (const Finger& o : g_fingers) {
-                if (o.role == Role::GarageOrbit) {
+                if (o.role == Role::GarageOrbit || o.role == Role::GaragePinch) {
                     existing_orbit = &o;
                     break;
                 }
@@ -1888,6 +1888,7 @@ void FingerDown(SDL_FingerID id, float x, float y) {
                 f.role = Role::GaragePinch;
                 g_garage_pinch_dist = std::max(std::hypot(x - existing_orbit->x, y - existing_orbit->y), 1.0f);
                 g_orbit_vel_yaw = g_orbit_vel_pitch = 0.0f;
+                game::SetGarageTouchActive(true);
             } else {
                 f.role = Role::GarageOrbit;
                 g_orbit_vel_yaw = g_orbit_vel_pitch = 0.0f;
@@ -2179,12 +2180,26 @@ void FingerUp(SDL_FingerID id) {
                      [](const Finger& f) { return f.role == Role::AnalogStick; })) {
         g_stick_raw_x = g_stick_raw_y = g_stick_x = g_stick_y = 0.0f;
     }
-    if (std::none_of(g_fingers.begin(), g_fingers.end(),
-                     [](const Finger& f) { return f.role == Role::GaragePinch; })) {
+    int orbit_count = 0;
+    Finger* lone_orbit = nullptr;
+    for (Finger& rem : g_fingers) {
+        if (rem.role == Role::GarageOrbit || rem.role == Role::GaragePinch) {
+            ++orbit_count;
+            lone_orbit = &rem;
+        }
+    }
+    if (orbit_count < 2) {
         g_garage_pinch_dist = 0.0f;
     }
-    if (std::none_of(g_fingers.begin(), g_fingers.end(),
-                     [](const Finger& f) { return f.role == Role::GarageOrbit || f.role == Role::GaragePinch; })) {
+    if (orbit_count == 1 && lone_orbit != nullptr && lone_orbit->role == Role::GaragePinch) {
+        // Promote remaining pinch finger cleanly to 1-finger orbit without any jump
+        lone_orbit->role = Role::GarageOrbit;
+        lone_orbit->last_x = lone_orbit->x;
+        lone_orbit->last_y = lone_orbit->y;
+        lone_orbit->last_move_ms = now;
+        g_orbit_vel_yaw = g_orbit_vel_pitch = 0.0f;
+    }
+    if (orbit_count == 0) {
         game::SetGarageTouchActive(false);
         g_orbit_last_ms = now;
     }

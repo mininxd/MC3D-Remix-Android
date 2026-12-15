@@ -35,7 +35,7 @@ import javax.crypto.spec.SecretKeySpec;
 // atomic .part writes, and ordering default.xbe last so the engine never boots partial data.
 final class S3GameDownloader {
     private static final String TAG = "MC3DS3";
-    private static final String USER_AGENT = "MC3DR-Android/1.3.1";
+    private static final String USER_AGENT = "MC3DR-Android/1.3.2";
     private static final int CONNECT_TIMEOUT_MS = 15000;
     private static final int READ_TIMEOUT_MS = 30000;
     private static final int IO_BUFFER_BYTES = 256 * 1024;

@@ -7163,11 +7163,14 @@ X86_FUNC(sub_001442A0) {
     }
 }
 
-// Native direct-touch Pause Polar Camera orbit & pinch-zoom hook on mcCamMgr::UpdatePauseCamera()
-// (__thiscall void sub_002C5C80() [ret]). Reuses the same 1-finger orbit / 2-finger pinch / fling-inertia
-// pipeline as Garage (sub_001442A0): wakes MC3D's native Pause Camera ([cam_mgr + 0x64], screen 0x25) on
-// touch drag/pinch and directly drives yaw ([polar + 0x08]), pitch ([polar + 0x0C]), and FOV zoom
-// ([polar + 0x10] / [pause_cam + 0x144]) while honoring MC3D's own wall/ground collision mask.
+// Native Pause Polar Camera orbit & zoom hook on mcCamMgr::UpdatePauseCamera()
+// (__thiscall void sub_002C5C80() [ret]). Reuses the 1-finger orbit / 2-finger pinch / fling-inertia
+// pipeline from Garage (sub_001442A0) and adds smooth gamepad L2/R2 zoom in/out:
+// - Wakes MC3D's native Pause Camera ([cam_mgr + 0x64], screen 0x25) on touch drag, 2-finger pinch,
+//   or gamepad L2/R2 press (stock MC3D only woke on Right Stick).
+// - Replaces stock MC3D's tiny +/-10 deg L2/R2 FOV clamp with an expanded FOV offset
+//   ([polar + 0x10] / [pause_cam + 0x144]) paired with proportional physical camera distance scaling
+//   ([pause_cam + 0x148], consumed every frame by camTrack::Update sub_002CF760).
 X86_FUNC(sub_002C5C80) {
     const uint32_t cam_mgr = ctx.ecx;
     float dyaw = 0.0f, dpitch = 0.0f, dzoom = 0.0f;
@@ -7196,6 +7199,49 @@ X86_FUNC(sub_002C5C80) {
         kernel::W32(va, bits);
     };
 
+    // Resolve the pausing player's ioPad so we can read L2 ([pad + 0x17]) / R2 ([pad + 0x18]) for
+    // zoom and wake Pause Camera cleanly without stock sub_002C5C80 clamping our range back to +/-10 deg.
+    uint32_t pad_base = 0u;
+    if (cam_mgr && menu_owner) {
+        const int32_t slot = static_cast<int8_t>(game::safe_mem::Read8(menu_owner + 0x224u, 0u));
+        const int32_t cam_slot = static_cast<int32_t>(game::safe_mem::Read32(cam_mgr + 0x5Cu, 0xFFFFFFFFu));
+        const uint32_t net_mgr = game::safe_mem::Read32(0x0053F2E0u, 0u);
+        if (slot >= 0 && slot < 8 && slot == cam_slot && net_mgr != 0u) {
+            const int32_t pad_idx = static_cast<int32_t>(
+                game::safe_mem::Read32(net_mgr + static_cast<uint32_t>(slot) * 0x2Cu + 0x124u, 0xFFFFFFFFu));
+            if (pad_idx >= 0 && pad_idx < 4) {
+                const uint32_t cand = 0x004AFD90u + static_cast<uint32_t>(pad_idx) * 0x38u;
+                if (game::safe_mem::CanAccess(cand + 0x17u, 0x14u)) {
+                    pad_base = cand;
+                }
+            }
+        }
+    }
+
+    // Read gamepad L2 (zoom out) and R2 (zoom in) with deadzone.
+    uint8_t saved_lt = 0u;
+    uint8_t saved_rt = 0u;
+    bool masked_triggers = false;
+    float trigger_zoom = 0.0f;  // positive = R2 zoom in, negative = L2 zoom out
+    if (pad_base != 0u) {
+        saved_lt = *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x17u));
+        saved_rt = *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x18u));
+        const float raw = (static_cast<float>(saved_rt) - static_cast<float>(saved_lt)) / 255.0f;
+        constexpr float kDeadzone = 0.08f;
+        if (raw > kDeadzone) {
+            trigger_zoom = (raw - kDeadzone) / (1.0f - kDeadzone);
+        } else if (raw < -kDeadzone) {
+            trigger_zoom = (raw + kDeadzone) / (1.0f - kDeadzone);
+        }
+        // Zero LT/RT across __imp__sub_002C5C80 so stock zoom code never overwrites/clamps our expanded range.
+        if (saved_lt != 0u || saved_rt != 0u) {
+            *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x17u)) = 0u;
+            *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x18u)) = 0u;
+            masked_triggers = true;
+        }
+    }
+    const bool has_trigger_zoom = std::fabs(trigger_zoom) > 1e-4f;
+
     // Temporarily nudge Right-Stick X past MC3D's 0.25 deadzone on the wake frame so MC3D executes its
     // own pause-camera activation, bumper-cam body visibility restore, camera blend, and UI hide (0x25).
     uint32_t nudged_rx_va = 0u;
@@ -7203,34 +7249,28 @@ X86_FUNC(sub_002C5C80) {
     uint32_t saved_yaw_va = 0u;
     float saved_yaw = 0.0f;
 
-    if (cam_mgr && has_delta && (!cam_active || !in_pause_cam_screen) && menu_owner) {
-        const int32_t slot = static_cast<int8_t>(game::safe_mem::Read8(menu_owner + 0x224u, 0u));
-        const uint32_t net_mgr = game::safe_mem::Read32(0x0053F2E0u, 0u);
-        if (slot >= 0 && slot < 8 && net_mgr != 0u) {
-            const int32_t pad_idx = static_cast<int32_t>(
-                game::safe_mem::Read32(net_mgr + static_cast<uint32_t>(slot) * 0x2Cu + 0x124u, 0xFFFFFFFFu));
-            if (pad_idx >= 0 && pad_idx < 4) {
-                const uint32_t rx_va = 0x004AFD90u + static_cast<uint32_t>(pad_idx) * 0x38u + 0x2Au;
-                if (game::safe_mem::CanAccess(rx_va, 1u)) {
-                    saved_rx = *static_cast<uint8_t*>(kernel::HostPtr(rx_va));
-                    const int rx_delta = static_cast<int>(saved_rx) - 128;
-                    if (rx_delta > -40 && rx_delta < 40) {
-                        *static_cast<uint8_t*>(kernel::HostPtr(rx_va)) = 0xC0u;
-                        nudged_rx_va = rx_va;
-                        const uint32_t pcam = game::safe_mem::Read32(cam_mgr + 0x64u, 0u);
-                        const uint32_t polar = pcam ? game::safe_mem::Read32(pcam + 0x1C8u, 0u) : 0u;
-                        if (cam_active && polar && game::safe_mem::CanAccess(polar + 0x08u, 4u)) {
-                            saved_yaw_va = polar + 0x08u;
-                            saved_yaw = read_f32(saved_yaw_va, 0.0f);
-                        }
-                    }
-                }
+    if (pad_base != 0u && (has_delta || has_trigger_zoom) && (!cam_active || !in_pause_cam_screen)) {
+        const uint32_t rx_va = pad_base + 0x2Au;
+        saved_rx = *static_cast<uint8_t*>(kernel::HostPtr(rx_va));
+        const int rx_delta = static_cast<int>(saved_rx) - 128;
+        if (rx_delta > -40 && rx_delta < 40) {
+            *static_cast<uint8_t*>(kernel::HostPtr(rx_va)) = 0xC0u;
+            nudged_rx_va = rx_va;
+            const uint32_t pcam = game::safe_mem::Read32(cam_mgr + 0x64u, 0u);
+            const uint32_t polar = pcam ? game::safe_mem::Read32(pcam + 0x1C8u, 0u) : 0u;
+            if (cam_active && polar && game::safe_mem::CanAccess(polar + 0x08u, 4u)) {
+                saved_yaw_va = polar + 0x08u;
+                saved_yaw = read_f32(saved_yaw_va, 0.0f);
             }
         }
     }
 
     __imp__sub_002C5C80(ctx, base);
 
+    if (masked_triggers) {
+        *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x17u)) = saved_lt;
+        *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x18u)) = saved_rt;
+    }
     if (nudged_rx_va != 0u) {
         *static_cast<uint8_t*>(kernel::HostPtr(nudged_rx_va)) = saved_rx;
         if (saved_yaw_va != 0u) {
@@ -7238,17 +7278,31 @@ X86_FUNC(sub_002C5C80) {
         }
     }
 
-    if (!cam_mgr || game::safe_mem::Read8(cam_mgr + 0x68u, 0u) == 0u) return;
-    if (touching || has_delta) {
+    if (!cam_mgr) return;
+    const uint32_t pause_cam = game::safe_mem::Read32(cam_mgr + 0x64u, 0u);
+    const bool cam_now_active = game::safe_mem::Read8(cam_mgr + 0x68u, 0u) != 0u;
+    if (!cam_now_active) {
+        // Cleanly reset custom zoom/distance whenever Pause Camera is inactive so next pause starts fresh.
+        if (pause_cam && game::safe_mem::CanAccess(pause_cam + 0x144u, 0x8Cu)) {
+            write_f32(pause_cam + 0x144u, 0.0f);
+            write_f32(pause_cam + 0x148u, 1.0f);
+            const uint32_t polar = game::safe_mem::Read32(pause_cam + 0x1C8u, 0u);
+            if (polar && game::safe_mem::CanAccess(polar + 0x10u, 4u)) {
+                write_f32(polar + 0x10u, 0.0f);
+            }
+        }
+        return;
+    }
+
+    if (touching || has_delta || has_trigger_zoom) {
         write_f32(0x004B4D50u, 1.0f);
     }
-    if (!has_delta) return;
+    if (!has_delta && !has_trigger_zoom) return;
 
     const uint32_t cur_screen = menu_owner ? game::safe_mem::Read32(menu_owner + 0xD8u, 0u) : 0u;
     const uint32_t cur_parent = menu_owner ? game::safe_mem::Read32(menu_owner + 0xE0u, 0u) : 0u;
     if (cur_screen != 0x25u && cur_parent != 0x25u) return;
 
-    const uint32_t pause_cam = game::safe_mem::Read32(cam_mgr + 0x64u, 0u);
     if (!pause_cam || !game::safe_mem::CanAccess(pause_cam + 0x144u, 0x118u)) return;
     const uint32_t polar = game::safe_mem::Read32(pause_cam + 0x1C8u, 0u);
     if (!polar || !game::safe_mem::CanAccess(polar + 0x08u, 0x0Cu)) return;
@@ -7278,13 +7332,29 @@ X86_FUNC(sub_002C5C80) {
         }
     }
 
-    // 3. Direct 2-finger pinch-to-zoom ([polar + 0x10] & [pause_cam + 0x144] FOV offset)
-    if (std::fabs(dzoom) > 1e-6f && col == 0u) {
-        const float span = std::fabs(read_f32(pause_cam + 0x258u, 65.0f) - read_f32(pause_cam + 0x254u, 45.0f));
-        if (span > 0.5f) {
-            const float next_fov_off = std::clamp(read_f32(polar + 0x10u, 0.0f) - dzoom, -span, span);
+    // 3. Unified 2-finger pinch + Gamepad L2/R2 zoom ([polar + 0x10], [pause_cam + 0x144], [pause_cam + 0x148])
+    const float dt = std::clamp(read_f32(0x004B2D70u, 1.0f / 60.0f), 0.004f, 0.05f);
+    constexpr float kPinchZoomScale = 1.15f;
+    constexpr float kTriggerZoomDegPerSec = 34.0f;
+    const float total_zoom_in = dzoom * kPinchZoomScale + trigger_zoom * kTriggerZoomDegPerSec * dt;
+    if (std::fabs(total_zoom_in) > 1e-6f) {
+        constexpr float kMinFovOff = -22.0f;  // close-up (~18 deg FOV on 40 deg base)
+        constexpr float kMaxFovOff = 25.0f;   // wide pull-back (~65 deg FOV on 40 deg base)
+        const float cur_fov_off = read_f32(polar + 0x10u, 0.0f);
+        // Always allow zooming IN (closer to car) and returning to default (<= 0);
+        // only block zooming farther OUT past default when actively colliding with a wall (col & 0x20).
+        const bool wall_blocked_out = ((col & 0x20u) != 0u) && (total_zoom_in < 0.0f) && (cur_fov_off >= 0.0f);
+        if (!wall_blocked_out) {
+            float next_fov_off = std::clamp(cur_fov_off - total_zoom_in, kMinFovOff, kMaxFovOff);
+            if (((col & 0x20u) != 0u) && total_zoom_in < 0.0f && next_fov_off > 0.0f) {
+                next_fov_off = 0.0f;
+            }
             write_f32(polar + 0x10u, next_fov_off);
             write_f32(pause_cam + 0x144u, next_fov_off);
+            const float dist_scale = (next_fov_off < 0.0f)
+                ? (1.0f + (next_fov_off / -kMinFovOff) * 0.42f)   // 1.00 -> 0.58 close-up
+                : (1.0f + (next_fov_off / kMaxFovOff) * 0.70f);   // 1.00 -> 1.70 wide pull-back
+            write_f32(pause_cam + 0x148u, std::clamp(dist_scale, 0.55f, 1.75f));
         }
     }
 }
