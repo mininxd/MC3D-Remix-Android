@@ -200,6 +200,9 @@ void SetOnlineRaceSession(bool active, uint16_t race_id = 0u,
 void NotifyOnlineRaceLoaded(uint16_t race_id, bool force_send = false);
 bool IsOnlineRaceStartBarrierWaiting();
 void GetOnlineRaceLoadCounts(size_t& loaded_out, size_t& total_out);
+void NotifyOnlineRacePreviewReady(uint16_t race_id, bool force_send = false);
+bool IsOnlineRacePreviewBarrierWaiting();
+void GetOnlineRacePreviewReadyCounts(size_t& ready_out, size_t& total_out);
 void NotifyOnlineRaceFinished(uint16_t race_id, uint32_t finish_ms);
 bool IsPeerInActiveOnlineRace(uint32_t player_id);
 

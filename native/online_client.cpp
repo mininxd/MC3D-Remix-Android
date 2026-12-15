@@ -235,9 +235,13 @@ std::unordered_set<uint32_t> g_online_race_member_ids;
 std::unordered_set<uint32_t> g_race_loaded_peers;
 uint64_t g_race_barrier_start_ms = 0u;
 uint64_t g_last_race_loaded_tx_ms = 0u;
+std::unordered_set<uint32_t> g_race_preview_ready_peers;
+uint64_t g_race_preview_barrier_start_ms = 0u;
+uint64_t g_last_race_preview_tx_ms = 0u;
 uint16_t g_last_launched_race_id = 0u;
 uint64_t g_last_launched_ms = 0u;
 bool g_local_race_loaded_sent = false;
+bool g_local_race_preview_ready_sent = false;
 bool g_local_race_finish_sent = false;
 std::vector<RaceFinishRecord> g_race_finishes;
 std::atomic<bool> g_use_state_race_fallback{false};
@@ -399,7 +403,11 @@ void ClearAllRaceLobbiesState(bool clear_active_race_session) {
         g_race_loaded_peers.clear();
         g_race_barrier_start_ms = 0u;
         g_last_race_loaded_tx_ms = 0u;
+        g_race_preview_ready_peers.clear();
+        g_race_preview_barrier_start_ms = 0u;
+        g_last_race_preview_tx_ms = 0u;
         g_local_race_loaded_sent = false;
+        g_local_race_preview_ready_sent = false;
         g_local_race_finish_sent = false;
         g_race_finishes.clear();
     }
@@ -1920,7 +1928,11 @@ void SetOnlineRaceSession(bool active, uint16_t race_id, const std::vector<uint3
         g_race_loaded_peers.clear();
         g_race_barrier_start_ms = 0u;
         g_last_race_loaded_tx_ms = 0u;
+        g_race_preview_ready_peers.clear();
+        g_race_preview_barrier_start_ms = 0u;
+        g_last_race_preview_tx_ms = 0u;
         g_local_race_loaded_sent = false;
+        g_local_race_preview_ready_sent = false;
         g_local_race_finish_sent = false;
         g_race_finishes.clear();
         if (active) {
@@ -1989,6 +2001,61 @@ void GetOnlineRaceLoadCounts(size_t& loaded_out, size_t& total_out) {
         }
     }
     loaded_out = loaded;
+}
+
+void NotifyOnlineRacePreviewReady(uint16_t race_id, bool force_send) {
+    if (race_id == 0u || !g_online_race_session_active.load(std::memory_order_acquire)) return;
+    const uint32_t my_id = PlayerId();
+    const uint64_t now_ms = SteadyNowMs();
+    bool send_now = false;
+    {
+        std::lock_guard<std::mutex> lock(g_race_room_mu);
+        if (g_online_race_session_id.load(std::memory_order_relaxed) != race_id) return;
+        if (!g_local_race_preview_ready_sent) {
+            g_local_race_preview_ready_sent = true;
+            g_race_preview_barrier_start_ms = now_ms;
+            g_last_race_preview_tx_ms = now_ms;
+            if (my_id != 0u) g_race_preview_ready_peers.insert(my_id);
+            send_now = true;
+        } else if (force_send ||
+                   (now_ms >= g_last_race_preview_tx_ms + 400ull &&
+                    g_race_preview_ready_peers.size() < g_online_race_member_ids.size())) {
+            g_last_race_preview_tx_ms = now_ms;
+            send_now = true;
+        }
+    }
+    if (send_now && IsConnected()) {
+        SendText("STATE RL_READY " + std::to_string(race_id));
+    }
+}
+
+bool IsOnlineRacePreviewBarrierWaiting() {
+    if (!g_online_race_session_active.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lock(g_race_room_mu);
+    if (!g_local_race_preview_ready_sent || g_online_race_member_ids.size() <= 1u) return false;
+    const uint64_t now_ms = SteadyNowMs();
+    // 25.0s safety cap so a stalled/disconnected peer never softlocks the countdown barrier.
+    if (g_race_preview_barrier_start_ms != 0u && now_ms >= g_race_preview_barrier_start_ms + 25000ull) {
+        return false;
+    }
+    for (uint32_t pid : g_online_race_member_ids) {
+        if (pid != 0u && g_race_preview_ready_peers.find(pid) == g_race_preview_ready_peers.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void GetOnlineRacePreviewReadyCounts(size_t& ready_out, size_t& total_out) {
+    std::lock_guard<std::mutex> lock(g_race_room_mu);
+    total_out = g_online_race_member_ids.size();
+    size_t ready = 0u;
+    for (uint32_t pid : g_online_race_member_ids) {
+        if (pid != 0u && g_race_preview_ready_peers.find(pid) != g_race_preview_ready_peers.end()) {
+            ++ready;
+        }
+    }
+    ready_out = ready;
 }
 
 void RecordAndAnnounceRaceFinishLocked(uint32_t pid, const std::string& nick, uint32_t finish_ms) {
@@ -2278,6 +2345,7 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                 std::lock_guard<std::mutex> rlock(online::g_race_room_mu);
                 online::g_online_race_member_ids.erase(left_id);
                 online::g_race_loaded_peers.erase(left_id);
+                online::g_race_preview_ready_peers.erase(left_id);
             }
             std::lock_guard<std::mutex> lock(online::g_cruise_mu);
             online::g_peer_names.erase(left_id);
@@ -2610,6 +2678,15 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                     if (online::g_online_race_session_active.load(std::memory_order_acquire) &&
                         online::g_online_race_session_id.load(std::memory_order_relaxed) == static_cast<uint16_t>(rid_raw)) {
                         online::g_race_loaded_peers.insert(sender_pid);
+                    }
+                }
+            } else if (sub.rfind("RL_READY ", 0) == 0) {
+                const unsigned rid_raw = static_cast<unsigned>(std::strtoul(sub.c_str() + 9, nullptr, 10));
+                if (rid_raw > 0u && rid_raw <= 0xFFFFu) {
+                    std::lock_guard<std::mutex> lock(online::g_race_room_mu);
+                    if (online::g_online_race_session_active.load(std::memory_order_acquire) &&
+                        online::g_online_race_session_id.load(std::memory_order_relaxed) == static_cast<uint16_t>(rid_raw)) {
+                        online::g_race_preview_ready_peers.insert(sender_pid);
                     }
                 }
             } else if (sub.rfind("RL_FINISH ", 0) == 0) {

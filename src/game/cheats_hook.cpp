@@ -49,7 +49,9 @@ X86_EXTERN_FUNC(sub_0006CC90);
 X86_EXTERN_FUNC(sub_0001ED00);
 X86_EXTERN_FUNC(sub_001E4EC0);
 X86_EXTERN_FUNC(sub_0021E160);
+X86_EXTERN_FUNC(sub_000F8100);
 X86_EXTERN_FUNC(sub_000F96C0);
+X86_EXTERN_FUNC(sub_00120B00);
 X86_EXTERN_FUNC(sub_001D6750);
 X86_EXTERN_FUNC(sub_00277990);
 X86_EXTERN_FUNC(sub_001CFD10);
@@ -81,6 +83,7 @@ X86_EXTERN_FUNC(__imp__sub_00124FF0);
 X86_EXTERN_FUNC(__imp__sub_0012C6B0);
 X86_EXTERN_FUNC(__imp__sub_00154B10);
 X86_EXTERN_FUNC(__imp__sub_001C11C0);
+X86_EXTERN_FUNC(__imp__sub_001C20E0);
 X86_EXTERN_FUNC(__imp__sub_001E43C0);
 X86_EXTERN_FUNC(__imp__sub_001E4710);
 X86_EXTERN_FUNC(__imp__sub_001EE1A0);
@@ -3809,6 +3812,13 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                                 ctx.ecx = veh_model;
                                 X86_PUSH32(0u);
                                 sub_000F96C0(ctx, base);
+
+                                // Immediately rebuild mask_0x1C & mask_0x24 (front/rear bumpers, skirts, hood, spoiler)
+                                // on the same frame via vehCarModel::UpdateBodykitMasks (sub_000F8100).
+                                ctx.esp = scratch_va;
+                                ctx.ecx = veh_model;
+                                X86_PUSH32(0u);
+                                sub_000F8100(ctx, base);
                             }
                             saved.Restore(ctx);
                         }
@@ -4150,10 +4160,66 @@ void DrawOnlineArrowsOnMap(X86Context& ctx, uint8_t* base, uint32_t hud_map_va) 
     saved.Restore(ctx);
 }
 
+// Place a vehCar onto the road using MC3's native vehCarSim::PlaceOnRoad (sub_00120B00) so the
+// vertical PHLEVEL probe snaps exact road height + slope + that car's wheel/suspension rest height,
+// eliminating race-start sinking into the asphalt! Syncs resulting ICS matrix -> phInst matrix.
+bool PlaceVehCarOnRoad(X86Context& ctx, uint8_t* base, uint32_t veh_car_va, uint32_t veh_mat_va,
+                       float mat34_io[12]) {
+    if (!veh_car_va || !safe_mem::CanAccess(veh_car_va + 0x0Cu, 4u)) {
+        TeleportVehCarPhysicsAndMat(veh_car_va, veh_mat_va, mat34_io);
+        return false;
+    }
+    const uint32_t veh_sim = safe_mem::Read32(veh_car_va + 0x08u, 0u);
+    const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+    const uint32_t scratch_mat_va = (saved.esp - 128u) & ~0xFu;
+    const uint32_t call_esp = (scratch_mat_va - 64u) & ~0xFu;
+    if (!veh_sim || call_esp < 0x10000u || !safe_mem::CanAccess(call_esp - 0x400u, 0x500u)) {
+        saved.Restore(ctx);
+        TeleportVehCarPhysicsAndMat(veh_car_va, veh_mat_va, mat34_io);
+        return false;
+    }
+
+    float probe_mat[12]{};
+    std::memcpy(probe_mat, mat34_io, sizeof(probe_mat));
+    probe_mat[10] += 0.25f;  // Probe cleanly from slightly above sloped asphalt/curbs
+    WriteRawMat34(scratch_mat_va, probe_mat);
+
+    ctx.esp = call_esp;
+    X86_PUSH32(scratch_mat_va);
+    ctx.ecx = veh_sim;
+    X86_PUSH32(0u);
+    sub_00120B00(ctx, base);
+    saved.Restore(ctx);
+
+    const uint32_t collider = safe_mem::CanAccess(veh_sim + 0x6Cu, 4u)
+                                  ? safe_mem::Read32(veh_sim + 0x68u, 0u)
+                                  : 0u;
+    const uint32_t ics = (collider && safe_mem::CanAccess(collider + 0x14u, 4u))
+                             ? safe_mem::Read32(collider + 0x10u, 0u)
+                             : 0u;
+    if (ics && safe_mem::CanAccess(ics + 0x5Cu, 48u)) {
+        float grounded[12]{};
+        ReadRawMat34(ics + 0x5Cu, grounded);
+        bool ok = true;
+        for (int i = 0; i < 12; ++i) {
+            if (!std::isfinite(grounded[i])) ok = false;
+        }
+        if (ok && grounded[10] > -100.0f) {
+            std::memcpy(mat34_io, grounded, sizeof(grounded));
+            if (veh_mat_va != 0u && safe_mem::CanAccess(veh_mat_va + 0x10u, 48u)) {
+                WriteRawMat34(veh_mat_va + 0x10u, grounded);
+            }
+            return true;
+        }
+    }
+    TeleportVehCarPhysicsAndMat(veh_car_va, veh_mat_va, mat34_io);
+    return false;
+}
+
 // Staggered starting grid placement for 2+ player online races:
 // Host stays on native Grid Slot 0; guests deterministically take native Bot Grid Slots 1..N-1
 // (exact road-aligned elevation, heading & stagger copied from mcRacer[grid_slot - 1]), or a clean
-// road-aligned staggered offset behind Grid 0 as fallback, so players never spawn inside each other!
+// road-aligned staggered offset behind Grid 0 as fallback, then snapped via PlaceVehCarOnRoad!
 thread_local uint32_t g_online_race_grid_applied_gen = 0u;
 
 void ApplyOnlineRaceStartingGridPosition(X86Context& ctx, uint8_t* base, bool force_from_reset) {
@@ -4209,7 +4275,9 @@ void ApplyOnlineRaceStartingGridPosition(X86Context& ctx, uint8_t* base, bool fo
     const uint32_t bot_idx = static_cast<uint32_t>(grid_slot - 1);
     if (bot_idx < racer_count) {
         const uint32_t racer_va = roam_entries + bot_idx * kRacerStride;
-        const uint32_t bot_veh_car = safe_mem::Read32(racer_va + 0x14u, 0u);
+        const uint32_t bot_veh_car = safe_mem::CanAccess(racer_va + 0x24u, 4u)
+                                         ? safe_mem::Read32(racer_va + 0x20u, 0u)
+                                         : 0u;
         const uint32_t bot_veh_mat = bot_veh_car ? safe_mem::Read32(bot_veh_car + 0x1Cu, 0u) : 0u;
         if (bot_veh_car && bot_veh_mat && safe_mem::CanAccess(bot_veh_mat + 0x10u, 48u)) {
             float bot_mat[12]{};
@@ -4244,13 +4312,15 @@ void ApplyOnlineRaceStartingGridPosition(X86Context& ctx, uint8_t* base, bool fo
         target_mat[11] = grid0_mat[11] + grid0_mat[2] * side_m + grid0_mat[8] * back_m;
     }
 
-    TeleportVehCarPhysicsAndMat(local_veh_car, local_veh_mat, target_mat);
+    PlaceVehCarOnRoad(ctx, base, local_veh_car, local_veh_mat, target_mat);
     const uint16_t local_level_idx = safe_mem::Read16(local_veh_mat + 0x08u, 0xFFFFu);
     UpdateAmbientCollisionAndVis(ctx, base, ph_level, 0u, 0u, local_level_idx);
 
     if (used_bot_slot && swap_racer_va != 0u && swap_veh_car != 0u && swap_veh_mat != 0u) {
-        // Move the swapped mcRacer onto Grid Slot 0 so nothing overlaps on frame 0 before host pose arrives.
-        TeleportVehCarPhysicsAndMat(swap_veh_car, swap_veh_mat, grid0_mat);
+        // Move the swapped mcRacer onto Grid Slot 0 via native road probe so nothing overlaps or sinks.
+        float swap_mat[12]{};
+        std::memcpy(swap_mat, grid0_mat, sizeof(swap_mat));
+        PlaceVehCarOnRoad(ctx, base, swap_veh_car, swap_veh_mat, swap_mat);
         const uint16_t swap_level_idx = safe_mem::Read16(swap_veh_mat + 0x08u, 0xFFFFu);
         UpdateAmbientCollisionAndVis(ctx, base, ph_level, vis_grid, swap_racer_va + 0x0Cu, swap_level_idx);
     }
@@ -4382,16 +4452,12 @@ void TickOnlineCruise() {
         static uint32_t s_prev_online_race_state = 0u;
         static float s_last_online_race_elapsed_s = 0.0f;
         static uint16_t s_tracked_online_race_id = 0u;
-        static bool s_barrier_wait_announced = false;
-        static bool s_barrier_released_announced = false;
         if (online::IsInOnlineRaceSession()) {
             const uint16_t rid = online::GetOnlineRaceSessionRaceId();
             if (rid != s_tracked_online_race_id) {
                 s_tracked_online_race_id = rid;
                 s_prev_online_race_state = 0u;
                 s_last_online_race_elapsed_s = 0.0f;
-                s_barrier_wait_announced = false;
-                s_barrier_released_announced = false;
             }
             const uint32_t race_timer = safe_mem::Read32(0x00557EECu, 0u);
             const uint32_t race_state = race_timer ? safe_mem::Read32(race_timer + 0x04u, 0u) : 0u;
@@ -4400,24 +4466,10 @@ void TickOnlineCruise() {
                 const uint32_t bits = kernel::R32(race_timer + 0x0Cu);
                 std::memcpy(&t_sec, &bits, sizeof(t_sec));
             }
-            // Start-line barrier: once on the staging grid (state 4, negative countdown), keep notifying peers
-            // and hold countdown (up to 15s cap in online_client) until every room racer finishes loading.
+            // Silent RL_LOADED fallback pulse if someone bypassed WaitOnNativeRaceLoadingScreen;
+            // countdown sync & native centered "Waiting for players (1/2)" are handled by sub_001C20E0 + HUD.
             if (race_state == 0x04u && std::isfinite(t_sec) && t_sec < -0.05f && t_sec >= -10.0f) {
                 online::NotifyOnlineRaceLoaded(rid);
-                if (online::IsOnlineRaceStartBarrierWaiting() && safe_mem::CanAccess(race_timer + 0x0Cu, 4u)) {
-                    kernel::W32(race_timer + 0x0Cu, FloatToBits(-2.5f));
-                    if (!s_barrier_wait_announced) {
-                        size_t l_cnt = 0u, t_cnt = 0u;
-                        online::GetOnlineRaceLoadCounts(l_cnt, t_cnt);
-                        char wbuf[64]{};
-                        std::snprintf(wbuf, sizeof(wbuf), "Waiting for players to load (%zu/%zu)...", l_cnt, t_cnt);
-                        online::PushLocalSystemChat(wbuf);
-                        s_barrier_wait_announced = true;
-                    }
-                } else if (s_barrier_wait_announced && !s_barrier_released_announced) {
-                    online::PushLocalSystemChat("All players loaded! Starting race...");
-                    s_barrier_released_announced = true;
-                }
             }
             if (race_state == 0x05u && std::isfinite(t_sec) && t_sec > 0.0f) {
                 s_last_online_race_elapsed_s = t_sec;
@@ -4430,8 +4482,6 @@ void TickOnlineCruise() {
             s_tracked_online_race_id = 0u;
             s_prev_online_race_state = 0u;
             s_last_online_race_elapsed_s = 0.0f;
-            s_barrier_wait_announced = false;
-            s_barrier_released_announced = false;
         }
     }
 
@@ -5240,18 +5290,66 @@ struct ScopedDynamicRemoteCarDraw {
         prev_rank = g_cur_remote_draw_rank;
         prev_disable_refl = g_cur_remote_draw_disable_reflections;
 
-        if (!veh_model_va || g_online_extra_slot_count == 0u ||
-            !safe_mem::CanAccess(veh_model_va - 4u, 0xCCu)) {
+        if (!veh_model_va || !safe_mem::CanAccess(veh_model_va - 4u, 0xCCu)) {
             return;
         }
-        const uint32_t veh_va = safe_mem::Read32(veh_model_va - 4u, 0u);
-        if (!veh_va || veh_va == g_online_local_player_veh_va) return;
 
-        const OnlineExtraSlotInfo* slot = FindOnlineSlotByVeh(veh_va);
+        // Prevent MC3's native LOD2 bumper-skip (sub_00106D30 @ 0x00106DFC & sub_00106F90 @ 0x001073E9:
+        // cmp lod_idx, 2; jnl skip_mask_0x24) from hiding front/rear bumpers, skirts, hoods & spoilers
+        // when many cars are active on screen! Applies to EVERY car on pass_flags == 0x100u.
+        const uint32_t veh_va = safe_mem::Read32(veh_model_va - 4u, 0u);
+        const OnlineExtraSlotInfo* slot =
+            (veh_va && veh_va != g_online_local_player_veh_va && g_online_extra_slot_count > 0u)
+                ? FindOnlineSlotByVeh(veh_va)
+                : nullptr;
+
+        if (pass_flags == 0x100u && (game::Opt().online_mode || g_online_extra_slot_count > 0u)) {
+            const uint32_t city_lvl = safe_mem::Read32(0x0050715Cu, 0u);
+            const uint32_t vp_idx = (city_lvl && safe_mem::CanAccess(city_lvl + 0x454u, 4u))
+                                        ? safe_mem::Read32(city_lvl + 0x454u, 0u)
+                                        : 0u;
+            if (vp_idx < 16u && safe_mem::CanAccess(veh_model_va + 0x100u + vp_idx, 1u)) {
+                const uint32_t va = veh_model_va + 0x100u + vp_idx;
+                const uint8_t cur_lod = safe_mem::Read8(va, 0u);
+                if (cur_lod >= 2u) {
+                    bool has_lod1 = false;
+                    const uint32_t md = safe_mem::Read32(veh_model_va + 0x10u, 0u);
+                    if (md && safe_mem::CanAccess(md + 0xD8u, 4u)) {
+                        const uint32_t drawable = safe_mem::Read32(md + 0xD8u, 0u);
+                        if (drawable && safe_mem::CanAccess(drawable + 0x14u, 4u) &&
+                            safe_mem::Read32(drawable + 0x14u, 0u) != 0u) {
+                            has_lod1 = true;
+                        }
+                    }
+                    const uint8_t target_lod =
+                        (slot && slot->dist_cam >= 45.0f && has_lod1) ? 1u : 0u;
+                    lod_byte_va = va;
+                    saved_lod_byte = cur_lod;
+                    WriteByteFlag(va, target_lod);
+                }
+            }
+        }
+
         if (!slot) return;
         if (!slot->bound) {
             skip_draw = true;
             return;
+        }
+
+        // Keep remote car vehPartCull ([veh_model_va + 0x6C]) entries marked visible on pass 0x100u so stale
+        // plane-culling bytes (left 0 while parked/sleeping) never clear front/rear bumpers from mask_0x24!
+        if (pass_flags == 0x100u && safe_mem::CanAccess(veh_model_va + 0x6Cu, 4u)) {
+            const uint32_t part_cull = safe_mem::Read32(veh_model_va + 0x6Cu, 0u);
+            if (part_cull && safe_mem::CanAccess(part_cull, 8u)) {
+                const int32_t cnt = static_cast<int32_t>(safe_mem::Read32(part_cull, 0u));
+                const uint32_t arr = safe_mem::Read32(part_cull + 4u, 0u);
+                if (cnt > 0 && cnt <= 32 && arr != 0u &&
+                    safe_mem::CanAccess(arr, static_cast<uint32_t>(cnt) * 8u)) {
+                    for (int32_t i = 0; i < cnt; ++i) {
+                        kernel::W32(arr + static_cast<uint32_t>(i) * 8u, 0x01010101u);
+                    }
+                }
+            }
         }
 
         const float dist = slot->dist_cam;
@@ -5331,8 +5429,10 @@ struct ScopedDynamicRemoteCarDraw {
             const uint32_t va = veh_model_va + 0x100u + vp_idx;
             const uint8_t cur_lod = safe_mem::Read8(va, 0u);
             if (cur_lod == 0u) {
-                lod_byte_va = va;
-                saved_lod_byte = cur_lod;
+                if (lod_byte_va == 0u) {
+                    lod_byte_va = va;
+                    saved_lod_byte = cur_lod;
+                }
                 WriteByteFlag(va, 1u);
             }
         }
@@ -6008,6 +6108,31 @@ X86_FUNC(sub_001E43C0) {
     __imp__sub_001E43C0(ctx, base);
     game::cheats::PostInitOnlineCruiseRacers();
     game::cheats::RefreshOnlineExtraSlotTable();
+}
+
+// mcRaceTimer::UpdateCountdown (__thiscall void sub_001C20E0(float dt) [ret 0x04]):
+// Runs only in race_state == 0x04 (AFTER this player finishes/skips the pre-race Preview camera flythrough).
+// Hold the 3-2-1-GO! countdown until every joined multiplayer racer has also exited Race Preview (RL_READY),
+// keeping cars staged silently while DrawNativeHudQuickChat renders centered "Waiting for players (1/2)".
+X86_FUNC(sub_001C20E0) {
+    if (game::Opt().online_mode && online::IsInOnlineRaceSession() &&
+        online::GetOnlineRaceOtherPlayerCount() > 0u && online::IsConnected()) {
+        const uint16_t rid = online::GetOnlineRaceSessionRaceId();
+        if (rid != 0u) {
+            online::NotifyOnlineRacePreviewReady(rid, false);
+            if (online::IsOnlineRacePreviewBarrierWaiting()) {
+                ctx.esp += 8u;  // __thiscall ret 0x04
+                return;
+            }
+            static uint32_t s_preview_release_gen = 0u;
+            const uint32_t cur_gen = online::GetOnlineRaceSessionGen();
+            if (cur_gen != 0u && cur_gen != s_preview_release_gen) {
+                s_preview_release_gen = cur_gen;
+                online::NotifyOnlineRacePreviewReady(rid, true);
+            }
+        }
+    }
+    __imp__sub_001C20E0(ctx, base);
 }
 
 // mcCityManager::Shutdown (__cdecl void sub_001C11C0() [ret 0]):
@@ -7820,9 +7945,14 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
     const int pad_bank = g_pad_qc_bank.load(std::memory_order_acquire);
     const int pad_sel = g_pad_qc_sel.load(std::memory_order_acquire);
 
+    const uint32_t race_timer = game::safe_mem::Read32(0x00557EECu, 0u);
+    const uint32_t race_state = race_timer ? game::safe_mem::Read32(race_timer + 0x04u, 0u) : 0u;
+    const bool preview_wait = (race_state == 0x04u) && online::IsInOnlineRaceSession() &&
+                              online::IsOnlineRacePreviewBarrierWaiting();
+
     std::vector<online::ChatMessage> msgs;
     online::CollectRecentChatMessages(msgs, 9000ull);
-    if (msgs.empty() && pad_bank == 0) return;
+    if (msgs.empty() && pad_bank == 0 && !preview_wait) return;
 
     const uint32_t font_va = FindLiveHud2dFont();
     if (!font_va) return;
@@ -7900,13 +8030,25 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
     };
 
     // Top-right HUD placement (640x480 virtual HUD coords: base_x=318 + width=300 => right edge at 618).
-    const uint32_t race_timer = game::safe_mem::Read32(0x00557EECu, 0u);
-    const uint32_t race_state = race_timer ? game::safe_mem::Read32(race_timer + 0x04u, 0u) : 0u;
     const bool in_race_hud = online::IsInOnlineRaceSession() || race_state == 2u || race_state == 4u;
     const float base_x = 318.0f;
     float cur_y = in_race_hud ? 64.0f : 26.0f;
 
     t_in_native_chat_draw = true;
+    if (preview_wait) {
+        size_t ready_cnt = 1u;
+        size_t total_cnt = 2u;
+        online::GetOnlineRacePreviewReadyCounts(ready_cnt, total_cnt);
+        if (ready_cnt < 1u) ready_cnt = 1u;
+        if (total_cnt < ready_cnt) total_cnt = ready_cnt;
+        char wbuf[64]{};
+        std::snprintf(wbuf, sizeof(wbuf), "Waiting for players (%zu/%zu)", ready_cnt, total_cnt);
+        init_style(style_va, 0x02u, 440u);  // Centered across x=100..540 (midpoint x=320)
+        init_style(shadow_va, 0x02u, 440u);
+        draw_hud_line(100.0f, 206.0f, 0.78f, 0xFFFFFFFFu, wbuf);
+        init_style(style_va, 0x04u, 300u);  // Restore top-right chat alignment
+        init_style(shadow_va, 0x04u, 300u);
+    }
     for (size_t i = start_i; i < msgs.size(); ++i) {
         const auto& m = msgs[i];
         const uint64_t age_ms = (now_ms >= m.timestamp_ms) ? (now_ms - m.timestamp_ms) : 0ull;
