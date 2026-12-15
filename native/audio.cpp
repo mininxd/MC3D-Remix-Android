@@ -551,7 +551,6 @@ AAudioStream* OpenAAudioStream(uint32_t out_channels, bool low_latency) {
         builder, low_latency ? AAUDIO_PERFORMANCE_MODE_LOW_LATENCY : AAUDIO_PERFORMANCE_MODE_NONE);
     AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
     AAudioStreamBuilder_setContentType(builder, AAUDIO_CONTENT_TYPE_SONIFICATION);
-    AAudioStreamBuilder_setSampleRateConversionQuality(builder, AAUDIO_SAMPLE_RATE_CONVERSION_QUALITY_MEDIUM);
 
     AAudioStream* stream = nullptr;
     const aaudio_result_t open_rc = AAudioStreamBuilder_openStream(builder, &stream);
