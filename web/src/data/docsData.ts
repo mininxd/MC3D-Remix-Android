@@ -65,146 +65,120 @@ export interface CheatEntry {
   aliases?: string[];
   category: "port" | "native";
   effect: string;
-  mpRule: "public" | "public-cheat" | "host-arcade";
-  caseSensitive?: boolean;
+  arcadeTooltip?: string;
 }
 
 export const CHEAT_LIST: CheatEntry[] = [
-  // Custom Android Port Cheats (8)
+  // Custom Android Port Cheats (7)
   {
     code: "AMSSRBLHGSHARK",
     category: "port",
     effect: "Adds $5,000 cash to your Career bankroll.",
-    mpRule: "public",
   },
   {
     code: "FULLTHROTTLE",
     category: "port",
     effect: "Automatically regenerates Nitrous (NOS) once depleted.",
-    mpRule: "public-cheat",
   },
   {
     code: "SECRETDEALER",
     category: "port",
     effect: "Unlocks locked REMIX (Special Edition) cars for purchase in the Showroom.",
-    mpRule: "public",
   },
   {
     code: "GHOSTTOWN",
     aliases: ["GENOSIDA"],
     category: "port",
-    effect: "Removes city traffic. In PublicCheat rooms, the host traffic setting syncs to all peers.",
-    mpRule: "public-cheat",
+    effect: "Removes city traffic.",
   },
   {
     code: "ZEROCOST",
     category: "port",
     effect: "Makes vehicles, parts, and upgrades free in the Garage and Showroom.",
-    mpRule: "public",
   },
   {
     code: "ARCADE",
     category: "port",
-    effect: "Enables Arcade power-up pickups in normal Career races. In multiplayer, active only when enabled by the room host.",
-    mpRule: "host-arcade",
+    effect: "Enables Arcade power-up pickups in normal Career races.",
+    arcadeTooltip:
+      "When enabled by the room host, Arcade power-ups activate for all racers in multiplayer races and a gold Arcade Mode line appears on the room flare.",
   },
   {
     code: "DELIVERY",
     category: "port",
     effect: "Unlocks all cities in Career mode.",
-    mpRule: "public",
-  },
-  {
-    code: "BETAVER",
-    category: "port",
-    effect: "Reveals Beta Features inside Networking Options (Dynamic Player LOD and Ghost Mode).",
-    mpRule: "public",
   },
 
   // Native MC3: DUB Edition Remix Cheats (13)
   {
-    code: "ontheroad",
+    code: "ONTHEROAD",
     category: "native",
     effect: "Disables vehicle damage.",
-    mpRule: "public-cheat",
   },
   {
-    code: "hyperagro",
+    code: "HYPERAGRO",
     category: "native",
     effect: "Increases Agro special impact force and physics aggression.",
-    mpRule: "public-cheat",
   },
   {
-    code: "allin",
+    code: "ALLIN",
     category: "native",
-    effect: "Forces Zone special ability on any vehicle (disabled automatically during MP races).",
-    mpRule: "public-cheat",
+    effect: "Forces Zone special ability on any vehicle.",
   },
   {
-    code: "dfens",
+    code: "DFENS",
     category: "native",
     effect: "Forces Agro special ability on any vehicle.",
-    mpRule: "public-cheat",
   },
   {
-    code: "Rjnr",
+    code: "RJNR",
     category: "native",
     effect: "Forces Roar special ability on any vehicle.",
-    mpRule: "public-cheat",
-    caseSensitive: true,
   },
   {
-    code: "roadtrip",
-    aliases: ["crosscountry", "urbansprawl"],
+    code: "ROADTRIP",
+    aliases: ["CROSSCOUNTRY", "URBANSPRAWL"],
     category: "native",
     effect: "Unlocks all cities in Arcade mode.",
-    mpRule: "public",
   },
   {
-    code: "kubmir",
+    code: "KUBMIR",
     category: "native",
     effect: "Adds $1 to Career cash.",
-    mpRule: "public",
   },
   {
-    code: "rimbuk",
+    code: "RIMBUK",
     category: "native",
     effect: "Subtracts $1 from Career cash.",
-    mpRule: "public",
   },
   {
-    code: "trythisathome",
+    code: "TRYTHISATHOME",
     category: "native",
     effect: "Equips the Flaming Skull driver head.",
-    mpRule: "public",
   },
   {
-    code: "getheadj",
-    aliases: ["gethead0"],
+    code: "GETHEADJ",
+    aliases: ["GETHEAD0"],
     category: "native",
     effect: "Equips the Smiley driver head.",
-    mpRule: "public",
   },
   {
-    code: "getheadk",
-    aliases: ["gethead1"],
+    code: "GETHEADK",
+    aliases: ["GETHEAD1"],
     category: "native",
     effect: "Equips the Pumpkin driver head.",
-    mpRule: "public",
   },
   {
-    code: "getheadl",
-    aliases: ["gethead2"],
+    code: "GETHEADL",
+    aliases: ["GETHEAD2"],
     category: "native",
     effect: "Equips the Bunny driver head.",
-    mpRule: "public",
   },
   {
-    code: "getheadm",
-    aliases: ["gethead3"],
+    code: "GETHEADM",
+    aliases: ["GETHEAD3"],
     category: "native",
     effect: "Equips the Snowman driver head.",
-    mpRule: "public",
   },
 ];
 

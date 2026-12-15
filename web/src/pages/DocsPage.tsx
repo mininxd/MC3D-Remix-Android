@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Accordion } from "@/components/ui/accordion";
-import { IconCheck, IconCopy, IconSearch } from "@/components/icons";
+import { IconSearch } from "@/components/icons";
 import { cn } from "@/lib/utils";
 
 interface DocsPageProps {
@@ -22,27 +22,23 @@ interface DocsPageProps {
 
 export function DocsPage({ activeSection, onSelectSection }: DocsPageProps) {
   const [filterText, setFilterText] = React.useState("");
-  const [cheatFilter, setCheatFilter] = React.useState<"all" | "port" | "native" | "public-cheat">("all");
+  const [cheatFilter, setCheatFilter] = React.useState<"all" | "port" | "native">("all");
   const [cheatQuery, setCheatQuery] = React.useState("");
-  const [copiedCode, setCopiedCode] = React.useState<string | null>(null);
+  const [arcadeTipOpen, setArcadeTipOpen] = React.useState(false);
   const q = filterText.trim().toLowerCase();
 
-  const handleCopyCheat = async (code: string) => {
-    try {
-      await navigator.clipboard.writeText(code);
-      setCopiedCode(code);
-      window.setTimeout(() => {
-        setCopiedCode((prev) => (prev === code ? null : prev));
-      }, 1800);
-    } catch {
-      setCopiedCode(null);
-    }
-  };
+  React.useEffect(() => {
+    if (!arcadeTipOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setArcadeTipOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [arcadeTipOpen]);
 
   const filteredCheats = CHEAT_LIST.filter((c) => {
     if (cheatFilter === "port" && c.category !== "port") return false;
     if (cheatFilter === "native" && c.category !== "native") return false;
-    if (cheatFilter === "public-cheat" && c.mpRule !== "public-cheat") return false;
     const cq = cheatQuery.trim().toLowerCase();
     if (!cq) return true;
     return (
@@ -402,9 +398,8 @@ export function DocsPage({ activeSection, onSelectSection }: DocsPageProps) {
                       <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter cheat category">
                         {[
                           { id: "all" as const, label: `All (${CHEAT_LIST.length})` },
-                          { id: "port" as const, label: "Android Port (8)" },
+                          { id: "port" as const, label: "Android Port (7)" },
                           { id: "native" as const, label: "Native MC3 (13)" },
-                          { id: "public-cheat" as const, label: "Locks Public (6)" },
                         ].map((tab) => {
                           const active = cheatFilter === tab.id;
                           return (
@@ -462,70 +457,73 @@ export function DocsPage({ activeSection, onSelectSection }: DocsPageProps) {
                       </div>
                     ) : (
                       <div className="grid gap-3 md:grid-cols-2">
-                        {filteredCheats.map((cheat) => {
-                          const isCopied = copiedCode === cheat.code;
-                          return (
-                            <div
-                              key={cheat.code}
-                              className="flex flex-col justify-between gap-3 rounded-md border border-border bg-background p-3.5"
-                            >
-                              <div className="flex flex-col gap-2">
-                                <div className="flex items-start justify-between gap-2">
-                                  <div className="min-w-0">
-                                    <code className="break-all font-mono text-sm font-semibold text-foreground">
-                                      {cheat.code}
-                                    </code>
-                                    {cheat.aliases && cheat.aliases.length > 0 && (
-                                      <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
-                                        Alias: {cheat.aliases.join(", ")}
-                                      </div>
-                                    )}
+                        {filteredCheats.map((cheat) => (
+                          <div
+                            key={cheat.code}
+                            className="flex flex-col justify-between gap-3 rounded-md border border-border bg-background p-4"
+                          >
+                            <div className="flex flex-col gap-1.5">
+                              <div className="min-w-0">
+                                <code className="block break-all font-mono text-lg font-bold tracking-wider text-foreground select-all sm:text-xl">
+                                  {cheat.code}
+                                </code>
+                                {cheat.aliases && cheat.aliases.length > 0 && (
+                                  <div className="mt-0.5 font-mono text-xs font-medium tracking-wide text-muted-foreground">
+                                    Alias: {cheat.aliases.join(", ")}
                                   </div>
-                                  <Button
-                                    variant="outline"
-                                    size="sm"
-                                    onClick={() => handleCopyCheat(cheat.code)}
-                                    aria-label={`Copy cheat code ${cheat.code}`}
-                                    className="shrink-0"
-                                  >
-                                    {isCopied ? (
-                                      <>
-                                        <IconCheck className="h-3.5 w-3.5 text-green-700" />
-                                        <span>Copied</span>
-                                      </>
-                                    ) : (
-                                      <>
-                                        <IconCopy className="h-3.5 w-3.5" />
-                                        <span>Copy</span>
-                                      </>
-                                    )}
-                                  </Button>
-                                </div>
-                                <p className="text-xs leading-relaxed text-muted-foreground sm:text-sm">
-                                  {cheat.effect}
-                                </p>
-                              </div>
-
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <Badge variant="secondary">
-                                  {cheat.category === "port" ? "Android Port" : "Native MC3"}
-                                </Badge>
-                                {cheat.mpRule === "public-cheat" && (
-                                  <Badge variant="default">Locks Public -&gt; PublicCheat</Badge>
-                                )}
-                                {cheat.mpRule === "host-arcade" && (
-                                  <Badge variant="arcade">Host Arcade Mode (Public OK)</Badge>
-                                )}
-                                {cheat.mpRule === "public" && (
-                                  <Badge variant="room">Public Room OK</Badge>
-                                )}
-                                {cheat.caseSensitive && (
-                                  <Badge variant="outline">Case-sensitive</Badge>
                                 )}
                               </div>
+                              <p className="text-xs leading-relaxed text-muted-foreground sm:text-sm">
+                                {cheat.effect}
+                              </p>
                             </div>
-                          );
-                        })}
+
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Badge variant="secondary">
+                                {cheat.category === "port" ? "Android Port" : "Native MC3"}
+                              </Badge>
+                              {cheat.arcadeTooltip && (
+                                <div
+                                  className="relative inline-flex"
+                                  onMouseEnter={() => setArcadeTipOpen(true)}
+                                  onMouseLeave={() => setArcadeTipOpen(false)}
+                                >
+                                  <button
+                                    type="button"
+                                    aria-expanded={arcadeTipOpen}
+                                    aria-describedby="arcade-mode-tooltip"
+                                    onClick={() => setArcadeTipOpen((prev) => !prev)}
+                                    onFocus={() => setArcadeTipOpen(true)}
+                                    onBlur={() => setArcadeTipOpen(false)}
+                                    className="inline-flex min-h-10 items-center gap-1.5 rounded-sm border border-amber-300 bg-[#fef9e7] px-2.5 py-1 text-xs font-semibold text-[#8a5a00] hover:bg-amber-100/90 transition-colors"
+                                  >
+                                    <span>Enable Arcade Mode</span>
+                                    <span
+                                      aria-hidden="true"
+                                      className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-amber-400/80 font-mono text-[10px] leading-none"
+                                    >
+                                      ?
+                                    </span>
+                                  </button>
+                                  {arcadeTipOpen && (
+                                    <div
+                                      id="arcade-mode-tooltip"
+                                      role="tooltip"
+                                      className="absolute bottom-full left-0 z-30 mb-2 w-64 max-w-[calc(100vw-3rem)] rounded-md border border-border bg-card p-3 text-xs leading-relaxed text-foreground shadow-md"
+                                    >
+                                      <div className="font-semibold text-[#8a5a00]">
+                                        Multiplayer Arcade Mode
+                                      </div>
+                                      <p className="mt-1 text-muted-foreground">
+                                        {cheat.arcadeTooltip}
+                                      </p>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        ))}
                       </div>
                     )}
                   </CardContent>
