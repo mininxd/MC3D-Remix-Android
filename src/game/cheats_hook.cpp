@@ -77,6 +77,7 @@ X86_EXTERN_FUNC(__imp__sub_0006CC90);
 X86_EXTERN_FUNC(__imp__sub_00080C10);
 X86_EXTERN_FUNC(__imp__sub_00080D10);
 X86_EXTERN_FUNC(__imp__sub_000BFFB0);
+X86_EXTERN_FUNC(__imp__sub_000FC6B0);
 X86_EXTERN_FUNC(__imp__sub_000FDC60);
 X86_EXTERN_FUNC(__imp__sub_00113500);
 X86_EXTERN_FUNC(__imp__sub_00122A80);
@@ -1725,6 +1726,7 @@ struct OnlineCruiseRacerPatch {
     std::string slot_partial_sig[32];
     bool slot_visual_pending[32]{};
     bool slot_visual_needs_bodykit[32]{};
+    bool slot_masks_inited[32]{};
     uint32_t slot_visual_dirty_mask[32]{};
     std::string slot_applied_name[32];
 };
@@ -2236,6 +2238,7 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
             g_online_racer_patch.slot_partial_sig[slot].clear();
             g_online_racer_patch.slot_visual_pending[slot] = false;
             g_online_racer_patch.slot_visual_needs_bodykit[slot] = false;
+            g_online_racer_patch.slot_masks_inited[slot] = false;
             g_online_racer_patch.slot_visual_dirty_mask[slot] = 0u;
         }
 
@@ -3851,10 +3854,10 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
     static thread_local std::vector<std::pair<uint32_t, HijackedAmbientCar>> s_peer_cars_dirty;
     s_peer_cars_dirty.clear();
 
-    // Budget expensive vehCarModel::ApplyCustomData + UpdateBodykitMasks rebuilds to at most
-    // 1 remote car per frame so entering a crowded city or garage edits stay 100% hitch-free!
+    // Apply up to 4 remote cars per frame so entering a crowded city or race start renders all
+    // bumpers and bodykit parts immediately without visible multi-frame pop-in delay.
     int visual_applies_this_frame = 0;
-    constexpr int kMaxVisualAppliesPerFrame = 1;
+    constexpr int kMaxVisualAppliesPerFrame = 4;
 
     for (const auto& peer : s_peers) {
         HijackedAmbientCar hc{};
@@ -3996,8 +3999,6 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                     }
                     if (g_online_racer_patch.slot_visual_pending[hc.slot_idx] &&
                         visual_applies_this_frame < kMaxVisualAppliesPerFrame) {
-                        // Staggered 1-car-per-frame apply with minimal dirty mask: skip heavy bodykit
-                        // mask rebuild (sub_000F8100) when only paint/rims/neon changed!
                         const uint32_t veh_model = safe_mem::Read32(hc.veh_car_va + 0x0Cu, 0u);
                         if (veh_model && safe_mem::CanAccess(veh_model + 0x2F4u, 4u) &&
                             safe_mem::Read32(veh_model + 0x2F0u, 0u) != 0u) {
@@ -4015,18 +4016,35 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                                 X86_PUSH32(0u);
                                 sub_000F96C0(ctx, base);
 
-                                if (g_online_racer_patch.slot_visual_needs_bodykit[hc.slot_idx]) {
-                                    ctx.esp = scratch_va;
-                                    ctx.ecx = veh_model;
-                                    X86_PUSH32(0u);
-                                    sub_000F8100(ctx, base);
-                                }
+                                // ALWAYS rebuild bodykit/bumper visibility masks (sub_000F8100 is a tiny <1us
+                                // bitmask loop); skipping it after paint/rim/partial applies hid bumpers!
+                                ctx.esp = scratch_va;
+                                ctx.ecx = veh_model;
+                                X86_PUSH32(0u);
+                                sub_000F8100(ctx, base);
                             }
                             saved.Restore(ctx);
                             g_online_racer_patch.slot_visual_pending[hc.slot_idx] = false;
                             g_online_racer_patch.slot_visual_needs_bodykit[hc.slot_idx] = false;
+                            g_online_racer_patch.slot_masks_inited[hc.slot_idx] = true;
                             g_online_racer_patch.slot_visual_dirty_mask[hc.slot_idx] = 0u;
                             ++visual_applies_this_frame;
+                        }
+                    } else if (!g_online_racer_patch.slot_masks_inited[hc.slot_idx]) {
+                        // Ensure initial spawned remote car has its full bumper/bodykit mask populated on frame 0!
+                        const uint32_t veh_model = safe_mem::Read32(hc.veh_car_va + 0x0Cu, 0u);
+                        if (veh_model && safe_mem::CanAccess(veh_model + 0x2F4u, 4u) &&
+                            safe_mem::Read32(veh_model + 0x2F0u, 0u) != 0u) {
+                            const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+                            const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
+                            if (scratch_va >= 0x10000u && safe_mem::CanAccess(scratch_va - 0x400u, 0x480u)) {
+                                ctx.esp = scratch_va;
+                                ctx.ecx = veh_model;
+                                X86_PUSH32(0u);
+                                sub_000F8100(ctx, base);
+                            }
+                            saved.Restore(ctx);
+                            g_online_racer_patch.slot_masks_inited[hc.slot_idx] = true;
                         }
                     }
                 }
@@ -5609,7 +5627,7 @@ struct ScopedDynamicRemoteCarDraw {
                 ? FindOnlineSlotByVeh(veh_va)
                 : nullptr;
 
-        if (pass_flags == 0x100u && (game::Opt().online_mode || g_online_extra_slot_count > 0u)) {
+        if (pass_flags == 0x100u) {
             const uint32_t city_lvl = safe_mem::Read32(0x0050715Cu, 0u);
             const uint32_t vp_idx = (city_lvl && safe_mem::CanAccess(city_lvl + 0x454u, 4u))
                                         ? safe_mem::Read32(city_lvl + 0x454u, 0u)
@@ -5628,10 +5646,25 @@ struct ScopedDynamicRemoteCarDraw {
                         }
                     }
                     const uint8_t target_lod =
-                        (slot && slot->dist_cam >= 45.0f && has_lod1) ? 1u : 0u;
+                        (slot && slot->dist_cam >= 65.0f && has_lod1) ? 1u : 0u;
                     lod_byte_va = va;
                     saved_lod_byte = cur_lod;
                     WriteByteFlag(va, target_lod);
+                }
+            }
+            // Keep vehPartCull ([veh_model_va + 0x6C]) entries marked visible on pass 0x100u for ALL cars
+            // so stale plane-culling bytes never hide front/rear bumpers, skirts, hoods, or spoilers!
+            if (safe_mem::CanAccess(veh_model_va + 0x6Cu, 4u)) {
+                const uint32_t part_cull = safe_mem::Read32(veh_model_va + 0x6Cu, 0u);
+                if (part_cull && safe_mem::CanAccess(part_cull, 8u)) {
+                    const int32_t cnt = static_cast<int32_t>(safe_mem::Read32(part_cull, 0u));
+                    const uint32_t arr = safe_mem::Read32(part_cull + 4u, 0u);
+                    if (cnt > 0 && cnt <= 32 && arr != 0u &&
+                        safe_mem::CanAccess(arr, static_cast<uint32_t>(cnt) * 8u)) {
+                        for (int32_t i = 0; i < cnt; ++i) {
+                            kernel::W32(arr + static_cast<uint32_t>(i) * 8u, 0x01010101u);
+                        }
+                    }
                 }
             }
         }
@@ -5640,22 +5673,6 @@ struct ScopedDynamicRemoteCarDraw {
         if (!slot->bound) {
             skip_draw = true;
             return;
-        }
-
-        // Keep remote car vehPartCull ([veh_model_va + 0x6C]) entries marked visible on pass 0x100u so stale
-        // plane-culling bytes (left 0 while parked/sleeping) never clear front/rear bumpers from mask_0x24!
-        if (pass_flags == 0x100u && safe_mem::CanAccess(veh_model_va + 0x6Cu, 4u)) {
-            const uint32_t part_cull = safe_mem::Read32(veh_model_va + 0x6Cu, 0u);
-            if (part_cull && safe_mem::CanAccess(part_cull, 8u)) {
-                const int32_t cnt = static_cast<int32_t>(safe_mem::Read32(part_cull, 0u));
-                const uint32_t arr = safe_mem::Read32(part_cull + 4u, 0u);
-                if (cnt > 0 && cnt <= 32 && arr != 0u &&
-                    safe_mem::CanAccess(arr, static_cast<uint32_t>(cnt) * 8u)) {
-                    for (int32_t i = 0; i < cnt; ++i) {
-                        kernel::W32(arr + static_cast<uint32_t>(i) * 8u, 0x01010101u);
-                    }
-                }
-            }
         }
 
         const float dist = slot->dist_cam;
@@ -6427,6 +6444,18 @@ X86_FUNC(sub_00113500) {
         game::cheats::WriteByteFlag(ctx.ecx + 0x419u, 0u);
     }
     __imp__sub_00113500(ctx, base);
+}
+
+// vehCarModel::UpdatePartCull (__thiscall void sub_000FC6B0() [ret 0]):
+// MC3's native Networking mode ([0x0053F2D4] == 5, verified at 0x000FE395 in sub_000FDC60) EXPLICITLY
+// skips sub_000FC6B0 so angle/distance part-culling never hides front/rear bumpers, skirts, hoods, or
+// spoilers in multiplayer! Mirror that exact native networking behavior in Career Cruise Multiplayer.
+X86_FUNC(sub_000FC6B0) {
+    if (game::Opt().online_mode || game::cheats::g_online_extra_slot_count > 0u) {
+        ctx.esp += 4u;  // __thiscall ret 0
+        return;
+    }
+    __imp__sub_000FC6B0(ctx, base);
 }
 
 // vehCarModel::Draw (__thiscall void sub_000FDC60(uint32_t pass_flags) [ret 0x04]):

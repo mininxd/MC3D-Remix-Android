@@ -2582,12 +2582,10 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                 if (matched >= 6) {
                     va.custom_b64 = online::SanitizeCustomB64Token(custom_buf);
                 }
-                auto pmit = online::g_premanifest_vehicles.find(static_cast<uint32_t>(vpid));
-                if (pmit != online::g_premanifest_vehicles.end()) {
-                    pmit->second = va;
-                }
+                online::g_premanifest_vehicles[static_cast<uint32_t>(vpid)] = va;
                 online::g_peer_vehicles[static_cast<uint32_t>(vpid)] = std::move(va);
             }
+            online::g_premanifest_cv.notify_all();
         }
     } else if (msg.rfind("PEER ", 0) == 0 || msg.rfind("PLAYER_JOINED ", 0) == 0) {
         const size_t prefix_len = (msg[0] == 'P' && msg[1] == 'E') ? 5u : 14u;
@@ -2941,7 +2939,7 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                     if (has_zone &&
                         online::g_online_race_session_active.load(std::memory_order_acquire) &&
                         online::g_online_race_session_id.load(std::memory_order_relaxed) == static_cast<uint16_t>(rid_raw) &&
-                        online::g_online_race_session_members.find(sender_pid) != online::g_online_race_session_members.end()) {
+                        online::g_online_race_member_ids.find(sender_pid) != online::g_online_race_member_ids.end()) {
                         online::g_online_race_session_disable_specials.store(true, std::memory_order_release);
                     }
                 }
