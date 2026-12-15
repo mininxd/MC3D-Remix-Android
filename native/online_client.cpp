@@ -889,10 +889,28 @@ void SetLocalVehicleInfo(const VehicleAppearance& info) {
 void CollectKnownPeerVehicles(std::vector<VehicleAppearance>& out) {
     out.clear();
     if (!g_online_enabled.load(std::memory_order_relaxed) || !IsConnected()) return;
+    std::unordered_set<uint32_t> active_race_members;
+    if (g_online_race_session_active.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> rlock(g_race_room_mu);
+        active_race_members = g_online_race_member_ids;
+    }
+    const uint32_t my_id = PlayerId();
     std::lock_guard<std::mutex> lock(g_cruise_mu);
     out.reserve(g_peer_vehicles.size());
+    // When launching an online race, prioritize actual joined race participants FIRST so their exact
+    // car models & customizations are guaranteed to be preloaded into the race grid slots.
+    if (!active_race_members.empty()) {
+        for (const auto& [pid, veh] : g_peer_vehicles) {
+            if (pid == my_id || veh.model.empty()) continue;
+            if (active_race_members.find(pid) == active_race_members.end()) continue;
+            auto bit = g_peer_bot_modes.find(pid);
+            if (bit != g_peer_bot_modes.end() && bit->second >= 0) continue;
+            out.push_back(veh);
+        }
+    }
     for (const auto& [pid, veh] : g_peer_vehicles) {
-        if (veh.model.empty()) continue;
+        if (pid == my_id || veh.model.empty()) continue;
+        if (!active_race_members.empty() && active_race_members.find(pid) != active_race_members.end()) continue;
         // Prioritize real human peers (skip known server bots if any)
         auto bit = g_peer_bot_modes.find(pid);
         if (bit != g_peer_bot_modes.end() && bit->second >= 0) continue;

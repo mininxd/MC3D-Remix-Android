@@ -148,7 +148,10 @@ X86_EXTERN_FUNC(__imp__sub_001D71C0);
 X86_EXTERN_FUNC(__imp__sub_001D8F20);
 X86_EXTERN_FUNC(__imp__sub_002C8DC0);
 X86_EXTERN_FUNC(__imp__sub_000D29E0);
+X86_EXTERN_FUNC(__imp__sub_002774B0);
+X86_EXTERN_FUNC(__imp__sub_00277530);
 X86_EXTERN_FUNC(__imp__sub_00277AE0);
+X86_EXTERN_FUNC(__imp__sub_0027F030);
 X86_EXTERN_FUNC(sub_002D3FD0);
 
 namespace game::cheats {
@@ -1680,6 +1683,7 @@ struct OnlineCruiseRacerPatch {
     uint32_t alloc_opps_raw_va = 0u;
     uint32_t alloc_vdata_va = 0u;
     uint32_t alloc_stats_raw_va = 0u;
+    std::string local_player_model;
     std::string slot_models[32];
     bool slot_is_suv[32]{};
     uint8_t slot_paint_finish[32]{};
@@ -1841,9 +1845,9 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     }
 
     // Guard MC3's fixed Xbox resource heap ([0x0052B488] sysMemSimpleAllocator: +0x0C cap, +0x10 used):
-    // Loading 6-8 distinct full-detail mcRacer models during Career Cruise init can exhaust the heap right
-    // before hudmap.xbpf loads (sub_001B4740 OOM Quitf). Reserve >= 10 MB headroom and cap unique extra
-    // models (slots reusing player_model or an already-loaded model share geometry/textures for near-0 RAM).
+    // In normal Career Cruise / MP race init, MC3 typically has 5.5-6.5 MB free right before mcRacerManager::Init.
+    // hudmap.xbpf + post-init allocations need ~1.5-2.0 MB, and each unique car .xbpf needs ~1.1-1.3 MB.
+    // During an online race, we already disabled all 4-5 stock AI bots, freeing substantial car-model budget.
     uint32_t heap_free_bytes = 0u;
     uint32_t max_unique_extra_models = 3u;
     const uint32_t sys_alloc = safe_mem::Read32(0x0052B488u, 0u);
@@ -1852,17 +1856,23 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
         const uint32_t heap_used = safe_mem::Read32(sys_alloc + 0x10u, 0u);
         if (heap_cap > heap_used) {
             heap_free_bytes = heap_cap - heap_used;
-            constexpr uint32_t kMinCityLoadReserve = 10u * 1024u * 1024u;
-            constexpr uint32_t kBytesPerUniqueCarModel = 2u * 1024u * 1024u;
-            if (heap_free_bytes <= kMinCityLoadReserve) {
-                // Heap already tight: only allow slots reusing already-loaded player_model and cap total extra slots.
+            const uint32_t min_city_load_reserve =
+                is_online_race_session ? (1536u * 1024u) : (2200u * 1024u);
+            const uint32_t bytes_per_unique_car =
+                is_online_race_session ? (1150u * 1024u) : (1250u * 1024u);
+            if (heap_free_bytes <= min_city_load_reserve) {
+                // Critically tight heap: reuse already-loaded player_model (with distinct stock paint) to prevent OOM.
                 max_unique_extra_models = 0u;
                 extra_count = std::min<uint32_t>(extra_count, 3u);
             } else {
-                const uint32_t budget_models = (heap_free_bytes - kMinCityLoadReserve) / kBytesPerUniqueCarModel;
-                max_unique_extra_models = std::min<uint32_t>(3u, budget_models);
-                if (heap_free_bytes < 14u * 1024u * 1024u) {
-                    extra_count = std::min<uint32_t>(extra_count, 5u);
+                const uint32_t budget_models = (heap_free_bytes - min_city_load_reserve) / bytes_per_unique_car;
+                max_unique_extra_models = std::min<uint32_t>(3u, std::max<uint32_t>(1u, budget_models));
+                if (!is_online_race_session) {
+                    if (heap_free_bytes < 7u * 1024u * 1024u) {
+                        extra_count = std::min<uint32_t>(extra_count, 4u);
+                    } else if (heap_free_bytes < 14u * 1024u * 1024u) {
+                        extra_count = std::min<uint32_t>(extra_count, 5u);
+                    }
                 }
             }
         }
@@ -1988,11 +1998,27 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     // Construct clean same-class mcVehicleData + roaming Hookman/Cruise AI entries for extra slots
     // (prioritizing known online peers' exact car models & paint when already present in the city,
     // while capping unique extra models to max_unique_extra_models so MC3's fixed Xbox heap never OOMs).
+    // NEVER clone local_veh.custom_b64 onto extra slots, and prefer distinct car models != player_model
+    // so remote players never appear as identical clones of the local player's customized car!
+    std::vector<std::string> distinct_candidates;
+    distinct_candidates.reserve(candidates.size());
+    for (const auto& c : candidates) {
+        if (c != player_model) {
+            distinct_candidates.push_back(c);
+        }
+    }
+    if (distinct_candidates.empty()) {
+        distinct_candidates = candidates;
+    }
+
     std::vector<std::string> unique_extra_models;
     auto is_model_loaded = [&](const std::string& m) -> bool {
         if (m == player_model) return true;
         return std::find(unique_extra_models.begin(), unique_extra_models.end(), m) != unique_extra_models.end();
     };
+    const bool keep_stock_player_model_last_slot =
+        (!is_online_race_session && extra_count >= 3u && max_unique_extra_models >= 2u &&
+         peer_veh_targets.size() + 1u < extra_count);
     for (uint32_t e = 0; e < extra_count; ++e) {
         const uint32_t slot = effective_orig_count + e;
         const uint32_t vdata_va = new_vdata_va + e * 0x108u;
@@ -2000,8 +2026,8 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
 
         std::string model;
         std::string custom_b64;
-        uint32_t paint_finish = e & 1u;
-        uint32_t paint_color = (e * 2u + 1u) % 7u;
+        uint32_t paint_finish = (e + 1u) & 1u;
+        uint32_t paint_color = (local_veh.paint_color + e * 2u + 1u) % 7u;
         uint32_t rim_id = 0u;
         if (e < peer_veh_targets.size()) {
             const std::string& pm = peer_veh_targets[e].model;
@@ -2018,15 +2044,12 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
                 paint_finish = peer_veh_targets[e].paint_finish;
                 paint_color = peer_veh_targets[e].paint_color;
             }
-        } else if (e == peer_veh_targets.size()) {
-            // Keep one slot matching the local player's car model so friends cruising in the same car match immediately
+        } else if (keep_stock_player_model_last_slot && (e + 1u == extra_count)) {
+            // Keep one clean STOCK player_model slot (distinct neutral paint, NEVER local_veh.custom_b64)
+            // so if a friend actually drives the same car model, SyncLiveRemoteSlotVData applies THEIR mods!
             model = player_model;
-            paint_finish = local_veh.paint_finish;
-            paint_color = local_veh.paint_color;
-            rim_id = local_veh.rim_id;
-            custom_b64 = local_veh.custom_b64;
         } else {
-            const std::string& cand = candidates[(e * 3u + 1u) % candidates.size()];
+            const std::string& cand = distinct_candidates[(e * 3u + 1u) % distinct_candidates.size()];
             if (is_model_loaded(cand) || unique_extra_models.size() < max_unique_extra_models) {
                 model = cand;
             } else {
@@ -2158,14 +2181,16 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     g_online_racer_patch.orig_has_opp = orig_has_opp;
     g_online_racer_patch.alloc_opps_raw_va = new_opps_raw_va;
     g_online_racer_patch.alloc_vdata_va = new_vdata_va;
+    g_online_racer_patch.alloc_stats_raw_va = new_stats_raw_va;
+    g_online_racer_patch.local_player_model = player_model;
     game::objlog::LogOnlineEvent(
         false, "PREP_RACERS",
         (static_cast<uint64_t>(orig_count) << 16) ^ (static_cast<uint64_t>(extra_count) << 8) ^
             static_cast<uint64_t>(unique_extra_models.size()),
-        "orig=%u extra=%u uniq=%zu maxUniq=%u heapFree=%uKB playerModel=%s",
+        "orig=%u extra=%u uniq=%zu maxUniq=%u peers=%zu race=%d heapFree=%uKB playerModel=%s",
         orig_count, extra_count, unique_extra_models.size(), max_unique_extra_models,
+        peer_veh_targets.size(), is_online_race_session ? 1 : 0,
         heap_free_bytes / 1024u, player_model.c_str());
-    g_online_racer_patch.alloc_stats_raw_va = new_stats_raw_va;
 
     online::LogNet("INFO", "RACER",
                    "Spawned %u extra same-class MC3 race cars (total=%u, orig=%u, limit=%u, player='%s', class=%u, bike=%d, pool=%zu)",
@@ -3319,6 +3344,8 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
 
                     float score = 20000.0f;
                     // Strongly prefer slots whose loaded MC3 car model & paint match the remote player's VEH_INFO!
+                    // If a peer drives a DIFFERENT car from the local player, penalize local_player_model slots
+                    // so they pick another distinct preloaded car instead of looking like the player's own car.
                     if (peer.bot_mode < 0 && !peer.vehicle.model.empty() && slot < 32u) {
                         if (g_online_racer_patch.slot_models[slot] == peer.vehicle.model) {
                             score += 50000.0f;
@@ -3332,6 +3359,10 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                             if (g_online_racer_patch.slot_paint_finish[slot] == peer.vehicle.paint_finish) {
                                 score += 2000.0f;
                             }
+                        } else if (!g_online_racer_patch.local_player_model.empty() &&
+                                   peer.vehicle.model != g_online_racer_patch.local_player_model &&
+                                   g_online_racer_patch.slot_models[slot] == g_online_racer_patch.local_player_model) {
+                            score -= 15000.0f;
                         }
                     }
                     if (have_local) {
@@ -3579,12 +3610,51 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                     const uint32_t slot_vdata_va =
                         g_online_racer_patch.alloc_vdata_va +
                         (hc.slot_idx - g_online_racer_patch.online_slot_start) * 0x108u;
+                    bool need_apply_model_visuals = false;
                     if (game::online_visuals::SyncLiveRemoteSlotVData(
                             base, slot_vdata_va, g_online_racer_patch.slot_models[hc.slot_idx],
                             peer.vehicle, g_online_racer_patch.slot_custom_b64[hc.slot_idx],
                             peer.player_id)) {
-                        // Re-apply MC3's native vehCarModel::ApplyCustomData (sub_000F96C0) on the exact same-model
-                        // slot so bumpers, skirts, hoods, spoilers & paint rebuild cleanly with zero broken geometry!
+                        g_online_racer_patch.slot_paint_finish[hc.slot_idx] = peer.vehicle.paint_finish;
+                        g_online_racer_patch.slot_paint_color[hc.slot_idx] = peer.vehicle.paint_color;
+                        need_apply_model_visuals = true;
+                    } else if (!peer.vehicle.model.empty() &&
+                               g_online_racer_patch.slot_models[hc.slot_idx] != peer.vehicle.model &&
+                               (g_online_racer_patch.slot_paint_finish[hc.slot_idx] != peer.vehicle.paint_finish ||
+                                g_online_racer_patch.slot_paint_color[hc.slot_idx] != peer.vehicle.paint_color) &&
+                               safe_mem::CanAccess(slot_vdata_va, 0x108u)) {
+                        // Peer joined mid-cruise in an unpreloaded model: sync paint finish & color safely
+                        // via SetPart(4/5) without touching bodykit/bumper indices so geometry stays 100% intact.
+                        const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+                        const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
+                        if (scratch_va >= 0x10000u && safe_mem::CanAccess(scratch_va - 256u, 384u)) {
+                            ctx.esp = scratch_va;
+                            X86_PUSH32(0u);
+                            X86_PUSH32(static_cast<uint32_t>(peer.vehicle.paint_finish));
+                            X86_PUSH32(0u);
+                            X86_PUSH32(4u);
+                            ctx.ecx = slot_vdata_va;
+                            X86_PUSH32(0u);
+                            sub_00272020(ctx, base);
+
+                            ctx.esp = scratch_va;
+                            X86_PUSH32(0u);
+                            X86_PUSH32(static_cast<uint32_t>(peer.vehicle.paint_color));
+                            X86_PUSH32(0u);
+                            X86_PUSH32(5u);
+                            ctx.ecx = slot_vdata_va;
+                            X86_PUSH32(0u);
+                            sub_00272020(ctx, base);
+
+                            g_online_racer_patch.slot_paint_finish[hc.slot_idx] = peer.vehicle.paint_finish;
+                            g_online_racer_patch.slot_paint_color[hc.slot_idx] = peer.vehicle.paint_color;
+                            need_apply_model_visuals = true;
+                        }
+                        saved.Restore(ctx);
+                    }
+                    if (need_apply_model_visuals) {
+                        // Re-apply MC3's native vehCarModel::ApplyCustomData (sub_000F96C0) so bumpers,
+                        // skirts, hoods, spoilers & paint rebuild cleanly with zero broken geometry!
                         const uint32_t veh_model = safe_mem::Read32(hc.veh_car_va + 0x0Cu, 0u);
                         if (veh_model && safe_mem::CanAccess(veh_model + 0x2F4u, 4u) &&
                             safe_mem::Read32(veh_model + 0x2F0u, 0u) != 0u) {
@@ -7897,12 +7967,162 @@ X86_FUNC(sub_000D29E0) {
     __imp__sub_000D29E0(ctx, base);
 }
 
+// Persistent synthetic mcCareerRaceEntry (0x4C bytes) for hosted online races that don't exist in the
+// guest's local career save. Prevents NULL dereferences in sub_001DF040 (0x001E36FC), sub_001E4190,
+// and other career-race callers of sub_0027F030 after ScopedOnlineHostedCareerEntries restores [cmgr+0xA5C].
+namespace {
+thread_local uint32_t t_synthetic_online_race_entry_va = 0u;
+
+bool CareerEntryExistsByRaceId(uint32_t career_mgr, uint16_t race_id) {
+    if (!career_mgr || race_id == 0u || !game::safe_mem::CanAccess(career_mgr + 0xA5Cu, 8u)) return false;
+    const uint32_t ab = game::safe_mem::Read32(career_mgr + 0xA5Cu, 0u);
+    const uint32_t ae = game::safe_mem::Read32(career_mgr + 0xA60u, 0u);
+    if (!ab || ae <= ab || (ae - ab) > kCareerRaceEntryBytes * 512u) return false;
+    const uint32_t cnt = (ae - ab) / kCareerRaceEntryBytes;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        const uint32_t eva = ab + i * kCareerRaceEntryBytes;
+        if (!game::safe_mem::CanAccess(eva, 0x06u)) break;
+        if (game::safe_mem::Read16(eva + 0x04u, 0u) == race_id) return true;
+    }
+    return false;
+}
+
+uint32_t GetOrBuildSyntheticOnlineRaceEntry(X86Context& ctx, uint8_t* base,
+                                            uint32_t career_mgr, uint16_t race_id) {
+    if (!base || !career_mgr) return 0u;
+    if (t_synthetic_online_race_entry_va == 0u ||
+        !game::safe_mem::CanAccess(t_synthetic_online_race_entry_va, kCareerRaceEntryBytes)) {
+        t_synthetic_online_race_entry_va = game::cheats::GuestMalloc(ctx, base, kCareerRaceEntryBytes);
+    }
+    if (t_synthetic_online_race_entry_va == 0u ||
+        !game::safe_mem::CanAccess(t_synthetic_online_race_entry_va, kCareerRaceEntryBytes)) {
+        return 0u;
+    }
+
+    // Copy a real optional race entry template (story_id < 0 && club_id < 0) so all internal floats
+    // (especially +0x14, +0x18 divisor in sub_001E4190, and +0x25 difficulty byte in sub_001DF040) are valid!
+    uint32_t template_va = 0u;
+    if (game::safe_mem::CanAccess(career_mgr + 0xA5Cu, 8u)) {
+        const uint32_t ab = game::safe_mem::Read32(career_mgr + 0xA5Cu, 0u);
+        const uint32_t ae = game::safe_mem::Read32(career_mgr + 0xA60u, 0u);
+        if (ab && ae > ab && (ae - ab) <= kCareerRaceEntryBytes * 512u) {
+            const uint32_t cnt = (ae - ab) / kCareerRaceEntryBytes;
+            uint32_t first_valid_va = 0u;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const uint32_t eva = ab + i * kCareerRaceEntryBytes;
+                if (!game::safe_mem::CanAccess(eva, kCareerRaceEntryBytes)) break;
+                if (first_valid_va == 0u) first_valid_va = eva;
+                const int8_t st = static_cast<int8_t>(game::safe_mem::Read8(eva + 0x09u, 0xFFu));
+                const int8_t cl = static_cast<int8_t>(game::safe_mem::Read8(eva + 0x0Au, 0xFFu));
+                if (st < 0 && cl < 0) {
+                    template_va = eva;
+                    break;
+                }
+            }
+            if (template_va == 0u) template_va = first_valid_va;
+        }
+    }
+
+    const uint32_t dst_va = t_synthetic_online_race_entry_va;
+    if (template_va != 0u) {
+        std::memcpy(base + dst_va, base + template_va, kCareerRaceEntryBytes);
+    } else {
+        std::memset(base + dst_va, 0, kCareerRaceEntryBytes);
+        base[dst_va + 0x25u] = 1u;
+    }
+
+    // Ensure [dst_va + 0x18] float divisor is strictly non-zero (sub_001E4190 @ 001E41A7 divides by it).
+    float div_val = 0.0f;
+    const uint32_t div_bits = game::safe_mem::Read32(dst_va + 0x18u, 0u);
+    std::memcpy(&div_val, &div_bits, sizeof(float));
+    if (!std::isfinite(div_val) || std::fabs(div_val) < 0.01f) {
+        const float one_f = 1.0f;
+        uint32_t one_bits = 0u;
+        std::memcpy(&one_bits, &one_f, sizeof(float));
+        kernel::W32(dst_va + 0x14u, one_bits);
+        kernel::W32(dst_va + 0x18u, one_bits);
+    }
+
+    uint16_t active_rid = 0u;
+    int8_t active_city = -1;
+    int16_t active_loc = -1;
+    if (!online::GetActiveOnlineRaceMeta(active_rid, active_city, active_loc)) {
+        active_rid = t_pending_launch_race_id;
+        active_city = t_pending_launch_city;
+        active_loc = t_pending_launch_loc_idx;
+    }
+    if (active_city < 0 || active_city >= 8) {
+        const uint32_t city_ptr = game::safe_mem::Read32(0x0053F2E0u, 0u);
+        const int32_t cc = city_ptr ? static_cast<int32_t>(game::safe_mem::Read32(city_ptr, 0u)) : 0;
+        active_city = (cc >= 0 && cc < 8) ? static_cast<int8_t>(cc) : 0;
+    }
+    if (active_loc < 0) active_loc = 0;
+
+    kernel::W16(dst_va + 0x04u, (race_id != 0u) ? race_id : active_rid);
+    kernel::W16(dst_va + 0x06u, static_cast<uint16_t>(active_loc));
+    base[dst_va + 0x08u] = static_cast<uint8_t>(active_city);
+    base[dst_va + 0x09u] = 0xFFu;  // story_id = -1 (optional race)
+    base[dst_va + 0x0Au] = 0xFFu;  // club_id = -1 (optional race)
+    return dst_va;
+}
+}  // namespace
+
 // Wrap mcProfileManager::LoadCareerRace (sub_00277AE0: __thiscall ret 0x04) with ScopedOnlineHostedCareerEntries
 // so guests loading a hosted online race that doesn't exist in their career save ALWAYS resolve the host's
 // exact (city, loc_idx) track entry during the loading transition!
 X86_FUNC(sub_00277AE0) {
     ScopedOnlineHostedCareerEntries hosted_guard(ctx, base, true);
     __imp__sub_00277AE0(ctx, base);
+}
+
+// Wrap mcCareerManager::GetCurrentRaceEntry (sub_0027F030: __thiscall ret 0):
+// During an online race loaded from a synthetic hosted room ID (not in the guest's career save array),
+// __imp__sub_0027F030 returns NULL -> sub_001DF040 (0x001E36FC) & sub_001E4190 crash with SIGSEGV at [0x25].
+// Return our valid synthetic optional-race entry instead so every race-init/HUD/AI query succeeds cleanly!
+X86_FUNC(sub_0027F030) {
+    const uint32_t career_mgr = ctx.ecx;
+    __imp__sub_0027F030(ctx, base);
+    if (ctx.eax == 0u && career_mgr != 0u &&
+        (online::IsInOnlineRaceSession() || t_pending_launch_race_id != 0u)) {
+        const uint16_t cur_rid = game::safe_mem::Read16(career_mgr + 0x58u, 0u);
+        if (cur_rid != 0u) {
+            const uint32_t syn = GetOrBuildSyntheticOnlineRaceEntry(ctx, base, career_mgr, cur_rid);
+            if (syn != 0u) {
+                ctx.eax = syn;
+            }
+        }
+    }
+}
+
+// Guard mcProfileManager career-race completion handlers (sub_002774B0 & sub_00277530, both __thiscall ret 0):
+// Both call sub_0027EFF0 -> sub_0027F010 without checking for index == -1 (0xFFFFFFFF), which would read
+// [arr_begin - 0x4C] and crash/corrupt memory when finishing a synthetic hosted race not in the player's save.
+X86_FUNC(sub_002774B0) {
+    const uint32_t prof_mgr = ctx.ecx;
+    if (prof_mgr != 0u && game::safe_mem::CanAccess(prof_mgr + 0x36u, 1u)) {
+        const uint32_t cmgr = game::safe_mem::Read32(prof_mgr + 0x0Cu, 0u);
+        const uint16_t rid = game::safe_mem::Read16(prof_mgr + 0x34u, 0u);
+        if (cmgr != 0u && rid != 0u && !CareerEntryExistsByRaceId(cmgr, rid)) {
+            ctx.esp += 4u;  // __thiscall ret 0
+            return;
+        }
+    }
+    __imp__sub_002774B0(ctx, base);
+}
+
+X86_FUNC(sub_00277530) {
+    const uint32_t prof_mgr = ctx.ecx;
+    if (prof_mgr != 0u && game::safe_mem::CanAccess(prof_mgr + 0x10u, 1u)) {
+        const uint32_t cmgr = game::safe_mem::Read32(prof_mgr + 0x0Cu, 0u);
+        const uint16_t rid = (cmgr != 0u && game::safe_mem::CanAccess(cmgr + 0x5Au, 1u))
+                                 ? game::safe_mem::Read16(cmgr + 0x58u, 0u)
+                                 : 0u;
+        if (cmgr != 0u && rid != 0u && !CareerEntryExistsByRaceId(cmgr, rid)) {
+            ctx.esp += 4u;  // __thiscall ret 0
+            return;
+        }
+    }
+    __imp__sub_00277530(ctx, base);
 }
 
 // Fair-play specials control during live 2+ player multiplayer races:
