@@ -586,7 +586,7 @@ void Render(float* out, uint32_t frames) {
     float rev_peak = 0.0f;
     {
         std::unique_lock<SoundMutex> lock(g_lock, std::defer_lock);
-        if (lock.try_lock_for(std::chrono::milliseconds(8))) {
+        if (lock.try_lock_for(std::chrono::milliseconds(15))) {
             const int64_t now_ms = NowMs();
             for (auto& slot : g_voices) {
                 Voice& v = *slot.voice;
@@ -641,7 +641,7 @@ void Start() {
     // gameplay frames (16-33ms) never race guest XACT/radio callbacks while loading-screen stalls
     // recover quickly without stream underruns.
     StartHostThread("dsound", [](X86Context& ctx) {
-        constexpr int64_t kStalePumpMs = 18;
+        constexpr int64_t kStalePumpMs = 90;
         for (;;) {
             std::vector<Done> done;
             {

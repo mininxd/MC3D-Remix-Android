@@ -97,6 +97,7 @@ STREAM(SetFormat, 2) {
     v.block = -1;
     v.spare_block = -1;
     v.stopping = false;
+    v.stopping_since_ms = 0;
     v.pkts_since_reset = 0u;
     v.rebuffering = false;
     v.rebuffer_start_ms = 0;
@@ -170,10 +171,15 @@ HLE_STDCALL(CDirectSoundStream_Process, 3) {
             Voice& v = *vp;
             if (pk.size == 0u) {
                 Complete(v, pk, 0);
-            } else if (v.stopping) {
+            } else if (v.stopping &&
+                       (v.stopping_since_ms == 0 || (NowMs() - v.stopping_since_ms) < 150)) {
                 game::objlog::RecordAudioPacketEvent(2);
                 Complete(v, pk, kFlushed);
             } else {
+                if (v.stopping) {
+                    v.stopping = false;
+                    v.stopping_since_ms = 0;
+                }
                 if (bad_packet) {
                     char msg[128];
                     std::snprintf(msg, sizeof(msg), "bad_packet data=0x%08X size=%u", pk.data, pk.size);
@@ -193,7 +199,7 @@ HLE_STDCALL(CDirectSoundStream_Process, 3) {
                 ++v.pkts_since_reset;
                 v.packets.push_back(std::move(pk));
                 if (v.rebuffering) {
-                    const uint32_t target_pkts = std::min<uint32_t>(v.max_packets, 3u);
+                    const uint32_t target_pkts = std::min<uint32_t>(v.max_packets, 2u);
                     if (v.packets.size() >= target_pkts || v.max_packets < 2u) {
                         v.rebuffering = false;
                         v.rebuffer_start_ms = 0;
@@ -216,12 +222,15 @@ STREAM(Discontinuity, 1) {
     return 0;
 }
 STREAM(Flush, 1) {
+    v.stopping = false;
+    v.stopping_since_ms = 0;
     FlushStream(v);
     return 0;
 }
 STREAM(FlushEx, 4) {
     if (a[3] & 0x6u) {  // DSFLUSHEX_ENVELOPE (0x2) | DSFLUSHEX_ENVELOPE2 (0x4)
         v.stopping = true;
+        v.stopping_since_ms = NowMs();
     }
     if (a[3] && !v.active) return 0;
     FlushStream(v);
@@ -231,7 +240,10 @@ STREAM(Pause, 2) {
     // DSSTREAMPAUSE_RESUME=0, DSSTREAMPAUSE_PAUSE=1, DSSTREAMPAUSE_PAUSEEX=2 (bitmask, e.g. 3 = both)
     v.paused = (a[1] & 1u) != 0u;
     v.sync = (a[1] & 2u) != 0u;
-    if (a[1] == 0u) v.stopping = false;
+    if (a[1] == 0u) {
+        v.stopping = false;
+        v.stopping_since_ms = 0;
+    }
     return 0;
 }
 STREAM(SetVolume, 2) {

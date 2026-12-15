@@ -33,13 +33,15 @@ constexpr uint32_t kOutputSurround = 2;
 constexpr uint32_t kOutputMono = 3;
 void SetOutputMode(uint32_t mode);
 // audio engine setting, any thread; switches the active native output backend cleanly
-constexpr uint32_t kEngineAuto = 0;      // prioritizes OpenSL ES first, falls back to AAudio
-constexpr uint32_t kEngineOpenSLES = 1;  // native Android NDK OpenSL ES
+// (numeric ID 0 = OpenSL ES default, 2 = AAudio for seamless migration from earlier configs)
+constexpr uint32_t kEngineOpenSLES = 0;  // native Android NDK OpenSL ES (default)
 constexpr uint32_t kEngineAAudio = 2;    // native Android NDK blocking AAudio
 void SetAudioEngine(uint32_t engine);
 uint32_t GetAudioEngine();
 // any thread: paused, the output stops and the mixer is not run, so every voice and stream keeps its place
 void SetPaused(bool paused);
+// any thread: cleanly reopen the active output stream (e.g. Android audio route or focus change)
+void RequestReopen(const char* reason);
 // SDL main thread: recover output stream on route/device changes or resume
 void OnDeviceEvent(uint32_t event_type);
 void Tick();

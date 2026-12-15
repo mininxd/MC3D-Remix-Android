@@ -1,11 +1,14 @@
-// Decoupled Android native audio subsystem (zero Oboe dependency):
-// - Producer thread renders 5 ms blocks via sound::Render into a lock-free SPSC ring buffer (40 ms target fill).
-// - Consumer thread drives native Android NDK OpenSL ES (default / highest Auto priority) or blocking AAudio.
-// Completely removes real-time HAL callback mutex contention and eliminates AAudio Exclusive/LowLatency stutter.
+// Decoupled Android native audio subsystem (OpenSL ES default, optional AAudio; zero Oboe/SDL-audio dependency):
+// - Producer thread renders 5 ms blocks via sound::Render into a lock-free SPSC ring buffer (80 ms target fill).
+// - Consumer thread drives native Android NDK OpenSL ES (default, SL_ANDROID_STREAM_MEDIA, 6x10 ms queue)
+//   or blocking AAudio with hardware sample-rate conversion.
+// - Full stream teardown + fresh reopen on pause/resume and Android audio route/focus changes prevents
+//   Android 11-15 zombie/muted HAL sessions, while 1 ms fade ramps eliminate underrun clicks.
 
 #include <SDL3/SDL_events.h>
 #include <SLES/OpenSLES.h>
 #include <SLES/OpenSLES_Android.h>
+#include <SLES/OpenSLES_AndroidConfiguration.h>
 #include <aaudio/AAudio.h>
 #include <jni.h>
 #include <pthread.h>
@@ -30,13 +33,14 @@
 namespace audio {
 namespace {
 
-constexpr uint32_t kMixBlockFrames = 240;     // 5 ms per mixer render step
+constexpr uint32_t kMixBlockFrames = 240;     // 5 ms per mixer render step (smooth 3D gain ramps)
 constexpr uint32_t kOutChunkFrames = 480;     // 10 ms per output buffer write
-constexpr uint32_t kRingFrames = 8192;        // ~170.6 ms SPSC buffer capacity (power of two)
+constexpr uint32_t kRingFrames = 16384;       // ~341 ms SPSC ring capacity (power of two)
 constexpr uint32_t kRingMask = kRingFrames - 1;
-constexpr uint32_t kTargetFillFrames = 1920;  // 40 ms producer target fill
-constexpr uint32_t kLowWaterFrames = 1440;    // 30 ms consumer wakeup threshold
-constexpr uint32_t kOpenSlNumBufs = 4;        // 4 x 10 ms = 40 ms OpenSL ES buffer queue
+constexpr uint32_t kTargetFillFrames = 3840;  // 80 ms producer target fill (absorbs BT/GPU bursts)
+constexpr uint32_t kLowWaterFrames = 2880;    // 60 ms consumer wakeup threshold
+constexpr uint32_t kOpenSlNumBufs = 6;        // 6 x 10 ms = 60 ms OpenSL ES buffer queue
+constexpr uint32_t kFadeRampFrames = 48;      // 1 ms anti-click micro-ramp on underrun/recovery
 
 static_assert((kRingFrames & kRingMask) == 0, "kRingFrames must be power of two");
 
@@ -47,9 +51,11 @@ enum class BackendKind : uint8_t {
 
 enum class RunResult : uint8_t {
     Reopen = 0,
-    Stopped = 1,
-    Error = 2,
-    Stalled = 3,
+    Paused = 1,
+    Stopped = 2,
+    OpenFailed = 3,
+    Error = 4,
+    Stalled = 5,
 };
 
 const char* BackendName(BackendKind kind) {
@@ -115,19 +121,25 @@ private:
     std::array<float, kRingFrames * kChannels> storage_{};
 };
 
+struct OpenSlState {
+    std::mutex mu;
+    std::condition_variable cv;
+    uint32_t free_slots = kOpenSlNumBufs;
+    uint32_t write_slot = 0;
+};
+
 SpscFrameRing g_ring;
 std::function<void(float* out, uint32_t frames)> g_render;
 
 std::atomic<uint32_t> g_mode{kOutputAuto};
-std::atomic<uint32_t> g_engine{kEngineAuto};
+std::atomic<uint32_t> g_engine{kEngineOpenSLES};
 std::atomic<bool> g_surround_active{false};
 std::atomic<bool> g_paused{false};
 std::atomic<bool> g_started{false};
 std::atomic<bool> g_stop{false};
 std::atomic<bool> g_reopen_requested{false};
 std::atomic<bool> g_initial_open_done{false};
-std::atomic<int> g_opensl_stalls{0};
-std::atomic<int> g_aaudio_stalls{0};
+std::atomic<bool> g_mix_sleeping{false};
 
 std::mutex g_mix_mu;
 std::condition_variable g_mix_cv;
@@ -135,16 +147,44 @@ std::mutex g_state_mu;
 std::condition_variable g_state_cv;
 std::mutex g_ready_mu;
 std::condition_variable g_ready_cv;
+std::mutex g_opensl_ptr_mu;
+OpenSlState* g_active_opensl = nullptr;
 
 std::thread g_mix_thread;
 std::thread g_out_thread;
+
+void WakeActiveOpenSl() {
+    std::lock_guard<std::mutex> lock(g_opensl_ptr_mu);
+    if (g_active_opensl) {
+        std::lock_guard<std::mutex> sl_lock(g_active_opensl->mu);
+        g_active_opensl->cv.notify_all();
+    }
+}
+
+void WakeMixer() {
+    if (g_mix_sleeping.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(g_mix_mu);
+        g_mix_cv.notify_one();
+    }
+}
+
+void WakeAllOutputs() {
+    {
+        std::lock_guard<std::mutex> lock(g_state_mu);
+        g_state_cv.notify_all();
+    }
+    WakeActiveOpenSl();
+    {
+        std::lock_guard<std::mutex> lock(g_mix_mu);
+        g_mix_cv.notify_all();
+    }
+}
 
 struct ShutdownGuard {
     ~ShutdownGuard() {
         g_stop.store(true, std::memory_order_release);
         g_paused.store(false, std::memory_order_release);
-        g_mix_cv.notify_all();
-        g_state_cv.notify_all();
+        WakeAllOutputs();
         if (g_mix_thread.joinable()) g_mix_thread.join();
         if (g_out_thread.joinable()) g_out_thread.join();
     }
@@ -177,7 +217,8 @@ inline int16_t FloatToS16(float x) {
     return static_cast<int16_t>(std::lrintf(clamped * 32767.0f));
 }
 
-void RecordMixStats(const float* src6, uint32_t frames, bool mono) {
+// Single-pass 6-channel fold + soft limiter + PCM16 conversion + diagnostic peak/clip/nan stats.
+void FoldToPcm16(const float* src6, int16_t* dst, uint32_t frames, uint32_t out_channels, bool mono) {
     constexpr float kMix3dB = 0.70710678f;
     constexpr float kLfeMix = 0.50f;
     constexpr float kFoldHeadroom = 0.55f;
@@ -185,6 +226,22 @@ void RecordMixStats(const float* src6, uint32_t frames, bool mono) {
     float peak_r = 0.0f;
     uint32_t clipped = 0;
     uint32_t nans = 0;
+
+    if (out_channels == kChannels) {
+        for (uint32_t i = 0; i < frames; ++i) {
+            const float* f = src6 + i * kChannels;
+            int16_t* out = dst + i * kChannels;
+            for (uint32_t c = 0; c < kChannels; ++c) {
+                const float raw = Sanitize(f[c], nans) * kFoldHeadroom;
+                const float lim = SoftLimit(raw, clipped);
+                if (c == FrontLeft) peak_l = std::max(peak_l, std::fabs(raw));
+                if (c == FrontRight) peak_r = std::max(peak_r, std::fabs(raw));
+                out[c] = FloatToS16(lim);
+            }
+        }
+        game::objlog::RecordAudioOutputStats(peak_l, peak_r, clipped, nans);
+        return;
+    }
 
     for (uint32_t i = 0; i < frames; ++i) {
         const float* f = src6 + i * kChannels;
@@ -204,46 +261,10 @@ void RecordMixStats(const float* src6, uint32_t frames, bool mono) {
         }
         peak_l = std::max(peak_l, std::fabs(l));
         peak_r = std::max(peak_r, std::fabs(r));
-        if (std::fabs(l) > 0.99f) ++clipped;
-        if (std::fabs(r) > 0.99f) ++clipped;
+        dst[i * 2] = FloatToS16(SoftLimit(l, clipped));
+        dst[i * 2 + 1] = FloatToS16(SoftLimit(r, clipped));
     }
     game::objlog::RecordAudioOutputStats(peak_l, peak_r, clipped, nans);
-}
-
-void FoldToPcm16(const float* src6, int16_t* dst, uint32_t frames, uint32_t out_channels, bool mono) {
-    constexpr float kMix3dB = 0.70710678f;
-    constexpr float kLfeMix = 0.50f;
-    constexpr float kFoldHeadroom = 0.55f;
-    uint32_t dummy_clip = 0;
-    uint32_t dummy_nan = 0;
-
-    if (out_channels == kChannels) {
-        for (uint32_t i = 0; i < frames * kChannels; ++i) {
-            const float s = SoftLimit(Sanitize(src6[i], dummy_nan) * kFoldHeadroom, dummy_clip);
-            dst[i] = FloatToS16(s);
-        }
-        return;
-    }
-
-    for (uint32_t i = 0; i < frames; ++i) {
-        const float* f = src6 + i * kChannels;
-        const float fl = Sanitize(f[FrontLeft], dummy_nan);
-        const float fr = Sanitize(f[FrontRight], dummy_nan);
-        const float c = Sanitize(f[Centre], dummy_nan);
-        const float sub = Sanitize(f[Sub], dummy_nan);
-        const float bl = Sanitize(f[BackLeft], dummy_nan);
-        const float br = Sanitize(f[BackRight], dummy_nan);
-
-        float l = (fl + kMix3dB * (c + bl) + kLfeMix * sub) * kFoldHeadroom;
-        float r = (fr + kMix3dB * (c + br) + kLfeMix * sub) * kFoldHeadroom;
-        if (mono) {
-            const float m = 0.5f * (l + r);
-            l = m;
-            r = m;
-        }
-        dst[i * 2] = FloatToS16(SoftLimit(l, dummy_clip));
-        dst[i * 2 + 1] = FloatToS16(SoftLimit(r, dummy_clip));
-    }
 }
 
 bool WantSurround(uint32_t mode) {
@@ -257,40 +278,83 @@ void MarkInitialOpenComplete() {
     }
 }
 
-void WaitWhilePaused(const std::function<void()>& on_pause, const std::function<void()>& on_resume) {
-    on_pause();
-    {
-        std::unique_lock<std::mutex> lock(g_state_mu);
-        g_state_cv.wait(lock, [] {
-            return !g_paused.load(std::memory_order_acquire) ||
-                   g_stop.load(std::memory_order_acquire) ||
-                   g_reopen_requested.load(std::memory_order_acquire);
-        });
-    }
-    if (!g_stop.load(std::memory_order_acquire) &&
-        !g_reopen_requested.load(std::memory_order_acquire)) {
-        g_ring.DiscardAll();
-        on_resume();
-    }
-}
+struct ConsumerFadeState {
+    bool in_silence = true;
+    std::array<float, kChannels> last_frame{};
 
-// Fill dst6 from ring buffer cleanly, padding underruns with silence and waking producer when low.
-void PopChunkOrZero(float* dst6, uint32_t frames) {
-    const uint32_t got = g_ring.Pop(dst6, frames);
-    if (got < frames) {
-        std::memset(dst6 + got * kChannels, 0, (frames - got) * kChannels * sizeof(float));
+    void Reset() {
+        in_silence = true;
+        last_frame.fill(0.0f);
     }
-    if (g_ring.AvailableRead() < kLowWaterFrames || got < frames) {
-        g_mix_cv.notify_one();
-    }
-}
-
-struct OpenSlState {
-    std::mutex mu;
-    std::condition_variable cv;
-    uint32_t free_slots = kOpenSlNumBufs;
-    uint32_t write_slot = 0;
 };
+
+// Pop one output chunk from the SPSC ring with 1 ms fade-out/fade-in ramps on underruns so no hard clicks occur.
+void PopChunkSmooth(float* dst6, uint32_t frames, ConsumerFadeState& fade) {
+    const uint32_t got = g_ring.Pop(dst6, frames);
+    if (got == 0) {
+        if (!fade.in_silence) {
+            const uint32_t ramp = std::min(frames, kFadeRampFrames);
+            for (uint32_t i = 0; i < ramp; ++i) {
+                const float g = 1.0f - (static_cast<float>(i + 1) / static_cast<float>(ramp));
+                for (uint32_t c = 0; c < kChannels; ++c) {
+                    dst6[i * kChannels + c] = fade.last_frame[c] * g;
+                }
+            }
+            if (frames > ramp) {
+                std::memset(dst6 + ramp * kChannels, 0, (frames - ramp) * kChannels * sizeof(float));
+            }
+            fade.last_frame.fill(0.0f);
+            fade.in_silence = true;
+        } else {
+            std::memset(dst6, 0, frames * kChannels * sizeof(float));
+        }
+        WakeMixer();
+        return;
+    }
+
+    if (fade.in_silence) {
+        const uint32_t ramp = std::min(got, kFadeRampFrames);
+        for (uint32_t i = 0; i < ramp; ++i) {
+            const float g = static_cast<float>(i + 1) / static_cast<float>(ramp);
+            for (uint32_t c = 0; c < kChannels; ++c) {
+                dst6[i * kChannels + c] *= g;
+            }
+        }
+        fade.in_silence = false;
+    }
+
+    if (got < frames) {
+        // Partial underrun: fade out the tail cleanly before zero-padding the remainder.
+        const uint32_t tail = std::min(got, kFadeRampFrames);
+        const uint32_t tail_start = got - tail;
+        for (uint32_t i = 0; i < tail; ++i) {
+            const float g = 1.0f - (static_cast<float>(i + 1) / static_cast<float>(tail));
+            for (uint32_t c = 0; c < kChannels; ++c) {
+                dst6[(tail_start + i) * kChannels + c] *= g;
+            }
+        }
+        std::memset(dst6 + got * kChannels, 0, (frames - got) * kChannels * sizeof(float));
+        fade.last_frame.fill(0.0f);
+        fade.in_silence = true;
+    } else {
+        std::memcpy(fade.last_frame.data(), dst6 + (frames - 1) * kChannels, kChannels * sizeof(float));
+    }
+
+    if (g_ring.AvailableRead() < kLowWaterFrames || got < frames) {
+        WakeMixer();
+    }
+}
+
+void WaitForInitialPrefill() {
+    for (int i = 0; i < 20 && g_ring.AvailableRead() < kOutChunkFrames * 2 &&
+                    !g_stop.load(std::memory_order_acquire) &&
+                    !g_paused.load(std::memory_order_acquire) &&
+                    !g_reopen_requested.load(std::memory_order_acquire);
+         ++i) {
+        WakeMixer();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
 
 void SLAPIENTRY OpenSlCallback(SLAndroidSimpleBufferQueueItf, void* context) {
     auto* state = static_cast<OpenSlState*>(context);
@@ -311,8 +375,13 @@ RunResult RunOpenSL(uint32_t out_channels, bool& healthy_audio) {
     SLAndroidSimpleBufferQueueItf bq = nullptr;
 
     auto cleanup = [&]() {
+        {
+            std::lock_guard<std::mutex> lock(g_opensl_ptr_mu);
+            g_active_opensl = nullptr;
+        }
         if (player_obj) {
             if (play) (*play)->SetPlayState(play, SL_PLAYSTATE_STOPPED);
+            if (bq) (*bq)->Clear(bq);
             (*player_obj)->Destroy(player_obj);
         }
         if (mix_obj) (*mix_obj)->Destroy(mix_obj);
@@ -323,12 +392,12 @@ RunResult RunOpenSL(uint32_t out_channels, bool& healthy_audio) {
         (*engine_obj)->Realize(engine_obj, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS ||
         (*engine_obj)->GetInterface(engine_obj, SL_IID_ENGINE, &engine) != SL_RESULT_SUCCESS) {
         cleanup();
-        return RunResult::Error;
+        return RunResult::OpenFailed;
     }
     if ((*engine)->CreateOutputMix(engine, &mix_obj, 0, nullptr, nullptr) != SL_RESULT_SUCCESS ||
         (*mix_obj)->Realize(mix_obj, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS) {
         cleanup();
-        return RunResult::Error;
+        return RunResult::OpenFailed;
     }
 
     SLDataLocator_AndroidSimpleBufferQueue loc_bq = {
@@ -350,91 +419,123 @@ RunResult RunOpenSL(uint32_t out_channels, bool& healthy_audio) {
     SLDataLocator_OutputMix loc_mix = {SL_DATALOCATOR_OUTPUTMIX, mix_obj};
     SLDataSink sink = {&loc_mix, nullptr};
 
-    const SLInterfaceID ids[1] = {SL_IID_ANDROIDSIMPLEBUFFERQUEUE};
-    const SLboolean req[1] = {SL_BOOLEAN_TRUE};
-    if ((*engine)->CreateAudioPlayer(engine, &player_obj, &src, &sink, 1, ids, req) != SL_RESULT_SUCCESS ||
-        (*player_obj)->Realize(player_obj, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS ||
+    const SLInterfaceID ids[2] = {SL_IID_ANDROIDSIMPLEBUFFERQUEUE, SL_IID_ANDROIDCONFIGURATION};
+    const SLboolean req[2] = {SL_BOOLEAN_TRUE, SL_BOOLEAN_FALSE};
+    if ((*engine)->CreateAudioPlayer(engine, &player_obj, &src, &sink, 2, ids, req) != SL_RESULT_SUCCESS) {
+        cleanup();
+        return RunResult::OpenFailed;
+    }
+
+    // Configure Android media stream + stable normal-track performance mode BEFORE Realize()
+    // so media volume buttons work everywhere and OEM fast-track bugs never mute or stutter audio.
+    SLAndroidConfigurationItf android_cfg = nullptr;
+    if ((*player_obj)->GetInterface(player_obj, SL_IID_ANDROIDCONFIGURATION, &android_cfg) == SL_RESULT_SUCCESS &&
+        android_cfg != nullptr) {
+        SLint32 stream_type = SL_ANDROID_STREAM_MEDIA;
+        (*android_cfg)->SetConfiguration(android_cfg, SL_ANDROID_KEY_STREAM_TYPE, &stream_type, sizeof(stream_type));
+#ifdef SL_ANDROID_KEY_PERFORMANCE_MODE
+        SLuint32 perf_mode = SL_ANDROID_PERFORMANCE_NONE;
+        (*android_cfg)->SetConfiguration(android_cfg, SL_ANDROID_KEY_PERFORMANCE_MODE, &perf_mode, sizeof(perf_mode));
+#endif
+    }
+
+    if ((*player_obj)->Realize(player_obj, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS ||
         (*player_obj)->GetInterface(player_obj, SL_IID_PLAY, &play) != SL_RESULT_SUCCESS ||
         (*player_obj)->GetInterface(player_obj, SL_IID_ANDROIDSIMPLEBUFFERQUEUE, &bq) != SL_RESULT_SUCCESS) {
         cleanup();
-        return RunResult::Error;
+        return RunResult::OpenFailed;
     }
 
     OpenSlState sl_state;
-    if ((*bq)->RegisterCallback(bq, OpenSlCallback, &sl_state) != SL_RESULT_SUCCESS ||
-        (*play)->SetPlayState(play, SL_PLAYSTATE_PLAYING) != SL_RESULT_SUCCESS) {
+    {
+        std::lock_guard<std::mutex> lock(g_opensl_ptr_mu);
+        g_active_opensl = &sl_state;
+    }
+    if ((*bq)->RegisterCallback(bq, OpenSlCallback, &sl_state) != SL_RESULT_SUCCESS) {
         cleanup();
-        return RunResult::Error;
+        return RunResult::OpenFailed;
     }
 
     g_surround_active.store(out_channels == kChannels, std::memory_order_release);
     MarkInitialOpenComplete();
-    LOGI("audio(spsc): active engine=OpenSLES ch=%u rate=%u bufs=%ux%u",
-         out_channels, kRate, kOpenSlNumBufs, kOutChunkFrames);
+    LOGI("audio(spsc): active engine=OpenSLES ch=%u rate=%u bufs=%ux%u ring=%u",
+         out_channels, kRate, kOpenSlNumBufs, kOutChunkFrames, kTargetFillFrames);
 
-    // Wait briefly up to 30 ms for SPSC producer prefill before first enqueue.
-    for (int i = 0; i < 15 && g_ring.AvailableRead() < kOutChunkFrames && !g_stop.load(); ++i) {
-        g_mix_cv.notify_one();
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
+    WaitForInitialPrefill();
 
     std::array<std::array<int16_t, kOutChunkFrames * kChannels>, kOpenSlNumBufs> slots{};
     float stage6[kOutChunkFrames * kChannels];
     const SLuint32 chunk_bytes = static_cast<SLuint32>(kOutChunkFrames * out_channels * sizeof(int16_t));
+    ConsumerFadeState fade;
+
+    // Pre-enqueue the initial buffer queue BEFORE entering SL_PLAYSTATE_PLAYING so Android HALs
+    // never start playback on an empty queue (prevents silent-start & early-underrun bugs).
+    for (uint32_t i = 0; i < kOpenSlNumBufs; ++i) {
+        PopChunkSmooth(stage6, kOutChunkFrames, fade);
+        int16_t* dst = slots[sl_state.write_slot].data();
+        sl_state.write_slot = (sl_state.write_slot + 1u) % kOpenSlNumBufs;
+        FoldToPcm16(stage6, dst, kOutChunkFrames, out_channels, IsMono());
+        {
+            std::lock_guard<std::mutex> lock(sl_state.mu);
+            --sl_state.free_slots;
+        }
+        if ((*bq)->Enqueue(bq, dst, chunk_bytes) != SL_RESULT_SUCCESS) {
+            cleanup();
+            return RunResult::Error;
+        }
+    }
+
+    if ((*play)->SetPlayState(play, SL_PLAYSTATE_PLAYING) != SL_RESULT_SUCCESS) {
+        cleanup();
+        return RunResult::OpenFailed;
+    }
+
     RunResult result = RunResult::Reopen;
     uint32_t good_blocks = 0;
 
     while (!g_stop.load(std::memory_order_acquire) &&
+           !g_paused.load(std::memory_order_acquire) &&
            !g_reopen_requested.load(std::memory_order_acquire)) {
-        if (g_paused.load(std::memory_order_acquire)) {
-            WaitWhilePaused(
-                [&]() {
-                    (*play)->SetPlayState(play, SL_PLAYSTATE_PAUSED);
-                    (*bq)->Clear(bq);
-                    std::lock_guard<std::mutex> lock(sl_state.mu);
-                    sl_state.free_slots = kOpenSlNumBufs;
-                    sl_state.write_slot = 0;
-                },
-                [&]() {
-                    (*play)->SetPlayState(play, SL_PLAYSTATE_PLAYING);
-                });
-            continue;
-        }
-
         {
             std::unique_lock<std::mutex> lock(sl_state.mu);
-            const bool ok = sl_state.cv.wait_for(lock, std::chrono::milliseconds(300), [&] {
+            const bool ok = sl_state.cv.wait_for(lock, std::chrono::milliseconds(600), [&] {
                 return sl_state.free_slots > 0 ||
                        g_stop.load(std::memory_order_acquire) ||
                        g_paused.load(std::memory_order_acquire) ||
                        g_reopen_requested.load(std::memory_order_acquire);
             });
             if (!ok) {
-                LOGW("audio(OpenSLES): buffer queue stalled >300ms, reopening");
+                LOGW("audio(OpenSLES): buffer queue stalled >600ms, reopening fresh stream");
                 result = RunResult::Stalled;
                 break;
             }
-            if (g_stop.load() || g_paused.load() || g_reopen_requested.load()) continue;
+            if (g_stop.load(std::memory_order_acquire) ||
+                g_paused.load(std::memory_order_acquire) ||
+                g_reopen_requested.load(std::memory_order_acquire)) {
+                break;
+            }
             --sl_state.free_slots;
         }
 
-        PopChunkOrZero(stage6, kOutChunkFrames);
+        PopChunkSmooth(stage6, kOutChunkFrames, fade);
         int16_t* dst = slots[sl_state.write_slot].data();
         sl_state.write_slot = (sl_state.write_slot + 1u) % kOpenSlNumBufs;
         FoldToPcm16(stage6, dst, kOutChunkFrames, out_channels, IsMono());
 
         if ((*bq)->Enqueue(bq, dst, chunk_bytes) != SL_RESULT_SUCCESS) {
+            LOGW("audio(OpenSLES): Enqueue failed, reopening fresh stream");
             result = RunResult::Error;
             break;
         }
-        if (++good_blocks >= 50) {
+        if (++good_blocks >= 40) {
             healthy_audio = true;
-            g_opensl_stalls.store(0, std::memory_order_relaxed);
         }
     }
 
     cleanup();
-    return g_stop.load(std::memory_order_acquire) ? RunResult::Stopped : result;
+    if (g_stop.load(std::memory_order_acquire)) return RunResult::Stopped;
+    if (g_paused.load(std::memory_order_acquire)) return RunResult::Paused;
+    return result;
 }
 
 AAudioStream* OpenAAudioStream(uint32_t out_channels, bool low_latency) {
@@ -450,6 +551,7 @@ AAudioStream* OpenAAudioStream(uint32_t out_channels, bool low_latency) {
         builder, low_latency ? AAUDIO_PERFORMANCE_MODE_LOW_LATENCY : AAUDIO_PERFORMANCE_MODE_NONE);
     AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
     AAudioStreamBuilder_setContentType(builder, AAUDIO_CONTENT_TYPE_SONIFICATION);
+    AAudioStreamBuilder_setSampleRateConversionQuality(builder, AAUDIO_SAMPLE_RATE_CONVERSION_QUALITY_MEDIUM);
 
     AAudioStream* stream = nullptr;
     const aaudio_result_t open_rc = AAudioStreamBuilder_openStream(builder, &stream);
@@ -467,7 +569,8 @@ AAudioStream* OpenAAudioStream(uint32_t out_channels, bool low_latency) {
     }
 
     const int32_t burst = std::max<int32_t>(AAudioStream_getFramesPerBurst(stream), 192);
-    const int32_t target_buf = std::clamp(burst * 3, 960, 2880);
+    const int32_t capacity = std::max<int32_t>(AAudioStream_getBufferCapacityInFrames(stream), burst);
+    const int32_t target_buf = std::min(std::clamp(burst * 4, 1440, 3840), capacity);
     AAudioStream_setBufferSizeInFrames(stream, target_buf);
 
     const aaudio_result_t start_rc = AAudioStream_requestStart(stream);
@@ -486,16 +589,19 @@ RunResult RunAAudio(uint32_t out_channels, bool& healthy_audio) {
     if (!stream) {
         stream = OpenAAudioStream(out_channels, true);
     }
-    if (!stream) return RunResult::Error;
+    if (!stream) return RunResult::OpenFailed;
 
     g_surround_active.store(out_channels == kChannels, std::memory_order_release);
     MarkInitialOpenComplete();
-    LOGI("audio(spsc): active engine=AAudio ch=%u rate=%u buf=%d burst=%d",
+    LOGI("audio(spsc): active engine=AAudio ch=%u rate=%u buf=%d burst=%d cap=%d",
          out_channels, kRate, AAudioStream_getBufferSizeInFrames(stream),
-         AAudioStream_getFramesPerBurst(stream));
+         AAudioStream_getFramesPerBurst(stream), AAudioStream_getBufferCapacityInFrames(stream));
+
+    WaitForInitialPrefill();
 
     float stage6[kOutChunkFrames * kChannels];
     int16_t pcm[kOutChunkFrames * kChannels];
+    ConsumerFadeState fade;
     int consec_zero = 0;
     uint32_t good_blocks = 0;
     bool keep_running = true;
@@ -503,22 +609,9 @@ RunResult RunAAudio(uint32_t out_channels, bool& healthy_audio) {
 
     while (keep_running &&
            !g_stop.load(std::memory_order_acquire) &&
+           !g_paused.load(std::memory_order_acquire) &&
            !g_reopen_requested.load(std::memory_order_acquire)) {
-        if (g_paused.load(std::memory_order_acquire)) {
-            WaitWhilePaused(
-                [&]() {
-                    AAudioStream_requestPause(stream);
-                    AAudioStream_requestFlush(stream);
-                },
-                [&]() {
-                    if (AAudioStream_requestStart(stream) != AAUDIO_OK) {
-                        g_reopen_requested.store(true, std::memory_order_release);
-                    }
-                });
-            continue;
-        }
-
-        PopChunkOrZero(stage6, kOutChunkFrames);
+        PopChunkSmooth(stage6, kOutChunkFrames, fade);
         FoldToPcm16(stage6, pcm, kOutChunkFrames, out_channels, IsMono());
 
         uint32_t sent = 0;
@@ -528,7 +621,7 @@ RunResult RunAAudio(uint32_t out_channels, bool& healthy_audio) {
                !g_reopen_requested.load(std::memory_order_acquire)) {
             const aaudio_result_t rc = AAudioStream_write(
                 stream, pcm + sent * out_channels,
-                static_cast<int32_t>(kOutChunkFrames - sent), 150'000'000LL);
+                static_cast<int32_t>(kOutChunkFrames - sent), 200'000'000LL);
             if (rc < 0) {
                 LOGW("audio(AAudio): write error %s", AAudio_convertResultToText(rc));
                 result = (rc == AAUDIO_ERROR_TIMEOUT) ? RunResult::Stalled : RunResult::Error;
@@ -537,7 +630,7 @@ RunResult RunAAudio(uint32_t out_channels, bool& healthy_audio) {
             }
             if (rc == 0) {
                 if (++consec_zero >= 3) {
-                    LOGW("audio(AAudio): blocking write stalled >450ms, switching backend");
+                    LOGW("audio(AAudio): blocking write stalled >600ms, reopening fresh stream");
                     result = RunResult::Stalled;
                     keep_running = false;
                     break;
@@ -547,15 +640,16 @@ RunResult RunAAudio(uint32_t out_channels, bool& healthy_audio) {
             consec_zero = 0;
             sent += static_cast<uint32_t>(rc);
         }
-        if (keep_running && sent == kOutChunkFrames && ++good_blocks >= 50) {
+        if (keep_running && sent == kOutChunkFrames && ++good_blocks >= 40) {
             healthy_audio = true;
-            g_aaudio_stalls.store(0, std::memory_order_relaxed);
         }
     }
 
     AAudioStream_requestStop(stream);
     AAudioStream_close(stream);
-    return g_stop.load(std::memory_order_acquire) ? RunResult::Stopped : result;
+    if (g_stop.load(std::memory_order_acquire)) return RunResult::Stopped;
+    if (g_paused.load(std::memory_order_acquire)) return RunResult::Paused;
+    return result;
 }
 
 void MixerThreadMain() {
@@ -565,10 +659,12 @@ void MixerThreadMain() {
     while (!g_stop.load(std::memory_order_acquire)) {
         if (g_paused.load(std::memory_order_acquire)) {
             std::unique_lock<std::mutex> lock(g_mix_mu);
+            g_mix_sleeping.store(true, std::memory_order_release);
             g_mix_cv.wait(lock, [] {
                 return !g_paused.load(std::memory_order_acquire) ||
                        g_stop.load(std::memory_order_acquire);
             });
+            g_mix_sleeping.store(false, std::memory_order_release);
             continue;
         }
 
@@ -581,53 +677,51 @@ void MixerThreadMain() {
             if (g_render) {
                 g_render(block, kMixBlockFrames);
             }
-            RecordMixStats(block, kMixBlockFrames, IsMono());
             g_ring.Push(block, kMixBlockFrames);
             rendered_any = true;
         }
 
         if (!rendered_any) {
             std::unique_lock<std::mutex> lock(g_mix_mu);
+            g_mix_sleeping.store(true, std::memory_order_release);
             g_mix_cv.wait_for(lock, std::chrono::milliseconds(4), [] {
                 return g_stop.load(std::memory_order_acquire) ||
                        (!g_paused.load(std::memory_order_acquire) &&
                         g_ring.AvailableRead() < kTargetFillFrames &&
                         g_ring.AvailableWrite() >= kMixBlockFrames);
             });
+            g_mix_sleeping.store(false, std::memory_order_release);
         }
     }
 }
 
-BackendKind PickBackend(uint32_t requested_engine, int attempt) {
-    if (requested_engine == kEngineAAudio) {
-        if (g_aaudio_stalls.load(std::memory_order_relaxed) < 2 && attempt == 0) {
-            return BackendKind::AAudio;
-        }
-        return (attempt % 2 == 0) ? BackendKind::OpenSLES : BackendKind::AAudio;
+BackendKind PickBackend(uint32_t requested_engine, int open_failures) {
+    const BackendKind primary = (requested_engine == kEngineAAudio) ? BackendKind::AAudio : BackendKind::OpenSLES;
+    const BackendKind fallback = (primary == BackendKind::OpenSLES) ? BackendKind::AAudio : BackendKind::OpenSLES;
+    // Honor the user's selected backend strictly; only fall back if opening the primary API fails 3 times in a row.
+    if (open_failures >= 3) {
+        return (open_failures % 2 == 1) ? fallback : primary;
     }
-    if (requested_engine == kEngineOpenSLES) {
-        if (attempt == 0) return BackendKind::OpenSLES;
-        return (attempt % 2 == 1) ? BackendKind::AAudio : BackendKind::OpenSLES;
-    }
-    // kEngineAuto (0): OpenSL ES is highest priority / default; fall back to AAudio only on stall or error.
-    if (g_opensl_stalls.load(std::memory_order_relaxed) < 2 && attempt == 0) {
-        return BackendKind::OpenSLES;
-    }
-    return (attempt % 2 == 1) ? BackendKind::AAudio : BackendKind::OpenSLES;
+    return primary;
 }
 
 void OutputThreadMain() {
     SetRealtimePriority("mc3_aud_out");
 
-    int fallback_attempt = 0;
+    int open_failures = 0;
     while (!g_stop.load(std::memory_order_acquire)) {
         if (g_paused.load(std::memory_order_acquire)) {
             MarkInitialOpenComplete();
+            g_ring.DiscardAll();
             std::unique_lock<std::mutex> lock(g_state_mu);
             g_state_cv.wait(lock, [] {
                 return !g_paused.load(std::memory_order_acquire) ||
                        g_stop.load(std::memory_order_acquire);
             });
+            if (!g_stop.load(std::memory_order_acquire)) {
+                g_ring.DiscardAll();
+                WakeMixer();
+            }
             continue;
         }
 
@@ -635,7 +729,7 @@ void OutputThreadMain() {
         const uint32_t engine = g_engine.load(std::memory_order_acquire);
         const uint32_t mode = g_mode.load(std::memory_order_acquire);
         const uint32_t want_ch = WantSurround(mode) ? kChannels : 2u;
-        const BackendKind backend = PickBackend(engine, fallback_attempt);
+        const BackendKind backend = PickBackend(engine, open_failures);
 
         bool healthy_audio = false;
         auto run_with_ch = [&](uint32_t ch) -> RunResult {
@@ -643,33 +737,41 @@ void OutputThreadMain() {
                 case BackendKind::OpenSLES: return RunOpenSL(ch, healthy_audio);
                 case BackendKind::AAudio: return RunAAudio(ch, healthy_audio);
             }
-            return RunResult::Error;
+            return RunResult::OpenFailed;
         };
 
         RunResult rc = run_with_ch(want_ch);
-        if (rc == RunResult::Error && want_ch == kChannels) {
+        if (rc == RunResult::OpenFailed && want_ch == kChannels) {
             LOGW("audio(spsc): 5.1 ch open failed on %s, falling back to stereo", BackendName(backend));
             rc = run_with_ch(2u);
         }
 
         if (rc == RunResult::Stopped || g_stop.load(std::memory_order_acquire)) break;
-        if (healthy_audio) fallback_attempt = 0;
+        if (healthy_audio) open_failures = 0;
 
+        if (rc == RunResult::Paused) {
+            open_failures = 0;
+            continue;
+        }
         if (rc == RunResult::Reopen) {
-            fallback_attempt = 0;
+            open_failures = 0;
+            g_ring.DiscardAll();
+            WakeMixer();
             continue;
         }
 
-        const bool is_stall = (rc == RunResult::Stalled);
-        if (backend == BackendKind::OpenSLES && is_stall) {
-            g_opensl_stalls.fetch_add(1, std::memory_order_relaxed);
-        } else if (backend == BackendKind::AAudio && is_stall) {
-            g_aaudio_stalls.fetch_add(1, std::memory_order_relaxed);
+        if (rc == RunResult::OpenFailed) {
+            ++open_failures;
+            LOGW("audio(spsc): %s failed to open (failures=%d), retrying", BackendName(backend), open_failures);
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        } else {
+            // Runtime stall or route disconnect: keep user's selected backend and reopen a fresh stream cleanly.
+            g_ring.DiscardAll();
+            WakeMixer();
+            LOGW("audio(spsc): %s %s, reopening fresh stream",
+                 BackendName(backend), rc == RunResult::Stalled ? "stalled" : "disconnected/errored");
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        ++fallback_attempt;
-        LOGW("audio(spsc): %s %s, cycling backend (attempt=%d)",
-             BackendName(backend), is_stall ? "stalled" : "errored", fallback_attempt);
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
     }
 
     MarkInitialOpenComplete();
@@ -708,20 +810,17 @@ void SetOutputMode(uint32_t mode) {
     const bool want_surround = WantSurround(mode);
     if (g_started.load(std::memory_order_acquire) &&
         want_surround != g_surround_active.load(std::memory_order_acquire)) {
-        g_reopen_requested.store(true, std::memory_order_release);
-        g_state_cv.notify_all();
+        RequestReopen("output_mode_change");
     }
 }
 
 void SetAudioEngine(uint32_t engine) {
-    if (engine > kEngineAAudio) engine = kEngineAuto;
-    const uint32_t prev = g_engine.exchange(engine, std::memory_order_acq_rel);
-    g_opensl_stalls.store(0, std::memory_order_relaxed);
-    g_aaudio_stalls.store(0, std::memory_order_relaxed);
-    if (prev != engine && g_started.load(std::memory_order_acquire)) {
-        LOGI("audio(spsc): engine changed %u -> %u, switching output", prev, engine);
-        g_reopen_requested.store(true, std::memory_order_release);
-        g_state_cv.notify_all();
+    const uint32_t normalized = (engine == kEngineAAudio) ? kEngineAAudio : kEngineOpenSLES;
+    const uint32_t prev = g_engine.exchange(normalized, std::memory_order_acq_rel);
+    if (prev != normalized && g_started.load(std::memory_order_acquire)) {
+        LOGI("audio(spsc): engine changed %u -> %u (%s)",
+             prev, normalized, normalized == kEngineAAudio ? "AAudio" : "OpenSLES");
+        RequestReopen("engine_change");
     }
 }
 
@@ -732,25 +831,30 @@ void SetPaused(bool paused) {
     if (prev == paused) return;
 
     LOGI("audio(spsc): %s", paused ? "paused" : "resumed");
-    g_mix_cv.notify_all();
-    g_state_cv.notify_all();
+    WakeAllOutputs();
+}
+
+void RequestReopen(const char* reason) {
+    if (!g_started.load(std::memory_order_acquire)) return;
+    LOGI("audio(spsc): reopen requested (%s)", reason ? reason : "unknown");
+    g_reopen_requested.store(true, std::memory_order_release);
+    WakeAllOutputs();
 }
 
 void OnDeviceEvent(uint32_t event_type) {
     if (!g_started.load(std::memory_order_acquire) || g_paused.load(std::memory_order_acquire)) return;
     if (event_type == SDL_EVENT_AUDIO_DEVICE_REMOVED ||
         event_type == SDL_EVENT_AUDIO_DEVICE_FORMAT_CHANGED) {
-        g_reopen_requested.store(true, std::memory_order_release);
-        g_state_cv.notify_all();
+        RequestReopen("sdl_device_event");
     } else if (event_type == SDL_EVENT_DID_ENTER_FOREGROUND) {
-        g_state_cv.notify_all();
+        WakeAllOutputs();
     }
 }
 
 void Tick() {
     if (!g_started.load(std::memory_order_acquire) || g_paused.load(std::memory_order_acquire)) return;
     if (g_reopen_requested.load(std::memory_order_acquire)) {
-        g_state_cv.notify_all();
+        WakeAllOutputs();
     }
 }
 
@@ -760,4 +864,10 @@ extern "C" JNIEXPORT void JNICALL
 Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeSetAudioPaused(
     JNIEnv*, jclass, jboolean paused) {
     audio::SetPaused(paused != JNI_FALSE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeOnAudioRouteChanged(
+    JNIEnv*, jclass) {
+    audio::RequestReopen("android_audio_route");
 }

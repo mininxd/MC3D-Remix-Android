@@ -11,10 +11,17 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.media.AudioAttributes;
+import android.media.AudioDeviceCallback;
+import android.media.AudioDeviceInfo;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
 import android.provider.Settings;
@@ -71,6 +78,11 @@ public class MC3DActivity extends SDLActivity {
     private boolean checking;   // a check asked from the menu is under way
     private View s3StartupOverlay;
     private final OnlineClient onlineClient = new OnlineClient();
+    private AudioManager audioManager;
+    private AudioFocusRequest audioFocusRequest;
+    private AudioDeviceCallback audioDeviceCallback;
+    private Handler audioHandler;
+    private volatile boolean audioRouteCallbackReady;
 
     @Override
     protected String[] getLibraries() {
@@ -84,6 +96,7 @@ public class MC3DActivity extends SDLActivity {
             long bytesDone, long bytesTotal, float speedMBps, boolean configured,
             String currentFile, String message);
     private static native void nativeSetAudioPaused(boolean paused);
+    private static native void nativeOnAudioRouteChanged();
     private static native void nativeOnTrimMemory(int level);
 
     private static void recordJavaCrash(Thread thread, Throwable throwable) {
@@ -138,6 +151,8 @@ public class MC3DActivity extends SDLActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        setVolumeControlStream(AudioManager.STREAM_MUSIC);
+        setupAudioRoutingAndFocus();
 
         final Thread.UncaughtExceptionHandler defaultHandler = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
@@ -312,11 +327,86 @@ public class MC3DActivity extends SDLActivity {
         });
     }
 
+    private void setupAudioRoutingAndFocus() {
+        try {
+            audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (audioManager == null) return;
+            audioHandler = new Handler(Looper.getMainLooper());
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build();
+            audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(true)
+                    .setOnAudioFocusChangeListener(focusChange -> {
+                        if (mBrokenLibraries) return;
+                        try {
+                            if (focusChange == AudioManager.AUDIOFOCUS_LOSS ||
+                                    focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                                nativeSetAudioPaused(true);
+                            } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN && resumed) {
+                                nativeSetAudioPaused(false);
+                                nativeOnAudioRouteChanged();
+                            }
+                        } catch (UnsatisfiedLinkError ignored) {
+                        }
+                    }, audioHandler)
+                    .build();
+            audioDeviceCallback = new AudioDeviceCallback() {
+                private void notifyIfOutputSink(AudioDeviceInfo[] devices) {
+                    if (!audioRouteCallbackReady || !resumed || mBrokenLibraries || devices == null) return;
+                    for (AudioDeviceInfo d : devices) {
+                        if (d != null && d.isSink()) {
+                            try {
+                                nativeOnAudioRouteChanged();
+                            } catch (UnsatisfiedLinkError ignored) {
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                @Override
+                public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+                    notifyIfOutputSink(addedDevices);
+                }
+
+                @Override
+                public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+                    notifyIfOutputSink(removedDevices);
+                }
+            };
+            audioManager.registerAudioDeviceCallback(audioDeviceCallback, audioHandler);
+            audioHandler.postDelayed(() -> audioRouteCallbackReady = true, 600);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void requestGameAudioFocus() {
+        try {
+            if (audioManager != null && audioFocusRequest != null) {
+                audioManager.requestAudioFocus(audioFocusRequest);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void abandonGameAudioFocus() {
+        try {
+            if (audioManager != null && audioFocusRequest != null) {
+                audioManager.abandonAudioFocusRequest(audioFocusRequest);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         resumed = true;
+        requestGameAudioFocus();
         if (!mBrokenLibraries) {
             try {
                 nativeSetAudioPaused(false);
@@ -406,6 +496,14 @@ public class MC3DActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
+        if (audioManager != null && audioDeviceCallback != null) {
+            try {
+                audioManager.unregisterAudioDeviceCallback(audioDeviceCallback);
+            } catch (Throwable ignored) {
+            }
+            audioDeviceCallback = null;
+        }
+        abandonGameAudioFocus();
         s3Downloader.cancel();
         onlineClient.disconnect();
         super.onDestroy();
@@ -420,6 +518,7 @@ public class MC3DActivity extends SDLActivity {
             } catch (UnsatisfiedLinkError ignored) {
             }
         }
+        abandonGameAudioFocus();
         super.onPause();
     }
 
