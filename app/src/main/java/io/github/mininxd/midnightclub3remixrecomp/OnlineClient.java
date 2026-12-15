@@ -8,12 +8,16 @@ import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
+import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -23,6 +27,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -74,6 +80,12 @@ public final class OnlineClient {
     private volatile int playerId = 0;
     private volatile int onlineCount = 0;
     private volatile String userId = "";
+    private volatile String activeServerUrl = "server-mc3dr.mininxd.tech";
+    private final ExecutorService vehFetchPool = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "mc3dr-veh-cache");
+        t.setDaemon(true);
+        return t;
+    });
     private Thread worker;
 
     public void setUserId(final String rawUid) {
@@ -91,6 +103,7 @@ public final class OnlineClient {
         final int gen = generation.incrementAndGet();
         final String url = (rawUrl == null || rawUrl.trim().isEmpty()) ? "server-mc3dr.mininxd.tech" : rawUrl.trim();
         final String username = (rawUsername == null || rawUsername.trim().isEmpty()) ? "Player" : rawUsername.trim();
+        this.activeServerUrl = url;
 
         synchronized (lock) {
             active = true;
@@ -476,6 +489,7 @@ public final class OnlineClient {
         if (uid != null && uid.length() == 8) {
             sendText("USER_ID " + uid);
         }
+        sendText("VEH_CACHE 1");
 
         long lastPingMs = System.currentTimeMillis();
         while (active && generation.get() == gen) {
@@ -629,11 +643,112 @@ public final class OnlineClient {
             }
             notifyStatus(STATE_CONNECTED, "Connected (" + Math.max(1, onlineCount) + " online)",
                     playerId, onlineCount);
+        } else if (parts.length >= 8 && "PEER_VEH_REF".equals(parts[0])) {
+            // Fast-path: deliver basic model/paint immediately to native, then resolve full custom_b64
+            // asynchronously from local disk cache (/storage/emulated/0/mc3dr/veh_cache/<uid>.json) or HTTP!
+            final String pidStr = parts[1];
+            final String peerUid = parts[2];
+            final String rev = parts[3];
+            final String model = parts[4];
+            final String fin = parts[5];
+            final String col = parts[6];
+            final String rim = parts[7];
+            fetchPeerVehicleAsync(pidStr, peerUid, rev, model, fin, col, rim);
         }
         try {
             nativeOnOnlineText(msg);
         } catch (Throwable ignored) {
         }
+    }
+
+    private static String extractJsonString(String json, String key) {
+        if (json == null || key == null) return "";
+        String needle = "\"" + key + "\":\"";
+        int idx = json.indexOf(needle);
+        if (idx < 0) return "";
+        int start = idx + needle.length();
+        int end = json.indexOf('"', start);
+        if (end < 0) return "";
+        return json.substring(start, end);
+    }
+
+    private void fetchPeerVehicleAsync(final String pidStr, final String peerUid, final String rev,
+                                       final String model, final String fin, final String col, final String rim) {
+        if (peerUid == null || peerUid.length() != 8 || !peerUid.matches("\\d{8}")) return;
+        final String serverUrl = this.activeServerUrl;
+        vehFetchPool.execute(() -> {
+            try {
+                File cacheDir = new File("/storage/emulated/0/mc3dr/veh_cache");
+                if (!cacheDir.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    cacheDir.mkdirs();
+                }
+                File cacheFile = new File(cacheDir, peerUid + ".json");
+                String json = null;
+                if (cacheFile.isFile() && cacheFile.length() > 0 && cacheFile.length() < 65536) {
+                    try (FileInputStream fis = new FileInputStream(cacheFile)) {
+                        byte[] buf = new byte[(int) cacheFile.length()];
+                        int off = 0;
+                        while (off < buf.length) {
+                            int r = fis.read(buf, off, buf.length - off);
+                            if (r <= 0) break;
+                            off += r;
+                        }
+                        String cached = new String(buf, 0, off, StandardCharsets.UTF_8);
+                        if (rev.equals(extractJsonString(cached, "rev"))) {
+                            json = cached;
+                        }
+                    } catch (IOException ignored) {
+                    }
+                }
+                if (json == null) {
+                    Endpoint ep = parseEndpoint(serverUrl);
+                    String scheme = ep.useTls ? "https" : "http";
+                    boolean defPort = (ep.useTls && ep.port == 443) || (!ep.useTls && ep.port == 80);
+                    String urlStr = scheme + "://" + ep.host + (defPort ? "" : (":" + ep.port))
+                            + "/player_data/vehicle.json?id=" + peerUid;
+                    HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                    conn.setConnectTimeout(5000);
+                    conn.setReadTimeout(5000);
+                    conn.setRequestMethod("GET");
+                    conn.setRequestProperty("User-Agent", "MC3DR-Android/1.3");
+                    try {
+                        if (conn.getResponseCode() == 200) {
+                            ByteArrayOutputStream baos = new ByteArrayOutputStream(1024);
+                            try (InputStream is = conn.getInputStream()) {
+                                byte[] tmp = new byte[2048];
+                                int n;
+                                while ((n = is.read(tmp)) > 0 && baos.size() < 65536) {
+                                    baos.write(tmp, 0, n);
+                                }
+                            }
+                            json = baos.toString("UTF-8");
+                            if (cacheDir.isDirectory() && json.contains("\"custom_b64\"")) {
+                                File tmpFile = new File(cacheDir, peerUid + ".json.tmp");
+                                try (FileOutputStream fos = new FileOutputStream(tmpFile)) {
+                                    fos.write(json.getBytes(StandardCharsets.UTF_8));
+                                }
+                                //noinspection ResultOfMethodCallIgnored
+                                tmpFile.renameTo(cacheFile);
+                            }
+                        }
+                    } finally {
+                        conn.disconnect();
+                    }
+                }
+                if (json != null) {
+                    String customB64 = extractJsonString(json, "custom_b64");
+                    if (!customB64.isEmpty()) {
+                        String synthetic = "PEER_VEH " + pidStr + " " + model + " " + fin + " " + col + " " + rim + " " + customB64;
+                        try {
+                            nativeOnOnlineText(synthetic);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        });
     }
 
     private void sendFrame(int opcode, byte[] payload) {

@@ -2494,7 +2494,9 @@ void ApplyRemoteVehCarVisuals(X86Context& ctx, uint8_t* base, uint32_t veh_car_v
 
     const uint32_t veh_input = safe_mem::Read32(veh_car_va + 0x18u, 0u);
     if (veh_input && safe_mem::CanAccess(veh_input, 4u)) {
-        if (!is_far && (!hc.brake_fx_inited || braking != hc.brake_fx_active)) {
+        // Release any leftover online-pause brake lock (vtbl+0x28) ONCE when a slot transitions from parked to live!
+        // NEVER call fn_brake(1) on live remote human players: vtbl+0x28 engages Rockstar's permanent brake/handbrake lock.
+        if (!hc.brake_fx_inited) {
             const uint32_t vtbl = safe_mem::Read32(veh_input, 0u);
             if (vtbl && safe_mem::CanAccess(vtbl, 0x30u)) {
                 const uint32_t fn_clear = safe_mem::Read32(vtbl + 0x04u, 0u);
@@ -2511,7 +2513,7 @@ void ApplyRemoteVehCarVisuals(X86Context& ctx, uint8_t* base, uint32_t veh_car_v
                     }
                     if (fn_brake != 0u) {
                         ctx.esp = scratch_va;
-                        X86_PUSH32(braking ? 1u : 0u);
+                        X86_PUSH32(0u);
                         ctx.ecx = veh_input;
                         X86_PUSH32(0u);
                         x86_icall(ctx, base, fn_brake);
@@ -2519,7 +2521,7 @@ void ApplyRemoteVehCarVisuals(X86Context& ctx, uint8_t* base, uint32_t veh_car_v
                 }
                 saved.Restore(ctx);
             }
-            hc.brake_fx_active = braking;
+            hc.brake_fx_active = false;
             hc.brake_fx_inited = true;
         }
         if (safe_mem::CanAccess(veh_input + 0x0Cu, 0x10u)) {
@@ -2532,6 +2534,12 @@ void ApplyRemoteVehCarVisuals(X86Context& ctx, uint8_t* base, uint32_t veh_car_v
 
     const uint32_t veh_sim = safe_mem::Read32(veh_car_va + 0x08u, 0u);
     if (veh_sim && safe_mem::CanAccess(veh_sim + 0x6Cu, 0x14u)) {
+        // Clear MC3's forced brake/handbrake override mask (+0x16C) and staging burnout-lock bits (+0x15C & 0x0D)
+        // so sub_00122A80 (vehCarSim::Update) never overwrites live remote inputs back to 1.0f!
+        if (safe_mem::CanAccess(veh_sim + 0x15Cu, 0x14u)) {
+            kernel::W32(veh_sim + 0x15Cu, safe_mem::Read32(veh_sim + 0x15Cu, 0u) & ~0x0Du);
+            kernel::W32(veh_sim + 0x16Cu, 0u);
+        }
         WriteGuestFloat(veh_sim + 0x6Cu, steer);
         WriteGuestFloat(veh_sim + 0x70u, eff_throttle);
         WriteGuestFloat(veh_sim + 0x74u, eff_brake);
@@ -2768,45 +2776,25 @@ void ExtrapolateAndBlendRemoteMat34(HijackedAmbientCar& hc, const online::Remote
 }
 
 // Overwrite AI driver throttle/brake/handbrake/steer on a bound remote human player's vehCar with
-// their REAL synced network inputs (NEVER brake-locking them like stationary bots!).
+// their REAL synced network inputs (NEVER call vtbl+0x28 brake-lock, which forces permanent handbrake/burnout!).
 void ApplyRemoteVehCarControlOverride(X86Context& ctx, uint8_t* base, const HijackedAmbientCar& hc) {
+    (void)ctx;
+    (void)base;
     const uint32_t veh_car_va = hc.veh_car_va;
     if (!veh_car_va || !safe_mem::CanAccess(veh_car_va + 0x20u, 4u)) return;
     const uint32_t veh_input = safe_mem::Read32(veh_car_va + 0x18u, 0u);
-    if (veh_input && safe_mem::CanAccess(veh_input, 4u)) {
-        const uint32_t vtbl = safe_mem::Read32(veh_input, 0u);
-        if (vtbl && safe_mem::CanAccess(vtbl, 0x30u)) {
-            const uint32_t fn_clear = safe_mem::Read32(vtbl + 0x04u, 0u);
-            const uint32_t fn_brake = safe_mem::Read32(vtbl + 0x28u, 0u);
-            const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
-            const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
-            if (scratch_va >= 0x10000u && safe_mem::CanAccess(scratch_va - 256u, 384u)) {
-                if (fn_clear != 0u) {
-                    ctx.esp = scratch_va;
-                    X86_PUSH32(0u);
-                    ctx.ecx = veh_input;
-                    X86_PUSH32(0u);
-                    x86_icall(ctx, base, fn_clear);
-                }
-                if (fn_brake != 0u) {
-                    ctx.esp = scratch_va;
-                    X86_PUSH32(hc.last_braking ? 1u : 0u);
-                    ctx.ecx = veh_input;
-                    X86_PUSH32(0u);
-                    x86_icall(ctx, base, fn_brake);
-                }
-            }
-            saved.Restore(ctx);
-        }
-        if (safe_mem::CanAccess(veh_input + 0x0Cu, 0x10u)) {
-            WriteGuestFloat(veh_input + 0x0Cu, hc.last_throttle);
-            WriteGuestFloat(veh_input + 0x10u, hc.last_brake);
-            WriteGuestFloat(veh_input + 0x14u, hc.last_handbrake);
-            WriteGuestFloat(veh_input + 0x18u, hc.last_steer);
-        }
+    if (veh_input && safe_mem::CanAccess(veh_input + 0x0Cu, 0x10u)) {
+        WriteGuestFloat(veh_input + 0x0Cu, hc.last_throttle);
+        WriteGuestFloat(veh_input + 0x10u, hc.last_brake);
+        WriteGuestFloat(veh_input + 0x14u, hc.last_handbrake);
+        WriteGuestFloat(veh_input + 0x18u, hc.last_steer);
     }
     const uint32_t veh_sim = safe_mem::Read32(veh_car_va + 0x08u, 0u);
     if (veh_sim && safe_mem::CanAccess(veh_sim + 0x6Cu, 0x14u)) {
+        if (safe_mem::CanAccess(veh_sim + 0x15Cu, 0x14u)) {
+            kernel::W32(veh_sim + 0x15Cu, safe_mem::Read32(veh_sim + 0x15Cu, 0u) & ~0x0Du);
+            kernel::W32(veh_sim + 0x16Cu, 0u);
+        }
         WriteGuestFloat(veh_sim + 0x6Cu, hc.last_steer);
         WriteGuestFloat(veh_sim + 0x70u, hc.last_throttle);
         WriteGuestFloat(veh_sim + 0x74u, hc.last_brake);
@@ -4162,7 +4150,35 @@ void DrawOnlineArrowsOnMap(X86Context& ctx, uint8_t* base, uint32_t hud_map_va) 
 
 // Place a vehCar onto the road using MC3's native vehCarSim::PlaceOnRoad (sub_00120B00) so the
 // vertical PHLEVEL probe snaps exact road height + slope + that car's wheel/suspension rest height,
-// eliminating race-start sinking into the asphalt! Syncs resulting ICS matrix -> phInst matrix.
+// then syncs ICS, phInst, col_inst, collider m_LastMatrix (preventing frame-0 swept collision slam
+// into the ground!), and calls phLevel::SetMatrix ([vtbl + 0x8C]) identically to sub_001D01E0!
+void SyncColliderNoSweepAfterPlace(uint32_t veh_sim, uint32_t veh_mat_va, const float mat34[12]) {
+    if (veh_mat_va != 0u && safe_mem::CanAccess(veh_mat_va + 0x10u, 48u)) {
+        WriteRawMat34(veh_mat_va + 0x10u, mat34);
+    }
+    const uint32_t collider = (veh_sim && safe_mem::CanAccess(veh_sim + 0x6Cu, 4u))
+                                  ? safe_mem::Read32(veh_sim + 0x68u, 0u)
+                                  : 0u;
+    if (!collider || !safe_mem::CanAccess(collider, 0x78u)) return;
+    const uint32_t col_inst = safe_mem::Read32(collider + 0x04u, 0u);
+    if (col_inst != 0u && col_inst != veh_mat_va && safe_mem::CanAccess(col_inst + 0x10u, 48u)) {
+        WriteRawMat34(col_inst + 0x10u, mat34);
+    }
+    const uint32_t ics = safe_mem::Read32(collider + 0x10u, 0u);
+    if (ics && safe_mem::CanAccess(ics + 0x2Cu, 0x60u)) {
+        for (uint32_t off = 0x2Cu; off < 0x5Cu; off += 4u) {
+            WriteGuestFloat(ics + off, 0.0f);
+        }
+        WriteRawMat34(ics + 0x5Cu, mat34);
+    }
+    // Critical: match collider->m_LastMatrix (+0x18) to the placed matrix and zero m_LastVel/m_MaxDisp
+    // so phSimulator never computes a huge frame-0 swept collision from Grid 0 -> Grid N that punches into the road!
+    WriteRawMat34(collider + 0x18u, mat34);
+    for (uint32_t off = 0x48u; off <= 0x68u; off += 4u) {
+        WriteGuestFloat(collider + off, 0.0f);
+    }
+}
+
 bool PlaceVehCarOnRoad(X86Context& ctx, uint8_t* base, uint32_t veh_car_va, uint32_t veh_mat_va,
                        float mat34_io[12]) {
     if (!veh_car_va || !safe_mem::CanAccess(veh_car_va + 0x0Cu, 4u)) {
@@ -4179,9 +4195,10 @@ bool PlaceVehCarOnRoad(X86Context& ctx, uint8_t* base, uint32_t veh_car_va, uint
         return false;
     }
 
+    const float ref_y = mat34_io[10];
     float probe_mat[12]{};
     std::memcpy(probe_mat, mat34_io, sizeof(probe_mat));
-    probe_mat[10] += 0.25f;  // Probe cleanly from slightly above sloped asphalt/curbs
+    probe_mat[10] = ref_y + 0.50f;  // Probe cleanly from well above sloped asphalt/curbs
     WriteRawMat34(scratch_mat_va, probe_mat);
 
     ctx.esp = call_esp;
@@ -4205,14 +4222,41 @@ bool PlaceVehCarOnRoad(X86Context& ctx, uint8_t* base, uint32_t veh_car_va, uint
             if (!std::isfinite(grounded[i])) ok = false;
         }
         if (ok && grounded[10] > -100.0f) {
+            // Guard against probes hitting a lower tunnel/underpass layer below the track deck:
+            if (grounded[10] < ref_y - 2.5f) {
+                grounded[10] = ref_y + 0.15f;
+            }
             std::memcpy(mat34_io, grounded, sizeof(grounded));
-            if (veh_mat_va != 0u && safe_mem::CanAccess(veh_mat_va + 0x10u, 48u)) {
-                WriteRawMat34(veh_mat_va + 0x10u, grounded);
+            SyncColliderNoSweepAfterPlace(veh_sim, veh_mat_va, grounded);
+
+            // Call MC3's native phLevel::SetMatrix ([vtbl + 0x8C]) identically to sub_001D01E0 @ 001D042D
+            const uint32_t ph_level = safe_mem::Read32(kPhLevelGlobalPtr, 0u);
+            const uint16_t level_idx = veh_mat_va ? safe_mem::Read16(veh_mat_va + 0x08u, 0xFFFFu) : 0xFFFFu;
+            if (ph_level && level_idx != 0xFFFFu && safe_mem::CanAccess(ph_level, 4u)) {
+                const uint32_t vtbl = safe_mem::Read32(ph_level, 0u);
+                const uint32_t fn_set_mat = (vtbl && safe_mem::CanAccess(vtbl + 0x90u, 4u))
+                                                ? safe_mem::Read32(vtbl + 0x8Cu, 0u)
+                                                : 0u;
+                if (fn_set_mat != 0u) {
+                    const SavedGuestRegs s2 = SavedGuestRegs::Save(ctx);
+                    const uint32_t m_va = (s2.esp - 128u) & ~0xFu;
+                    const uint32_t e2 = (m_va - 64u) & ~0xFu;
+                    if (e2 >= 0x10000u && safe_mem::CanAccess(e2 - 0x200u, 0x300u)) {
+                        WriteRawMat34(m_va, grounded);
+                        ctx.esp = e2;
+                        X86_PUSH32(m_va);
+                        X86_PUSH32(static_cast<uint32_t>(level_idx));
+                        ctx.ecx = ph_level;
+                        X86_PUSH32(0u);
+                        x86_icall(ctx, base, fn_set_mat);
+                    }
+                    s2.Restore(ctx);
+                }
             }
             return true;
         }
     }
-    TeleportVehCarPhysicsAndMat(veh_car_va, veh_mat_va, mat34_io);
+    SyncColliderNoSweepAfterPlace(veh_sim, veh_mat_va, mat34_io);
     return false;
 }
 
@@ -4251,6 +4295,8 @@ void ApplyOnlineRaceStartingGridPosition(X86Context& ctx, uint8_t* base, bool fo
 
     g_online_race_grid_applied_gen = session_gen;
     if (grid_slot <= 0) {
+        const uint32_t host_sim = safe_mem::Read32(local_veh_car + 0x08u, 0u);
+        SyncColliderNoSweepAfterPlace(host_sim, local_veh_mat, grid0_mat);
         online::LogNet("INFO", "RACE_GRID",
                        "Local player (host) stays on Grid Slot 0 pos=(%.1f,%.1f,%.1f) reset=%d",
                        grid0_mat[9], grid0_mat[10], grid0_mat[11], force_from_reset ? 1 : 0);
@@ -4355,6 +4401,8 @@ void WaitOnNativeRaceLoadingScreen(X86Context& ctx, uint8_t* base) {
         float mat34[12]{};
         ReadMat34(local_veh_mat, mat34);
         if (!std::isfinite(mat34[9]) || !std::isfinite(mat34[10]) || !std::isfinite(mat34[11])) return;
+        const uint32_t local_sim = local_veh_car ? safe_mem::Read32(local_veh_car + 0x08u, 0u) : 0u;
+        SyncColliderNoSweepAfterPlace(local_sim, local_veh_mat, mat34);
         const float fx = -mat34[6];
         const float fz = -mat34[8];
         const float yaw = (std::isfinite(fx) && std::isfinite(fz) && (fx * fx + fz * fz) > 1e-4f)
@@ -4557,9 +4605,20 @@ void TickOnlineCruise() {
             kin.vel[2] = -mat34[8] * speed_mps;
         }
         kin.steer = std::clamp(ReadGuestFloat(veh_phys + 0x6Cu, 0.0f), -1.0f, 1.0f);
-        const float throttle = std::clamp(ReadGuestFloat(veh_phys + 0x70u, 0.0f), 0.0f, 1.0f);
-        const float brake = std::clamp(ReadGuestFloat(veh_phys + 0x74u, 0.0f), 0.0f, 1.0f);
-        const float handbrake = std::clamp(ReadGuestFloat(veh_phys + 0x78u, 0.0f), 0.0f, 1.0f);
+        float throttle = std::clamp(ReadGuestFloat(veh_phys + 0x70u, 0.0f), 0.0f, 1.0f);
+        float brake = std::clamp(ReadGuestFloat(veh_phys + 0x74u, 0.0f), 0.0f, 1.0f);
+        float handbrake = std::clamp(ReadGuestFloat(veh_phys + 0x78u, 0.0f), 0.0f, 1.0f);
+        // During pre-race preview (2) or staging countdown/waiting (4), MC3 forces local brake/handbrake = 1.0f
+        // to hold the car at the line; suppress transmitting those synthetic staging locks so peers don't see burnout/handbrake!
+        {
+            const uint32_t rt_va = safe_mem::Read32(0x00557EECu, 0u);
+            const uint32_t rs_val = rt_va ? safe_mem::Read32(rt_va + 0x04u, 0u) : 0u;
+            if ((rs_val == 0x02u || rs_val == 0x04u) && speed_mps < 2.0f) {
+                throttle = 0.0f;
+                brake = 0.0f;
+                handbrake = 0.0f;
+            }
+        }
 
         bool nos_active = false;
         if (safe_mem::CanAccess(veh_phys + 0x180u, 8u)) {
@@ -5997,9 +6056,14 @@ X86_FUNC(sub_00122A80) {
         return;
     }
     // Enforce the remote human player's real synced steer/throttle/brake/handbrake right before vehCarSim::Update
-    // so tire/wheel/smoke simulation never runs with stale AI handbrake or brake lock!
+    // and clear MC3's forced override mask (+0x16C) + staging burnout lock (+0x15C & 0x0D) so tire/wheel/smoke
+    // simulation NEVER runs with stale AI handbrake, brake lock, or staging burnout!
     if (slot && slot->bound && !slot->native_ai_driven && !slot->host_static_anchored &&
         ctx.ecx != 0u && game::safe_mem::CanAccess(ctx.ecx + 0x6Cu, 0x14u)) {
+        if (game::safe_mem::CanAccess(ctx.ecx + 0x15Cu, 0x14u)) {
+            kernel::W32(ctx.ecx + 0x15Cu, game::safe_mem::Read32(ctx.ecx + 0x15Cu, 0u) & ~0x0Du);
+            kernel::W32(ctx.ecx + 0x16Cu, 0u);
+        }
         game::cheats::WriteGuestFloat(ctx.ecx + 0x6Cu, slot->last_steer);
         game::cheats::WriteGuestFloat(ctx.ecx + 0x70u, slot->last_throttle);
         game::cheats::WriteGuestFloat(ctx.ecx + 0x74u, slot->last_brake);

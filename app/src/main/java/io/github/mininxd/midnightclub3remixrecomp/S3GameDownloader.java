@@ -542,6 +542,7 @@ final class S3GameDownloader {
         }
         if (lower.startsWith("hdd/")
                 || lower.startsWith("shadercache/")
+                || lower.startsWith("veh_cache/")
                 || lower.startsWith("dev/")
                 || lower.startsWith("saves/")
                 || lower.startsWith("config/")) {

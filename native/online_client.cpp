@@ -2300,6 +2300,31 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                 online::g_peer_user_ids[static_cast<uint32_t>(upid)] = uid;
             }
         }
+    } else if (msg.rfind("PEER_VEH_REF ", 0) == 0) {
+        unsigned vpid = 0, pfin = 0, pcol = 0, prim = 0;
+        char uid_buf[16]{};
+        char rev_buf[24]{};
+        char model_buf[32]{};
+        const int matched = std::sscanf(msg.c_str() + 13, "%u %8s %20s %21s %u %u %u",
+                                        &vpid, uid_buf, rev_buf, model_buf, &pfin, &pcol, &prim);
+        if (matched >= 4 && vpid != 0u) {
+            const std::string clean_model = online::SanitizeModelToken(model_buf);
+            if (!clean_model.empty()) {
+                std::lock_guard<std::mutex> lock(online::g_cruise_mu);
+                const std::string uid(uid_buf);
+                if (online::IsValidEightDigitId(uid)) {
+                    online::g_peer_user_ids[static_cast<uint32_t>(vpid)] = uid;
+                }
+                online::VehicleAppearance& va = online::g_peer_vehicles[static_cast<uint32_t>(vpid)];
+                if (va.model != clean_model) {
+                    va.custom_b64.clear();
+                }
+                va.model = clean_model;
+                va.paint_finish = static_cast<uint8_t>(pfin & 0xFFu);
+                va.paint_color = static_cast<uint8_t>(pcol & 0xFFu);
+                va.rim_id = static_cast<uint16_t>(prim & 0xFFFFu);
+            }
+        }
     } else if (msg.rfind("PEER_VEH ", 0) == 0) {
         unsigned vpid = 0, pfin = 0, pcol = 0, prim = 0;
         char model_buf[32]{};

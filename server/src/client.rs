@@ -10,11 +10,11 @@ use crate::config::{
 use crate::diagnostics::{build_http_all_diagnostics_zip, build_http_player_diagnostic_zip};
 use crate::peer_writer::PeerWriter;
 use crate::protocol::{
-    format_peer_veh, is_valid_user_id, read_ws_frame, sanitize_custom_b64, sanitize_token,
+    is_valid_user_id, read_ws_frame, sanitize_custom_b64, sanitize_token,
     ws_accept_key, Transport, WsFrame,
 };
 use crate::rate_limit::extract_http_client_ip;
-use crate::state::{Player, Room, ServerState};
+use crate::state::{compute_vehicle_rev, Player, Room, ServerState};
 
 pub(crate) fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &str, raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -62,9 +62,18 @@ pub(crate) fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &s
             } else {
                 None
             };
+            state.save_player_vehicle_data(player_id);
             state.upsert_player_history(player_id, false);
             if let Some(rid) = room_id {
                 state.broadcast_room(rid, Some(player_id), &format!("PEER_UID {player_id} {uid}"));
+            }
+        }
+        "VEH_CACHE" => {
+            let enabled = arg.trim() != "0";
+            if let Ok(mut players) = state.players.lock() {
+                if let Some(p) = players.get_mut(&player_id) {
+                    p.veh_cache_capable = enabled;
+                }
             }
         }
         "PING" => {
@@ -134,6 +143,7 @@ pub(crate) fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &s
                 .next()
                 .map(sanitize_custom_b64)
                 .unwrap_or_default();
+            let rev = compute_vehicle_rev(&model, paint_finish, paint_color, rim_id, &custom_b64);
             let room_id = if let Ok(mut players) = state.players.lock() {
                 if let Some(p) = players.get_mut(&player_id) {
                     p.veh_model = model.clone();
@@ -141,6 +151,7 @@ pub(crate) fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &s
                     p.paint_color = paint_color;
                     p.rim_id = rim_id;
                     p.veh_custom = custom_b64.clone();
+                    p.veh_rev = rev;
                     p.room_id
                 } else {
                     None
@@ -148,12 +159,9 @@ pub(crate) fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &s
             } else {
                 None
             };
+            state.save_player_vehicle_data(player_id);
             if let Some(rid) = room_id {
-                state.broadcast_room(
-                    rid,
-                    Some(player_id),
-                    &format_peer_veh(player_id, &model, paint_finish, paint_color, rim_id, &custom_b64),
-                );
+                state.broadcast_peer_vehicle(rid, player_id);
             }
             state.upsert_player_history(player_id, false);
         }
@@ -598,6 +606,49 @@ pub(crate) fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<Serv
                 }
             }
 
+            if path == "/player_data/vehicle.json" || path.starts_with("/player_data/") {
+                let mut key_opt: Option<String> = None;
+                if path == "/player_data/vehicle.json" {
+                    if let Some(qs) = raw_query {
+                        for pair in qs.split('&') {
+                            if let Some((k, v)) = pair.split_once('=') {
+                                if k.eq_ignore_ascii_case("id") {
+                                    key_opt = Some(crate::protocol::url_decode(v));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(rest) = path.strip_prefix("/player_data/") {
+                    if let Some(folder) = rest.strip_suffix("/vehicle.json") {
+                        key_opt = Some(crate::protocol::url_decode(folder));
+                    }
+                }
+                if let Some(key) = key_opt {
+                    if let Some((rev, json_body)) = state.load_player_vehicle_json(&key) {
+                        let resp_head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nETag: \"{rev}\"\r\n{rate_headers}Access-Control-Allow-Origin: *\r\nCache-Control: public, max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            json_body.len()
+                        );
+                        let _ = writer.write_all(resp_head.as_bytes());
+                        if !method.eq_ignore_ascii_case("HEAD") {
+                            let _ = writer.write_all(json_body.as_bytes());
+                        }
+                        return;
+                    }
+                }
+                let not_found = "{\"error\":\"vehicle_not_found\"}\n";
+                let resp_head = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json; charset=utf-8\r\n{rate_headers}Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    not_found.len()
+                );
+                let _ = writer.write_all(resp_head.as_bytes());
+                if !method.eq_ignore_ascii_case("HEAD") {
+                    let _ = writer.write_all(not_found.as_bytes());
+                }
+                return;
+            }
+
             let (status_code, body) = match path {
                 "/" | "/status" | "/info" => (200u16, state.build_http_server_info_json()),
                 "/players" => {
@@ -664,6 +715,8 @@ pub(crate) fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<Serv
                     paint_color: 0,
                     rim_id: 0,
                     veh_custom: String::new(),
+                    veh_rev: String::new(),
+                    veh_cache_capable: false,
                     pos: [0.0; 3],
                     has_pos: false,
                     last_visual_flags: 0,

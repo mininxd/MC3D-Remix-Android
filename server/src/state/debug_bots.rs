@@ -67,6 +67,8 @@ impl ServerState {
                             paint_color: 0,
                             rim_id: 0,
                             veh_custom: String::new(),
+                            veh_rev: String::new(),
+                            veh_cache_capable: false,
                             pos: [0.0; 3],
                             has_pos: false,
                             last_visual_flags: 0,

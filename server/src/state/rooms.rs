@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use crate::config::MAX_ROOM_PLAYERS;
 use crate::protocol::{
-    format_peer_veh, is_valid_user_id, sanitize_token, Transport,
+    format_peer_veh, format_peer_veh_ref, is_valid_user_id, sanitize_token, Transport,
 };
 
 use super::{RaceLobby, Room, ServerState};
@@ -383,32 +383,22 @@ impl ServerState {
             (rid, peers)
         };
 
-        let (nick, self_uid, self_veh, peer_info): (
+        let (nick, self_uid, self_cache_capable, has_self_veh, peer_info): (
             String,
             String,
-            Option<(String, u8, u8, u16, String)>,
-            Vec<(u32, String, String, String, u8, u8, u16, String)>,
+            bool,
+            bool,
+            Vec<(u32, String, String, String, String, u8, u8, u16, String)>,
         ) = {
             let mut players = match self.players.lock() {
                 Ok(p) => p,
                 Err(_) => return,
             };
-            let (nick, self_uid, self_veh) = if let Some(p) = players.get_mut(&player_id) {
+            let (nick, self_uid, self_cache_capable, has_self_veh) = if let Some(p) = players.get_mut(&player_id) {
                 p.room_id = Some(room_id);
-                let sv = if !p.veh_model.is_empty() {
-                    Some((
-                        p.veh_model.clone(),
-                        p.paint_finish,
-                        p.paint_color,
-                        p.rim_id,
-                        p.veh_custom.clone(),
-                    ))
-                } else {
-                    None
-                };
-                (p.nickname.clone(), p.user_id.clone(), sv)
+                (p.nickname.clone(), p.user_id.clone(), p.veh_cache_capable, !p.veh_model.is_empty())
             } else {
-                (format!("Player{player_id}"), String::new(), None)
+                (format!("Player{player_id}"), String::new(), false, false)
             };
             let info = existing_members
                 .iter()
@@ -418,6 +408,7 @@ impl ServerState {
                             pid,
                             pl.nickname.clone(),
                             pl.user_id.clone(),
+                            pl.veh_rev.clone(),
                             pl.veh_model.clone(),
                             pl.paint_finish,
                             pl.paint_color,
@@ -427,23 +418,30 @@ impl ServerState {
                     })
                 })
                 .collect();
-            (nick, self_uid, self_veh, info)
+            (nick, self_uid, self_cache_capable, has_self_veh, info)
         };
 
         let count = peer_info.len() + 1;
         let scope = if room_tag.is_empty() { "public" } else { room_tag.as_str() };
         println!("[CRUISE:{city}/{scope}] Player #{player_id} ({nick}) joined room #{room_id} ({count} in room)");
         self.send_to_player(player_id, &format!("CITY_JOINED {room_id} {city} {count}"));
-        for (pid, pnick, puid, pmodel, pfin, pcol, prim, pcustom) in peer_info {
+        for (pid, pnick, puid, prev, pmodel, pfin, pcol, prim, pcustom) in peer_info {
             self.send_to_player(player_id, &format!("PEER {pid} {pnick}"));
             if is_valid_user_id(&puid) {
                 self.send_to_player(player_id, &format!("PEER_UID {pid} {puid}"));
             }
             if !pmodel.is_empty() {
-                self.send_to_player(
-                    player_id,
-                    &format_peer_veh(pid, &pmodel, pfin, pcol, prim, &pcustom),
-                );
+                if self_cache_capable && is_valid_user_id(&puid) && !prev.is_empty() && !pcustom.is_empty() {
+                    self.send_to_player(
+                        player_id,
+                        &format_peer_veh_ref(pid, &puid, &prev, &pmodel, pfin, pcol, prim),
+                    );
+                } else {
+                    self.send_to_player(
+                        player_id,
+                        &format_peer_veh(pid, &pmodel, pfin, pcol, prim, &pcustom),
+                    );
+                }
             }
         }
         let room_bots: Vec<(u32, bool)> = self
@@ -492,12 +490,8 @@ impl ServerState {
                 &format!("PEER_UID {player_id} {self_uid}"),
             );
         }
-        if let Some((model, fin, col, rim, custom)) = self_veh {
-            self.broadcast_room(
-                room_id,
-                Some(player_id),
-                &format_peer_veh(player_id, &model, fin, col, rim, &custom),
-            );
+        if has_self_veh {
+            self.broadcast_peer_vehicle(room_id, player_id);
         }
         self.upsert_player_history(player_id, false);
         self.refresh_bot_authority(room_id);

@@ -21,7 +21,10 @@ mod debug_bots;
 mod diag;
 mod history;
 mod http_info;
+mod player_data;
 mod rooms;
+
+pub(crate) use player_data::{compute_vehicle_rev, CachedVehicleJson};
 
 pub(crate) struct Player {
     pub(crate) id: u32,
@@ -37,6 +40,8 @@ pub(crate) struct Player {
     pub(crate) paint_color: u8,
     pub(crate) rim_id: u16,
     pub(crate) veh_custom: String,
+    pub(crate) veh_rev: String,
+    pub(crate) veh_cache_capable: bool,
     pub(crate) pos: [f32; 3],
     pub(crate) has_pos: bool,
     pub(crate) last_visual_flags: u32,
@@ -227,6 +232,7 @@ pub(crate) struct ServerState {
     /// Persistent sequential player driving tracks (`city_id -> tracks`) recorded on real roads for `--bot` / `--autobot` playback.
     pub(crate) track_store: Mutex<TrackStore>,
     pub(crate) player_history: Mutex<HashMap<String, PlayerRecord>>,
+    pub(crate) vehicle_cache: Mutex<HashMap<String, CachedVehicleJson>>,
     pub(crate) http_rate_limiter: Mutex<HttpRateLimiter>,
 }
 
@@ -261,6 +267,7 @@ impl ServerState {
             city_roads: Mutex::new(HashMap::new()),
             track_store: Mutex::new(TrackStore::new(tracks_path)),
             player_history: Mutex::new(HashMap::new()),
+            vehicle_cache: Mutex::new(HashMap::new()),
             http_rate_limiter: Mutex::new(HttpRateLimiter::new(
                 HTTP_RATE_LIMIT_MAX_REQUESTS,
                 Duration::from_secs(HTTP_RATE_LIMIT_WINDOW_SECS),
