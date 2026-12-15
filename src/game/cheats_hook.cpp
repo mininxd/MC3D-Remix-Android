@@ -148,6 +148,7 @@ X86_EXTERN_FUNC(__imp__sub_000C2040);
 X86_EXTERN_FUNC(__imp__sub_001C7860);
 X86_EXTERN_FUNC(__imp__sub_001D1550);
 X86_EXTERN_FUNC(__imp__sub_001D71C0);
+X86_EXTERN_FUNC(__imp__sub_001D7F00);
 X86_EXTERN_FUNC(__imp__sub_001D8F20);
 X86_EXTERN_FUNC(__imp__sub_002C8DC0);
 X86_EXTERN_FUNC(__imp__sub_000D29E0);
@@ -7196,8 +7197,8 @@ constexpr uint32_t kOptRaceLine1Off = 0x020u;        // wchar_t[64] (128 bytes)
 constexpr uint32_t kOptRaceLine3Off = 0x0A0u;        // wchar_t[96] (192 bytes)
 constexpr uint32_t kOptRaceLine4Off = 0x160u;        // wchar_t[320] (640 bytes, 0x160..0x3E0, native '\n' multi-line)
 constexpr uint32_t kOptRaceLine4Chars = 320u;
-constexpr uint32_t kOptRaceArcadeLineOff = 0x400u;   // wchar_t[32] (64 bytes) for gold "Arcade Mode" line
-constexpr uint32_t kOptRaceArcadeStyleOff = 0x440u;  // 0x40-byte MC3 txtStringStyle for gold "Arcade Mode" line
+constexpr uint32_t kOptRaceArcadeLineOff = 0x400u;   // wchar_t[64] (128 bytes) for gold "Arcade Mode" line
+constexpr uint32_t kOptRaceArcadeStyleOff = 0x480u;  // 0x40-byte MC3 txtStringStyle for gold "Arcade Mode" line
 constexpr uint32_t kNativeChatStyleOff = 0x680u;     // 0x40-byte MC3 txtStringStyle for native HUD chat text
 constexpr uint32_t kNativeChatShadowOff = 0x6C0u;    // 0x40-byte MC3 txtStringStyle for native HUD chat shadow
 constexpr uint32_t kNativeChatTextOff = 0x700u;      // wchar_t[80] (160 bytes)
@@ -8112,6 +8113,7 @@ struct ScopedOnlineHostedCareerEntries {
             base[dst_va + 0x08u] = static_cast<uint8_t>(missing[k].city);
             base[dst_va + 0x09u] = 0xFFu;  // story_id = -1 (red-circle optional race)
             base[dst_va + 0x0Au] = 0xFFu;  // club_id = -1
+            kernel::W16(dst_va + 0x1Eu, 0u);  // tournament_id = 0 (required by sub_0027D170 for flare text!)
         }
 
         career_mgr = cmgr;
@@ -8546,6 +8548,14 @@ X86_FUNC(sub_002C8DC0) {
     __imp__sub_002C8DC0(ctx, base);
 }
 
+// Hook 3D optional race flare text renderer (sub_001D7F00: __thiscall ret 0x04) with ScopedOnlineHostedCareerEntries
+// so guests who don't have the host's optional race circle in their career save still resolve the race entry in
+// sub_0027EFF0 -> sub_0027D170 and see the full native flare text box (ONLINE ROOM, race name, prompt, player list)!
+X86_FUNC(sub_001D7F00) {
+    ScopedOnlineHostedCareerEntries hosted_guard(ctx, base);
+    __imp__sub_001D7F00(ctx, base);
+}
+
 // Hook optional race update (sub_001D8F20) to force-spawn missing hosted green flares, sync colors & poll launch.
 X86_FUNC(sub_001D8F20) {
     const uint32_t hookmen_va = ctx.ecx;
@@ -8814,7 +8824,6 @@ X86_FUNC(sub_000EAE40) {
 
     const uint32_t arcade_text_va = t_opt_race_arcade_text_va;
     const uint32_t arcade_style_va = t_opt_race_arcade_style_va;
-    const uint32_t player_lines = t_opt_race_arcade_lines;
 
     uint32_t alpha_hi = 0xFF000000u;
     bool style_copied = false;
@@ -8830,20 +8839,9 @@ X86_FUNC(sub_000EAE40) {
     __imp__sub_000EAE40(ctx, base);
 
     if (font_va != 0u && arcade_text_va != 0u && style_copied && alpha_hi != 0u) {
-        float base_y = 0.0f;
-        float sy = 1.0f;
-        std::memcpy(&base_y, &y_bits, sizeof(float));
-        std::memcpy(&sy, &sy_bits, sizeof(float));
-        const int32_t raw_pitch = game::safe_mem::CanAccess(font_va + 0x28u, 4u)
-                                      ? static_cast<int32_t>(game::safe_mem::Read32(font_va + 0x28u, 16u))
-                                      : 16;
-        const float line_pitch = static_cast<float>(std::max<int32_t>(raw_pitch, 8)) * sy;
-        const float arcade_y = base_y + line_pitch * static_cast<float>(player_lines);
-
-        kernel::W32(arcade_style_va + 0x04u, 0u);
-        kernel::W32(arcade_style_va + 0x08u, 0u);
-        kernel::W16(arcade_style_va + 0x1Cu, 0u);
-        kernel::W32(arcade_style_va + 0x20u, 0x7FFFFFFFu);
+        // Preserve MC3's exact native flare alignment/centering/box fields in arcade_style_va and change ONLY
+        // the text color (+0x38) to gold; arcade_text_va already carries player_lines leading " \n" lines so
+        // MC3's own native '\n' stepping places "Arcade Mode" pixel-perfectly on Line 5 below the player list!
         kernel::W32(arcade_style_va + 0x38u, alpha_hi | 0x00FFD048u);  // Gold
 
         const game::cheats::SavedGuestRegs saved = game::cheats::SavedGuestRegs::Save(ctx);
@@ -8856,7 +8854,7 @@ X86_FUNC(sub_000EAE40) {
             X86_PUSH32(sy_bits);
             X86_PUSH32(sx_bits);
             X86_PUSH32(arcade_text_va);
-            X86_PUSH32(game::cheats::FloatToBits(arcade_y));
+            X86_PUSH32(y_bits);
             X86_PUSH32(x_bits);
             ctx.ecx = font_va;
             X86_PUSH32(0u);
@@ -9058,15 +9056,25 @@ X86_FUNC(sub_001DB0D0) {
                 if (line4.empty()) {
                     append_line("Player (host)");
                 }
-                WriteGuestUtf16Ascii(scratch + kOptRaceLine4Off, kOptRaceLine4Chars, line4);
-                kernel::W32(entry_esp + 0x28u, scratch + kOptRaceLine4Off);
                 if (arcade_mode) {
-                    WriteGuestUtf16Ascii(scratch + kOptRaceArcadeLineOff, 32u, "Arcade Mode");
+                    // Reserve Line 5 in the white pass (" \n" trailing placeholder) so MC3's box height & vertical
+                    // centering match the exact total line count, then draw "Arcade Mode" on Line 5 in gold using
+                    // identical (x, y, sx, sy, style) with player_lines leading " \n" lines!
+                    line4 += "\n ";
+                    std::string arcade_overlay;
+                    arcade_overlay.reserve(player_lines * 2u + 16u);
+                    for (uint32_t li = 0u; li < player_lines; ++li) {
+                        arcade_overlay += " \n";
+                    }
+                    arcade_overlay += "Arcade Mode";
+                    WriteGuestUtf16Ascii(scratch + kOptRaceArcadeLineOff, 64u, arcade_overlay);
                     t_opt_race_arcade_trigger_va = scratch + kOptRaceLine4Off;
                     t_opt_race_arcade_text_va = scratch + kOptRaceArcadeLineOff;
                     t_opt_race_arcade_style_va = scratch + kOptRaceArcadeStyleOff;
                     t_opt_race_arcade_lines = player_lines;
                 }
+                WriteGuestUtf16Ascii(scratch + kOptRaceLine4Off, kOptRaceLine4Chars, line4);
+                kernel::W32(entry_esp + 0x28u, scratch + kOptRaceLine4Off);
             }
         }
     }
