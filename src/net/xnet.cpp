@@ -572,7 +572,12 @@ HLE_STDCALL(bind, 3) {
     if (g_instance && at.sin_addr.s_addr == INADDR_ANY) at.sin_addr.s_addr = g_local;
     if (::bind(k.s, reinterpret_cast<sockaddr*>(&at), sizeof(at)) != 0) {
         int e = HostError();
-        LOGW("xnet: bind %X to %s failed (%d)", a[0], Addr(at).c_str(), e);
+        const uint16_t req_port = ntohs(at.sin_port);
+        if (e == 10013 && req_port > 0 && req_port < 1024) {
+            LOGI("xnet: bind %X to privileged port %s skipped (non-root Android)", a[0], Addr(at).c_str());
+        } else {
+            LOGW("xnet: bind %X to %s failed (%d)", a[0], Addr(at).c_str(), e);
+        }
         return Fail(e);
     }
     LOGI("xnet: bind %X to %s", a[0], Addr(at).c_str());

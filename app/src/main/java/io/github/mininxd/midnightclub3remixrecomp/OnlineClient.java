@@ -336,34 +336,65 @@ public final class OnlineClient {
                 + " host='" + ep.host + "' port=" + ep.port + " path='" + ep.path
                 + "' autoFallbackTls=" + ep.autoFallbackTls + " gen=" + gen);
         int attempt = 0;
+        int consecutiveFailures = 0;
+        String lastErrKey = "";
+        int suppressedSameErr = 0;
+        final boolean[] handshakeSucceeded = new boolean[1];
         while (active && generation.get() == gen) {
             attempt++;
+            handshakeSucceeded[0] = false;
+            final boolean verboseAttempt = (consecutiveFailures < 3) || ((consecutiveFailures % 10) == 0);
             notifyStatus(STATE_CONNECTING, "Connecting...", 0, 0);
             try {
                 if (ep.useTls) {
-                    connectAndRun(gen, attempt, ep.host, ep.port, ep.path, true, username);
+                    connectAndRun(gen, attempt, ep.host, ep.port, ep.path, true, username, verboseAttempt, handshakeSucceeded);
                 } else {
                     try {
-                        connectAndRun(gen, attempt, ep.host, ep.port, ep.path, false, username);
+                        connectAndRun(gen, attempt, ep.host, ep.port, ep.path, false, username, verboseAttempt, handshakeSucceeded);
                     } catch (IOException plainErr) {
                         if (ep.autoFallbackTls && active && generation.get() == gen) {
-                            logNet("WARN", "FALLBACK", "Plain ws:// failed on " + ep.host + ":" + ep.port
-                                    + " (" + plainErr.getMessage() + "), auto-retrying wss://");
-                            Log.i(TAG, "Plain ws:// failed on " + ep.host + ":" + ep.port + ", auto-retrying wss://");
-                            connectAndRun(gen, attempt, ep.host, ep.port, ep.path, true, username);
+                            if (verboseAttempt) {
+                                logNet("WARN", "FALLBACK", "Plain ws:// failed on " + ep.host + ":" + ep.port
+                                        + " (" + plainErr.getMessage() + "), auto-retrying wss://");
+                                Log.i(TAG, "Plain ws:// failed on " + ep.host + ":" + ep.port + ", auto-retrying wss://");
+                            }
+                            connectAndRun(gen, attempt, ep.host, ep.port, ep.path, true, username, verboseAttempt, handshakeSucceeded);
                         } else {
                             throw plainErr;
                         }
                     }
                 }
+                consecutiveFailures = 0;
+                lastErrKey = "";
+                suppressedSameErr = 0;
             } catch (Exception e) {
-                String errMsg = e.getClass().getSimpleName() + ": " + e.getMessage();
-                if (e instanceof javax.net.ssl.SSLHandshakeException && countDots(ep.host) >= 3) {
-                    logNet("ERROR", "TLS_HINT", "Host '" + ep.host
-                            + "' is a multi-level subdomain; Cloudflare free Universal SSL only covers 1-level subdomains (e.g. mc3dr.mininxd.tech)");
+                if (handshakeSucceeded[0]) {
+                    consecutiveFailures = 0;
+                    lastErrKey = "";
+                    suppressedSameErr = 0;
                 }
-                logNet("ERROR", "SOCKET", "attempt=#" + attempt + " failed (" + rawUrl + ") -> " + errMsg);
-                Log.w(TAG, "Connection error (" + rawUrl + "): " + errMsg);
+                consecutiveFailures++;
+                String errMsg = e.getClass().getSimpleName() + ": " + e.getMessage();
+                String errKey = e.getClass().getSimpleName() + ":" + (e.getMessage() != null ? e.getMessage() : "");
+                if (!errKey.equals(lastErrKey)) {
+                    lastErrKey = errKey;
+                    suppressedSameErr = 0;
+                }
+                boolean shouldLogErr = (consecutiveFailures <= 3) || ((consecutiveFailures % 10) == 0);
+                if (shouldLogErr) {
+                    if (e instanceof javax.net.ssl.SSLHandshakeException && countDots(ep.host) >= 3) {
+                        logNet("ERROR", "TLS_HINT", "Host '" + ep.host
+                                + "' is a multi-level subdomain; Cloudflare free Universal SSL only covers 1-level subdomains (e.g. mc3dr.mininxd.tech)");
+                    }
+                    String suffix = (suppressedSameErr > 0)
+                            ? (" (suppressed " + suppressedSameErr + " identical failures)")
+                            : "";
+                    logNet("ERROR", "SOCKET", "attempt=#" + attempt + " failed (" + rawUrl + ") -> " + errMsg + suffix);
+                    Log.w(TAG, "Connection error (" + rawUrl + "): " + errMsg + suffix);
+                    suppressedSameErr = 0;
+                } else {
+                    suppressedSameErr++;
+                }
                 if (active && generation.get() == gen) {
                     String statusLabel = (e instanceof javax.net.ssl.SSLHandshakeException) ? "SSL Error" : "Disconnected";
                     notifyStatus(STATE_ERROR, statusLabel, 0, 0);
@@ -375,20 +406,28 @@ public final class OnlineClient {
             }
 
             if (!active || generation.get() != gen) break;
-            logNet("INFO", "RETRY", "Scheduling reconnect in 3000ms (next attempt=#" + (attempt + 1) + ")");
+            long delayMs = (consecutiveFailures <= 1)
+                    ? 3000L
+                    : Math.min(30000L, 3000L * (1L << Math.min(consecutiveFailures - 1, 4)));
+            if (consecutiveFailures <= 3 || (consecutiveFailures % 10) == 0) {
+                logNet("INFO", "RETRY", "Scheduling reconnect in " + delayMs + "ms (next attempt=#" + (attempt + 1) + ")");
+            }
             try {
-                Thread.sleep(3000);
+                Thread.sleep(delayMs);
             } catch (InterruptedException ignored) {
                 break;
             }
         }
     }
 
-    private void connectAndRun(int gen, int attempt, String host, int port, String path, boolean tls, String username)
+    private void connectAndRun(int gen, int attempt, String host, int port, String path, boolean tls,
+                               String username, boolean verboseLog, boolean[] handshakeSucceeded)
             throws Exception {
         long t0 = System.currentTimeMillis();
-        logNet("INFO", "CONNECT", "attempt=#" + attempt + " dialing " + (tls ? "wss://" : "ws://")
-                + host + ":" + port + path);
+        if (verboseLog) {
+            logNet("INFO", "CONNECT", "attempt=#" + attempt + " dialing " + (tls ? "wss://" : "ws://")
+                    + host + ":" + port + path);
+        }
         Socket s;
         if (tls) {
             SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
@@ -426,6 +465,7 @@ public final class OnlineClient {
 
         BufferedInputStream in = new BufferedInputStream(s.getInputStream());
         performHandshake(in, s.getOutputStream(), host, port, path, tls);
+        handshakeSucceeded[0] = true;
         long totalMs = System.currentTimeMillis() - t0;
         logNet("INFO", "WS_OPEN", "WebSocket 101 Switching Protocols verified in " + totalMs
                 + "ms | sending HELLO " + username);

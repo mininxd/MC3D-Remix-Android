@@ -29,6 +29,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -103,6 +104,8 @@ X86_EXTERN_FUNC(__imp__sub_00153510);
 X86_EXTERN_FUNC(__imp__sub_00269220);
 X86_EXTERN_FUNC(__imp__sub_00029337);
 X86_EXTERN_FUNC(__imp__sub_00029690);
+X86_EXTERN_FUNC(__imp__sub_00061970);
+X86_EXTERN_FUNC(__imp__sub_001D1870);
 X86_EXTERN_FUNC(__imp__sub_00327830);
 X86_EXTERN_FUNC(__imp__sub_001D4F20);
 X86_EXTERN_FUNC(__imp__sub_001015E0);
@@ -148,11 +151,16 @@ X86_EXTERN_FUNC(__imp__sub_001D71C0);
 X86_EXTERN_FUNC(__imp__sub_001D8F20);
 X86_EXTERN_FUNC(__imp__sub_002C8DC0);
 X86_EXTERN_FUNC(__imp__sub_000D29E0);
+X86_EXTERN_FUNC(__imp__sub_001E4EC0);
+X86_EXTERN_FUNC(__imp__sub_002698C0);
 X86_EXTERN_FUNC(__imp__sub_002774B0);
 X86_EXTERN_FUNC(__imp__sub_00277530);
 X86_EXTERN_FUNC(__imp__sub_00277AE0);
 X86_EXTERN_FUNC(__imp__sub_0027F030);
+X86_EXTERN_FUNC(sub_001CA410);
 X86_EXTERN_FUNC(sub_002D3FD0);
+
+static_assert(mem::kPhysicalSize == (128u << 20), "Expected 128 MB Android DevKit RAM override in src/kernel/memory.h");
 
 namespace game::cheats {
 namespace {
@@ -1631,6 +1639,11 @@ struct HijackedAmbientCar {
     bool hydraulics_fx_active = false;
     bool brake_fx_active = false;
     bool brake_fx_inited = false;
+    float last_steer = 0.0f;
+    float last_throttle = 0.0f;
+    float last_brake = 0.0f;
+    float last_handbrake = 0.0f;
+    bool last_braking = false;
     bool ghost_active = false;
     bool occluded_state = false;
     uint8_t occluded_streak = 0u;
@@ -1689,6 +1702,7 @@ struct OnlineCruiseRacerPatch {
     uint8_t slot_paint_finish[32]{};
     uint8_t slot_paint_color[32]{};
     std::string slot_custom_b64[32];
+    std::string slot_applied_name[32];
 };
 OnlineCruiseRacerPatch g_online_racer_patch{};
 
@@ -1756,12 +1770,67 @@ std::atomic<uint64_t> g_online_up_anomaly_count{0};
 
 void ResetOptionalRaceRoomUiState(X86Context& ctx, uint8_t* base);
 
+// Set MC3's native mcRacerStats display name ([ev+0x658] + slot*0x60, vtable 0x004698F8, SetName sub_001CA410)
+// so Race Finish / Standings / Results tables show real online player nicknames instead of random AI bot names!
+void SetRacerStatsDisplayName(X86Context& ctx, uint8_t* base, uint32_t stats_arr_va,
+                              uint32_t slot, uint32_t total_count, const std::string& nickname) {
+    if (!base || !stats_arr_va || slot >= 32u || slot >= total_count || nickname.empty()) return;
+    if (g_online_racer_patch.slot_applied_name[slot] == nickname) return;
+    const uint32_t st_va = stats_arr_va + slot * 0x60u;
+    if (!safe_mem::CanAccess(st_va, 0x60u)) return;
+
+    const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+    const uint32_t buf_va = (saved.esp - 160u) & ~0xFu;
+    const uint32_t scratch_va = (buf_va - 64u) & ~0xFu;
+    if (scratch_va >= 0x10000u && safe_mem::CanAccess(scratch_va - 256u, 512u)) {
+        const size_t max_chars = 31u;
+        size_t wlen = 0u;
+        for (size_t i = 0u; i < nickname.size() && wlen < max_chars; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(nickname[i]);
+            if (ch >= 0x20u && ch <= 0x7Eu) {
+                kernel::W16(buf_va + static_cast<uint32_t>(wlen * 2u), static_cast<uint16_t>(ch));
+                ++wlen;
+            }
+        }
+        kernel::W16(buf_va + static_cast<uint32_t>(wlen * 2u), 0u);
+        if (wlen > 0u) {
+            ctx.esp = scratch_va;
+            X86_PUSH32(buf_va);
+            ctx.ecx = st_va;
+            X86_PUSH32(0u);
+            sub_001CA410(ctx, base);
+            g_online_racer_patch.slot_applied_name[slot] = nickname;
+        }
+    }
+    saved.Restore(ctx);
+}
+
 void CleanupOnlineCruiseRacerPatch(X86Context& ctx, uint8_t* base) {
     ResetOptionalRaceRoomUiState(ctx, base);
     ResetOnlineExtraSlotTable();
     if (!g_online_racer_patch.active) return;
     const OnlineCruiseRacerPatch p = g_online_racer_patch;
     g_online_racer_patch = OnlineCruiseRacerPatch{};
+    // Free any mcRacerStats UTF-16 display name strings allocated via sub_001CA410 before freeing new_stats_raw_va.
+    if (p.alloc_stats_raw_va != 0u && p.total_count > p.online_slot_start && p.total_count <= 32u) {
+        const uint32_t stats_arr_va = p.alloc_stats_raw_va + 4u;
+        for (uint32_t slot = p.online_slot_start; slot < p.total_count; ++slot) {
+            const uint32_t st_va = stats_arr_va + slot * 0x60u;
+            if (!safe_mem::CanAccess(st_va, 0x60u)) continue;
+            if (safe_mem::Read32(st_va + 0x5Cu, 0u) != 0u) {
+                const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+                const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
+                if (scratch_va >= 0x10000u && safe_mem::CanAccess(scratch_va - 256u, 384u)) {
+                    ctx.esp = scratch_va;
+                    X86_PUSH32(0u);
+                    ctx.ecx = st_va;
+                    X86_PUSH32(0u);
+                    sub_001CA410(ctx, base);
+                }
+                saved.Restore(ctx);
+            }
+        }
+    }
     if (p.ev_va != 0u && safe_mem::CanAccess(p.ev_va, 0x660u)) {
         kernel::W32(p.ev_va + 0x18u, p.orig_count);
         kernel::W32(p.ev_va + 0x2Cu, p.orig_opps_va);
@@ -1844,12 +1913,12 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
         extra_count = std::min<uint32_t>(player_limit, max_online_extra);
     }
 
-    // Guard MC3's fixed Xbox resource heap ([0x0052B488] sysMemSimpleAllocator: +0x0C cap, +0x10 used):
-    // In normal Career Cruise / MP race init, MC3 typically has 5.5-6.5 MB free right before mcRacerManager::Init.
-    // hudmap.xbpf + post-init allocations need ~1.5-2.0 MB, and each unique car .xbpf needs ~1.1-1.3 MB.
-    // During an online race, we already disabled all 4-5 stock AI bots, freeing substantial car-model budget.
+    // Guard MC3's resource heap ([0x0052B488] sysMemSimpleAllocator: +0x0C cap, +0x10 used):
+    // With our 128 MB Android DevKit RAM + 96 MB main heap upgrade, MC3 has ~55 MB free here, allowing
+    // every single online slot (up to 9 racers) to load its real unique car model + full bodykits/vinyls!
+    // Keep conservative safety thresholds in case a device/city ever runs tight.
     uint32_t heap_free_bytes = 0u;
-    uint32_t max_unique_extra_models = 3u;
+    uint32_t max_unique_extra_models = extra_count;
     const uint32_t sys_alloc = safe_mem::Read32(0x0052B488u, 0u);
     if (sys_alloc && safe_mem::CanAccess(sys_alloc, 0x18u)) {
         const uint32_t heap_cap = safe_mem::Read32(sys_alloc + 0x0Cu, 0u);
@@ -1866,7 +1935,8 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
                 extra_count = std::min<uint32_t>(extra_count, 3u);
             } else {
                 const uint32_t budget_models = (heap_free_bytes - min_city_load_reserve) / bytes_per_unique_car;
-                max_unique_extra_models = std::min<uint32_t>(3u, std::max<uint32_t>(1u, budget_models));
+                const uint32_t cap_models = (heap_free_bytes >= 12u * 1024u * 1024u) ? extra_count : 3u;
+                max_unique_extra_models = std::min<uint32_t>(cap_models, std::max<uint32_t>(1u, budget_models));
                 if (!is_online_race_session) {
                     if (heap_free_bytes < 7u * 1024u * 1024u) {
                         extra_count = std::min<uint32_t>(extra_count, 4u);
@@ -2154,14 +2224,22 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
             WriteGuestFloat(opp_va + 0x40u, 12.0f * float(e + 1u));
             WriteGuestFloat(opp_va + 0x44u, 0.0f);
         }
-        // Use aiBase free-roam cruiser AI (type 3, size 0x1B4, [racer+0x68]=0) instead of type 2 (aiPolice!):
-        // type 2 registers into MC3's global police array (0x00534088), causing bots to chase the player and flash
-        // the radar red/blue! Type 3 drives smoothly on city roads with zero police registration & zero Hookman races.
-        WriteByteFlag(opp_va + 0x00u, 3u);
+        // In Career Cruise, use aiBase free-roam cruiser AI (type 3) instead of type 2 (aiPolice!).
+        // In 2+ player online races, preserve the copied race opponent type from orig_opps (type 0) so
+        // MC3's race grid, checkpoints, standings & finish screen treat them as real race competitors!
+        if (!is_online_race_session || orig_count == 0u || orig_opps == 0u) {
+            WriteByteFlag(opp_va + 0x00u, is_online_race_session ? 0u : 3u);
+        }
         for (uint32_t flag_off = 0x02u; flag_off <= 0x07u; ++flag_off) {
             WriteByteFlag(opp_va + flag_off, 0u);
         }
         kernel::W32(opp_va + 0x64u, vdata_va);
+
+        // Pre-populate mcRacerStats native display name with the known peer's real online nickname
+        // so MC3's mcRace::AssignRacerNames (001D1694) skips generating random AI bot names!
+        if (is_online_race_session && e < peer_veh_targets.size() && !peer_veh_targets[e].nickname.empty()) {
+            SetRacerStatsDisplayName(ctx, base, new_stats_va, slot, target_count, peer_veh_targets[e].nickname);
+        }
     }
 
     WriteByteFlag(cfg + 0x10Du, 1u);
@@ -2404,6 +2482,12 @@ void ApplyRemoteVehCarVisuals(X86Context& ctx, uint8_t* base, uint32_t veh_car_v
                                                  ? std::max(throttle_amt, 0.25f)
                                                  : throttle_amt));
 
+    hc.last_steer = steer;
+    hc.last_throttle = eff_throttle;
+    hc.last_brake = eff_brake;
+    hc.last_handbrake = eff_handbrake;
+    hc.last_braking = braking;
+
     const uint32_t veh_input = safe_mem::Read32(veh_car_va + 0x18u, 0u);
     if (veh_input && safe_mem::CanAccess(veh_input, 4u)) {
         if (!is_far && (!hc.brake_fx_inited || braking != hc.brake_fx_active)) {
@@ -2603,11 +2687,13 @@ void ApplyRemoteVehCarVisuals(X86Context& ctx, uint8_t* base, uint32_t veh_car_v
 // tuned for tight 30 Hz lane/corner/jump accuracy with minimal braking overshoot.
 void ExtrapolateAndBlendRemoteMat34(HijackedAmbientCar& hc, const online::RemoteVehicleState& peer, float dt) {
     const float raw_age_s = std::max(0.0f, static_cast<float>(peer.rx_age_ms) * 0.001f);
-    // Tight velocity lead (up to 70ms linear, gently tapered to 100ms) keeps high-speed cars tightly synced
-    // without corner/braking overshoot.
-    const float lead_s = (raw_age_s <= 0.07f)
-                             ? raw_age_s
-                             : (0.07f + std::min(raw_age_s - 0.07f, 0.06f) * 0.5f);
+    const bool braking_or_hb =
+        ((peer.visual_flags & (online::kVehFlagBraking | online::kVehFlagHandbrake)) != 0u);
+    const float abs_yaw = std::isfinite(peer.yaw_rate) ? std::fabs(peer.yaw_rate) : 0.0f;
+    // Tight, jitter-free velocity lead: up to 55ms on straights, attenuated to 25ms during hard turns
+    // or braking so cars stay glued to the real road line without corner/braking overshoot!
+    const float max_lead_s = (braking_or_hb || abs_yaw > 0.75f) ? 0.025f : 0.055f;
+    const float lead_s = std::min(raw_age_s, max_lead_s);
     const float vx = std::isfinite(peer.vel[0]) ? peer.vel[0] : 0.0f;
     const float vy = std::isfinite(peer.vel[1]) ? peer.vel[1] : 0.0f;
     const float vz = std::isfinite(peer.vel[2]) ? peer.vel[2] : 0.0f;
@@ -2618,8 +2704,8 @@ void ExtrapolateAndBlendRemoteMat34(HijackedAmbientCar& hc, const online::Remote
     pred_mat[10] += vy * lead_s;
     pred_mat[11] += vz * lead_s;
 
-    if (std::isfinite(peer.yaw_rate) && std::fabs(peer.yaw_rate) > 0.01f && lead_s > 0.001f) {
-        const float dyaw = std::clamp(peer.yaw_rate * lead_s, -0.24f, 0.24f);
+    if (std::isfinite(peer.yaw_rate) && abs_yaw > 0.01f && lead_s > 0.001f) {
+        const float dyaw = std::clamp(peer.yaw_rate * lead_s, -0.15f, 0.15f);
         const float cy = std::cos(dyaw);
         const float sy = std::sin(dyaw);
         const float ax = pred_mat[0], ay = pred_mat[1], az = pred_mat[2];
@@ -2637,7 +2723,7 @@ void ExtrapolateAndBlendRemoteMat34(HijackedAmbientCar& hc, const online::Remote
     const float dz = pred_mat[11] - hc.smoothed_mat34[11];
     const float dist_sq = dx * dx + dy * dy + dz * dz;
 
-    if (!hc.initialized || dist_sq > 196.0f) {  // > 14m -> instant clean snap (zero rubber-band trail)
+    if (!hc.initialized || dist_sq > 144.0f) {  // > 12m -> instant clean snap (zero rubber-band trail)
         std::memcpy(hc.smoothed_mat34, pred_mat, sizeof(hc.smoothed_mat34));
         OrthonormalizeBasis(hc.smoothed_mat34);
         hc.smoothed_vel[0] = vx;
@@ -2649,7 +2735,7 @@ void ExtrapolateAndBlendRemoteMat34(HijackedAmbientCar& hc, const online::Remote
         return;
     }
 
-    const float alpha_vel = 1.0f - std::exp(-32.0f * dt);
+    const float alpha_vel = 1.0f - std::exp(-28.0f * dt);
     hc.smoothed_vel[0] += (vx - hc.smoothed_vel[0]) * alpha_vel;
     hc.smoothed_vel[1] += (vy - hc.smoothed_vel[1]) * alpha_vel;
     hc.smoothed_vel[2] += (vz - hc.smoothed_vel[2]) * alpha_vel;
@@ -2663,10 +2749,10 @@ void ExtrapolateAndBlendRemoteMat34(HijackedAmbientCar& hc, const online::Remote
     const float ey = pred_mat[10] - hc.smoothed_mat34[10];
     const float ez = pred_mat[11] - hc.smoothed_mat34[11];
     const float err = std::sqrt(ex * ex + ey * ey + ez * ez);
-    const float k_pos = (err > 0.75f) ? std::min(40.0f, 24.0f + (err - 0.75f) * 3.5f) : 24.0f;
+    const float k_pos = (err > 0.5f) ? std::min(36.0f, 18.0f + (err - 0.5f) * 6.0f) : 18.0f;
     const float alpha_pos = 1.0f - std::exp(-k_pos * dt);
-    const float alpha_y = 1.0f - std::exp(-28.0f * dt);
-    const float alpha_rot = 1.0f - std::exp(-28.0f * dt);
+    const float alpha_y = 1.0f - std::exp(-24.0f * dt);
+    const float alpha_rot = 1.0f - std::exp(-24.0f * dt);
 
     for (int k = 0; k < 9; ++k) {
         hc.smoothed_mat34[k] += (pred_mat[k] - hc.smoothed_mat34[k]) * alpha_rot;
@@ -2675,6 +2761,53 @@ void ExtrapolateAndBlendRemoteMat34(HijackedAmbientCar& hc, const online::Remote
     hc.smoothed_mat34[10] += ey * alpha_y;
     hc.smoothed_mat34[11] += ez * alpha_pos;
     OrthonormalizeBasis(hc.smoothed_mat34);
+}
+
+// Overwrite AI driver throttle/brake/handbrake/steer on a bound remote human player's vehCar with
+// their REAL synced network inputs (NEVER brake-locking them like stationary bots!).
+void ApplyRemoteVehCarControlOverride(X86Context& ctx, uint8_t* base, const HijackedAmbientCar& hc) {
+    const uint32_t veh_car_va = hc.veh_car_va;
+    if (!veh_car_va || !safe_mem::CanAccess(veh_car_va + 0x20u, 4u)) return;
+    const uint32_t veh_input = safe_mem::Read32(veh_car_va + 0x18u, 0u);
+    if (veh_input && safe_mem::CanAccess(veh_input, 4u)) {
+        const uint32_t vtbl = safe_mem::Read32(veh_input, 0u);
+        if (vtbl && safe_mem::CanAccess(vtbl, 0x30u)) {
+            const uint32_t fn_clear = safe_mem::Read32(vtbl + 0x04u, 0u);
+            const uint32_t fn_brake = safe_mem::Read32(vtbl + 0x28u, 0u);
+            const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+            const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
+            if (scratch_va >= 0x10000u && safe_mem::CanAccess(scratch_va - 256u, 384u)) {
+                if (fn_clear != 0u) {
+                    ctx.esp = scratch_va;
+                    X86_PUSH32(0u);
+                    ctx.ecx = veh_input;
+                    X86_PUSH32(0u);
+                    x86_icall(ctx, base, fn_clear);
+                }
+                if (fn_brake != 0u) {
+                    ctx.esp = scratch_va;
+                    X86_PUSH32(hc.last_braking ? 1u : 0u);
+                    ctx.ecx = veh_input;
+                    X86_PUSH32(0u);
+                    x86_icall(ctx, base, fn_brake);
+                }
+            }
+            saved.Restore(ctx);
+        }
+        if (safe_mem::CanAccess(veh_input + 0x0Cu, 0x10u)) {
+            WriteGuestFloat(veh_input + 0x0Cu, hc.last_throttle);
+            WriteGuestFloat(veh_input + 0x10u, hc.last_brake);
+            WriteGuestFloat(veh_input + 0x14u, hc.last_handbrake);
+            WriteGuestFloat(veh_input + 0x18u, hc.last_steer);
+        }
+    }
+    const uint32_t veh_sim = safe_mem::Read32(veh_car_va + 0x08u, 0u);
+    if (veh_sim && safe_mem::CanAccess(veh_sim + 0x6Cu, 0x14u)) {
+        WriteGuestFloat(veh_sim + 0x6Cu, hc.last_steer);
+        WriteGuestFloat(veh_sim + 0x70u, hc.last_throttle);
+        WriteGuestFloat(veh_sim + 0x74u, hc.last_brake);
+        WriteGuestFloat(veh_sim + 0x78u, hc.last_handbrake);
+    }
 }
 
 // Rockstar's exact online-pause vehCar input lock (verified from sub_002BDEC0 @ 002BE048..002BE059):
@@ -3603,6 +3736,15 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                 const float rdz = hc.smoothed_mat34[11] - r_ref_z;
                 const bool is_far = (have_cam_eye || have_local) &&
                                     ((rdx * rdx + rdy * rdy + rdz * rdz) > (220.0f * 220.0f));
+                // Keep native mcRacerStats display name synced to the remote player's real online nickname
+                // so MC3's Finish Screen & Race Standings show real player names instead of native bot names!
+                if (g_online_racer_patch.active && g_online_racer_patch.is_online_race_session &&
+                    peer.bot_mode < 0 && !peer.nickname.empty() && live_ev != 0u &&
+                    safe_mem::CanAccess(live_ev + 0x65Cu, 4u)) {
+                    const uint32_t live_stats_va = safe_mem::Read32(live_ev + 0x658u, 0u);
+                    SetRacerStatsDisplayName(ctx, base, live_stats_va, hc.slot_idx,
+                                             g_online_racer_patch.total_count, peer.nickname);
+                }
                 if (game::Opt().online_show_mods && peer.bot_mode < 0 &&
                     g_online_racer_patch.alloc_vdata_va != 0u &&
                     hc.slot_idx >= g_online_racer_patch.online_slot_start &&
@@ -4007,6 +4149,185 @@ void DrawOnlineArrowsOnMap(X86Context& ctx, uint8_t* base, uint32_t hud_map_va) 
     saved.Restore(ctx);
 }
 
+// Staggered starting grid placement for 2+ player online races:
+// Host stays on native Grid Slot 0; guests deterministically take native Bot Grid Slots 1..N-1
+// (exact road-aligned elevation, heading & stagger copied from mcRacer[grid_slot - 1]), or a clean
+// road-aligned staggered offset behind Grid 0 as fallback, so players never spawn inside each other!
+thread_local uint32_t g_online_race_grid_applied_gen = 0u;
+
+void ApplyOnlineRaceStartingGridPosition(X86Context& ctx, uint8_t* base, bool force_from_reset) {
+    if (!game::Opt().online_mode || !online::IsInOnlineRaceSession() ||
+        !g_online_racer_patch.active || !g_online_racer_patch.is_online_race_session) {
+        return;
+    }
+    const uint32_t session_gen = online::GetOnlineRaceSessionGen();
+    if (!force_from_reset && session_gen != 0u && g_online_race_grid_applied_gen == session_gen) {
+        return;
+    }
+
+    const int grid_slot = online::GetLocalOnlineRaceGridSlot();
+    const uint32_t car_mgr = safe_mem::Read32(0x00558814u, 0u);
+    const uint32_t local_player = car_mgr ? safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
+    const uint32_t local_veh_car = local_player ? safe_mem::Read32(local_player + 0x14u, 0u) : 0u;
+    const uint32_t local_veh_mat = local_veh_car ? safe_mem::Read32(local_veh_car + 0x1Cu, 0u) : 0u;
+    if (!local_veh_car || !local_veh_mat || !safe_mem::CanAccess(local_veh_mat + 0x10u, 48u)) {
+        return;
+    }
+
+    float grid0_mat[12]{};
+    ReadMat34(local_veh_mat, grid0_mat);
+    bool grid0_valid = true;
+    for (int i = 0; i < 12; ++i) {
+        if (!std::isfinite(grid0_mat[i])) grid0_valid = false;
+    }
+    if (!grid0_valid || grid0_mat[10] < -100.0f) return;
+
+    g_online_race_grid_applied_gen = session_gen;
+    if (grid_slot <= 0) {
+        online::LogNet("INFO", "RACE_GRID",
+                       "Local player (host) stays on Grid Slot 0 pos=(%.1f,%.1f,%.1f) reset=%d",
+                       grid0_mat[9], grid0_mat[10], grid0_mat[11], force_from_reset ? 1 : 0);
+        return;
+    }
+
+    const uint32_t ph_level = safe_mem::Read32(kPhLevelGlobalPtr, 0u);
+    const uint32_t vis_grid = safe_mem::Read32(kRenderVisGridPtr, 0u);
+    const uint32_t roam_mgr = safe_mem::Read32(kRacerMgrGlobalPtr, 0u);
+    const int32_t roam_count_raw = roam_mgr ? static_cast<int32_t>(safe_mem::Read32(roam_mgr, 0u)) : 0;
+    const uint32_t roam_entries = roam_mgr ? safe_mem::Read32(roam_mgr + 0x08u, 0u) : 0u;
+    const uint32_t racer_count = (roam_mgr && roam_count_raw > 0 && roam_count_raw <= 32 && roam_entries)
+                                     ? static_cast<uint32_t>(roam_count_raw)
+                                     : 0u;
+
+    float target_mat[12]{};
+    bool used_bot_slot = false;
+    uint32_t swap_racer_va = 0u;
+    uint32_t swap_veh_car = 0u;
+    uint32_t swap_veh_mat = 0u;
+
+    const uint32_t bot_idx = static_cast<uint32_t>(grid_slot - 1);
+    if (bot_idx < racer_count) {
+        const uint32_t racer_va = roam_entries + bot_idx * kRacerStride;
+        const uint32_t bot_veh_car = safe_mem::Read32(racer_va + 0x14u, 0u);
+        const uint32_t bot_veh_mat = bot_veh_car ? safe_mem::Read32(bot_veh_car + 0x1Cu, 0u) : 0u;
+        if (bot_veh_car && bot_veh_mat && safe_mem::CanAccess(bot_veh_mat + 0x10u, 48u)) {
+            float bot_mat[12]{};
+            ReadMat34(bot_veh_mat, bot_mat);
+            bool ok = true;
+            for (int i = 0; i < 12; ++i) {
+                if (!std::isfinite(bot_mat[i])) ok = false;
+            }
+            const float dx = bot_mat[9] - grid0_mat[9];
+            const float dz = bot_mat[11] - grid0_mat[11];
+            const float dist2 = dx * dx + dz * dz;
+            if (ok && bot_mat[10] > -100.0f && dist2 >= 2.25f && dist2 <= 100.0f * 100.0f) {
+                std::memcpy(target_mat, bot_mat, sizeof(target_mat));
+                used_bot_slot = true;
+                swap_racer_va = racer_va;
+                swap_veh_car = bot_veh_car;
+                swap_veh_mat = bot_veh_mat;
+            }
+        }
+    }
+
+    if (!used_bot_slot) {
+        // Fallback: compute a clean road-aligned 2-wide staggered starting grid behind Grid Slot 0
+        // (AGE Matrix34: a = right [0..2], b = up [3..5], c = back [6..8] since forward = -c).
+        std::memcpy(target_mat, grid0_mat, sizeof(target_mat));
+        const int row = (grid_slot + 1) / 2;
+        const bool right_col = ((grid_slot & 1) != 0);
+        const float side_m = right_col ? 3.2f : -3.2f;
+        const float back_m = static_cast<float>(row) * 6.5f + (right_col ? 0.0f : 2.5f);
+        target_mat[9]  = grid0_mat[9]  + grid0_mat[0] * side_m + grid0_mat[6] * back_m;
+        target_mat[10] = grid0_mat[10] + grid0_mat[1] * side_m + grid0_mat[7] * back_m;
+        target_mat[11] = grid0_mat[11] + grid0_mat[2] * side_m + grid0_mat[8] * back_m;
+    }
+
+    TeleportVehCarPhysicsAndMat(local_veh_car, local_veh_mat, target_mat);
+    const uint16_t local_level_idx = safe_mem::Read16(local_veh_mat + 0x08u, 0xFFFFu);
+    UpdateAmbientCollisionAndVis(ctx, base, ph_level, 0u, 0u, local_level_idx);
+
+    if (used_bot_slot && swap_racer_va != 0u && swap_veh_car != 0u && swap_veh_mat != 0u) {
+        // Move the swapped mcRacer onto Grid Slot 0 so nothing overlaps on frame 0 before host pose arrives.
+        TeleportVehCarPhysicsAndMat(swap_veh_car, swap_veh_mat, grid0_mat);
+        const uint16_t swap_level_idx = safe_mem::Read16(swap_veh_mat + 0x08u, 0xFFFFu);
+        UpdateAmbientCollisionAndVis(ctx, base, ph_level, vis_grid, swap_racer_va + 0x0Cu, swap_level_idx);
+    }
+
+    online::LogNet("INFO", "RACE_GRID",
+                   "Moved local guest to Grid Slot #%d via %s pos=(%.1f,%.1f,%.1f) (grid0=(%.1f,%.1f,%.1f) reset=%d)",
+                   grid_slot, used_bot_slot ? "native_bot_slot" : "staggered_offset",
+                   target_mat[9], target_mat[10], target_mat[11],
+                   grid0_mat[9], grid0_mat[10], grid0_mat[11], force_from_reset ? 1 : 0);
+}
+
+// Wait right on MC3's authentic native race loading screen (before sub_00061970 destroys the background
+// loading-screen render thread sub_00057A40) until every joined racer finishes loading into the race!
+void WaitOnNativeRaceLoadingScreen(X86Context& ctx, uint8_t* base) {
+    if (!game::Opt().online_mode || !online::IsInOnlineRaceSession()) return;
+    if (online::GetOnlineRaceOtherPlayerCount() == 0u || !online::IsConnected()) return;
+
+    ApplyOnlineRaceStartingGridPosition(ctx, base, false);
+
+    const uint16_t rid = online::GetOnlineRaceSessionRaceId();
+    if (rid == 0u) return;
+
+    const uint32_t rs = safe_mem::Read32(kRaceSettingsPtrAddr, 0u);
+    const uint32_t city_id = rs ? safe_mem::Read32(rs, 0u) : 0u;
+    const uint32_t car_mgr = safe_mem::Read32(0x00558814u, 0u);
+    const uint32_t local_player = car_mgr ? safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
+    const uint32_t local_veh_car = local_player ? safe_mem::Read32(local_player + 0x14u, 0u) : 0u;
+    const uint32_t local_veh_mat = local_veh_car ? safe_mem::Read32(local_veh_car + 0x1Cu, 0u) : 0u;
+
+    auto broadcast_grid_pose = [&]() {
+        if (!local_veh_mat || !safe_mem::CanAccess(local_veh_mat + 0x10u, 48u)) return;
+        float mat34[12]{};
+        ReadMat34(local_veh_mat, mat34);
+        if (!std::isfinite(mat34[9]) || !std::isfinite(mat34[10]) || !std::isfinite(mat34[11])) return;
+        const float fx = -mat34[6];
+        const float fz = -mat34[8];
+        const float yaw = (std::isfinite(fx) && std::isfinite(fz) && (fx * fx + fz * fz) > 1e-4f)
+                              ? std::atan2(fx, fz)
+                              : 0.0f;
+        online::LocalVehicleKinematics kin{};
+        online::TickCruise(true, city_id, true, mat34, yaw, 0.0f, kin);
+    };
+
+    broadcast_grid_pose();
+    online::NotifyOnlineRaceLoaded(rid, true);
+
+    const uint64_t wait_start_ms = SteadyNowMs();
+    uint64_t last_pose_ms = wait_start_ms;
+    size_t init_loaded = 0u, init_total = 0u;
+    online::GetOnlineRaceLoadCounts(init_loaded, init_total);
+    online::LogNet("INFO", "RACE_BARRIER",
+                   "Holding native race loading screen for race=%u (%zu/%zu loaded)",
+                   static_cast<unsigned>(rid), init_loaded, init_total);
+
+    while (online::IsOnlineRaceStartBarrierWaiting() && online::IsConnected() && game::Opt().online_mode) {
+        online::NotifyOnlineRaceLoaded(rid);
+        const uint64_t now_ms = SteadyNowMs();
+        if (now_ms >= last_pose_ms + 100ull) {
+            last_pose_ms = now_ms;
+            broadcast_grid_pose();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    // Send one final RL_LOADED pulse + grid pose right as the loading screen closes so any peer
+    // finishing right after us releases immediately with our exact staggered starting grid position.
+    online::NotifyOnlineRaceLoaded(rid, true);
+    broadcast_grid_pose();
+
+    size_t done_loaded = 0u, done_total = 0u;
+    online::GetOnlineRaceLoadCounts(done_loaded, done_total);
+    online::LogNet("INFO", "RACE_BARRIER",
+                   "Releasing native race loading screen for race=%u after %llums (%zu/%zu loaded)",
+                   static_cast<unsigned>(rid),
+                   static_cast<unsigned long long>(SteadyNowMs() - wait_start_ms),
+                   done_loaded, done_total);
+}
+
 void TickOnlineCruise() {
     if (!game::Opt().online_mode) {
         g_online_cruise_active.store(false, std::memory_order_relaxed);
@@ -4330,6 +4651,10 @@ struct OnlineExtraSlotInfo {
     bool culled_far = false;
     bool ghost = false;
     bool is_suv = false;
+    float last_steer = 0.0f;
+    float last_throttle = 0.0f;
+    float last_brake = 0.0f;
+    float last_handbrake = 0.0f;
 };
 
 struct OnlineAmbientGhostEntry {
@@ -4649,6 +4974,10 @@ void RefreshOnlineExtraSlotTable() {
                     info.host_static_anchored = cit->second.host_static_anchored;
                     info.ghost = cit->second.ghost_active;
                     info.is_suv = (i < 32u) ? g_online_racer_patch.slot_is_suv[i] : false;
+                    info.last_steer = cit->second.last_steer;
+                    info.last_throttle = cit->second.last_throttle;
+                    info.last_brake = cit->second.last_brake;
+                    info.last_handbrake = cit->second.last_handbrake;
                     const float rx = cit->second.smoothed_mat34[9];
                     const float ry = cit->second.smoothed_mat34[10];
                     const float rz = cit->second.smoothed_mat34[11];
@@ -5334,10 +5663,16 @@ void PostUpdateHijackedRacer(X86Context& ctx, uint8_t* base, uint32_t racer_va) 
         return;
     }
     if (hc.native_ai_driven) return;
-    // Stationary host bot or remote/guest player on a mcRacer: override AI throttle/steer cleanly
+    if (hc.host_static_anchored) {
+        // Stationary host --bot: keep brake-locked under live physics
+        ApplyVehCarBrakeLock(ctx, base, hc.veh_car_va);
+        return;
+    }
+    // Live remote human player on a mcRacer: overwrite AI throttle/steer/handbrake with their REAL
+    // synced network inputs (NEVER call ApplyVehCarBrakeLock, which caused constant drifting/handbraking!)
     // and lock both visual matrix + rigid-body ICS so MC3 race physics never introduces 1-frame drift!
-    ApplyVehCarBrakeLock(ctx, base, hc.veh_car_va);
-    if (!hc.host_static_anchored && hc.initialized && hc.veh_mat_va != 0u) {
+    ApplyRemoteVehCarControlOverride(ctx, base, hc);
+    if (hc.initialized && hc.veh_mat_va != 0u) {
         WriteRawMat34(hc.veh_mat_va + 0x10u, hc.smoothed_mat34);
         const uint32_t veh_sim = safe_mem::Read32(hc.veh_car_va + 0x08u, 0u);
         const uint32_t collider = (veh_sim && safe_mem::CanAccess(veh_sim + 0x6Cu, 4u))
@@ -5555,9 +5890,19 @@ X86_FUNC(sub_002A0F90) {
 // 2. During Online Cruise Zone, apply local Zone timescale across engine/drivetrain/steering/braking
 //    (sub_00122A80 reads [0x004B2D48] 8 times per frame) so Zone timing matches true slow-motion!
 X86_FUNC(sub_00122A80) {
-    if (game::cheats::ShouldSleepOnlineSlotSim(game::cheats::FindOnlineSlotByVehPhys(ctx.ecx))) {
+    const auto* slot = game::cheats::FindOnlineSlotByVehPhys(ctx.ecx);
+    if (game::cheats::ShouldSleepOnlineSlotSim(slot)) {
         ctx.esp += 4u;
         return;
+    }
+    // Enforce the remote human player's real synced steer/throttle/brake/handbrake right before vehCarSim::Update
+    // so tire/wheel/smoke simulation never runs with stale AI handbrake or brake lock!
+    if (slot && slot->bound && !slot->native_ai_driven && !slot->host_static_anchored &&
+        ctx.ecx != 0u && game::safe_mem::CanAccess(ctx.ecx + 0x6Cu, 0x14u)) {
+        game::cheats::WriteGuestFloat(ctx.ecx + 0x6Cu, slot->last_steer);
+        game::cheats::WriteGuestFloat(ctx.ecx + 0x70u, slot->last_throttle);
+        game::cheats::WriteGuestFloat(ctx.ecx + 0x74u, slot->last_brake);
+        game::cheats::WriteGuestFloat(ctx.ecx + 0x78u, slot->last_handbrake);
     }
     game::cheats::ScopedLocalZoneTimescale scoped(game::cheats::IsLocalPlayerVehPhys(ctx.ecx));
     __imp__sub_00122A80(ctx, base);
@@ -5681,11 +6026,40 @@ X86_FUNC(sub_001E4710) {
     game::cheats::CleanupOnlineCruiseRacerPatch(ctx, base);
 }
 
+// Android DevKit Heap Expansion (sub_002698C0: __cdecl void InitMainHeap(const char* name, uint32_t size_mb, ...)):
+// Retail Xbox only had 64 MB RAM so MC3 hardcoded 0x2F (47 MB) for its main sysMemSimpleAllocator heap.
+// With our 128 MB Android DevKit physical RAM override (src/kernel/memory.h), bump 47 MB -> 96 MB (0x60)
+// leaving 32 MB of contiguous physical RAM for D3D textures/render targets/DirectSound buffers (~2x retail Xbox)
+// and jumping free main heap in cities from ~5.5 MB to ~55 MB!
+X86_FUNC(sub_002698C0) {
+    if (game::safe_mem::CanAccess(ctx.esp + 8u, 4u)) {
+        const uint32_t size_mb = game::safe_mem::Read32(ctx.esp + 8u, 0u);
+        if (size_mb == 0x2Fu) {
+            constexpr uint32_t kAndroidHeapMb = 0x60u;  // 96 MB
+            kernel::W32(ctx.esp + 8u, kAndroidHeapMb);
+            LOGI("[OK] heap: expanded MC3 main heap %u MB -> %u MB (128 MB DevKit RAM)", size_mb, kAndroidHeapMb);
+        }
+    }
+    __imp__sub_002698C0(ctx, base);
+}
+
 // Ambient traffic manager update hook (__thiscall void sub_0006CC90() [ret 0]):
-// Drives bound ambient cars with live online player/bot transforms, solid collision, ground snap, and occlusion rays.
+// Remote player sync now runs unconditionally post-physics in sub_001E4EC0 so it never gets skipped
+// when No Traffic is enabled and never gets overwritten by sub_0001ED00 vehicle physics!
 X86_FUNC(sub_0006CC90) {
-    const uint32_t amb_mgr = ctx.ecx;
     __imp__sub_0006CC90(ctx, base);
+}
+
+// Post-physics racer manager update hook (__cdecl void sub_001E4EC0() [ret 0]):
+// Runs unconditionally on ALL 3 gameplay loop paths (0001EF6A, 0001F238, 0001F47B) right AFTER
+// sub_0006CC90 (ambient traffic) and sub_0001ED00 (physics/vehicle update), so remote player positions,
+// controls, collisions & standings names are always finalized right before rendering (even with No Traffic)!
+X86_FUNC(sub_001E4EC0) {
+    __imp__sub_001E4EC0(ctx, base);
+    const uint32_t amb_root = game::safe_mem::Read32(0x0050152Cu, 0u);
+    const uint32_t amb_mgr = (amb_root && game::safe_mem::CanAccess(amb_root + 0x08u, 4u))
+                                 ? game::safe_mem::Read32(amb_root + 0x08u, 0u)
+                                 : 0u;
     game::cheats::SyncRemoteCarsToAmbientPool(ctx, base, amb_mgr);
 }
 
@@ -5901,6 +6275,22 @@ X86_FUNC(sub_00269220) {
     __imp__sub_00269220(ctx, base);
     game::cheats::ApplyTrafficSettings();
     game::cheats::ApplyArcadeSettings();
+}
+
+// mcRace::Reset (__thiscall void sub_001D1870() [ret 0]):
+// After MC3 places local player on Grid 0 and opponents on Bot Grid 1..N, move online guests onto
+// their deterministic staggered starting grid slot so players never spawn inside each other!
+X86_FUNC(sub_001D1870) {
+    __imp__sub_001D1870(ctx, base);
+    game::cheats::ApplyOnlineRaceStartingGridPosition(ctx, base, true);
+}
+
+// Native loading screen teardown (__thiscall void sub_00061970() [ret 0], called at 0002965A in sub_00029337):
+// While this hook waits, MC3's background loading screen thread (sub_00057A40) keeps rendering smoothly!
+// Hold right here until all joined multiplayer racers finish loading, then tear down into synchronized countdown.
+X86_FUNC(sub_00061970) {
+    game::cheats::WaitOnNativeRaceLoadingScreen(ctx, base);
+    __imp__sub_00061970(ctx, base);
 }
 
 // Race initialization (spawns HUD, powerup pickups, traffic for both Career and Arcade).
@@ -8201,7 +8591,7 @@ X86_FUNC(sub_001D8F20) {
                 online::SetOnlineRaceSession(true, launch_wire_id, members,
                                              launch_host_id != 0u && launch_host_id == my_id,
                                              launch_arcade, launch_disable_specials,
-                                             launch_city, launch_loc);
+                                             launch_city, launch_loc, launch_host_id);
                 if (launch_disable_specials) {
                     online::PushLocalSystemChat("Zone vehicle in room: all specials disabled");
                 }
@@ -8296,7 +8686,7 @@ X86_FUNC(sub_001D1550) {
         }
         if (other_players > 0u) {
             online::SetOnlineRaceSession(true, launch_wire_id, members, launch_host_id != 0u && launch_host_id == my_id,
-                                         launch_arcade, launch_disable_specials, launch_city, launch_loc);
+                                         launch_arcade, launch_disable_specials, launch_city, launch_loc, launch_host_id);
             if (launch_disable_specials) {
                 online::PushLocalSystemChat("Zone vehicle in room: all specials disabled");
             }

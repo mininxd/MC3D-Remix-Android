@@ -99,6 +99,7 @@ struct VehicleAppearance {
     uint8_t paint_color = 0;    // mcVehicleData + 0x40 (SetPart type 5)
     uint16_t rim_id = 0;        // mcVehicleData + 0x78 (SetPart type 1)
     std::string custom_b64;     // Base64 of mcVehicleData + 0x0C..+0xE2 (215 bytes: bodykits, spoilers, vinyls, neon, tint, plate)
+    std::string nickname;       // Peer display nickname (populated by CollectKnownPeerVehicles for native race standings)
 };
 
 struct LocalVehicleKinematics {
@@ -187,14 +188,16 @@ uint16_t GetOnlineRaceSessionRaceId();
 uint32_t GetOnlineRaceSessionGen();
 bool GetActiveOnlineRaceMeta(uint16_t& race_id_out, int8_t& city_out, int16_t& loc_idx_out);
 size_t GetOnlineRaceOtherPlayerCount();
+int GetLocalOnlineRaceGridSlot();
 void SetOnlineRaceSession(bool active, uint16_t race_id = 0u,
                           const std::vector<uint32_t>& member_ids = {},
                           bool local_is_host = false,
                           bool arcade_mode = false,
                           bool disable_all_specials = false,
                           int8_t city = -1,
-                          int16_t loc_idx = -1);
-void NotifyOnlineRaceLoaded(uint16_t race_id);
+                          int16_t loc_idx = -1,
+                          uint32_t host_id = 0u);
+void NotifyOnlineRaceLoaded(uint16_t race_id, bool force_send = false);
 bool IsOnlineRaceStartBarrierWaiting();
 void GetOnlineRaceLoadCounts(size_t& loaded_out, size_t& total_out);
 void NotifyOnlineRaceFinished(uint16_t race_id, uint32_t finish_ms);

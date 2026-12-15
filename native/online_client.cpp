@@ -228,6 +228,7 @@ std::atomic<bool> g_host_no_traffic_valid{false};
 std::atomic<bool> g_host_no_traffic_val{false};
 std::atomic<uint16_t> g_online_race_session_id{0u};
 std::atomic<uint32_t> g_online_race_session_gen{0u};
+std::atomic<uint32_t> g_online_race_session_host_id{0u};
 std::atomic<int8_t> g_online_race_session_city{-1};
 std::atomic<int16_t> g_online_race_session_loc{-1};
 std::unordered_set<uint32_t> g_online_race_member_ids;
@@ -898,14 +899,24 @@ void CollectKnownPeerVehicles(std::vector<VehicleAppearance>& out) {
     std::lock_guard<std::mutex> lock(g_cruise_mu);
     out.reserve(g_peer_vehicles.size());
     // When launching an online race, prioritize actual joined race participants FIRST so their exact
-    // car models & customizations are guaranteed to be preloaded into the race grid slots.
+    // car models, customizations, and display nicknames are preloaded into the race grid slots.
+    auto make_peer_veh = [&](uint32_t pid, const VehicleAppearance& src) -> VehicleAppearance {
+        VehicleAppearance v = src;
+        auto nit = g_peer_names.find(pid);
+        if (nit != g_peer_names.end() && !nit->second.empty()) {
+            v.nickname = nit->second;
+        } else {
+            v.nickname = "Player " + std::to_string(pid);
+        }
+        return v;
+    };
     if (!active_race_members.empty()) {
         for (const auto& [pid, veh] : g_peer_vehicles) {
             if (pid == my_id || veh.model.empty()) continue;
             if (active_race_members.find(pid) == active_race_members.end()) continue;
             auto bit = g_peer_bot_modes.find(pid);
             if (bit != g_peer_bot_modes.end() && bit->second >= 0) continue;
-            out.push_back(veh);
+            out.push_back(make_peer_veh(pid, veh));
         }
     }
     for (const auto& [pid, veh] : g_peer_vehicles) {
@@ -914,7 +925,7 @@ void CollectKnownPeerVehicles(std::vector<VehicleAppearance>& out) {
         // Prioritize real human peers (skip known server bots if any)
         auto bit = g_peer_bot_modes.find(pid);
         if (bit != g_peer_bot_modes.end() && bit->second >= 0) continue;
-        out.push_back(veh);
+        out.push_back(make_peer_veh(pid, veh));
     }
 }
 
@@ -947,7 +958,7 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
     size_t s_peer_cnt = 0;
 
     const bool in_race_session = g_online_race_session_active.load(std::memory_order_acquire);
-    const uint64_t peer_stale_ms = in_race_session ? 20000ull : kPeerStaleTimeoutMs;
+    const uint64_t peer_stale_ms = in_race_session ? 30000ull : kPeerStaleTimeoutMs;
 
     {
         std::lock_guard<std::mutex> lock(g_cruise_mu);
@@ -1857,15 +1868,46 @@ size_t GetOnlineRaceOtherPlayerCount() {
     return others;
 }
 
+int GetLocalOnlineRaceGridSlot() {
+    if (!g_online_race_session_active.load(std::memory_order_acquire)) return 0;
+    if (g_online_race_session_host.load(std::memory_order_acquire)) return 0;
+    const uint32_t my_id = PlayerId();
+    if (my_id == 0u) return 0;
+    const uint32_t host_id = g_online_race_session_host_id.load(std::memory_order_acquire);
+    if (host_id != 0u && my_id == host_id) return 0;
+
+    std::vector<uint32_t> guests;
+    {
+        std::lock_guard<std::mutex> lock(g_race_room_mu);
+        guests.reserve(g_online_race_member_ids.size());
+        for (uint32_t pid : g_online_race_member_ids) {
+            if (pid != 0u && pid != host_id) {
+                guests.push_back(pid);
+            }
+        }
+    }
+    if (guests.empty()) return 1;
+    std::sort(guests.begin(), guests.end());
+    guests.erase(std::unique(guests.begin(), guests.end()), guests.end());
+    for (size_t i = 0; i < guests.size(); ++i) {
+        if (guests[i] == my_id) {
+            return static_cast<int>(i) + 1;
+        }
+    }
+    return 1;
+}
+
 void SetOnlineRaceSession(bool active, uint16_t race_id, const std::vector<uint32_t>& member_ids,
                           bool local_is_host, bool arcade_mode, bool disable_all_specials,
-                          int8_t city, int16_t loc_idx) {
+                          int8_t city, int16_t loc_idx, uint32_t host_id) {
     bool was_active = false;
+    const uint32_t eff_host_id = active ? (host_id != 0u ? host_id : (local_is_host ? PlayerId() : 0u)) : 0u;
     {
         std::lock_guard<std::mutex> lock(g_race_room_mu);
         was_active = g_online_race_session_active.load(std::memory_order_acquire);
         g_online_race_session_active.store(active, std::memory_order_release);
         g_online_race_session_host.store(active && local_is_host, std::memory_order_release);
+        g_online_race_session_host_id.store(eff_host_id, std::memory_order_release);
         g_online_race_session_arcade.store(active && arcade_mode, std::memory_order_release);
         g_online_race_session_disable_specials.store(active && disable_all_specials, std::memory_order_release);
         g_online_race_session_id.store(active ? race_id : 0u, std::memory_order_release);
@@ -1892,7 +1934,7 @@ void SetOnlineRaceSession(bool active, uint16_t race_id, const std::vector<uint3
     }
 }
 
-void NotifyOnlineRaceLoaded(uint16_t race_id) {
+void NotifyOnlineRaceLoaded(uint16_t race_id, bool force_send) {
     if (race_id == 0u || !g_online_race_session_active.load(std::memory_order_acquire)) return;
     const uint32_t my_id = PlayerId();
     const uint64_t now_ms = SteadyNowMs();
@@ -1906,8 +1948,9 @@ void NotifyOnlineRaceLoaded(uint16_t race_id) {
             g_last_race_loaded_tx_ms = now_ms;
             if (my_id != 0u) g_race_loaded_peers.insert(my_id);
             send_now = true;
-        } else if (now_ms >= g_last_race_loaded_tx_ms + 750ull &&
-                   g_race_loaded_peers.size() < g_online_race_member_ids.size()) {
+        } else if (force_send ||
+                   (now_ms >= g_last_race_loaded_tx_ms + 500ull &&
+                    g_race_loaded_peers.size() < g_online_race_member_ids.size())) {
             // Re-broadcast periodically while waiting so slower peers who just finished loading receive it too!
             g_last_race_loaded_tx_ms = now_ms;
             send_now = true;
@@ -1923,9 +1966,9 @@ bool IsOnlineRaceStartBarrierWaiting() {
     std::lock_guard<std::mutex> lock(g_race_room_mu);
     if (!g_local_race_loaded_sent || g_online_race_member_ids.size() <= 1u) return false;
     const uint64_t now_ms = SteadyNowMs();
-    // Generous 15.0s safety cap so slower Android devices finish loading into the race before GO,
-    // while releasing immediately as soon as every joined racer reports RL_LOADED.
-    if (g_race_barrier_start_ms != 0u && now_ms >= g_race_barrier_start_ms + 15000ull) {
+    // Generous 25.0s safety cap while holding MC3's native race loading screen so slower Android devices
+    // finish loading before anyone enters the countdown, releasing immediately once every racer reports RL_LOADED.
+    if (g_race_barrier_start_ms != 0u && now_ms >= g_race_barrier_start_ms + 25000ull) {
         return false;
     }
     for (uint32_t pid : g_online_race_member_ids) {
