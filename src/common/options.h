@@ -26,7 +26,7 @@ struct Options {
     bool bloom = true;
     uint32_t motion_blur = 1;   // 0 Off, 1 On (Low reduced native blur, default On)
     uint32_t reflections = 1;   // 0 Off, 1 On (full dynamic cubemap)
-    bool debug_logging = true;  // object_logs.txt telemetry for rendering & audio accuracy analysis
+    bool debug_logging = false; // enabled automatically only when Display Logs == Debug (3)
     uint32_t anti_aliasing = 0;  // 0 Off, 1 FXAA, 2 MSAA, 4 SSAA
     uint32_t volumetric = 0;     // 0 Off, 1 Low, 2 High
     uint32_t draw_distance = 1;

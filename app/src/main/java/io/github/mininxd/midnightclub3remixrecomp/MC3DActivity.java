@@ -85,6 +85,7 @@ public class MC3DActivity extends SDLActivity {
             long bytesDone, long bytesTotal, float speedMBps, boolean configured,
             String currentFile, String message);
     private static native void nativeSetAudioPaused(boolean paused);
+    private static native void nativeOnTrimMemory(int level);
 
     private static void recordJavaCrash(Thread thread, Throwable throwable) {
         StringBuilder sb = new StringBuilder();
@@ -432,6 +433,28 @@ public class MC3DActivity extends SDLActivity {
             }
         }
         super.onStop();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (!mBrokenLibraries && level >= TRIM_MEMORY_RUNNING_LOW) {
+            try {
+                nativeOnTrimMemory(level);
+            } catch (UnsatisfiedLinkError ignored) {
+            }
+        }
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        if (!mBrokenLibraries) {
+            try {
+                nativeOnTrimMemory(TRIM_MEMORY_RUNNING_CRITICAL);
+            } catch (UnsatisfiedLinkError ignored) {
+            }
+        }
     }
 
     // SDL's older immersive flags don't always come back after a dialog (MIUI on Android 11 kept the status bar):

@@ -725,8 +725,27 @@ void RestoreTrafficSettings() {
     if (safe_mem::CanAccess(kTrafficGlobal2, 4u)) kernel::W32(kTrafficGlobal2, t2);
 }
 
+bool IsArcadeCheatEffective() {
+    if (!g_state.arcade_powerups.load(std::memory_order_relaxed)) return false;
+    // In live multiplayer races, "arcade" only takes effect when the race room host has it enabled.
+    if (online::IsInOnlineRaceSession()) {
+        return online::IsOnlineRaceHost();
+    }
+    // In Online Career Cruise (multiplayer session), only the room/city host activates "arcade".
+    if (game::Opt().online_mode && online::IsConnected() &&
+        g_online_cruise_active.load(std::memory_order_relaxed)) {
+        return online::IsBotAuthority();
+    }
+    return true;
+}
+
+void RestoreArcadeSettings();
+
 void ApplyArcadeSettings() {
-    if (!g_state.arcade_powerups.load(std::memory_order_relaxed)) return;
+    if (!IsArcadeCheatEffective()) {
+        RestoreArcadeSettings();
+        return;
+    }
     for (uint32_t ptr_va : {kRaceSettingsPtrAddr, kRaceSettingsShadowPtrAddr}) {
         const uint32_t rs = safe_mem::Read32(ptr_va, 0u);
         if (rs && safe_mem::CanAccess(rs + 0x1Cu, 4u)) {
@@ -768,7 +787,7 @@ uint32_t PickValidPowerupType(uint32_t seed) {
 }
 
 void SpawnRandomArcadePowerupsForRaceMgr(X86Context& ctx, uint8_t* base, uint32_t race_mgr) {
-    if (!g_state.arcade_powerups.load(std::memory_order_relaxed)) return;
+    if (!IsArcadeCheatEffective()) return;
     if (!race_mgr || !safe_mem::CanAccess(race_mgr + 0x24u, 8u) ||
         !safe_mem::CanAccess(race_mgr + 0x80u, 0x10u)) {
         return;
@@ -5629,9 +5648,11 @@ X86_FUNC(sub_00269220) {
 // Race initialization (spawns HUD, powerup pickups, traffic for both Career and Arcade).
 X86_FUNC(sub_00029337) {
     game::cheats::ApplyTrafficSettings();
-    if (game::cheats::g_state.arcade_powerups.load(std::memory_order_relaxed)) {
+    if (game::cheats::IsArcadeCheatEffective()) {
         game::cheats::ApplyArcadeSettings();
         game::cheats::g_state.powerup_hud_loaded_by_cheat = true;
+    } else {
+        game::cheats::RestoreArcadeSettings();
     }
     __imp__sub_00029337(ctx, base);
 }
@@ -5669,7 +5690,7 @@ X86_FUNC(sub_00029690) {
         ctx.edx = orig_edx;
         LOGI("[OK] cheats: unloaded Career powerup assets via sub_00327A20");
     }
-    if (!game::cheats::g_state.arcade_powerups.load(std::memory_order_relaxed)) {
+    if (!game::cheats::IsArcadeCheatEffective()) {
         game::cheats::RestoreArcadeSettings();
     }
 }
@@ -5739,7 +5760,7 @@ X86_FUNC(sub_0010B370) {
 // sub_002BF920 sets [mcSpecialAbility + 0x30] = -1 whenever [[0x0053F2E0] + 0x1C] == 1.
 // Signature: __thiscall void sub_002BF920(void* player_car) [ret 0x04].
 X86_FUNC(sub_002BF920) {
-    if (game::cheats::g_state.arcade_powerups.load(std::memory_order_relaxed)) {
+    if (game::cheats::IsArcadeCheatEffective()) {
         const uint32_t rs = game::safe_mem::Read32(game::cheats::kRaceSettingsPtrAddr, 0u);
         if (rs && game::safe_mem::CanAccess(rs + 0x18u, 8u)) {
             const uint32_t mode = kernel::R32(rs + 0x18u);
@@ -6540,6 +6561,7 @@ thread_local uint16_t t_opt_hold_race_id = 0u;
 thread_local uint64_t t_opt_hold_start_ms = 0ull;
 thread_local float t_opt_hold_progress = 0.0f;
 thread_local uint16_t t_pending_launch_race_id = 0u;
+thread_local uint32_t t_pending_launch_host_id = 0u;
 thread_local uint64_t t_pending_launch_expire_ms = 0ull;
 thread_local std::vector<uint32_t> t_pending_launch_members;
 thread_local float t_opt_joined_origin_x = 0.0f;
@@ -6787,6 +6809,7 @@ void SyncOptionalRaceFlaresAndLaunch(X86Context& ctx, uint8_t* base, uint32_t ho
     online::PendingRaceLaunch launch{};
     if (online::ConsumePendingRaceLaunch(launch) && launch.race_id != 0u) {
         t_pending_launch_race_id = launch.race_id;
+        t_pending_launch_host_id = launch.host_id;
         t_pending_launch_expire_ms = now_ms + 6000ull;
         t_pending_launch_members = std::move(launch.member_ids);
         t_opt_hold_race_id = 0u;
@@ -7289,7 +7312,9 @@ X86_FUNC(sub_001D1550) {
     // if nobody else joined (solo/own race), treat as a Singleplayer Race so Pause freezes the game normally.
     if (t_pending_launch_race_id != 0u && is_red_opt_race && race_id == t_pending_launch_race_id) {
         const std::vector<uint32_t> members = t_pending_launch_members;
+        const uint32_t launch_host_id = t_pending_launch_host_id;
         t_pending_launch_race_id = 0u;
+        t_pending_launch_host_id = 0u;
         t_pending_launch_expire_ms = 0ull;
         t_pending_launch_members.clear();
         const uint32_t my_id = online::PlayerId();
@@ -7298,9 +7323,9 @@ X86_FUNC(sub_001D1550) {
             if (pid != 0u && pid != my_id) ++other_players;
         }
         if (other_players > 0u) {
-            online::SetOnlineRaceSession(true, race_id, members);
+            online::SetOnlineRaceSession(true, race_id, members, launch_host_id != 0u && launch_host_id == my_id);
         } else {
-            online::SetOnlineRaceSession(false, 0u, {});
+            online::SetOnlineRaceSession(false, 0u, {}, false);
         }
         if (game::safe_mem::CanAccess(hookmen_va + 0x1250u, 1u)) {
             game::cheats::WriteByteFlag(hookmen_va + 0x1250u, 1u);

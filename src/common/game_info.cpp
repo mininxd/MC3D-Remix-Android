@@ -86,6 +86,7 @@ void Load(const void* table) {
 void Init() {
     BootLanguage();
     input::LoadBindings();
+    Opt().debug_logging = (Opt().display_logs == 3u);
     audio::SetOutputMode(Opt().audio_output);
     audio::SetAudioEngine(Opt().audio_engine);
     if (g_online_auto_disabled_after_crash) {

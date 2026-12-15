@@ -163,6 +163,7 @@ void SyncDynamicResolutionBounds(game::Options& o, uint32_t fps_cap) {
 // applies and saves
 void Changed() {
     game::Options& o = game::Opt();
+    o.debug_logging = (o.display_logs == 3u);
     audio::SetOutputMode(o.audio_output);
     audio::SetAudioEngine(o.audio_engine);
     online::SetPlayerRenderLimit(o.online_player_limit);

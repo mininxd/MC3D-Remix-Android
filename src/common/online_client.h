@@ -160,9 +160,11 @@ void CollectActiveRaceRoomIds(std::vector<uint16_t>& out);
 uint16_t GetLocalJoinedRaceId();
 bool ConsumePendingRaceLaunch(PendingRaceLaunch& out);
 bool IsInOnlineRaceSession();
+bool IsOnlineRaceHost();
 uint16_t GetOnlineRaceSessionRaceId();
 void SetOnlineRaceSession(bool active, uint16_t race_id = 0u,
-                          const std::vector<uint32_t>& member_ids = {});
+                          const std::vector<uint32_t>& member_ids = {},
+                          bool local_is_host = false);
 bool IsPeerInActiveOnlineRace(uint32_t player_id);
 
 int QuickChatPresetCount();

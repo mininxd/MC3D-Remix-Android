@@ -206,6 +206,7 @@ uint16_t g_local_race_lobby_id = 0u;
 bool g_has_pending_race_launch = false;
 PendingRaceLaunch g_pending_race_launch{};
 std::atomic<bool> g_online_race_session_active{false};
+std::atomic<bool> g_online_race_session_host{false};
 std::atomic<uint16_t> g_online_race_session_id{0u};
 std::unordered_set<uint32_t> g_online_race_member_ids;
 std::atomic<bool> g_use_state_race_fallback{false};
@@ -318,6 +319,7 @@ void ClearAllRaceLobbiesState(bool clear_active_race_session) {
     g_pending_race_launch = PendingRaceLaunch{};
     if (clear_active_race_session) {
         g_online_race_session_active.store(false, std::memory_order_release);
+        g_online_race_session_host.store(false, std::memory_order_release);
         g_online_race_session_id.store(0u, std::memory_order_release);
         g_online_race_member_ids.clear();
     }
@@ -1531,13 +1533,20 @@ bool IsInOnlineRaceSession() {
     return g_online_race_session_active.load(std::memory_order_acquire);
 }
 
+bool IsOnlineRaceHost() {
+    return g_online_race_session_active.load(std::memory_order_acquire) &&
+           g_online_race_session_host.load(std::memory_order_acquire);
+}
+
 uint16_t GetOnlineRaceSessionRaceId() {
     return g_online_race_session_id.load(std::memory_order_acquire);
 }
 
-void SetOnlineRaceSession(bool active, uint16_t race_id, const std::vector<uint32_t>& member_ids) {
+void SetOnlineRaceSession(bool active, uint16_t race_id, const std::vector<uint32_t>& member_ids,
+                          bool local_is_host) {
     std::lock_guard<std::mutex> lock(g_race_room_mu);
     g_online_race_session_active.store(active, std::memory_order_release);
+    g_online_race_session_host.store(active && local_is_host, std::memory_order_release);
     g_online_race_session_id.store(active ? race_id : 0u, std::memory_order_release);
     g_online_race_member_ids.clear();
     if (active) {
