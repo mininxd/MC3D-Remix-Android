@@ -48,6 +48,8 @@ extern "C" void __imp__sub_00163830(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00163C40(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_001642C0(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_0016A810(X86Context& ctx, uint8_t* base);
+extern "C" void __imp__sub_0016BFA0(X86Context& ctx, uint8_t* base);
+extern "C" void __imp__sub_001880B0(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_0018DD50(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_0018DB10(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_0018F160(X86Context& ctx, uint8_t* base);
@@ -684,6 +686,7 @@ extern "C" void sub_0018C770(X86Context& ctx, uint8_t* base) {
 }
 
 constexpr uint32_t kFnPausePostAction = 0x001642C0u;
+constexpr uint32_t kFnChangeVehRestartNewCar = 0x001880B0u;
 constexpr uint32_t kActionPauseRestartRace = 0x0Cu;
 constexpr uint32_t kActionPauseRestartTournament = 0x0Du;
 constexpr uint32_t kActionPostRaceRestart = 0x33u;
@@ -714,6 +717,44 @@ extern "C" void sub_0016A810(X86Context& ctx, uint8_t* base) {
         return;
     }
     __imp__sub_0016A810(ctx, base);
+}
+
+// Block Change Vehicle's "Restart Race with New Car" callback (sub_001880B0: __thiscall ret 0) in MP races.
+extern "C" void sub_001880B0(X86Context& ctx, uint8_t* base) {
+    if (online::IsInOnlineRaceSession()) {
+        online::PushLocalSystemChat("Restart Race is disabled in multiplayer");
+        ctx.esp += 4u;  // __thiscall ret 0
+        return;
+    }
+    __imp__sub_001880B0(ctx, base);
+}
+
+// Hook mcMenuRaceOver::Populate (sub_0016BFA0: __thiscall ret 0x04) so MC3 natively omits every
+// Post-Race "Restart Race" and "Restart Tournament" button in 2+ player multiplayer races by
+// temporarily zeroing [[0x0050F148] + 0x98] + 0x05 (allow_restart_race) and +0x07 (allow_restart_tournament).
+extern "C" void sub_0016BFA0(X86Context& ctx, uint8_t* base) {
+    uint32_t cfg_va = 0u;
+    uint8_t saved_restart_race = 0u;
+    uint8_t saved_restart_tourn = 0u;
+    bool patched = false;
+    if (online::IsInOnlineRaceSession()) {
+        const uint32_t menu_mgr = game::safe_mem::Read32(kMenuMgrGlobalPtr, 0u);
+        cfg_va = (menu_mgr != 0u && game::safe_mem::CanAccess(menu_mgr + 0x98u, 4u))
+                     ? game::safe_mem::Read32(menu_mgr + 0x98u, 0u)
+                     : 0u;
+        if (cfg_va != 0u && game::safe_mem::CanAccess(cfg_va + 0x05u, 3u)) {
+            saved_restart_race = base[cfg_va + 0x05u];
+            saved_restart_tourn = base[cfg_va + 0x07u];
+            base[cfg_va + 0x05u] = 0u;
+            base[cfg_va + 0x07u] = 0u;
+            patched = true;
+        }
+    }
+    __imp__sub_0016BFA0(ctx, base);
+    if (patched) {
+        base[cfg_va + 0x05u] = saved_restart_race;
+        base[cfg_va + 0x07u] = saved_restart_tourn;
+    }
 }
 
 // Intercept CMenuList::AddItem (sub_00348BE0: __thiscall ret 0x1C):
@@ -830,7 +871,9 @@ extern "C" void sub_00348BE0(X86Context& ctx, uint8_t* base) {
         const bool is_restart_param = (stored_param == kActionPauseRestartRace ||
                                        stored_param == kActionPauseRestartTournament ||
                                        stored_param == kActionPostRaceRestart);
-        if (online::IsInOnlineRaceSession() && is_restart_cb && is_restart_param) {
+        const bool is_restart_new_car = (cb_fn == kFnChangeVehRestartNewCar);
+        if (online::IsInOnlineRaceSession() &&
+            ((is_restart_cb && is_restart_param) || is_restart_new_car)) {
             if (g_mp_restart_skipped_list_va != list_va) {
                 g_mp_restart_skipped_list_va = list_va;
                 g_mp_restart_skipped_count = 0u;

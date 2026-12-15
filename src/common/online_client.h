@@ -173,6 +173,7 @@ void RaceRoomLeave(uint16_t race_id = 0u);
 void RaceRoomStart(uint16_t race_id);
 void SetLocalArcadeMode(bool enabled);
 void SetLocalZoneSpecial(bool has_zone_special);
+void ReportPeerVehicleZoneClass(uint32_t player_id, bool is_zone_class);
 void SetLocalNoTraffic(bool enabled, bool in_public_cheat_room);
 bool GetEffectiveOnlineNoTraffic(bool local_no_traffic, bool in_public_cheat_room);
 bool GetRaceRoomInfo(uint16_t race_id, RaceRoomInfo& out);

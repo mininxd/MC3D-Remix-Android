@@ -224,7 +224,8 @@ std::mutex g_race_room_mu;
 std::unordered_map<uint16_t, RaceLobbyEntry> g_race_lobbies;
 std::unordered_map<uint16_t, std::pair<uint32_t, bool>> g_race_arcade_flags;  // race_id -> {host_id, arcade_mode}
 std::unordered_map<uint16_t, std::pair<int8_t, int16_t>> g_race_meta_cache;   // race_id -> {city, loc_idx}
-std::unordered_map<uint32_t, bool> g_peer_zone_flags;                         // player_id -> uses Zone special
+std::unordered_map<uint32_t, bool> g_peer_zone_flags;
+std::unordered_map<uint32_t, bool> g_peer_model_zone_flags;                         // player_id -> uses Zone special
 uint16_t g_local_race_lobby_id = 0u;
 bool g_has_pending_race_launch = false;
 PendingRaceLaunch g_pending_race_launch{};
@@ -377,6 +378,8 @@ bool AnyMemberUsesZoneLocked(const std::vector<uint32_t>& member_ids, uint32_t m
         } else {
             auto zit = g_peer_zone_flags.find(pid);
             if (zit != g_peer_zone_flags.end() && zit->second) return true;
+            auto mit = g_peer_model_zone_flags.find(pid);
+            if (mit != g_peer_model_zone_flags.end() && mit->second) return true;
         }
     }
     return false;
@@ -389,6 +392,8 @@ bool AnyLobbyMemberUsesZoneLocked(const RaceLobbyEntry& e, uint32_t my_id) {
         } else {
             auto zit = g_peer_zone_flags.find(m.player_id);
             if (zit != g_peer_zone_flags.end() && zit->second) return true;
+            auto mit = g_peer_model_zone_flags.find(m.player_id);
+            if (mit != g_peer_model_zone_flags.end() && mit->second) return true;
         }
     }
     return false;
@@ -400,6 +405,7 @@ void ClearAllRaceLobbiesState(bool clear_active_race_session) {
     g_race_arcade_flags.clear();
     g_race_meta_cache.clear();
     g_peer_zone_flags.clear();
+    g_peer_model_zone_flags.clear();
     g_host_no_traffic_valid.store(false, std::memory_order_release);
     g_local_race_lobby_id = 0u;
     g_has_pending_race_launch = false;
@@ -1716,10 +1722,36 @@ void SetLocalZoneSpecial(bool has_zone_special) {
         std::lock_guard<std::mutex> lock(g_race_room_mu);
         if (g_local_race_lobby_id != 0u) {
             spec_cmd = "STATE RL_SPEC " + std::to_string(g_local_race_lobby_id) + (has_zone_special ? " 1" : " 0");
+        } else if (has_zone_special && g_online_race_session_active.load(std::memory_order_acquire)) {
+            const uint16_t rid = g_online_race_session_id.load(std::memory_order_relaxed);
+            g_online_race_session_disable_specials.store(true, std::memory_order_release);
+            if (rid != 0u) {
+                spec_cmd = "STATE RL_SPEC " + std::to_string(rid) + " 1";
+            }
         }
     }
     if (!spec_cmd.empty() && IsConnected()) {
         SendText(spec_cmd);
+    }
+}
+
+void ReportPeerVehicleZoneClass(uint32_t player_id, bool is_zone_class) {
+    if (player_id == 0u) return;
+    std::lock_guard<std::mutex> lock(g_race_room_mu);
+    g_peer_model_zone_flags[player_id] = is_zone_class;
+    if (is_zone_class) {
+        if (g_has_pending_race_launch) {
+            for (uint32_t pid : g_pending_race_launch.member_ids) {
+                if (pid == player_id) {
+                    g_pending_race_launch.disable_all_specials = true;
+                    break;
+                }
+            }
+        }
+        if (g_online_race_session_active.load(std::memory_order_acquire) &&
+            g_online_race_member_ids.find(player_id) != g_online_race_member_ids.end()) {
+            g_online_race_session_disable_specials.store(true, std::memory_order_release);
+        }
     }
 }
 
@@ -2160,6 +2192,9 @@ void NotifyOnlineRaceLoaded(uint16_t race_id, bool force_send) {
     }
     if (send_now && IsConnected()) {
         SendText("STATE RL_LOADED " + std::to_string(race_id));
+        if (g_local_zone_special.load(std::memory_order_relaxed)) {
+            SendText("STATE RL_SPEC " + std::to_string(race_id) + " 1");
+        }
     }
 }
 
@@ -2216,6 +2251,9 @@ void NotifyOnlineRacePreviewReady(uint16_t race_id, bool force_send) {
     }
     if (send_now && IsConnected()) {
         SendText("STATE RL_READY " + std::to_string(race_id));
+        if (g_local_zone_special.load(std::memory_order_relaxed)) {
+            SendText("STATE RL_SPEC " + std::to_string(race_id) + " 1");
+        }
     }
 }
 
@@ -2787,6 +2825,15 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                     online::g_last_launched_race_id = race_id;
                     online::g_last_launched_ms = now_ms;
                     launch_queued = true;
+                } else if (includes_me && duplicate && disable_specials) {
+                    if (online::g_has_pending_race_launch &&
+                        online::g_pending_race_launch.race_id == race_id) {
+                        online::g_pending_race_launch.disable_all_specials = true;
+                    }
+                    if (online::g_online_race_session_active.load(std::memory_order_acquire) &&
+                        online::g_online_race_session_id.load(std::memory_order_relaxed) == race_id) {
+                        online::g_online_race_session_disable_specials.store(true, std::memory_order_release);
+                    }
                 }
             }
             if (launch_queued) {
@@ -3059,6 +3106,15 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                             online::g_last_launched_race_id = race_id;
                             online::g_last_launched_ms = now_ms;
                             launch_queued = true;
+                        } else if (includes_me && duplicate && disable_specials) {
+                            if (online::g_has_pending_race_launch &&
+                                online::g_pending_race_launch.race_id == race_id) {
+                                online::g_pending_race_launch.disable_all_specials = true;
+                            }
+                            if (online::g_online_race_session_active.load(std::memory_order_acquire) &&
+                                online::g_online_race_session_id.load(std::memory_order_relaxed) == race_id) {
+                                online::g_online_race_session_disable_specials.store(true, std::memory_order_release);
+                            }
                         }
                     }
                     if (launch_queued) {

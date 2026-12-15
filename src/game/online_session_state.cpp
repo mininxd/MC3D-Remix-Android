@@ -102,6 +102,7 @@ StateSnapshot Evaluate(uint32_t veh_phys_va, bool has_car, uint32_t city_id) {
         const bool race_timer_active = race_countdown ||
                                        (st.race_state == 2u) ||
                                        (st.race_state == 4u) ||
+                                       (st.race_state == 6u) ||
                                        (st.race_state >= 7u);
 
         if (!is_cruise_event || veh_race_locked || race_timer_active) {

@@ -717,6 +717,64 @@ bool IsCopVehicleShowroomEntry(uint32_t car_entry_va) {
     return false;
 }
 
+// Native MC3 Zone-class check (matches sub_00269BA0 exactly):
+// Vehicle table entries at [0x00557EB0] (stride 0x28):
+//   +0x08 type_id: 0=Tuner, 1=Luxury, 2=Exotic, 3=SUV/Truck, 4=Muscle, 5=Chopper, 6=SportBike, 9=CopCar, 10=CopBike
+//   +0x0E zone_override flag
+// Zone cars: type_id in {0, 2, 6} or +0x0E != 0.
+// Agro cars: type_id in {1, 3, 9} (and +0x0E == 0).
+// Roar cars: type_id in {4, 5}.
+bool IsVehicleInfoZoneClass(uint32_t entry_va) {
+    if (!entry_va || !safe_mem::CanAccess(entry_va, 0x10u)) return false;
+    if (safe_mem::Read8(entry_va + 0x0Eu, 0u) != 0u) return true;
+    const uint32_t type_id = safe_mem::Read32(entry_va + 0x08u, 0xFFFFFFFFu);
+    return (type_id == 0u || type_id == 2u || type_id == 6u);
+}
+
+bool IsVehicleIdZoneClass(uint32_t veh_id) {
+    const uint16_t count = safe_mem::Read16(kVehicleListCountAddr, 0u);
+    const uint32_t arr = safe_mem::Read32(kVehicleListPtrAddr, 0u);
+    if (!arr || veh_id >= count) return false;
+    return IsVehicleInfoZoneClass(arr + veh_id * 0x28u);
+}
+
+bool IsVehicleModelZoneClass(const std::string& model) {
+    if (model.empty()) return false;
+    const uint16_t count = safe_mem::Read16(kVehicleListCountAddr, 0u);
+    const uint32_t arr = safe_mem::Read32(kVehicleListPtrAddr, 0u);
+    if (!arr || count == 0u || count > 512u) return false;
+    const std::string target = UpperTrim(model);
+    for (uint16_t i = 0; i < count; ++i) {
+        const uint32_t entry = arr + static_cast<uint32_t>(i) * 0x28u;
+        if (!safe_mem::CanAccess(entry, 0x10u)) break;
+        const uint32_t name_va = safe_mem::Read32(entry, 0u);
+        if (!name_va) continue;
+        if (UpperTrim(safe_mem::ReadSanitizedCString(name_va, 32)) == target) {
+            return IsVehicleInfoZoneClass(entry);
+        }
+    }
+    return false;
+}
+
+bool IsLocalCarZoneSpecial(uint32_t player_car) {
+    const uint32_t cheat_spec = safe_mem::Read32(kNativeSpecialAddr, 0xFFFFFFFFu);
+    if (cheat_spec != 0xFFFFFFFFu) {
+        return cheat_spec == 0u;  // 0=Force Zone, 1=Force Agro, 2=Force Roar
+    }
+    if (player_car && safe_mem::CanAccess(player_car + 0xF8u, 4u)) {
+        const int32_t stype = static_cast<int32_t>(safe_mem::Read32(player_car + 0xF8u, 0xFFFFFFFFu));
+        if (stype == 0) return true;
+        if (stype == 1 || stype == 2) return false;  // Agro or Roar
+    }
+    if (player_car && safe_mem::CanAccess(player_car + 0x10u, 4u)) {
+        const uint32_t vdata = safe_mem::Read32(player_car + 0x10u, 0u);
+        if (vdata && safe_mem::CanAccess(vdata + 0x04u, 4u)) {
+            return IsVehicleIdZoneClass(safe_mem::Read32(vdata + 0x04u, 0xFFFFFFFFu));
+        }
+    }
+    return false;
+}
+
 bool IsLocalPlayerDrivingCopVehicle() {
     const uint32_t car_mgr = safe_mem::Read32(0x00558814u, 0u);
     const uint32_t local_player = car_mgr ? safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
@@ -1337,13 +1395,9 @@ bool IsNativeReplayPlaybackActive() {
 bool IsLocalSpecialDisabledInOnlineRace() {
     if (!online::IsInOnlineRaceSession()) return false;
     if (online::IsOnlineRaceAllSpecialsDisabled()) return true;
-    if (safe_mem::Read32(kNativeSpecialAddr, 0xFFFFFFFFu) == 0u) return true;  // Force Zone cheat
     const uint32_t car_mgr = safe_mem::Read32(0x00558814u, 0u);
     const uint32_t player_car = car_mgr ? safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
-    const int32_t stype = (player_car && safe_mem::CanAccess(player_car + 0xF8u, 4u))
-                              ? static_cast<int32_t>(safe_mem::Read32(player_car + 0xF8u, 0xFFFFFFFFu))
-                              : -1;
-    return stype == 0;
+    return IsLocalCarZoneSpecial(player_car);
 }
 
 void UpdateTouchTelemetry() {
@@ -3337,7 +3391,16 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
     const uint32_t vis_grid_pre = safe_mem::Read32(kRenderVisGridPtr, 0u);
 
     static thread_local std::vector<online::RemoteVehicleState> s_peers;
+    static thread_local std::unordered_map<uint32_t, std::string> s_peer_checked_zone_model;
     online::CollectRemoteVehicles(s_peers);
+    for (const auto& p : s_peers) {
+        if (p.bot_mode >= 0 || p.player_id == 0u || p.vehicle.model.empty()) continue;
+        auto it = s_peer_checked_zone_model.find(p.player_id);
+        if (it == s_peer_checked_zone_model.end() || it->second != p.vehicle.model) {
+            s_peer_checked_zone_model[p.player_id] = p.vehicle.model;
+            online::ReportPeerVehicleZoneClass(p.player_id, IsVehicleModelZoneClass(p.vehicle.model));
+        }
+    }
     if (online::IsInOnlineRaceSession() && !s_peers.empty()) {
         s_peers.erase(
             std::remove_if(s_peers.begin(), s_peers.end(),
@@ -4741,15 +4804,11 @@ void TickOnlineCruise() {
     const uint32_t veh_phys = veh_p14 ? safe_mem::Read32(veh_p14 + 0x08u, 0u) : 0u;
     const uint32_t veh_mat = veh_p14 ? safe_mem::Read32(veh_p14 + 0x1Cu, 0u) : 0u;
 
-    // Report whether local vehicle uses Zone special (Tuners / Sport Bikes / Exotics, stype == 0, or Force Zone cheat)
-    // so 2+ player race rooms automatically disable ALL specials for fair gameplay when any Zone car participates.
+    // Report whether local vehicle uses Zone special (Tuners / Sport Bikes / Exotics / +0x0E, stype == 0, or Force Zone)
+    // so 2+ player race rooms automatically disable ALL specials for fair gameplay when any Zone car participates,
+    // while Agro-only and Roar-only rooms keep Agro & Roar enabled!
     {
-        int32_t local_stype = -1;
-        if (player_car && safe_mem::CanAccess(player_car + 0xF8u, 4u)) {
-            local_stype = static_cast<int32_t>(safe_mem::Read32(player_car + 0xF8u, 0xFFFFFFFFu));
-        }
-        const bool force_zone = (safe_mem::Read32(kNativeSpecialAddr, 0xFFFFFFFFu) == 0u);
-        online::SetLocalZoneSpecial(local_stype == 0 || force_zone);
+        online::SetLocalZoneSpecial(IsLocalCarZoneSpecial(player_car));
     }
 
     // Start-Line Sync Barrier & Live Race Finish Results for 2+ player online races:
