@@ -208,5 +208,7 @@ std::string MainMenuStatusText();
 bool ConsumeStatusChanged();
 void SetServerStatusScreenOpen(bool open);
 bool IsServerStatusScreenOpen();
+void CopyLocalUserIdToClipboard();
+bool WasUserIdRecentlyCopied(uint64_t window_ms = 2500ull);
 
 }  // namespace online

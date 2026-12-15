@@ -1748,6 +1748,18 @@ void FingerDown(SDL_FingerID id, float x, float y) {
         return;
     }
 
+    // Server Status screen: tapping the center billboard window copies the player's User ID.
+    if (online::IsServerStatusScreenOpen() && Width() > 0.0f && Height() > 0.0f) {
+        const float nx = x / Width();
+        const float ny = y / Height();
+        if (nx >= 0.28f && nx <= 0.72f && ny >= 0.12f && ny <= 0.90f) {
+            online::CopyLocalUserIdToClipboard();
+            f.role = Role::None;
+            g_fingers.push_back(f);
+            return;
+        }
+    }
+
     // Online Quick Chat button & preset picker tap handling (consumes tap cleanly before driving controls)
     {
         int send_preset = -1;

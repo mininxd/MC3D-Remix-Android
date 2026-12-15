@@ -3,6 +3,8 @@ package io.github.mininxd.midnightclub3remixrecomp;
 import android.Manifest;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
@@ -350,6 +352,20 @@ public class MC3DActivity extends SDLActivity {
 
     public void onlineUploadDiagnostics(final String url, final String username, final String uid) {
         onlineClient.uploadDiagnosticsSilently(url, username, uid);
+    }
+
+    public void copyToClipboard(final String label, final String text) {
+        if (text == null || text.isEmpty()) return;
+        runOnUiThread(() -> {
+            try {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText(label != null ? label : "MC3DR", text));
+                    Toast.makeText(MC3DActivity.this, "Copied User ID: " + text, Toast.LENGTH_SHORT).show();
+                }
+            } catch (Exception ignored) {
+            }
+        });
     }
 
     // Resolve the active game directory for Options -> Verify Files

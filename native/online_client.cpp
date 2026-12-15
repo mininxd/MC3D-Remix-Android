@@ -165,6 +165,7 @@ std::atomic<uint32_t> g_player_id{0};
 std::atomic<uint32_t> g_online_count{0};
 std::atomic<bool> g_status_changed{false};
 std::atomic<bool> g_server_status_screen_open{false};
+std::atomic<uint64_t> g_last_uid_copy_ms{0ull};
 
 std::mutex g_cruise_mu;
 bool g_in_cruise_room = false;
@@ -1319,6 +1320,28 @@ void SetServerStatusScreenOpen(bool open) {
 
 bool IsServerStatusScreenOpen() {
     return g_server_status_screen_open.load(std::memory_order_acquire);
+}
+
+void CopyLocalUserIdToClipboard() {
+    const std::string uid = LocalUserId();
+    if (uid.empty()) return;
+    g_last_uid_copy_ms.store(SteadyNowMs(), std::memory_order_release);
+    WithActivity("copyToClipboard", "(Ljava/lang/String;Ljava/lang/String;)V",
+                 [&](JNIEnv* env, jobject act, jmethodID m) {
+                     jstring jlabel = env->NewStringUTF("MC3DR User ID");
+                     jstring jtext = env->NewStringUTF(uid.c_str());
+                     env->CallVoidMethod(act, m, jlabel, jtext);
+                     env->DeleteLocalRef(jlabel);
+                     env->DeleteLocalRef(jtext);
+                 });
+    LOGI("[ONLINE] Copied User ID %s to clipboard", uid.c_str());
+}
+
+bool WasUserIdRecentlyCopied(uint64_t window_ms) {
+    const uint64_t t = g_last_uid_copy_ms.load(std::memory_order_acquire);
+    if (t == 0ull) return false;
+    const uint64_t now = SteadyNowMs();
+    return now >= t && (now - t) <= window_ms;
 }
 
 void RaceRoomJoinOrCreate(uint16_t race_id) {
