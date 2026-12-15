@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -30,7 +31,9 @@ namespace online {
 namespace {
 
 constexpr uint8_t kPacketMagic[4] = {'M', 'C', '3', 'D'};
+constexpr uint8_t kCompactPoseMagic[4] = {'M', 'C', '3', 'Q'};
 constexpr uint8_t kBotPacketMagic[4] = {'B', 'O', 'T', 'S'};
+constexpr size_t kCompactPoseBytes = 48u;           // 4 magic + 4 pid + 1 city + 1 steer + 2 speed + 12 pos + 8 quat + 6 vel + 2 yaw_rate + 4 flags + 4 seq
 constexpr size_t kVehiclePacketV1Bytes = 64u;       // 4 magic + 4 pid + 4 city + 48 mat34 + 4 speed
 constexpr size_t kVehiclePacketV2Bytes = 88u;       // v1 + 12 vel[3] + 4 yaw_rate + 4 steer + 4 visual_flags
 constexpr uint64_t kPeerStaleTimeoutMs = 5000ull;
@@ -53,6 +56,8 @@ struct RemotePeer {
     uint64_t prev_rx_ms = 0;
     uint64_t last_rx_ms = 0;
     uint64_t rx_packets = 0;
+    uint32_t last_rx_seq = 0;
+    bool has_rx_seq = false;
     bool has_render_pos = false;
     float render_x = 0.0f;
     float render_y = 0.0f;
@@ -183,6 +188,12 @@ std::unordered_map<uint32_t, RemotePeer> g_peers;
 std::unordered_map<uint32_t, std::string> g_peer_names;
 std::unordered_map<uint32_t, std::string> g_peer_user_ids;
 std::unordered_map<uint32_t, VehicleAppearance> g_peer_vehicles;
+std::unordered_map<uint32_t, VehicleAppearance> g_premanifest_vehicles;
+std::mutex g_premanifest_mu;
+std::condition_variable g_premanifest_cv;
+uint64_t g_premanifest_gen = 0u;
+bool g_premanifest_done = false;
+uint32_t g_pose_tx_seq = 0u;
 std::unordered_map<uint32_t, int> g_peer_bot_modes;
 std::unordered_map<uint32_t, uint64_t> g_bot_tx_last_ms;
 std::unordered_set<uint32_t> g_sticky_peers;
@@ -625,6 +636,131 @@ uint32_t ReadU32LE(const uint8_t* src) {
            (uint32_t(src[3]) << 24);
 }
 
+void WriteU16LE(uint8_t* dst, uint16_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+}
+
+void WriteI16LE(uint8_t* dst, int16_t v) {
+    WriteU16LE(dst, static_cast<uint16_t>(v));
+}
+
+int16_t ReadI16LE(const uint8_t* src) {
+    const uint16_t u = static_cast<uint16_t>(src[0]) | (static_cast<uint16_t>(src[1]) << 8);
+    return static_cast<int16_t>(u);
+}
+
+void Mat34ToQuat(const float mat34[12], float q[4]) {
+    // Orthonormalize 3x3 basis rows (a=right, b=up, c=back) before quaternion extraction.
+    float ax = mat34[0], ay = mat34[1], az = mat34[2];
+    float bx = mat34[3], by = mat34[4], bz = mat34[5];
+    float cx = mat34[6], cy = mat34[7], cz = mat34[8];
+    auto norm3 = [](float& x, float& y, float& z, float fx, float fy, float fz) {
+        const float len = std::sqrt(x * x + y * y + z * z);
+        if (len > 1e-5f && std::isfinite(len)) {
+            x /= len;
+            y /= len;
+            z /= len;
+        } else {
+            x = fx;
+            y = fy;
+            z = fz;
+        }
+    };
+    norm3(ax, ay, az, 1.0f, 0.0f, 0.0f);
+    // Orthogonalize b against a
+    const float dab = ax * bx + ay * by + az * bz;
+    bx -= dab * ax;
+    by -= dab * ay;
+    bz -= dab * az;
+    norm3(bx, by, bz, 0.0f, 1.0f, 0.0f);
+    // Right-handed c = a x b (guarantees det = +1)
+    cx = ay * bz - az * by;
+    cy = az * bx - ax * bz;
+    cz = ax * by - ay * bx;
+    norm3(cx, cy, cz, 0.0f, 0.0f, 1.0f);
+
+    const float m0 = ax, m1 = ay, m2 = az;
+    const float m3 = bx, m4 = by, m5 = bz;
+    const float m6 = cx, m7 = cy, m8 = cz;
+    const float trace = m0 + m4 + m8;
+    float x, y, z, w;
+    if (trace > 0.0f) {
+        const float s = 2.0f * std::sqrt(trace + 1.0f);
+        w = 0.25f * s;
+        x = (m5 - m7) / s;
+        y = (m6 - m2) / s;
+        z = (m1 - m3) / s;
+    } else if (m0 > m4 && m0 > m8) {
+        const float s = 2.0f * std::sqrt(std::max(1e-6f, 1.0f + m0 - m4 - m8));
+        w = (m5 - m7) / s;
+        x = 0.25f * s;
+        y = (m1 + m3) / s;
+        z = (m2 + m6) / s;
+    } else if (m4 > m8) {
+        const float s = 2.0f * std::sqrt(std::max(1e-6f, 1.0f + m4 - m0 - m8));
+        w = (m6 - m2) / s;
+        x = (m1 + m3) / s;
+        y = 0.25f * s;
+        z = (m5 + m7) / s;
+    } else {
+        const float s = 2.0f * std::sqrt(std::max(1e-6f, 1.0f + m8 - m0 - m4));
+        w = (m1 - m3) / s;
+        x = (m2 + m6) / s;
+        y = (m5 + m7) / s;
+        z = 0.25f * s;
+    }
+    const float qlen = std::sqrt(x * x + y * y + z * z + w * w);
+    if (qlen > 1e-6f && std::isfinite(qlen)) {
+        q[0] = x / qlen;
+        q[1] = y / qlen;
+        q[2] = z / qlen;
+        q[3] = w / qlen;
+    } else {
+        q[0] = 0.0f;
+        q[1] = 0.0f;
+        q[2] = 0.0f;
+        q[3] = 1.0f;
+    }
+}
+
+void QuatToMat34(const float q[4], const float pos[3], float mat34[12]) {
+    float x = q[0], y = q[1], z = q[2], w = q[3];
+    const float qlen = std::sqrt(x * x + y * y + z * z + w * w);
+    if (qlen > 1e-6f && std::isfinite(qlen)) {
+        x /= qlen;
+        y /= qlen;
+        z /= qlen;
+        w /= qlen;
+    } else {
+        x = 0.0f;
+        y = 0.0f;
+        z = 0.0f;
+        w = 1.0f;
+    }
+    const float xx = x * x, yy = y * y, zz = z * z;
+    const float xy = x * y, xz = x * z, yz = y * z;
+    const float wx = w * x, wy = w * y, wz = w * z;
+    mat34[0] = 1.0f - 2.0f * (yy + zz);
+    mat34[1] = 2.0f * (xy + wz);
+    mat34[2] = 2.0f * (xz - wy);
+    mat34[3] = 2.0f * (xy - wz);
+    mat34[4] = 1.0f - 2.0f * (xx + zz);
+    mat34[5] = 2.0f * (yz + wx);
+    mat34[6] = 2.0f * (xz + wy);
+    mat34[7] = 2.0f * (yz - wx);
+    mat34[8] = 1.0f - 2.0f * (xx + yy);
+    mat34[9] = pos[0];
+    mat34[10] = pos[1];
+    mat34[11] = pos[2];
+}
+
+int16_t QuantizeI16(float v, float scale) {
+    if (!std::isfinite(v)) return 0;
+    const float scaled = std::clamp(v * scale, -32767.0f, 32767.0f);
+    return static_cast<int16_t>(std::lround(scaled));
+}
+
 float ReadF32LE(const uint8_t* src) {
     const uint32_t bits = ReadU32LE(src);
     float f = 0.0f;
@@ -895,6 +1031,37 @@ void SetLocalVehicleInfo(const VehicleAppearance& info) {
     }
 }
 
+void PrefetchRoomVehicleManifest(uint32_t city_id, uint32_t wait_ms) {
+    if (!g_online_enabled.load(std::memory_order_relaxed) || !IsConnected()) return;
+    std::string room;
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        room = g_last_room;
+    }
+    const std::string city_name = CityNameForId(city_id);
+    uint64_t expected_gen = 0u;
+    {
+        std::lock_guard<std::mutex> plock(g_premanifest_mu);
+        expected_gen = ++g_premanifest_gen;
+        g_premanifest_done = false;
+    }
+    {
+        std::lock_guard<std::mutex> clock(g_cruise_mu);
+        g_premanifest_vehicles.clear();
+    }
+    const std::string cmd = room.empty()
+                                ? ("ROOM_MODELS " + city_name)
+                                : ("ROOM_MODELS " + city_name + " " + room);
+    SendText(cmd);
+
+    if (wait_ms > 0u) {
+        std::unique_lock<std::mutex> plock(g_premanifest_mu);
+        g_premanifest_cv.wait_for(plock, std::chrono::milliseconds(wait_ms), [&] {
+            return g_premanifest_done && g_premanifest_gen == expected_gen;
+        });
+    }
+}
+
 void CollectKnownPeerVehicles(std::vector<VehicleAppearance>& out) {
     out.clear();
     if (!g_online_enabled.load(std::memory_order_relaxed) || !IsConnected()) return;
@@ -905,7 +1072,8 @@ void CollectKnownPeerVehicles(std::vector<VehicleAppearance>& out) {
     }
     const uint32_t my_id = PlayerId();
     std::lock_guard<std::mutex> lock(g_cruise_mu);
-    out.reserve(g_peer_vehicles.size());
+    out.reserve(g_peer_vehicles.size() + g_premanifest_vehicles.size());
+    std::unordered_set<uint32_t> emitted_pids;
     // When launching an online race, prioritize actual joined race participants FIRST so their exact
     // car models, customizations, and display nicknames are preloaded into the race grid slots.
     auto make_peer_veh = [&](uint32_t pid, const VehicleAppearance& src) -> VehicleAppearance {
@@ -924,15 +1092,23 @@ void CollectKnownPeerVehicles(std::vector<VehicleAppearance>& out) {
             if (active_race_members.find(pid) == active_race_members.end()) continue;
             auto bit = g_peer_bot_modes.find(pid);
             if (bit != g_peer_bot_modes.end() && bit->second >= 0) continue;
+            emitted_pids.insert(pid);
             out.push_back(make_peer_veh(pid, veh));
         }
     }
     for (const auto& [pid, veh] : g_peer_vehicles) {
         if (pid == my_id || veh.model.empty()) continue;
-        if (!active_race_members.empty() && active_race_members.find(pid) != active_race_members.end()) continue;
+        if (emitted_pids.find(pid) != emitted_pids.end()) continue;
         // Prioritize real human peers (skip known server bots if any)
         auto bit = g_peer_bot_modes.find(pid);
         if (bit != g_peer_bot_modes.end() && bit->second >= 0) continue;
+        emitted_pids.insert(pid);
+        out.push_back(make_peer_veh(pid, veh));
+    }
+    for (const auto& [pid, veh] : g_premanifest_vehicles) {
+        if (pid == my_id || veh.model.empty()) continue;
+        if (emitted_pids.find(pid) != emitted_pids.end()) continue;
+        emitted_pids.insert(pid);
         out.push_back(make_peer_veh(pid, veh));
     }
 }
@@ -960,7 +1136,7 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
     std::string join_city_name;
     std::string send_veh_cmd;
     bool do_send_pkt = false;
-    uint8_t pkt[kVehiclePacketV2Bytes]{};
+    uint8_t pkt[kCompactPoseBytes]{};
     bool do_summary = false;
     uint64_t s_tx_p = 0, s_tx_b = 0, s_rx_p = 0, s_rx_b = 0;
     size_t s_peer_cnt = 0;
@@ -1029,22 +1205,34 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
 
             if (now_ms >= g_last_tx_ms + kSendIntervalMs) {
                 g_last_tx_ms = now_ms;
-                std::memcpy(pkt, kPacketMagic, 4);
+                // Pack into compact 48-byte `MC3Q` frame (quaternion + pos + quantized vel + flags + seq):
+                // ~45% smaller than legacy 88-byte `MC3D` v2 and safe for direct UDP side-channel delivery.
+                float q[4]{0.0f, 0.0f, 0.0f, 1.0f};
+                Mat34ToQuat(mat34, q);
+                const float safe_steer = std::isfinite(kin.steer) ? std::clamp(kin.steer, -1.0f, 1.0f) : 0.0f;
+                const int8_t steer_i8 = static_cast<int8_t>(std::lround(safe_steer * 127.0f));
+                const uint32_t seq = ++g_pose_tx_seq;
+                std::memcpy(pkt, kCompactPoseMagic, 4);
                 WriteU32LE(pkt + 4, my_id);
-                WriteU32LE(pkt + 8, city_id);
-                for (int i = 0; i < 12; ++i) {
-                    WriteF32LE(pkt + 12 + i * 4, mat34[i]);
-                }
-                WriteF32LE(pkt + 60, speed_mps);
-                WriteF32LE(pkt + 64, std::isfinite(kin.vel[0]) ? kin.vel[0] : 0.0f);
-                WriteF32LE(pkt + 68, std::isfinite(kin.vel[1]) ? kin.vel[1] : 0.0f);
-                WriteF32LE(pkt + 72, std::isfinite(kin.vel[2]) ? kin.vel[2] : 0.0f);
-                WriteF32LE(pkt + 76, std::isfinite(kin.yaw_rate) ? kin.yaw_rate : 0.0f);
-                WriteF32LE(pkt + 80, std::isfinite(kin.steer) ? std::clamp(kin.steer, -1.0f, 1.0f) : 0.0f);
-                WriteU32LE(pkt + 84, kin.visual_flags);
+                pkt[8] = static_cast<uint8_t>(city_id & 0xFFu);
+                pkt[9] = static_cast<uint8_t>(steer_i8);
+                WriteI16LE(pkt + 10, QuantizeI16(std::clamp(speed_mps, -160.0f, 160.0f), 100.0f));
+                WriteF32LE(pkt + 12, mat34[9]);
+                WriteF32LE(pkt + 16, mat34[10]);
+                WriteF32LE(pkt + 20, mat34[11]);
+                WriteI16LE(pkt + 24, QuantizeI16(q[0], 32767.0f));
+                WriteI16LE(pkt + 26, QuantizeI16(q[1], 32767.0f));
+                WriteI16LE(pkt + 28, QuantizeI16(q[2], 32767.0f));
+                WriteI16LE(pkt + 30, QuantizeI16(q[3], 32767.0f));
+                WriteI16LE(pkt + 32, QuantizeI16(std::clamp(kin.vel[0], -160.0f, 160.0f), 100.0f));
+                WriteI16LE(pkt + 34, QuantizeI16(std::clamp(kin.vel[1], -160.0f, 160.0f), 100.0f));
+                WriteI16LE(pkt + 36, QuantizeI16(std::clamp(kin.vel[2], -160.0f, 160.0f), 100.0f));
+                WriteI16LE(pkt + 38, QuantizeI16(std::clamp(kin.yaw_rate, -10.0f, 10.0f), 1000.0f));
+                WriteU32LE(pkt + 40, kin.visual_flags);
+                WriteU32LE(pkt + 44, seq);
                 do_send_pkt = true;
                 ++g_tx_packets;
-                g_tx_bytes += kVehiclePacketV2Bytes;
+                g_tx_bytes += kCompactPoseBytes;
             }
 
             if (now_ms >= g_last_summary_ms + kTelemetrySummaryMs) {
@@ -1090,7 +1278,7 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
     }
 
     if (do_send_pkt) {
-        SendBinary(pkt, kVehiclePacketV2Bytes);
+        SendBinary(pkt, kCompactPoseBytes);
     }
 
     // Broadcast race room heartbeat (fallback lobby sync + host Arcade Mode + room meta + member Zone flag)
@@ -2300,6 +2488,55 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                 online::g_peer_user_ids[static_cast<uint32_t>(upid)] = uid;
             }
         }
+    } else if (msg.rfind("ROOM_MODELS_BEGIN ", 0) == 0) {
+        std::lock_guard<std::mutex> clock(online::g_cruise_mu);
+        online::g_premanifest_vehicles.clear();
+    } else if (msg.rfind("ROOM_MODEL_REF ", 0) == 0) {
+        unsigned vpid = 0, pfin = 0, pcol = 0, prim = 0;
+        char uid_buf[16]{};
+        char rev_buf[24]{};
+        char model_buf[32]{};
+        const int matched = std::sscanf(msg.c_str() + 15, "%u %8s %20s %21s %u %u %u",
+                                        &vpid, uid_buf, rev_buf, model_buf, &pfin, &pcol, &prim);
+        if (matched >= 4 && vpid != 0u) {
+            const std::string clean_model = online::SanitizeModelToken(model_buf);
+            if (!clean_model.empty()) {
+                std::lock_guard<std::mutex> lock(online::g_cruise_mu);
+                online::VehicleAppearance& va = online::g_premanifest_vehicles[static_cast<uint32_t>(vpid)];
+                if (va.model != clean_model) va.custom_b64.clear();
+                va.model = clean_model;
+                va.paint_finish = static_cast<uint8_t>(pfin & 0xFFu);
+                va.paint_color = static_cast<uint8_t>(pcol & 0xFFu);
+                va.rim_id = static_cast<uint16_t>(prim & 0xFFFFu);
+            }
+        }
+    } else if (msg.rfind("ROOM_MODEL ", 0) == 0) {
+        unsigned vpid = 0, pfin = 0, pcol = 0, prim = 0;
+        char model_buf[32]{};
+        char custom_buf[336]{};
+        const int matched = std::sscanf(msg.c_str() + 11, "%u %21s %u %u %u %320s",
+                                        &vpid, model_buf, &pfin, &pcol, &prim, custom_buf);
+        if (matched >= 2 && vpid != 0u) {
+            const std::string clean_model = online::SanitizeModelToken(model_buf);
+            if (!clean_model.empty()) {
+                std::lock_guard<std::mutex> lock(online::g_cruise_mu);
+                online::VehicleAppearance va{};
+                va.model = clean_model;
+                va.paint_finish = static_cast<uint8_t>(pfin & 0xFFu);
+                va.paint_color = static_cast<uint8_t>(pcol & 0xFFu);
+                va.rim_id = static_cast<uint16_t>(prim & 0xFFFFu);
+                if (matched >= 6) {
+                    va.custom_b64 = online::SanitizeCustomB64Token(custom_buf);
+                }
+                online::g_premanifest_vehicles[static_cast<uint32_t>(vpid)] = std::move(va);
+            }
+        }
+    } else if (msg.rfind("ROOM_MODELS_END", 0) == 0) {
+        {
+            std::lock_guard<std::mutex> plock(online::g_premanifest_mu);
+            online::g_premanifest_done = true;
+        }
+        online::g_premanifest_cv.notify_all();
     } else if (msg.rfind("PEER_VEH_REF ", 0) == 0) {
         unsigned vpid = 0, pfin = 0, pcol = 0, prim = 0;
         char uid_buf[16]{};
@@ -2342,6 +2579,10 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                 va.rim_id = static_cast<uint16_t>(prim & 0xFFFFu);
                 if (matched >= 6) {
                     va.custom_b64 = online::SanitizeCustomB64Token(custom_buf);
+                }
+                auto pmit = online::g_premanifest_vehicles.find(static_cast<uint32_t>(vpid));
+                if (pmit != online::g_premanifest_vehicles.end()) {
+                    pmit->second = va;
                 }
                 online::g_peer_vehicles[static_cast<uint32_t>(vpid)] = std::move(va);
             }
@@ -2874,44 +3115,86 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineBinar
     JNIEnv* env, jclass, jbyteArray data) {
     if (!data) return;
     const jsize len = env->GetArrayLength(data);
-    if (len < static_cast<jsize>(online::kVehiclePacketV1Bytes)) return;
+    if (len < static_cast<jsize>(online::kCompactPoseBytes)) return;
 
     const jsize copy_len = std::min<jsize>(len, static_cast<jsize>(online::kVehiclePacketV2Bytes));
     uint8_t buf[online::kVehiclePacketV2Bytes]{};
     env->GetByteArrayRegion(data, 0, copy_len, reinterpret_cast<jbyte*>(buf));
 
-    if (std::memcmp(buf, online::kPacketMagic, 4) != 0) return;
-    const uint32_t pid = online::ReadU32LE(buf + 4);
-    const uint32_t city_id = online::ReadU32LE(buf + 8);
-    float mat34[12];
-    for (int i = 0; i < 12; ++i) {
-        mat34[i] = online::ReadF32LE(buf + 12 + i * 4);
-        if (!std::isfinite(mat34[i])) return;
-    }
-    const float speed = online::ReadF32LE(buf + 60);
-    const float safe_speed = std::isfinite(speed) ? std::clamp(speed, -120.0f, 160.0f) : 0.0f;
+    const bool is_compact = (copy_len >= static_cast<jsize>(online::kCompactPoseBytes)) &&
+                            (std::memcmp(buf, online::kCompactPoseMagic, 4) == 0);
+    const bool is_legacy = (copy_len >= static_cast<jsize>(online::kVehiclePacketV1Bytes)) &&
+                           (std::memcmp(buf, online::kPacketMagic, 4) == 0);
+    if (!is_compact && !is_legacy) return;
 
-    bool has_v2 = (copy_len >= static_cast<jsize>(online::kVehiclePacketV2Bytes));
+    uint32_t pid = 0u;
+    uint32_t city_id = 0u;
+    float mat34[12]{};
+    float safe_speed = 0.0f;
+    bool has_v2 = false;
     float vel[3]{};
     float yaw_rate = 0.0f;
     float steer = 0.0f;
     uint32_t visual_flags = 0u;
-    if (has_v2) {
-        vel[0] = online::ReadF32LE(buf + 64);
-        vel[1] = online::ReadF32LE(buf + 68);
-        vel[2] = online::ReadF32LE(buf + 72);
-        yaw_rate = online::ReadF32LE(buf + 76);
-        steer = online::ReadF32LE(buf + 80);
-        visual_flags = online::ReadU32LE(buf + 84);
-        if (!std::isfinite(vel[0]) || !std::isfinite(vel[1]) || !std::isfinite(vel[2]) ||
-            !std::isfinite(yaw_rate) || !std::isfinite(steer)) {
-            has_v2 = false;
-        } else {
-            vel[0] = std::clamp(vel[0], -160.0f, 160.0f);
-            vel[1] = std::clamp(vel[1], -80.0f, 80.0f);
-            vel[2] = std::clamp(vel[2], -160.0f, 160.0f);
-            yaw_rate = std::clamp(yaw_rate, -6.0f, 6.0f);
-            steer = std::clamp(steer, -1.0f, 1.0f);
+    bool has_seq = false;
+    uint32_t pkt_seq = 0u;
+
+    if (is_compact) {
+        pid = online::ReadU32LE(buf + 4);
+        city_id = static_cast<uint32_t>(buf[8]);
+        const int8_t steer_i8 = static_cast<int8_t>(buf[9]);
+        const float speed = static_cast<float>(online::ReadI16LE(buf + 10)) * 0.01f;
+        const float pos[3] = {
+            online::ReadF32LE(buf + 12),
+            online::ReadF32LE(buf + 16),
+            online::ReadF32LE(buf + 20),
+        };
+        if (!std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2])) return;
+        const float q[4] = {
+            static_cast<float>(online::ReadI16LE(buf + 24)) / 32767.0f,
+            static_cast<float>(online::ReadI16LE(buf + 26)) / 32767.0f,
+            static_cast<float>(online::ReadI16LE(buf + 28)) / 32767.0f,
+            static_cast<float>(online::ReadI16LE(buf + 30)) / 32767.0f,
+        };
+        online::QuatToMat34(q, pos, mat34);
+        safe_speed = std::isfinite(speed) ? std::clamp(speed, -120.0f, 160.0f) : 0.0f;
+        vel[0] = std::clamp(static_cast<float>(online::ReadI16LE(buf + 32)) * 0.01f, -160.0f, 160.0f);
+        vel[1] = std::clamp(static_cast<float>(online::ReadI16LE(buf + 34)) * 0.01f, -80.0f, 80.0f);
+        vel[2] = std::clamp(static_cast<float>(online::ReadI16LE(buf + 36)) * 0.01f, -160.0f, 160.0f);
+        yaw_rate = std::clamp(static_cast<float>(online::ReadI16LE(buf + 38)) * 0.001f, -6.0f, 6.0f);
+        steer = std::clamp(static_cast<float>(steer_i8) / 127.0f, -1.0f, 1.0f);
+        visual_flags = online::ReadU32LE(buf + 40);
+        pkt_seq = online::ReadU32LE(buf + 44);
+        has_v2 = true;
+        has_seq = (pkt_seq != 0u);
+    } else {
+        pid = online::ReadU32LE(buf + 4);
+        city_id = online::ReadU32LE(buf + 8);
+        for (int i = 0; i < 12; ++i) {
+            mat34[i] = online::ReadF32LE(buf + 12 + i * 4);
+            if (!std::isfinite(mat34[i])) return;
+        }
+        const float speed = online::ReadF32LE(buf + 60);
+        safe_speed = std::isfinite(speed) ? std::clamp(speed, -120.0f, 160.0f) : 0.0f;
+
+        has_v2 = (copy_len >= static_cast<jsize>(online::kVehiclePacketV2Bytes));
+        if (has_v2) {
+            vel[0] = online::ReadF32LE(buf + 64);
+            vel[1] = online::ReadF32LE(buf + 68);
+            vel[2] = online::ReadF32LE(buf + 72);
+            yaw_rate = online::ReadF32LE(buf + 76);
+            steer = online::ReadF32LE(buf + 80);
+            visual_flags = online::ReadU32LE(buf + 84);
+            if (!std::isfinite(vel[0]) || !std::isfinite(vel[1]) || !std::isfinite(vel[2]) ||
+                !std::isfinite(yaw_rate) || !std::isfinite(steer)) {
+                has_v2 = false;
+            } else {
+                vel[0] = std::clamp(vel[0], -160.0f, 160.0f);
+                vel[1] = std::clamp(vel[1], -80.0f, 80.0f);
+                vel[2] = std::clamp(vel[2], -160.0f, 160.0f);
+                yaw_rate = std::clamp(yaw_rate, -6.0f, 6.0f);
+                steer = std::clamp(steer, -1.0f, 1.0f);
+            }
         }
     }
 
@@ -2957,9 +3240,22 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineBinar
             np.prev_rx_ms = now_ms;
             np.last_rx_ms = now_ms;
             np.rx_packets = 1u;
+            np.last_rx_seq = pkt_seq;
+            np.has_rx_seq = has_seq;
             online::g_peers[pid] = np;
         } else {
             auto& p = it->second;
+            // Drop stale out-of-order UDP packets (allow reset if >2s gap or sender restarted seq).
+            if (has_seq && p.has_rx_seq && (now_ms <= p.last_rx_ms + 2000ull)) {
+                const int32_t diff = static_cast<int32_t>(pkt_seq - p.last_rx_seq);
+                if (diff <= 0 && diff > -10000) {
+                    return;
+                }
+            }
+            if (has_seq) {
+                p.last_rx_seq = pkt_seq;
+                p.has_rx_seq = true;
+            }
             const float pkt_dt = (now_ms > p.last_rx_ms)
                                      ? std::clamp(static_cast<float>(now_ms - p.last_rx_ms) * 0.001f, 0.015f, 0.5f)
                                      : 0.05f;

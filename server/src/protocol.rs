@@ -89,6 +89,41 @@ pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+pub(crate) fn base64_decode(raw: &str) -> Option<Vec<u8>> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || (bytes.len() & 3) != 0 {
+        return None;
+    }
+    let val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let v0 = val(chunk[0])?;
+        let v1 = val(chunk[1])?;
+        let p2 = chunk[2] == b'=';
+        let p3 = chunk[3] == b'=';
+        let v2 = if p2 { 0 } else { val(chunk[2])? };
+        let v3 = if p3 { 0 } else { val(chunk[3])? };
+        let tri = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push(((tri >> 16) & 0xFF) as u8);
+        if !p2 {
+            out.push(((tri >> 8) & 0xFF) as u8);
+        }
+        if !p3 {
+            out.push((tri & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
 pub(crate) fn ws_accept_key(client_key: &str) -> String {
     let mut combined = String::with_capacity(client_key.len() + WS_GUID.len());
     combined.push_str(client_key.trim());
@@ -222,6 +257,33 @@ pub(crate) fn format_peer_veh_ref(
     rim: u16,
 ) -> String {
     format!("PEER_VEH_REF {pid} {uid} {rev} {model} {fin} {col} {rim}")
+}
+
+pub(crate) fn format_room_model_ref(
+    pid: u32,
+    uid: &str,
+    rev: &str,
+    model: &str,
+    fin: u8,
+    col: u8,
+    rim: u16,
+) -> String {
+    format!("ROOM_MODEL_REF {pid} {uid} {rev} {model} {fin} {col} {rim}")
+}
+
+pub(crate) fn format_room_model(
+    pid: u32,
+    model: &str,
+    fin: u8,
+    col: u8,
+    rim: u16,
+    custom: &str,
+) -> String {
+    if custom.is_empty() {
+        format!("ROOM_MODEL {pid} {model} {fin} {col} {rim}")
+    } else {
+        format!("ROOM_MODEL {pid} {model} {fin} {col} {rim} {custom}")
+    }
 }
 
 pub(crate) fn should_forward_spatial(

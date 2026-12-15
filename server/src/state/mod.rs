@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::AtomicU32;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::bots::{BotInfo, RoadNode, RoomAnchor};
@@ -233,6 +233,7 @@ pub(crate) struct ServerState {
     pub(crate) track_store: Mutex<TrackStore>,
     pub(crate) player_history: Mutex<HashMap<String, PlayerRecord>>,
     pub(crate) vehicle_cache: Mutex<HashMap<String, CachedVehicleJson>>,
+    pub(crate) udp_socket: Mutex<Option<Arc<UdpSocket>>>,
     pub(crate) http_rate_limiter: Mutex<HttpRateLimiter>,
 }
 
@@ -268,6 +269,7 @@ impl ServerState {
             track_store: Mutex::new(TrackStore::new(tracks_path)),
             player_history: Mutex::new(HashMap::new()),
             vehicle_cache: Mutex::new(HashMap::new()),
+            udp_socket: Mutex::new(None),
             http_rate_limiter: Mutex::new(HttpRateLimiter::new(
                 HTTP_RATE_LIMIT_MAX_REQUESTS,
                 Duration::from_secs(HTTP_RATE_LIMIT_WINDOW_SECS),

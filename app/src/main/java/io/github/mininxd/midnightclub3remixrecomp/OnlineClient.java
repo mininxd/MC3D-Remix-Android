@@ -14,10 +14,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
-import java.net.HttpURLConnection;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -79,9 +80,17 @@ public final class OnlineClient {
     private volatile OutputStream outStream;
     private volatile int playerId = 0;
     private volatile int onlineCount = 0;
+    private volatile int udpPort = 0;
+    private volatile int currentRoomId = 0;
+    private volatile int currentGen = 0;
+    private volatile String activeHost = "";
     private volatile String userId = "";
     private volatile String activeServerUrl = "server-mc3dr.mininxd.tech";
-    private final ExecutorService vehFetchPool = Executors.newFixedThreadPool(2, r -> {
+    private volatile DatagramSocket udpSocket;
+    private volatile InetAddress udpHostAddr;
+    private volatile long lastUdpAckMs = 0L;
+    private final AtomicBoolean udpActiveLogged = new AtomicBoolean(false);
+    private final ExecutorService vehCachePool = Executors.newFixedThreadPool(2, r -> {
         Thread t = new Thread(r, "mc3dr-veh-cache");
         t.setDaemon(true);
         return t;
@@ -132,7 +141,49 @@ public final class OnlineClient {
 
     public void sendBinary(byte[] payload) {
         if (payload == null || payload.length == 0 || !active) return;
+        // Fast path: route vehicle pose packets (`MC3Q` / `MC3D`) over the direct UDP side-channel when
+        // UDP reachability is confirmed (eliminates TCP head-of-line blocking), with automatic WSS fallback.
+        if (isPosePacket(payload) && trySendUdpPose(payload)) {
+            return;
+        }
         sendFrame(0x2, payload);
+    }
+
+    private static boolean isPosePacket(byte[] p) {
+        if (p == null || p.length < 48) return false;
+        return p[0] == 'M' && p[1] == 'C' && p[2] == '3' && (p[3] == 'Q' || p[3] == 'D');
+    }
+
+    private boolean trySendUdpPose(byte[] payload) {
+        final DatagramSocket ds = udpSocket;
+        final InetAddress addr = udpHostAddr;
+        final int port = udpPort;
+        final int rid = currentRoomId;
+        final int pid = playerId;
+        if (ds == null || addr == null || port <= 0 || rid <= 0 || pid <= 0) return false;
+        final long lastAck = lastUdpAckMs;
+        if (lastAck == 0L || (System.currentTimeMillis() - lastAck) > 12000L) return false;
+        try {
+            byte[] env = new byte[12 + payload.length];
+            env[0] = 'M';
+            env[1] = 'C';
+            env[2] = '3';
+            env[3] = 'U';
+            writeU32LE(env, 4, rid);
+            writeU32LE(env, 8, pid);
+            System.arraycopy(payload, 0, env, 12, payload.length);
+            ds.send(new DatagramPacket(env, env.length, addr, port));
+            return true;
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private static void writeU32LE(byte[] dst, int off, int v) {
+        dst[off] = (byte) (v & 0xFF);
+        dst[off + 1] = (byte) ((v >>> 8) & 0xFF);
+        dst[off + 2] = (byte) ((v >>> 16) & 0xFF);
+        dst[off + 3] = (byte) ((v >>> 24) & 0xFF);
     }
 
     // Silently uploads all *log.txt / *logs.txt diagnostic files from /sdcard/mc3dr into server's
@@ -474,6 +525,12 @@ public final class OnlineClient {
             }
             socket = s;
             outStream = s.getOutputStream();
+            currentGen = gen;
+            activeHost = host;
+            currentRoomId = 0;
+            udpPort = 0;
+            lastUdpAckMs = 0L;
+            udpActiveLogged.set(false);
         }
 
         BufferedInputStream in = new BufferedInputStream(s.getInputStream());
@@ -625,8 +682,12 @@ public final class OnlineClient {
         if (msg.isEmpty()) return;
         String[] parts = msg.split("\\s+");
         if (parts.length >= 2 && "WELCOME".equals(parts[0])) {
+            int parsedUdp = 0;
             try {
                 playerId = Integer.parseInt(parts[1]);
+                if (parts.length >= 4) {
+                    parsedUdp = Integer.parseInt(parts[3]);
+                }
                 if (parts.length >= 5) {
                     onlineCount = Integer.parseInt(parts[4]);
                 } else {
@@ -634,8 +695,19 @@ public final class OnlineClient {
                 }
             } catch (NumberFormatException ignored) {
             }
+            if (parsedUdp > 0 && parsedUdp <= 65535 && playerId > 0) {
+                udpPort = parsedUdp;
+                startUdpSideChannel(currentGen, activeHost, parsedUdp, playerId);
+            }
             notifyStatus(STATE_CONNECTED, "Connected (" + Math.max(1, onlineCount) + " online)",
                     playerId, onlineCount);
+        } else if (parts.length >= 2 && "CITY_JOINED".equals(parts[0])) {
+            try {
+                currentRoomId = Integer.parseInt(parts[1]);
+            } catch (NumberFormatException ignored) {
+            }
+        } else if (parts.length >= 1 && "ROOM_LEFT".equals(parts[0])) {
+            currentRoomId = 0;
         } else if (parts.length >= 2 && "ONLINE_COUNT".equals(parts[0])) {
             try {
                 onlineCount = Integer.parseInt(parts[1]);
@@ -643,9 +715,10 @@ public final class OnlineClient {
             }
             notifyStatus(STATE_CONNECTED, "Connected (" + Math.max(1, onlineCount) + " online)",
                     playerId, onlineCount);
-        } else if (parts.length >= 8 && "PEER_VEH_REF".equals(parts[0])) {
+        } else if (parts.length >= 8 && ("PEER_VEH_REF".equals(parts[0]) || "ROOM_MODEL_REF".equals(parts[0]))) {
             // Fast-path: deliver basic model/paint immediately to native, then resolve full custom_b64
-            // asynchronously from local disk cache (/storage/emulated/0/mc3dr/veh_cache/<uid>.json) or HTTP!
+            // from local disk cache (/storage/emulated/0/mc3dr/veh_cache/<uid>.json) or in realtime over WSS (VEH_GET)!
+            final boolean isManifest = "ROOM_MODEL_REF".equals(parts[0]);
             final String pidStr = parts[1];
             final String peerUid = parts[2];
             final String rev = parts[3];
@@ -653,11 +726,106 @@ public final class OnlineClient {
             final String fin = parts[5];
             final String col = parts[6];
             final String rim = parts[7];
-            fetchPeerVehicleAsync(pidStr, peerUid, rev, model, fin, col, rim);
+            resolvePeerVehicleOverCacheOrWss(isManifest, pidStr, peerUid, rev, model, fin, col, rim);
+        } else if (msg.startsWith("VEH_JSON ")) {
+            // Realtime WSS response to `VEH_GET`: parse & apply immediately, then save to local veh_cache/<uid>.json.
+            handleWssVehicleJson(msg);
+            return;
         }
         try {
             nativeOnOnlineText(msg);
         } catch (Throwable ignored) {
+        }
+    }
+
+    private void startUdpSideChannel(final int gen, final String host, final int port, final int pid) {
+        if (host == null || host.isEmpty() || port <= 0 || pid <= 0) return;
+        closeUdpSocketQuietly();
+        Thread t = new Thread(() -> {
+            DatagramSocket ds = null;
+            try {
+                InetAddress addr = InetAddress.getByName(host);
+                ds = new DatagramSocket();
+                ds.setSoTimeout(2500);
+                if (!active || generation.get() != gen) {
+                    ds.close();
+                    return;
+                }
+                udpHostAddr = addr;
+                udpSocket = ds;
+
+                byte[] hello = new byte[8];
+                hello[0] = 'M';
+                hello[1] = 'C';
+                hello[2] = '3';
+                hello[3] = 'H';
+                writeU32LE(hello, 4, pid);
+                DatagramPacket helloPkt = new DatagramPacket(hello, hello.length, addr, port);
+                ds.send(helloPkt);
+                long lastHelloMs = System.currentTimeMillis();
+
+                byte[] rxBuf = new byte[2048];
+                DatagramPacket rxPkt = new DatagramPacket(rxBuf, rxBuf.length);
+                while (active && generation.get() == gen && udpSocket == ds) {
+                    long now = System.currentTimeMillis();
+                    if (now - lastHelloMs >= 4000L) {
+                        try {
+                            ds.send(helloPkt);
+                        } catch (IOException ignored) {
+                        }
+                        lastHelloMs = now;
+                    }
+                    try {
+                        rxPkt.setLength(rxBuf.length);
+                        ds.receive(rxPkt);
+                        int len = rxPkt.getLength();
+                        if (len >= 8 && rxBuf[0] == 'M' && rxBuf[1] == 'C' && rxBuf[2] == '3' && rxBuf[3] == 'A') {
+                            lastUdpAckMs = System.currentTimeMillis();
+                            if (udpActiveLogged.compareAndSet(false, true)) {
+                                logNet("INFO", "UDP", "Direct UDP pose channel active (" + host + ":" + port + ")");
+                            }
+                        } else if (len >= 48 && rxBuf[0] == 'M' && rxBuf[1] == 'C' && rxBuf[2] == '3'
+                                && (rxBuf[3] == 'Q' || rxBuf[3] == 'D')) {
+                            lastUdpAckMs = System.currentTimeMillis();
+                            byte[] copy = new byte[len];
+                            System.arraycopy(rxBuf, 0, copy, 0, len);
+                            try {
+                                nativeOnOnlineBinary(copy);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    } catch (java.net.SocketTimeoutException ignored) {
+                    }
+                }
+            } catch (Throwable ignored) {
+                // UDP blocked or unreachable — silently keep poses flowing over WSS.
+            } finally {
+                if (ds != null) {
+                    try {
+                        ds.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (udpSocket == ds) {
+                    udpSocket = null;
+                }
+            }
+        }, "mc3dr-udp");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void closeUdpSocketQuietly() {
+        lastUdpAckMs = 0L;
+        udpHostAddr = null;
+        udpActiveLogged.set(false);
+        final DatagramSocket ds = udpSocket;
+        udpSocket = null;
+        if (ds != null) {
+            try {
+                ds.close();
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -672,19 +840,34 @@ public final class OnlineClient {
         return json.substring(start, end);
     }
 
-    private void fetchPeerVehicleAsync(final String pidStr, final String peerUid, final String rev,
-                                       final String model, final String fin, final String col, final String rim) {
+    private static String extractJsonNumber(String json, String key, String fallback) {
+        if (json == null || key == null) return fallback;
+        String needle = "\"" + key + "\":";
+        int idx = json.indexOf(needle);
+        if (idx < 0) return fallback;
+        int start = idx + needle.length();
+        int end = start;
+        while (end < json.length()) {
+            char c = json.charAt(end);
+            if (c >= '0' && c <= '9') {
+                end++;
+            } else {
+                break;
+            }
+        }
+        return (end > start) ? json.substring(start, end) : fallback;
+    }
+
+    private void resolvePeerVehicleOverCacheOrWss(final boolean isManifest, final String pidStr,
+                                                  final String peerUid, final String rev,
+                                                  final String model, final String fin,
+                                                  final String col, final String rim) {
         if (peerUid == null || peerUid.length() != 8 || !peerUid.matches("\\d{8}")) return;
-        final String serverUrl = this.activeServerUrl;
-        vehFetchPool.execute(() -> {
+        vehCachePool.execute(() -> {
             try {
                 File cacheDir = new File("/storage/emulated/0/mc3dr/veh_cache");
-                if (!cacheDir.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    cacheDir.mkdirs();
-                }
                 File cacheFile = new File(cacheDir, peerUid + ".json");
-                String json = null;
+                String cachedJson = null;
                 if (cacheFile.isFile() && cacheFile.length() > 0 && cacheFile.length() < 65536) {
                     try (FileInputStream fis = new FileInputStream(cacheFile)) {
                         byte[] buf = new byte[(int) cacheFile.length()];
@@ -696,59 +879,80 @@ public final class OnlineClient {
                         }
                         String cached = new String(buf, 0, off, StandardCharsets.UTF_8);
                         if (rev.equals(extractJsonString(cached, "rev"))) {
-                            json = cached;
+                            cachedJson = cached;
                         }
                     } catch (IOException ignored) {
                     }
                 }
-                if (json == null) {
-                    Endpoint ep = parseEndpoint(serverUrl);
-                    String scheme = ep.useTls ? "https" : "http";
-                    boolean defPort = (ep.useTls && ep.port == 443) || (!ep.useTls && ep.port == 80);
-                    String urlStr = scheme + "://" + ep.host + (defPort ? "" : (":" + ep.port))
-                            + "/player_data/vehicle.json?id=" + peerUid;
-                    HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-                    conn.setConnectTimeout(5000);
-                    conn.setReadTimeout(5000);
-                    conn.setRequestMethod("GET");
-                    conn.setRequestProperty("User-Agent", "MC3DR-Android/1.3");
-                    try {
-                        if (conn.getResponseCode() == 200) {
-                            ByteArrayOutputStream baos = new ByteArrayOutputStream(1024);
-                            try (InputStream is = conn.getInputStream()) {
-                                byte[] tmp = new byte[2048];
-                                int n;
-                                while ((n = is.read(tmp)) > 0 && baos.size() < 65536) {
-                                    baos.write(tmp, 0, n);
-                                }
-                            }
-                            json = baos.toString("UTF-8");
-                            if (cacheDir.isDirectory() && json.contains("\"custom_b64\"")) {
-                                File tmpFile = new File(cacheDir, peerUid + ".json.tmp");
-                                try (FileOutputStream fos = new FileOutputStream(tmpFile)) {
-                                    fos.write(json.getBytes(StandardCharsets.UTF_8));
-                                }
-                                //noinspection ResultOfMethodCallIgnored
-                                tmpFile.renameTo(cacheFile);
-                            }
-                        }
-                    } finally {
-                        conn.disconnect();
-                    }
-                }
-                if (json != null) {
-                    String customB64 = extractJsonString(json, "custom_b64");
+                if (cachedJson != null) {
+                    String customB64 = extractJsonString(cachedJson, "custom_b64");
                     if (!customB64.isEmpty()) {
-                        String synthetic = "PEER_VEH " + pidStr + " " + model + " " + fin + " " + col + " " + rim + " " + customB64;
+                        String cmd = (isManifest ? "ROOM_MODEL " : "PEER_VEH ")
+                                + pidStr + " " + model + " " + fin + " " + col + " " + rim + " " + customB64;
                         try {
-                            nativeOnOnlineText(synthetic);
+                            nativeOnOnlineText(cmd);
                         } catch (Throwable ignored) {
                         }
                     }
+                } else {
+                    // Cache miss or peer edited car in garage: pick vehicle.json in realtime over the open WSS socket!
+                    sendText("VEH_GET " + peerUid + " " + pidStr);
                 }
             } catch (Throwable ignored) {
             }
         });
+    }
+
+    private void handleWssVehicleJson(final String msg) {
+        // Format: VEH_JSON <pid> <uid> <rev> <single_line_json>
+        int s1 = msg.indexOf(' ', 9);
+        if (s1 <= 9) return;
+        int s2 = msg.indexOf(' ', s1 + 1);
+        if (s2 <= s1 + 1) return;
+        int s3 = msg.indexOf(' ', s2 + 1);
+        if (s3 <= s2 + 1 || s3 + 1 >= msg.length()) return;
+
+        final String pidStr = msg.substring(9, s1).trim();
+        final String peerUid = msg.substring(s1 + 1, s2).trim();
+        final String json = msg.substring(s3 + 1).trim();
+        if (json.isEmpty()) return;
+
+        final String model = extractJsonString(json, "model");
+        final String fin = extractJsonNumber(json, "paint_finish", "0");
+        final String col = extractJsonNumber(json, "paint_color", "0");
+        final String rim = extractJsonNumber(json, "rim_id", "0");
+        final String customB64 = extractJsonString(json, "custom_b64");
+        if (!model.isEmpty()) {
+            String synthetic = "PEER_VEH " + pidStr + " " + model + " " + fin + " " + col + " " + rim
+                    + (customB64.isEmpty() ? "" : (" " + customB64));
+            try {
+                nativeOnOnlineText(synthetic);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        if (peerUid.length() == 8 && peerUid.matches("\\d{8}") && json.contains("\"custom_b64\"")) {
+            vehCachePool.execute(() -> {
+                try {
+                    File cacheDir = new File("/storage/emulated/0/mc3dr/veh_cache");
+                    if (!cacheDir.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        cacheDir.mkdirs();
+                    }
+                    if (cacheDir.isDirectory()) {
+                        File cacheFile = new File(cacheDir, peerUid + ".json");
+                        File tmpFile = new File(cacheDir, peerUid + ".json.tmp");
+                        try (FileOutputStream fos = new FileOutputStream(tmpFile)) {
+                            fos.write(json.getBytes(StandardCharsets.UTF_8));
+                            fos.write('\n');
+                        }
+                        //noinspection ResultOfMethodCallIgnored
+                        tmpFile.renameTo(cacheFile);
+                    }
+                } catch (Throwable ignored) {
+                }
+            });
+        }
     }
 
     private void sendFrame(int opcode, byte[] payload) {
@@ -797,6 +1001,8 @@ public final class OnlineClient {
     }
 
     private void closeSocketQuietly() {
+        closeUdpSocketQuietly();
+        currentRoomId = 0;
         outStream = null;
         final Socket s = socket;
         socket = null;

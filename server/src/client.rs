@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    HTTP_RATE_LIMIT_WINDOW_SECS, MAX_BOTS_PER_CITY, MAX_ROOM_PLAYERS, UDP_MAGIC,
+    COMPACT_POSE_MAGIC, HTTP_RATE_LIMIT_WINDOW_SECS, MAX_BOTS_PER_CITY, MAX_ROOM_PLAYERS,
+    UDP_ACK_MAGIC, UDP_HELLO_MAGIC, UDP_MAGIC, UDP_RELAY_MAGIC,
 };
 use crate::diagnostics::{build_http_all_diagnostics_zip, build_http_player_diagnostic_zip};
 use crate::peer_writer::PeerWriter;
@@ -75,6 +76,12 @@ pub(crate) fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &s
                     p.veh_cache_capable = enabled;
                 }
             }
+        }
+        "VEH_GET" => {
+            state.handle_veh_get(player_id, arg);
+        }
+        "ROOM_MODELS" => {
+            state.send_room_models_manifest(player_id, arg);
         }
         "PING" => {
             state.send_to_player(
@@ -791,12 +798,15 @@ pub(crate) fn handle_client(stream: TcpStream, addr: SocketAddr, state: Arc<Serv
 
 pub(crate) fn run_udp_relay(bind_addr: String, state: Arc<ServerState>) {
     let socket = match UdpSocket::bind(&bind_addr) {
-        Ok(s) => s,
+        Ok(s) => Arc::new(s),
         Err(e) => {
             eprintln!("[UDP] Failed to bind {bind_addr}: {e}");
             return;
         }
     };
+    if let Ok(mut guard) = state.udp_socket.lock() {
+        *guard = Some(Arc::clone(&socket));
+    }
     println!("[UDP] Relay listening on {bind_addr}");
 
     let mut buf = [0u8; 2048];
@@ -811,6 +821,54 @@ pub(crate) fn run_udp_relay(bind_addr: String, state: Arc<ServerState>) {
             continue;
         }
 
+        // UDP side-channel registration & keepalive: `MC3H` + u32 player_id -> replies `MC3A` + u32 player_id.
+        if len >= 8 && &buf[..4] == UDP_HELLO_MAGIC {
+            let player_id = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+            let known = if let Ok(mut players) = state.players.lock() {
+                if let Some(p) = players.get_mut(&player_id) {
+                    p.udp_addr = Some(src);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if known {
+                let mut ack = [0u8; 8];
+                ack[..4].copy_from_slice(UDP_ACK_MAGIC);
+                ack[4..8].copy_from_slice(&player_id.to_le_bytes());
+                let _ = socket.send_to(&ack, src);
+            }
+            continue;
+        }
+
+        // Hybrid UDP/WSS pose envelope: `MC3U` + u32 room_id + u32 player_id + <inner MC3Q/MC3D pose>.
+        // Relays over UDP to UDP-capable peers AND falls back transparently to WSS for WSS-only peers!
+        if len >= 60 && &buf[..4] == UDP_RELAY_MAGIC {
+            let player_id = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+            let inner = &buf[12..len];
+            let valid_inner = (inner.len() >= 48 && &inner[..4] == COMPACT_POSE_MAGIC)
+                || (inner.len() >= 64 && &inner[..4] == UDP_MAGIC);
+            if valid_inner {
+                let known = if let Ok(mut players) = state.players.lock() {
+                    if let Some(p) = players.get_mut(&player_id) {
+                        p.udp_addr = Some(src);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if known {
+                    state.broadcast_room_binary(player_id, inner);
+                }
+            }
+            continue;
+        }
+
+        // Legacy raw UDP relay (`MC3D` + u32 room_id + u32 player_id + ...)
         if len < 12 || &buf[..4] != UDP_MAGIC {
             continue;
         }

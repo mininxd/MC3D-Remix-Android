@@ -24,6 +24,12 @@ constexpr uint32_t kV2TailOffset = 0xF9u;
 constexpr uint32_t kV2TailSize = 0x0Fu;      // 15 bytes (+0xF9..+0x107)
 constexpr uint32_t kV2TotalSize = kV2HeadSize + kV2TailSize;  // 234 bytes
 
+struct VisualSyncResult {
+    bool changed = false;
+    uint32_t dirty_mask = 0u;
+    bool bodykit_changed = false;
+};
+
 // Reads local player's full mcVehicleData appearance (model, paint, rims, and full 234-byte customization blob).
 bool ReadAppearanceFromVData(uint32_t vdata_va, online::VehicleAppearance& out);
 
@@ -31,13 +37,24 @@ bool ReadAppearanceFromVData(uint32_t vdata_va, online::VehicleAppearance& out);
 // when Options::online_show_mods is enabled. Returns true if full custom blob was applied.
 bool ApplyCustomBlobToVData(uint8_t* base, uint32_t vdata_va, const std::string& custom_b64);
 
-// Applies live visual updates (paint finish/color + mcVehicleData sync) onto an already-spawned online mcRacer
-// slot ONLY when Options::online_show_mods is enabled and the slot's loaded model matches peer_veh.model.
-bool SyncLiveRemoteSlotVData(uint8_t* base, uint32_t slot_vdata_va,
-                             const std::string& slot_model,
-                             const online::VehicleAppearance& peer_veh,
-                             std::string& slot_applied_sig,
-                             uint32_t player_id);
+// Applies live visual updates onto an already-spawned online mcRacer slot when the slot's loaded model
+// matches peer_veh.model, computing the minimal MC3 dirty bitmask (verified against sub_00272020)
+// so paint/rim-only edits skip expensive full bodykit/vinyl rebuilds.
+VisualSyncResult SyncLiveRemoteSlotVData(uint8_t* base, uint32_t slot_vdata_va,
+                                         const std::string& slot_model,
+                                         const online::VehicleAppearance& peer_veh,
+                                         std::string& slot_applied_sig,
+                                         uint32_t player_id);
+
+// Applies safe model-independent cosmetics (paint finish/color, front/rear rims, window tint/neon)
+// onto a fallback remote slot whose preloaded car model differs from peer_veh.model, NEVER touching
+// model-specific bodykit/bumper indices (+0x24..+0x32) so exterior geometry stays 100% intact.
+VisualSyncResult SyncSafePartialCosmetics(uint8_t* base, uint32_t slot_vdata_va,
+                                          const online::VehicleAppearance& peer_veh,
+                                          uint8_t& slot_paint_finish,
+                                          uint8_t& slot_paint_color,
+                                          uint16_t& slot_rim_id,
+                                          std::string& slot_partial_sig);
 
 }  // namespace online_visuals
 }  // namespace game

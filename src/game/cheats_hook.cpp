@@ -1705,7 +1705,12 @@ struct OnlineCruiseRacerPatch {
     bool slot_is_suv[32]{};
     uint8_t slot_paint_finish[32]{};
     uint8_t slot_paint_color[32]{};
+    uint16_t slot_rim_id[32]{};
     std::string slot_custom_b64[32];
+    std::string slot_partial_sig[32];
+    bool slot_visual_pending[32]{};
+    bool slot_visual_needs_bodykit[32]{};
+    uint32_t slot_visual_dirty_mask[32]{};
     std::string slot_applied_name[32];
 };
 OnlineCruiseRacerPatch g_online_racer_patch{};
@@ -1962,6 +1967,14 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     const std::string& player_model = local_veh.model;
     online::SetLocalVehicleInfo(local_veh);
 
+    // Pre-fetch active room car manifest over WSS BEFORE city models allocate so MC3 loads every
+    // peer's exact car archive (`vp_*`) during the loading screen with zero clone fallback swaps!
+    if (!is_online_race_session && online::IsConnected()) {
+        const uint32_t rs_pre = safe_mem::Read32(kRaceSettingsPtrAddr, 0u);
+        const uint32_t pre_city_id = rs_pre ? safe_mem::Read32(rs_pre, 0u) : 0u;
+        online::PrefetchRoomVehicleManifest(pre_city_id, 500u);
+    }
+
     // Gather known remote peers' exact car models & paint so entering a populated city pre-loads their real cars!
     std::vector<online::VehicleAppearance> peer_veh_targets;
     {
@@ -2201,7 +2214,12 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
             g_online_racer_patch.slot_is_suv[slot] = IsModelSuvOrHeavyLuxury(model);
             g_online_racer_patch.slot_paint_finish[slot] = static_cast<uint8_t>(paint_finish & 0xFFu);
             g_online_racer_patch.slot_paint_color[slot] = static_cast<uint8_t>(paint_color & 0xFFu);
+            g_online_racer_patch.slot_rim_id[slot] = static_cast<uint16_t>(rim_id & 0xFFFFu);
             g_online_racer_patch.slot_custom_b64[slot] = applied_custom ? custom_b64 : std::string{};
+            g_online_racer_patch.slot_partial_sig[slot].clear();
+            g_online_racer_patch.slot_visual_pending[slot] = false;
+            g_online_racer_patch.slot_visual_needs_bodykit[slot] = false;
+            g_online_racer_patch.slot_visual_dirty_mask[slot] = 0u;
         }
 
         if (orig_count > 0u && orig_opps != 0u) {
@@ -3656,6 +3674,11 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
     static thread_local std::vector<std::pair<uint32_t, HijackedAmbientCar>> s_peer_cars_dirty;
     s_peer_cars_dirty.clear();
 
+    // Budget expensive vehCarModel::ApplyCustomData + UpdateBodykitMasks rebuilds to at most
+    // 1 remote car per frame so entering a crowded city or garage edits stay 100% hitch-free!
+    int visual_applies_this_frame = 0;
+    constexpr int kMaxVisualAppliesPerFrame = 1;
+
     for (const auto& peer : s_peers) {
         HijackedAmbientCar hc{};
         bool has_car = false;
@@ -3744,54 +3767,47 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                     const uint32_t slot_vdata_va =
                         g_online_racer_patch.alloc_vdata_va +
                         (hc.slot_idx - g_online_racer_patch.online_slot_start) * 0x108u;
-                    bool need_apply_model_visuals = false;
-                    if (game::online_visuals::SyncLiveRemoteSlotVData(
+                    const bool same_model =
+                        !peer.vehicle.model.empty() &&
+                        g_online_racer_patch.slot_models[hc.slot_idx] == peer.vehicle.model;
+                    game::online_visuals::VisualSyncResult vsr{};
+                    if (same_model) {
+                        vsr = game::online_visuals::SyncLiveRemoteSlotVData(
                             base, slot_vdata_va, g_online_racer_patch.slot_models[hc.slot_idx],
                             peer.vehicle, g_online_racer_patch.slot_custom_b64[hc.slot_idx],
-                            peer.player_id)) {
-                        g_online_racer_patch.slot_paint_finish[hc.slot_idx] = peer.vehicle.paint_finish;
-                        g_online_racer_patch.slot_paint_color[hc.slot_idx] = peer.vehicle.paint_color;
-                        need_apply_model_visuals = true;
-                    } else if (!peer.vehicle.model.empty() &&
-                               g_online_racer_patch.slot_models[hc.slot_idx] != peer.vehicle.model &&
-                               (g_online_racer_patch.slot_paint_finish[hc.slot_idx] != peer.vehicle.paint_finish ||
-                                g_online_racer_patch.slot_paint_color[hc.slot_idx] != peer.vehicle.paint_color) &&
-                               safe_mem::CanAccess(slot_vdata_va, 0x108u)) {
-                        // Peer joined mid-cruise in an unpreloaded model: sync paint finish & color safely
-                        // via SetPart(4/5) without touching bodykit/bumper indices so geometry stays 100% intact.
-                        const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
-                        const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
-                        if (scratch_va >= 0x10000u && safe_mem::CanAccess(scratch_va - 256u, 384u)) {
-                            ctx.esp = scratch_va;
-                            X86_PUSH32(0u);
-                            X86_PUSH32(static_cast<uint32_t>(peer.vehicle.paint_finish));
-                            X86_PUSH32(0u);
-                            X86_PUSH32(4u);
-                            ctx.ecx = slot_vdata_va;
-                            X86_PUSH32(0u);
-                            sub_00272020(ctx, base);
-
-                            ctx.esp = scratch_va;
-                            X86_PUSH32(0u);
-                            X86_PUSH32(static_cast<uint32_t>(peer.vehicle.paint_color));
-                            X86_PUSH32(0u);
-                            X86_PUSH32(5u);
-                            ctx.ecx = slot_vdata_va;
-                            X86_PUSH32(0u);
-                            sub_00272020(ctx, base);
-
+                            peer.player_id);
+                        if (vsr.changed) {
                             g_online_racer_patch.slot_paint_finish[hc.slot_idx] = peer.vehicle.paint_finish;
                             g_online_racer_patch.slot_paint_color[hc.slot_idx] = peer.vehicle.paint_color;
-                            need_apply_model_visuals = true;
+                            g_online_racer_patch.slot_rim_id[hc.slot_idx] = peer.vehicle.rim_id;
                         }
-                        saved.Restore(ctx);
+                    } else if (!peer.vehicle.model.empty()) {
+                        // Peer joined mid-cruise in an unpreloaded model: safely apply universal cosmetics
+                        // (paint, rims, window tint/neon) without touching model-specific bodykit slots.
+                        vsr = game::online_visuals::SyncSafePartialCosmetics(
+                            base, slot_vdata_va, peer.vehicle,
+                            g_online_racer_patch.slot_paint_finish[hc.slot_idx],
+                            g_online_racer_patch.slot_paint_color[hc.slot_idx],
+                            g_online_racer_patch.slot_rim_id[hc.slot_idx],
+                            g_online_racer_patch.slot_partial_sig[hc.slot_idx]);
                     }
-                    if (need_apply_model_visuals) {
-                        // Re-apply MC3's native vehCarModel::ApplyCustomData (sub_000F96C0) so bumpers,
-                        // skirts, hoods, spoilers & paint rebuild cleanly with zero broken geometry!
+                    if (vsr.changed) {
+                        g_online_racer_patch.slot_visual_pending[hc.slot_idx] = true;
+                        g_online_racer_patch.slot_visual_dirty_mask[hc.slot_idx] |= vsr.dirty_mask;
+                        g_online_racer_patch.slot_visual_needs_bodykit[hc.slot_idx] |= vsr.bodykit_changed;
+                    }
+                    if (g_online_racer_patch.slot_visual_pending[hc.slot_idx] &&
+                        visual_applies_this_frame < kMaxVisualAppliesPerFrame) {
+                        // Staggered 1-car-per-frame apply with minimal dirty mask: skip heavy bodykit
+                        // mask rebuild (sub_000F8100) when only paint/rims/neon changed!
                         const uint32_t veh_model = safe_mem::Read32(hc.veh_car_va + 0x0Cu, 0u);
                         if (veh_model && safe_mem::CanAccess(veh_model + 0x2F4u, 4u) &&
                             safe_mem::Read32(veh_model + 0x2F0u, 0u) != 0u) {
+                            const uint32_t pending_mask =
+                                g_online_racer_patch.slot_visual_dirty_mask[hc.slot_idx]
+                                    ? g_online_racer_patch.slot_visual_dirty_mask[hc.slot_idx]
+                                    : 0x3FFFu;
+                            kernel::W32(slot_vdata_va + 0x08u, pending_mask);
                             const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
                             const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
                             if (scratch_va >= 0x10000u && safe_mem::CanAccess(scratch_va - 0x400u, 0x480u)) {
@@ -3801,14 +3817,18 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                                 X86_PUSH32(0u);
                                 sub_000F96C0(ctx, base);
 
-                                // Immediately rebuild mask_0x1C & mask_0x24 (front/rear bumpers, skirts, hood, spoiler)
-                                // on the same frame via vehCarModel::UpdateBodykitMasks (sub_000F8100).
-                                ctx.esp = scratch_va;
-                                ctx.ecx = veh_model;
-                                X86_PUSH32(0u);
-                                sub_000F8100(ctx, base);
+                                if (g_online_racer_patch.slot_visual_needs_bodykit[hc.slot_idx]) {
+                                    ctx.esp = scratch_va;
+                                    ctx.ecx = veh_model;
+                                    X86_PUSH32(0u);
+                                    sub_000F8100(ctx, base);
+                                }
                             }
                             saved.Restore(ctx);
+                            g_online_racer_patch.slot_visual_pending[hc.slot_idx] = false;
+                            g_online_racer_patch.slot_visual_needs_bodykit[hc.slot_idx] = false;
+                            g_online_racer_patch.slot_visual_dirty_mask[hc.slot_idx] = 0u;
+                            ++visual_applies_this_frame;
                         }
                     }
                 }

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crate::bots::RoomAnchor;
 use crate::config::{
-    BOTS_MAGIC, DIAG_MAGIC, UDP_MAGIC,
+    BOTS_MAGIC, COMPACT_POSE_MAGIC, DIAG_MAGIC, UDP_MAGIC,
 };
 use crate::protocol::{
     should_forward_spatial, Transport,
@@ -294,22 +294,86 @@ impl ServerState {
         }
 
         // Record sender world position, live speed telemetry, and discrete FX edges for Spatial Interest Management.
+        // Supports both compact 48-byte `MC3Q` poses (quaternion + quantized vel) and legacy 64/88-byte `MC3D` poses.
         let mut sender_pos: Option<[f32; 3]> = None;
         let mut fx_changed = false;
-        if payload.len() >= 64 && &payload[0..4] == UDP_MAGIC {
-            let px = f32::from_le_bytes([payload[48], payload[49], payload[50], payload[51]]);
-            let py = f32::from_le_bytes([payload[52], payload[53], payload[54], payload[55]]);
-            let pz = f32::from_le_bytes([payload[56], payload[57], payload[58], payload[59]]);
+        let is_compact_pose = payload.len() >= 48 && &payload[0..4] == COMPACT_POSE_MAGIC;
+        let is_legacy_pose = payload.len() >= 64 && &payload[0..4] == UDP_MAGIC;
+        if is_compact_pose || is_legacy_pose {
+            let (city_id, px, py, pz, spd_mps, vflags, p_mat_opt) = if is_compact_pose {
+                let cid = payload[8] as u32;
+                let spd = (i16::from_le_bytes([payload[10], payload[11]]) as f32) * 0.01;
+                let x = f32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]);
+                let y = f32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]);
+                let z = f32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]]);
+                let qx = (i16::from_le_bytes([payload[24], payload[25]]) as f32) / 32767.0;
+                let qy = (i16::from_le_bytes([payload[26], payload[27]]) as f32) / 32767.0;
+                let qz = (i16::from_le_bytes([payload[28], payload[29]]) as f32) / 32767.0;
+                let qw = (i16::from_le_bytes([payload[30], payload[31]]) as f32) / 32767.0;
+                let vf = u32::from_le_bytes([payload[40], payload[41], payload[42], payload[43]]);
+                let qlen = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
+                let mat_opt = if qlen > 1e-4 && x.is_finite() && y.is_finite() && z.is_finite() {
+                    let (nx, ny, nz, nw) = (qx / qlen, qy / qlen, qz / qlen, qw / qlen);
+                    let xx = nx * nx;
+                    let yy = ny * ny;
+                    let zz = nz * nz;
+                    let xy = nx * ny;
+                    let xz = nx * nz;
+                    let yz = ny * nz;
+                    let wx = nw * nx;
+                    let wy = nw * ny;
+                    let wz = nw * nz;
+                    Some([
+                        1.0 - 2.0 * (yy + zz),
+                        2.0 * (xy + wz),
+                        2.0 * (xz - wy),
+                        2.0 * (xy - wz),
+                        1.0 - 2.0 * (xx + zz),
+                        2.0 * (yz + wx),
+                        2.0 * (xz + wy),
+                        2.0 * (yz - wx),
+                        1.0 - 2.0 * (xx + yy),
+                        x,
+                        y,
+                        z,
+                    ])
+                } else {
+                    None
+                };
+                (cid, x, y, z, spd, Some(vf), mat_opt)
+            } else {
+                let cid = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+                let x = f32::from_le_bytes([payload[48], payload[49], payload[50], payload[51]]);
+                let y = f32::from_le_bytes([payload[52], payload[53], payload[54], payload[55]]);
+                let z = f32::from_le_bytes([payload[56], payload[57], payload[58], payload[59]]);
+                let spd = f32::from_le_bytes([payload[60], payload[61], payload[62], payload[63]]);
+                let vf = if payload.len() >= 88 {
+                    Some(u32::from_le_bytes([payload[84], payload[85], payload[86], payload[87]]))
+                } else {
+                    None
+                };
+                let mut p_mat = [0.0f32; 12];
+                let mut mat_ok = true;
+                for i in 0..12 {
+                    let off = 12 + i * 4;
+                    let v = f32::from_le_bytes([
+                        payload[off],
+                        payload[off + 1],
+                        payload[off + 2],
+                        payload[off + 3],
+                    ]);
+                    if !v.is_finite() {
+                        mat_ok = false;
+                        break;
+                    }
+                    p_mat[i] = v;
+                }
+                (cid, x, y, z, spd, vf, if mat_ok { Some(p_mat) } else { None })
+            };
             let pos_ok = px.is_finite() && py.is_finite() && pz.is_finite();
             if pos_ok {
                 sender_pos = Some([px, py, pz]);
             }
-            let spd_mps = f32::from_le_bytes([payload[60], payload[61], payload[62], payload[63]]);
-            let vflags = if payload.len() >= 88 {
-                Some(u32::from_le_bytes([payload[84], payload[85], payload[86], payload[87]]))
-            } else {
-                None
-            };
             if let Ok(mut players) = self.players.lock() {
                 if let Some(p) = players.get_mut(&sender_id) {
                     if pos_ok {
@@ -333,26 +397,9 @@ impl ServerState {
                 }
             }
             if !is_bot && pos_ok {
-                let city_id = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
                 let spd_ok = spd_mps.is_finite() && spd_mps >= 2.0;
                 if spd_ok {
-                    let mut p_mat = [0.0f32; 12];
-                    let mut mat_ok = true;
-                    for i in 0..12 {
-                        let off = 12 + i * 4;
-                        let v = f32::from_le_bytes([
-                            payload[off],
-                            payload[off + 1],
-                            payload[off + 2],
-                            payload[off + 3],
-                        ]);
-                        if !v.is_finite() {
-                            mat_ok = false;
-                            break;
-                        }
-                        p_mat[i] = v;
-                    }
-                    if mat_ok {
+                    if let Some(p_mat) = p_mat_opt {
                         let fx = -p_mat[6];
                         let fz = -p_mat[8];
                         if (fx * fx + fz * fz) > 1e-4 {
@@ -422,6 +469,8 @@ impl ServerState {
                 None
             };
 
+        let udp_sock = self.udp_socket.lock().ok().and_then(|g| g.clone());
+        let mut udp_targets: Vec<std::net::SocketAddr> = Vec::new();
         let now = Instant::now();
         if let Ok(mut players) = self.players.lock() {
             let mut far_map = self.spatial_far_sent.lock().ok();
@@ -432,25 +481,37 @@ impl ServerState {
                             .as_ref()
                             .and_then(|m| m.get(&pid).copied())
                             == sender_active_race;
-                    if same_active_race {
-                        p.write_binary(payload);
-                        continue;
-                    }
-                    let recv_pos = if p.has_pos { Some(p.pos) } else { None };
-                    let prev = far_map
-                        .as_ref()
-                        .and_then(|m| m.get(&(sender_id, pid)).copied());
-                    let (allow, is_far) =
-                        should_forward_spatial(sender_pos, recv_pos, fx_changed, prev, now);
-                    if allow {
-                        p.write_binary(payload);
-                        if is_far {
+                    let allow = if same_active_race {
+                        true
+                    } else {
+                        let recv_pos = if p.has_pos { Some(p.pos) } else { None };
+                        let prev = far_map
+                            .as_ref()
+                            .and_then(|m| m.get(&(sender_id, pid)).copied());
+                        let (ok, is_far) =
+                            should_forward_spatial(sender_pos, recv_pos, fx_changed, prev, now);
+                        if ok && is_far {
                             if let Some(m) = far_map.as_mut() {
                                 m.insert((sender_id, pid), now);
                             }
                         }
+                        ok
+                    };
+                    if allow {
+                        if let Some(dst) = p.udp_addr {
+                            if udp_sock.is_some() {
+                                udp_targets.push(dst);
+                                continue;
+                            }
+                        }
+                        p.write_binary(payload);
                     }
                 }
+            }
+        }
+        if let Some(sock) = udp_sock {
+            for dst in udp_targets {
+                let _ = sock.send_to(payload, dst);
             }
         }
     }

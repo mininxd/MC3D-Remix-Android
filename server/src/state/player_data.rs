@@ -5,7 +5,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use crate::protocol::{
-    format_peer_veh, format_peer_veh_ref, is_valid_user_id, json_escape, unix_now_secs,
+    base64_decode, format_peer_veh, format_peer_veh_ref, is_valid_user_id, json_escape,
+    unix_now_secs,
 };
 
 use super::ServerState;
@@ -52,6 +53,28 @@ fn sanitize_folder_part(raw: &str, fallback: &str, max_len: usize) -> String {
     out
 }
 
+fn fnv1a_hex(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3u64);
+    }
+    format!("{h:016x}")
+}
+
+fn fmt_u8_array(slice: &[u8]) -> String {
+    let mut s = String::with_capacity(slice.len() * 4 + 2);
+    s.push('[');
+    for (i, &b) in slice.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&b.to_string());
+    }
+    s.push(']');
+    s
+}
+
 fn build_vehicle_json(
     user_id: &str,
     username: &str,
@@ -63,8 +86,55 @@ fn build_vehicle_json(
     custom_b64: &str,
 ) -> String {
     let now = unix_now_secs();
+    // Decode MC3 mcVehicleData customization blob (+0x08..+0xE2 + +0xF9..+0x107 = 234B v2,
+    // or +0x0C..+0xE2 = 215B v1) into structured part fields (verified against sub_00272020).
+    let mut rear_rim_id: u16 = rim_id;
+    let mut body_hash = String::new();
+    let mut parts_json = String::from("null");
+    if let Some(decoded) = base64_decode(custom_b64) {
+        let base_off: Option<usize> = if decoded.len() == 234 {
+            Some(0x08)
+        } else if decoded.len() == 215 {
+            Some(0x0C)
+        } else {
+            None
+        };
+        if let Some(base) = base_off {
+            let at = |guest_off: usize| -> u8 {
+                decoded.get(guest_off.saturating_sub(base)).copied().unwrap_or(0)
+            };
+            let slice = |start: usize, len: usize| -> &[u8] {
+                let s = start.saturating_sub(base);
+                let e = (s + len).min(decoded.len());
+                if s <= e { &decoded[s..e] } else { &[] }
+            };
+            let rear_lo = at(0x7A);
+            let rear_hi = at(0x7B);
+            let rr = u16::from_le_bytes([rear_lo, rear_hi]);
+            if rr != 0 {
+                rear_rim_id = rr;
+            }
+            let body_aero = slice(0x24, 15);        // +0x24..+0x32 (bumpers, skirts, hood, spoiler, aero)
+            let vinyl_colors = slice(0x36, 7);      // +0x36..+0x3C
+            let hydraulics = slice(0x63, 2);        // +0x63..+0x64
+            let stance = slice(0x16, 8);            // +0x16..+0x1D
+            let neon_tint_plate = slice(0xA1, 15);  // +0xA1..+0xAF
+            body_hash = fnv1a_hex(body_aero);
+            parts_json = format!(
+                "{{\"body_aero\":{},\"vinyl_type\":{},\"vinyl_layer\":{},\"vinyl_id\":{},\"vinyl_colors\":{},\"hydraulics\":{},\"stance\":{},\"neon_tint_plate\":{}}}",
+                fmt_u8_array(body_aero),
+                at(0x33),
+                at(0x34),
+                at(0x35),
+                fmt_u8_array(vinyl_colors),
+                fmt_u8_array(hydraulics),
+                fmt_u8_array(stance),
+                fmt_u8_array(neon_tint_plate),
+            );
+        }
+    }
     format!(
-        "{{\"user_id\":\"{}\",\"username\":\"{}\",\"rev\":\"{}\",\"updated_at\":{},\"model\":\"{}\",\"paint_finish\":{},\"paint_color\":{},\"rim_id\":{},\"custom_b64\":\"{}\"}}\n",
+        "{{\"user_id\":\"{}\",\"username\":\"{}\",\"rev\":\"{}\",\"updated_at\":{},\"model\":\"{}\",\"paint_finish\":{},\"paint_color\":{},\"rim_id\":{},\"rear_rim_id\":{},\"body_hash\":\"{}\",\"parts\":{},\"custom_b64\":\"{}\"}}\n",
         json_escape(user_id),
         json_escape(username),
         json_escape(rev),
@@ -73,6 +143,9 @@ fn build_vehicle_json(
         paint_finish,
         paint_color,
         rim_id,
+        rear_rim_id,
+        json_escape(&body_hash),
+        parts_json,
         json_escape(custom_b64),
     )
 }
@@ -221,6 +294,78 @@ impl ServerState {
             }
         }
         Some((rev, json))
+    }
+
+    /// Realtime WebSocket vehicle data picker (`VEH_GET <uid_or_pid> [pid_hint]`).
+    /// Responds directly on the open WSS socket with `VEH_JSON <pid> <uid> <rev> <single_line_json>`
+    /// (zero extra HTTP connections, instant cache hydration).
+    pub(crate) fn handle_veh_get(&self, requester_id: u32, arg: &str) {
+        let mut tokens = arg.split_whitespace();
+        let key = tokens.next().unwrap_or("").trim();
+        let pid_hint = tokens.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        if key.is_empty() {
+            return;
+        }
+
+        // First resolve live player_id & user_id if the target is currently online.
+        let mut resolved_pid = pid_hint;
+        let mut resolved_uid = if is_valid_user_id(key) {
+            key.to_string()
+        } else {
+            String::new()
+        };
+        let mut live_fallback: Option<(u32, String, u8, u8, u16, String)> = None;
+        if let Ok(players) = self.players.lock() {
+            if is_valid_user_id(key) {
+                if let Some((&pid, pl)) = players.iter().find(|(_, p)| p.user_id == key) {
+                    resolved_pid = pid;
+                    if !pl.veh_model.is_empty() {
+                        live_fallback = Some((
+                            pid,
+                            pl.veh_model.clone(),
+                            pl.paint_finish,
+                            pl.paint_color,
+                            pl.rim_id,
+                            pl.veh_custom.clone(),
+                        ));
+                    }
+                }
+            } else if let Ok(pid_num) = key.parse::<u32>() {
+                resolved_pid = pid_num;
+                if let Some(pl) = players.get(&pid_num) {
+                    if is_valid_user_id(&pl.user_id) {
+                        resolved_uid = pl.user_id.clone();
+                    }
+                    if !pl.veh_model.is_empty() {
+                        live_fallback = Some((
+                            pid_num,
+                            pl.veh_model.clone(),
+                            pl.paint_finish,
+                            pl.paint_color,
+                            pl.rim_id,
+                            pl.veh_custom.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if is_valid_user_id(&resolved_uid) {
+            if let Some((rev, json)) = self.load_player_vehicle_json(&resolved_uid) {
+                let single_line = json.trim();
+                self.send_to_player(
+                    requester_id,
+                    &format!("VEH_JSON {resolved_pid} {resolved_uid} {rev} {single_line}"),
+                );
+                return;
+            }
+        }
+        if let Some((pid, model, fin, col, rim, custom)) = live_fallback {
+            self.send_to_player(
+                requester_id,
+                &format_peer_veh(pid, &model, fin, col, rim, &custom),
+            );
+        }
     }
 
     /// Broadcast a player's vehicle update to everyone else in `room_id`:

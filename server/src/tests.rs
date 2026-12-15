@@ -706,3 +706,93 @@ fn optional_race_lobby_create_join_host_transfer_and_start() {
     state.end_player_active_race(p1);
     assert!(!state.active_race_players.lock().unwrap().contains_key(&p1));
 }
+
+#[test]
+fn structured_vehicle_json_and_compact_mc3q_pose_roundtrip() {
+    use crate::config::COMPACT_POSE_MAGIC;
+    use crate::protocol::{base64_decode, base64_encode};
+
+    // Build a synthetic 234-byte v2 mcVehicleData blob (+0x08..+0xE2 + +0xF9..+0x107)
+    let mut raw = vec![0u8; 234];
+    raw[0x24 - 0x08] = 3; // front bumper
+    raw[0x25 - 0x08] = 5; // rear bumper
+    raw[0x33 - 0x08] = 2; // vinyl_type
+    raw[0x3F - 0x08] = 1; // paint_finish
+    raw[0x40 - 0x08] = 4; // paint_color
+    raw[0x78 - 0x08] = 0x12;
+    raw[0x79 - 0x08] = 0x00; // front rim = 18
+    raw[0x7A - 0x08] = 0x22;
+    raw[0x7B - 0x08] = 0x00; // rear rim = 34
+    raw[0xA1 - 0x08] = 7; // tint/neon
+    let b64 = base64_encode(&raw);
+    assert_eq!(base64_decode(&b64).unwrap(), raw);
+
+    let state = ServerState::new(0);
+    let addr: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+    let now = Instant::now();
+    {
+        let mut players = state.players.lock().unwrap();
+        players.insert(
+            201,
+            crate::state::Player {
+                id: 201,
+                nickname: "TunerOne".to_string(),
+                user_id: "12345678".to_string(),
+                addr,
+                udp_addr: None,
+                room_id: None,
+                transport: Transport::WebSocket,
+                writer: None,
+                veh_model: "vp_rx7_95".to_string(),
+                paint_finish: 1,
+                paint_color: 4,
+                rim_id: 18,
+                veh_custom: b64.clone(),
+                veh_rev: crate::state::compute_vehicle_rev("vp_rx7_95", 1, 4, 18, &b64),
+                veh_cache_capable: true,
+                pos: [0.0; 3],
+                has_pos: false,
+                last_visual_flags: 0,
+                connected_at: now,
+                top_speed_kmh: 0.0,
+                last_speed_kmh: 0.0,
+                packets_sent: 0,
+            },
+        );
+    }
+    state.save_player_vehicle_data(201);
+    let (rev, json) = state
+        .load_player_vehicle_json("12345678")
+        .expect("saved vehicle json must load from cache");
+    assert_eq!(rev.len(), 16);
+    assert!(json.contains("\"rear_rim_id\":34"));
+    assert!(json.contains("\"body_aero\":[3,5,"));
+    assert!(json.contains("\"vinyl_type\":2"));
+    assert!(json.contains("\"neon_tint_plate\":[7,"));
+
+    // Verify compact 48-byte MC3Q pose updates player position, speed, and visual_flags
+    state.join_city(201, "SanDiego");
+    let mut pkt = [0u8; 48];
+    pkt[0..4].copy_from_slice(COMPACT_POSE_MAGIC);
+    pkt[4..8].copy_from_slice(&201u32.to_le_bytes());
+    pkt[8] = 0; // SanDiego
+    pkt[9] = 0; // steer
+    pkt[10..12].copy_from_slice(&2500i16.to_le_bytes()); // 25.0 m/s = 90.0 km/h
+    pkt[12..16].copy_from_slice(&123.5f32.to_le_bytes());
+    pkt[16..20].copy_from_slice(&4.25f32.to_le_bytes());
+    pkt[20..24].copy_from_slice(&(-88.0f32).to_le_bytes());
+    // Identity quaternion (0, 0, 0, 1)
+    pkt[30..32].copy_from_slice(&32767i16.to_le_bytes());
+    pkt[40..44].copy_from_slice(&(1u32 << 2).to_le_bytes()); // NOS flag
+    pkt[44..48].copy_from_slice(&1u32.to_le_bytes()); // seq = 1
+    state.broadcast_room_binary(201, &pkt);
+
+    let players = state.players.lock().unwrap();
+    let p = players.get(&201).unwrap();
+    assert!(p.has_pos);
+    assert!((p.pos[0] - 123.5).abs() < 1e-3);
+    assert!((p.pos[1] - 4.25).abs() < 1e-3);
+    assert!((p.pos[2] + 88.0).abs() < 1e-3);
+    assert!((p.last_speed_kmh - 90.0).abs() < 0.2);
+    assert_eq!(p.last_visual_flags, 1u32 << 2);
+}
