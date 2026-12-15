@@ -39,34 +39,34 @@ fn zip_archive_contains_valid_headers_and_entries() {
 #[test]
 fn spatial_interest_management_filters_far_peers_and_keeps_fx_edges() {
     let now = Instant::now();
-    // Near peers (< 420m) always forward immediately
+    // Near peers (< 1200m) always forward immediately
     let (allow, far) = should_forward_spatial(Some([0.0, 0.0, 0.0]), Some([100.0, 0.0, 50.0]), false, Some(now), now);
     assert!(allow && !far);
 
-    // Far peers (> 420m) throttle inside 500ms window
-    let (allow_first, far_first) = should_forward_spatial(Some([0.0, 0.0, 0.0]), Some([900.0, 0.0, 0.0]), false, None, now);
+    // Far peers (> 1200m) throttle inside 125ms window
+    let (allow_first, far_first) = should_forward_spatial(Some([0.0, 0.0, 0.0]), Some([1500.0, 0.0, 0.0]), false, None, now);
     assert!(allow_first && far_first);
     let (allow_mid, far_mid) = should_forward_spatial(
         Some([0.0, 0.0, 0.0]),
-        Some([900.0, 0.0, 0.0]),
+        Some([1500.0, 0.0, 0.0]),
         false,
         Some(now),
-        now + Duration::from_millis(120),
+        now + Duration::from_millis(60),
     );
     assert!(!allow_mid && far_mid);
     let (allow_after, far_after) = should_forward_spatial(
         Some([0.0, 0.0, 0.0]),
-        Some([900.0, 0.0, 0.0]),
+        Some([1500.0, 0.0, 0.0]),
         false,
         Some(now),
-        now + Duration::from_millis(550),
+        now + Duration::from_millis(140),
     );
     assert!(allow_after && far_after);
 
     // Discrete FX edge (e.g., Ghost Mode / siren / horn) bypasses far throttle immediately
     let (allow_fx, _) = should_forward_spatial(
         Some([0.0, 0.0, 0.0]),
-        Some([900.0, 0.0, 0.0]),
+        Some([1500.0, 0.0, 0.0]),
         true,
         Some(now),
         now + Duration::from_millis(20),
@@ -655,22 +655,26 @@ fn optional_race_lobby_create_join_host_transfer_and_start() {
         Some(room_id)
     );
 
-    // Host creates lobby for optional race 105
-    state.join_or_create_race_lobby(p1, 105);
+    // Host creates lobby for optional race 105 with city/loc metadata
+    state.join_or_create_race_lobby(p1, 105, Some(0), Some(19));
     {
         let lobbies = state.race_lobbies.lock().unwrap();
         let l = lobbies.get(&(room_id, 105)).unwrap();
         assert_eq!(l.host_id, p1);
         assert_eq!(l.members, vec![p1]);
+        assert_eq!(l.city, Some(0));
+        assert_eq!(l.loc_idx, Some(19));
     }
 
     // Guest joins existing lobby 105
-    state.join_or_create_race_lobby(p2, 105);
+    state.join_or_create_race_lobby(p2, 105, None, None);
     {
         let lobbies = state.race_lobbies.lock().unwrap();
         let l = lobbies.get(&(room_id, 105)).unwrap();
         assert_eq!(l.host_id, p1);
         assert_eq!(l.members, vec![p1, p2]);
+        assert_eq!(l.city, Some(0));
+        assert_eq!(l.loc_idx, Some(19));
     }
 
     // Non-host start must NOT close the lobby
@@ -686,8 +690,15 @@ fn optional_race_lobby_create_join_host_transfer_and_start() {
         assert_eq!(l.members, vec![p2]);
     }
 
-    // Rejoin p1 and let new host p2 start the race (closes lobby cleanly)
-    state.join_or_create_race_lobby(p1, 105);
+    // Rejoin p1 and let new host p2 start the race (closes lobby cleanly & registers active race)
+    state.join_or_create_race_lobby(p1, 105, Some(0), Some(19));
     state.start_race_lobby(p2, 105);
     assert!(!state.race_lobbies.lock().unwrap().contains_key(&(room_id, 105)));
+    {
+        let active = state.active_race_players.lock().unwrap();
+        assert_eq!(active.get(&p1).copied(), Some((room_id, 105)));
+        assert_eq!(active.get(&p2).copied(), Some((room_id, 105)));
+    }
+    state.end_player_active_race(p1);
+    assert!(!state.active_race_players.lock().unwrap().contains_key(&p1));
 }

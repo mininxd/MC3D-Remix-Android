@@ -191,9 +191,9 @@ pub(crate) fn is_valid_user_id(s: &str) -> bool {
     s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-pub(crate) const SPATIAL_NEAR_RADIUS_M: f32 = 420.0;
+pub(crate) const SPATIAL_NEAR_RADIUS_M: f32 = 1200.0;
 pub(crate) const SPATIAL_NEAR_RADIUS_SQ: f32 = SPATIAL_NEAR_RADIUS_M * SPATIAL_NEAR_RADIUS_M;
-pub(crate) const SPATIAL_FAR_INTERVAL_MS: u128 = 500;
+pub(crate) const SPATIAL_FAR_INTERVAL_MS: u128 = 125;
 pub(crate) const SPATIAL_DISCRETE_FX_MASK: u32 =
     (1u32 << 5) | (1u32 << 6) | (1u32 << 7) | (1u32 << 24) | (1u32 << 25) | (1u32 << 26) | (1u32 << 27);
 
@@ -313,6 +313,21 @@ pub(crate) fn sanitize_token(raw: &str, fallback: &str, max_len: usize) -> Strin
         .collect();
     if cleaned.is_empty() {
         fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub(crate) fn sanitize_chat_nick(raw: &str, fallback_id: u32) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if c.is_whitespace() { '_' } else { c })
+        .take(24)
+        .collect();
+    if cleaned.is_empty() {
+        format!("Player{fallback_id}")
     } else {
         cleaned
     }

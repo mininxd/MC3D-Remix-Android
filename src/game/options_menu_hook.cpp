@@ -46,6 +46,7 @@ extern "C" void __imp__sub_0018D590(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_0018D610(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00163830(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00163C40(X86Context& ctx, uint8_t* base);
+extern "C" void __imp__sub_001642C0(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_0018DD50(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_0018DB10(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_0018F160(X86Context& ctx, uint8_t* base);
@@ -681,6 +682,23 @@ extern "C" void sub_0018C770(X86Context& ctx, uint8_t* base) {
     __imp__sub_0018C770(ctx, base);
 }
 
+constexpr uint32_t kActionPauseRestartRace = 0x0Cu;
+constexpr uint32_t kActionPostRaceRestart = 0x33u;
+thread_local uint32_t g_mp_restart_skipped_list_va = 0u;
+
+// Block MC3's Restart Race action callback (sub_001642C0: __thiscall ret 0x04) during active 2+ player
+// multiplayer races so players cannot desync or reset the race independently (solo races work normally).
+extern "C" void sub_001642C0(X86Context& ctx, uint8_t* base) {
+    const uint32_t action_param = game::safe_mem::Read32(ctx.esp + 4u, 0u);
+    if (online::IsInOnlineRaceSession() &&
+        (action_param == kActionPauseRestartRace || action_param == kActionPostRaceRestart)) {
+        online::PushLocalSystemChat("Restart Race is disabled in multiplayer");
+        ctx.esp += 8u;  // __thiscall ret 0x04
+        return;
+    }
+    __imp__sub_001642C0(ctx, base);
+}
+
 // Intercept CMenuList::AddItem (sub_00348BE0: __thiscall ret 0x1C):
 //  - Main Menu: Networking is always visible (graduated out of Beta Features).
 //  - Options Menu: track Audio Options (0x09) and Cheat Codes (0x32) so custom submenus
@@ -778,6 +796,28 @@ extern "C" void sub_00348BE0(X86Context& ctx, uint8_t* base) {
         }
         return;
     }
+    // Hide "Restart Race" from the in-race Pause Menu & Post-Race menu during 2+ player multiplayer races.
+    {
+        const uint32_t list_va = ctx.ecx;
+        const uint32_t cb_fn = game::safe_mem::Read32(ctx.esp + 20u, 0u);
+        const uint32_t stored_param = game::safe_mem::Read32(ctx.esp + 24u, 0u);
+        const uint32_t raw_idx = game::safe_mem::Read32(ctx.esp + 4u, 0u);
+        if (raw_idx == 0u && list_va == g_mp_restart_skipped_list_va) {
+            g_mp_restart_skipped_list_va = 0u;
+        }
+        if (online::IsInOnlineRaceSession() &&
+            cb_fn == kFnMenuAction &&
+            (stored_param == kActionPauseRestartRace || stored_param == kActionPostRaceRestart)) {
+            g_mp_restart_skipped_list_va = list_va;
+            ctx.eax = 0u;
+            ctx.esp += 32u;  // return address + 0x1C args
+            return;
+        }
+        if (list_va != 0u && list_va == g_mp_restart_skipped_list_va &&
+            raw_idx > 0u && game::safe_mem::CanAccess(ctx.esp + 4u, 4u)) {
+            X86_MEM32(ctx.esp + 4u) = raw_idx - 1u;
+        }
+    }
     __imp__sub_00348BE0(ctx, base);
 }
 
@@ -785,9 +825,12 @@ extern "C" void sub_00348BE0(X86Context& ctx, uint8_t* base) {
 //  - Main Menu: skip label assignment for filtered Networking handle.
 //  - Options Menu: skip filtered Control Options handle when touchscreen active; right after Audio Options
 //    insert Display Options, Quality Options, Touchscreen Options.
+//  - Multiplayer Race Pause Menu: skip label assignment for filtered Restart Race handle.
 extern "C" void sub_00348D70(X86Context& ctx, uint8_t* base) {
     const uint32_t handle = game::safe_mem::Read32(ctx.esp + 4u, 0u);
-    if ((g_in_main_menu_populate || g_in_options_populate) && handle == 0u) {
+    if ((g_in_main_menu_populate || g_in_options_populate ||
+         (ctx.ecx != 0u && ctx.ecx == g_mp_restart_skipped_list_va)) &&
+        handle == 0u) {
         ctx.esp += 16u;  // return address + 0x0C args
         return;
     }

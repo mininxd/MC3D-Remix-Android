@@ -96,26 +96,29 @@ bool ApplyCustomBlobToVData(uint8_t* base, uint32_t vdata_va, const std::string&
 
     if (decoded.size() == kV2TotalSize) {
         std::memcpy(base + vdata_va + kV2HeadOffset, decoded.data(), kV2HeadSize);
-        std::memcpy(base + vdata_va + kV2TailOffset, decoded.data() + kV2HeadSize, kV2TailSize);
-        // Ensure dirty/installed mask is non-zero so MC3 applies every customized paint/rim/wheel/bodykit part.
-        const uint32_t mask = safe_mem::Read32(vdata_va + 0x08u, 0u);
-        kernel::W32(vdata_va + 0x08u, mask ? mask : 0xFFFFFFFFu);
+        // Copy exact 13 tail bytes (+0xF9..+0x105) matching mcVehicleData::operator= (sub_00271E20 @ 00271E60..00271E7F).
+        std::memcpy(base + vdata_va + kV2TailOffset, decoded.data() + kV2HeadSize, 13u);
+        // Match mcVehicleData::operator= exact dirty mask 0x3FFF (00271E82) — never set bits 14..31 (0xFFFFFFFF)!
+        kernel::W32(vdata_va + 0x08u, 0x3FFFu);
         return true;
     }
     if (decoded.size() == kV1Size) {
         std::memcpy(base + vdata_va + kV1Offset, decoded.data(), kV1Size);
-        kernel::W32(vdata_va + 0x08u, 0xFFFFFFFFu);
+        kernel::W32(vdata_va + 0x08u, 0x3FFFu);
         return true;
     }
     return false;
 }
 
 bool SyncLiveRemoteSlotVData(uint8_t* base, uint32_t slot_vdata_va,
+                             const std::string& slot_model,
                              const online::VehicleAppearance& peer_veh,
                              std::string& slot_applied_sig,
                              uint32_t player_id) {
     if (!game::Opt().online_show_mods) return false;
     if (!base || !slot_vdata_va || peer_veh.custom_b64.empty()) return false;
+    // CRITICAL: Never apply a peer's bodykit/bumper customization blob to a slot holding a DIFFERENT car model!
+    if (slot_model.empty() || peer_veh.model.empty() || slot_model != peer_veh.model) return false;
     if (slot_applied_sig == peer_veh.custom_b64) return false;
 
     if (!ApplyCustomBlobToVData(base, slot_vdata_va, peer_veh.custom_b64)) return false;

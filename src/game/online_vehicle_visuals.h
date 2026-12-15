@@ -32,8 +32,9 @@ bool ReadAppearanceFromVData(uint32_t vdata_va, online::VehicleAppearance& out);
 bool ApplyCustomBlobToVData(uint8_t* base, uint32_t vdata_va, const std::string& custom_b64);
 
 // Applies live visual updates (paint finish/color + mcVehicleData sync) onto an already-spawned online mcRacer
-// slot when Options::online_show_mods is enabled and the peer's appearance changes at runtime.
+// slot ONLY when Options::online_show_mods is enabled and the slot's loaded model matches peer_veh.model.
 bool SyncLiveRemoteSlotVData(uint8_t* base, uint32_t slot_vdata_va,
+                             const std::string& slot_model,
                              const online::VehicleAppearance& peer_veh,
                              std::string& slot_applied_sig,
                              uint32_t player_id);

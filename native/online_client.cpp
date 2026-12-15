@@ -34,7 +34,7 @@ constexpr uint8_t kBotPacketMagic[4] = {'B', 'O', 'T', 'S'};
 constexpr size_t kVehiclePacketV1Bytes = 64u;       // 4 magic + 4 pid + 4 city + 48 mat34 + 4 speed
 constexpr size_t kVehiclePacketV2Bytes = 88u;       // v1 + 12 vel[3] + 4 yaw_rate + 4 steer + 4 visual_flags
 constexpr uint64_t kPeerStaleTimeoutMs = 5000ull;
-constexpr uint64_t kSendIntervalMs = 33ull;         // 30 Hz Career Cruise state sync for tighter player tracking
+constexpr uint64_t kSendIntervalMs = 25ull;         // 40 Hz cap -> steady 30-40 Hz vehicle sync on 30-60 FPS devices
 constexpr uint64_t kTelemetrySummaryMs = 5000ull;   // 5s complex telemetry dump in network_log.txt
 
 struct RemotePeer {
@@ -227,9 +227,15 @@ std::atomic<bool> g_local_no_traffic{false};
 std::atomic<bool> g_host_no_traffic_valid{false};
 std::atomic<bool> g_host_no_traffic_val{false};
 std::atomic<uint16_t> g_online_race_session_id{0u};
+std::atomic<uint32_t> g_online_race_session_gen{0u};
+std::atomic<int8_t> g_online_race_session_city{-1};
+std::atomic<int16_t> g_online_race_session_loc{-1};
 std::unordered_set<uint32_t> g_online_race_member_ids;
 std::unordered_set<uint32_t> g_race_loaded_peers;
 uint64_t g_race_barrier_start_ms = 0u;
+uint64_t g_last_race_loaded_tx_ms = 0u;
+uint16_t g_last_launched_race_id = 0u;
+uint64_t g_last_launched_ms = 0u;
 bool g_local_race_loaded_sent = false;
 bool g_local_race_finish_sent = false;
 std::vector<RaceFinishRecord> g_race_finishes;
@@ -324,11 +330,21 @@ void PushChatLocked(uint32_t pid, std::string sender, std::string text, bool is_
     if (text.empty()) return;
     if (text.size() > 140u) text.resize(140u);
     if (sender.size() > 28u) sender.resize(28u);
+    const uint64_t now_ms = SteadyNowMs();
+    // Deduplicate identical (pid, text) delivered across redundant CHAT + STATE QCHAT paths within 2000ms.
+    if (!is_system) {
+        for (auto it = g_chat_history.rbegin(); it != g_chat_history.rend(); ++it) {
+            if (now_ms > it->timestamp_ms + 2000ull) break;
+            if (!it->is_system && it->player_id == pid && it->text == text) {
+                return;
+            }
+        }
+    }
     ChatMessage cm{};
     cm.player_id = pid;
     cm.sender = std::move(sender);
     cm.text = std::move(text);
-    cm.timestamp_ms = SteadyNowMs();
+    cm.timestamp_ms = now_ms;
     cm.is_system = is_system;
     g_chat_history.push_back(std::move(cm));
     if (g_chat_history.size() > kMaxChatHistory) {
@@ -381,6 +397,7 @@ void ClearAllRaceLobbiesState(bool clear_active_race_session) {
         g_online_race_member_ids.clear();
         g_race_loaded_peers.clear();
         g_race_barrier_start_ms = 0u;
+        g_last_race_loaded_tx_ms = 0u;
         g_local_race_loaded_sent = false;
         g_local_race_finish_sent = false;
         g_race_finishes.clear();
@@ -911,6 +928,9 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
     uint64_t s_tx_p = 0, s_tx_b = 0, s_rx_p = 0, s_rx_b = 0;
     size_t s_peer_cnt = 0;
 
+    const bool in_race_session = g_online_race_session_active.load(std::memory_order_acquire);
+    const uint64_t peer_stale_ms = in_race_session ? 20000ull : kPeerStaleTimeoutMs;
+
     {
         std::lock_guard<std::mutex> lock(g_cruise_mu);
         g_local_valid = has_car;
@@ -921,11 +941,11 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
             g_local_yaw = yaw;
         }
 
-        // Prune stale remote peers
+        // Prune stale remote peers (extended grace while loading into an active multiplayer race)
         for (auto it = g_peers.begin(); it != g_peers.end();) {
-            if (now_ms > it->second.last_rx_ms + kPeerStaleTimeoutMs) {
+            if (now_ms > it->second.last_rx_ms + peer_stale_ms) {
                 LogNet("WARN", "CRUISE", "Peer #%u timed out (>%llums without state packet), removed",
-                       it->first, static_cast<unsigned long long>(kPeerStaleTimeoutMs));
+                       it->first, static_cast<unsigned long long>(peer_stale_ms));
                 it = g_peers.erase(it);
             } else {
                 ++it;
@@ -999,7 +1019,7 @@ void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
                 s_rx_b = g_rx_bytes;
                 s_peer_cnt = g_peers.size();
             }
-        } else if (g_in_cruise_room) {
+        } else if (g_in_cruise_room && !in_race_session) {
             g_in_cruise_room = false;
             g_joined_city_id = 0xFFFFFFFFu;
             g_joined_room_tag.clear();
@@ -1573,6 +1593,9 @@ void RaceRoomJoinOrCreate(uint16_t race_id, bool local_arcade_mode,
     }
     if (!fallback_cmd.empty()) {
         SendText(fallback_cmd);
+    } else if (city >= 0 && loc_idx >= 0) {
+        SendText("RACE_JOIN " + std::to_string(race_id) + " " +
+                 std::to_string(int(city)) + " " + std::to_string(int(loc_idx)));
     } else {
         SendText("RACE_JOIN " + std::to_string(race_id));
     }
@@ -1632,6 +1655,8 @@ void RaceRoomStart(uint16_t race_id) {
     bool is_host = false;
     bool room_arcade = g_local_arcade_cheat.load(std::memory_order_relaxed);
     bool disable_specials = false;
+    int8_t launch_city = -1;
+    int16_t launch_loc = -1;
     std::vector<uint32_t> member_ids;
     {
         std::lock_guard<std::mutex> lock(g_race_room_mu);
@@ -1640,6 +1665,15 @@ void RaceRoomStart(uint16_t race_id) {
             is_host = true;
             it->second.arcade_mode = room_arcade;
             g_race_arcade_flags[race_id] = {my_id, room_arcade};
+            launch_city = it->second.city;
+            launch_loc = it->second.loc_idx;
+            if (launch_loc < 0) {
+                auto mit = g_race_meta_cache.find(race_id);
+                if (mit != g_race_meta_cache.end()) {
+                    launch_city = mit->second.first;
+                    launch_loc = mit->second.second;
+                }
+            }
             for (const auto& m : it->second.members) {
                 member_ids.push_back(m.player_id);
             }
@@ -1648,23 +1682,32 @@ void RaceRoomStart(uint16_t race_id) {
     }
     if (!is_host) return;
     PushLocalSystemChat(room_arcade ? "Starting Arcade Mode race..." : "Starting online race...");
+    if (launch_city >= 0 && launch_loc >= 0) {
+        SendText("STATE RL_META " + std::to_string(race_id) + " " +
+                 std::to_string(int(launch_city)) + " " + std::to_string(int(launch_loc)));
+    }
     SendText("STATE RL_ARCADE " + std::to_string(race_id) + (room_arcade ? " 1" : " 0"));
     SendText("STATE RL_SPEC " + std::to_string(race_id) + (disable_specials ? " 1" : " 0"));
+    std::string ids_csv;
+    for (size_t i = 0; i < member_ids.size(); ++i) {
+        if (i > 0) ids_csv.push_back(',');
+        ids_csv += std::to_string(member_ids[i]);
+    }
+    // Always broadcast STATE RL_START to peers as redundant delivery alongside RACE_START so guests
+    // never miss a start event even if server lobby state diverged or runs an older binary.
+    SendText("STATE RL_START " + std::to_string(race_id) + " " + std::to_string(my_id) + " " + ids_csv);
     if (g_use_state_race_fallback.load(std::memory_order_relaxed)) {
-        std::string ids_csv;
-        for (size_t i = 0; i < member_ids.size(); ++i) {
-            if (i > 0) ids_csv.push_back(',');
-            ids_csv += std::to_string(member_ids[i]);
-        }
-        SendText("STATE RL_START " + std::to_string(race_id) + " " + std::to_string(my_id) + " " + ids_csv);
         // Trigger local launch immediately in peer-fallback mode since STATE does not echo to sender.
         {
             std::lock_guard<std::mutex> lock(g_race_room_mu);
             g_race_lobbies.erase(race_id);
             g_race_arcade_flags.erase(race_id);
             if (g_local_race_lobby_id == race_id) g_local_race_lobby_id = 0u;
-            g_pending_race_launch = PendingRaceLaunch{race_id, my_id, member_ids, room_arcade, disable_specials};
+            g_pending_race_launch =
+                PendingRaceLaunch{race_id, my_id, member_ids, room_arcade, disable_specials, launch_city, launch_loc};
             g_has_pending_race_launch = true;
+            g_last_launched_race_id = race_id;
+            g_last_launched_ms = SteadyNowMs();
         }
     } else {
         SendText("RACE_START " + std::to_string(race_id));
@@ -1773,38 +1816,82 @@ uint16_t GetOnlineRaceSessionRaceId() {
     return g_online_race_session_id.load(std::memory_order_acquire);
 }
 
-void SetOnlineRaceSession(bool active, uint16_t race_id, const std::vector<uint32_t>& member_ids,
-                          bool local_is_host, bool arcade_mode, bool disable_all_specials) {
+uint32_t GetOnlineRaceSessionGen() {
+    return g_online_race_session_gen.load(std::memory_order_acquire);
+}
+
+bool GetActiveOnlineRaceMeta(uint16_t& race_id_out, int8_t& city_out, int16_t& loc_idx_out) {
+    if (!g_online_race_session_active.load(std::memory_order_acquire)) return false;
+    race_id_out = g_online_race_session_id.load(std::memory_order_acquire);
+    city_out = g_online_race_session_city.load(std::memory_order_acquire);
+    loc_idx_out = g_online_race_session_loc.load(std::memory_order_acquire);
+    return race_id_out != 0u;
+}
+
+size_t GetOnlineRaceOtherPlayerCount() {
+    if (!g_online_race_session_active.load(std::memory_order_acquire)) return 0u;
+    const uint32_t my_id = PlayerId();
     std::lock_guard<std::mutex> lock(g_race_room_mu);
-    g_online_race_session_active.store(active, std::memory_order_release);
-    g_online_race_session_host.store(active && local_is_host, std::memory_order_release);
-    g_online_race_session_arcade.store(active && arcade_mode, std::memory_order_release);
-    g_online_race_session_disable_specials.store(active && disable_all_specials, std::memory_order_release);
-    g_online_race_session_id.store(active ? race_id : 0u, std::memory_order_release);
-    g_online_race_member_ids.clear();
-    g_race_loaded_peers.clear();
-    g_race_barrier_start_ms = 0u;
-    g_local_race_loaded_sent = false;
-    g_local_race_finish_sent = false;
-    g_race_finishes.clear();
-    if (active) {
-        for (uint32_t pid : member_ids) {
-            g_online_race_member_ids.insert(pid);
+    size_t others = 0u;
+    for (uint32_t pid : g_online_race_member_ids) {
+        if (pid != 0u && pid != my_id) ++others;
+    }
+    return others;
+}
+
+void SetOnlineRaceSession(bool active, uint16_t race_id, const std::vector<uint32_t>& member_ids,
+                          bool local_is_host, bool arcade_mode, bool disable_all_specials,
+                          int8_t city, int16_t loc_idx) {
+    bool was_active = false;
+    {
+        std::lock_guard<std::mutex> lock(g_race_room_mu);
+        was_active = g_online_race_session_active.load(std::memory_order_acquire);
+        g_online_race_session_active.store(active, std::memory_order_release);
+        g_online_race_session_host.store(active && local_is_host, std::memory_order_release);
+        g_online_race_session_arcade.store(active && arcade_mode, std::memory_order_release);
+        g_online_race_session_disable_specials.store(active && disable_all_specials, std::memory_order_release);
+        g_online_race_session_id.store(active ? race_id : 0u, std::memory_order_release);
+        g_online_race_session_city.store(active ? city : int8_t(-1), std::memory_order_release);
+        g_online_race_session_loc.store(active ? loc_idx : int16_t(-1), std::memory_order_release);
+        if (active) {
+            g_online_race_session_gen.fetch_add(1u, std::memory_order_acq_rel);
         }
+        g_online_race_member_ids.clear();
+        g_race_loaded_peers.clear();
+        g_race_barrier_start_ms = 0u;
+        g_last_race_loaded_tx_ms = 0u;
+        g_local_race_loaded_sent = false;
+        g_local_race_finish_sent = false;
+        g_race_finishes.clear();
+        if (active) {
+            for (uint32_t pid : member_ids) {
+                g_online_race_member_ids.insert(pid);
+            }
+        }
+    }
+    if (was_active && !active && IsConnected()) {
+        SendText("RACE_END");
     }
 }
 
 void NotifyOnlineRaceLoaded(uint16_t race_id) {
     if (race_id == 0u || !g_online_race_session_active.load(std::memory_order_acquire)) return;
     const uint32_t my_id = PlayerId();
+    const uint64_t now_ms = SteadyNowMs();
     bool send_now = false;
     {
         std::lock_guard<std::mutex> lock(g_race_room_mu);
         if (g_online_race_session_id.load(std::memory_order_relaxed) != race_id) return;
         if (!g_local_race_loaded_sent) {
             g_local_race_loaded_sent = true;
-            g_race_barrier_start_ms = SteadyNowMs();
+            g_race_barrier_start_ms = now_ms;
+            g_last_race_loaded_tx_ms = now_ms;
             if (my_id != 0u) g_race_loaded_peers.insert(my_id);
+            send_now = true;
+        } else if (now_ms >= g_last_race_loaded_tx_ms + 750ull &&
+                   g_race_loaded_peers.size() < g_online_race_member_ids.size()) {
+            // Re-broadcast periodically while waiting so slower peers who just finished loading receive it too!
+            g_last_race_loaded_tx_ms = now_ms;
             send_now = true;
         }
     }
@@ -1818,8 +1905,9 @@ bool IsOnlineRaceStartBarrierWaiting() {
     std::lock_guard<std::mutex> lock(g_race_room_mu);
     if (!g_local_race_loaded_sent || g_online_race_member_ids.size() <= 1u) return false;
     const uint64_t now_ms = SteadyNowMs();
-    // Hard 3.0s safety cap so a disconnected/slow peer can never stall the race start.
-    if (g_race_barrier_start_ms != 0u && now_ms >= g_race_barrier_start_ms + 3000ull) {
+    // Generous 15.0s safety cap so slower Android devices finish loading into the race before GO,
+    // while releasing immediately as soon as every joined racer reports RL_LOADED.
+    if (g_race_barrier_start_ms != 0u && now_ms >= g_race_barrier_start_ms + 15000ull) {
         return false;
     }
     for (uint32_t pid : g_online_race_member_ids) {
@@ -1828,6 +1916,18 @@ bool IsOnlineRaceStartBarrierWaiting() {
         }
     }
     return false;
+}
+
+void GetOnlineRaceLoadCounts(size_t& loaded_out, size_t& total_out) {
+    std::lock_guard<std::mutex> lock(g_race_room_mu);
+    total_out = g_online_race_member_ids.size();
+    size_t loaded = 0u;
+    for (uint32_t pid : g_online_race_member_ids) {
+        if (pid != 0u && g_race_loaded_peers.find(pid) != g_race_loaded_peers.end()) {
+            ++loaded;
+        }
+    }
+    loaded_out = loaded;
 }
 
 void RecordAndAnnounceRaceFinishLocked(uint32_t pid, const std::string& nick, uint32_t finish_ms) {
@@ -1920,7 +2020,16 @@ void SendChatMessage(const std::string& text) {
         }
     }
     if (clean.empty()) return;
+    const uint32_t my_id = PlayerId();
+    const std::string my_nick = LocalNicknameSafe();
+    {
+        std::lock_guard<std::mutex> lock(g_chat_mu);
+        PushChatLocked(my_id, my_nick, clean, false);
+    }
+    // Send over BOTH native CHAT and redundant STATE QCHAT so every peer in the room sees Quick Chat
+    // reliably (PushChatLocked deduplicates identical (pid, text) within 2000ms).
     SendText("CHAT " + clean);
+    SendText("STATE QCHAT " + SanitizeWireNick(my_nick, my_id) + " " + clean);
 }
 
 void PushLocalSystemChat(const std::string& text) {
@@ -2104,6 +2213,11 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
         const uint32_t left_id = static_cast<uint32_t>(std::strtoul(msg.c_str() + 12, nullptr, 10));
         if (left_id != 0u) {
             online::RemovePeerFromRaceLobbies(left_id);
+            {
+                std::lock_guard<std::mutex> rlock(online::g_race_room_mu);
+                online::g_online_race_member_ids.erase(left_id);
+                online::g_race_loaded_peers.erase(left_id);
+            }
             std::lock_guard<std::mutex> lock(online::g_cruise_mu);
             online::g_peer_names.erase(left_id);
             online::g_peer_user_ids.erase(left_id);
@@ -2204,7 +2318,6 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
             std::lock_guard<std::mutex> lock(online::g_race_room_mu);
             online::g_race_lobbies.erase(race_id);
             online::g_race_arcade_flags.erase(race_id);
-            online::g_race_meta_cache.erase(race_id);
             if (online::g_local_race_lobby_id == race_id) {
                 online::g_local_race_lobby_id = 0u;
             }
@@ -2236,13 +2349,28 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                     break;
                 }
             }
+            bool launch_queued = false;
             {
                 std::lock_guard<std::mutex> lock(online::g_race_room_mu);
+                const uint64_t now_ms = online::SteadyNowMs();
                 bool room_arcade = false;
+                int8_t launch_city = -1;
+                int16_t launch_loc = -1;
+                auto lit = online::g_race_lobbies.find(race_id);
+                if (lit != online::g_race_lobbies.end()) {
+                    launch_city = lit->second.city;
+                    launch_loc = lit->second.loc_idx;
+                }
+                if (launch_loc < 0) {
+                    auto mit = online::g_race_meta_cache.find(race_id);
+                    if (mit != online::g_race_meta_cache.end()) {
+                        launch_city = mit->second.first;
+                        launch_loc = mit->second.second;
+                    }
+                }
                 if (host_id == my_id) {
                     room_arcade = online::g_local_arcade_cheat.load(std::memory_order_relaxed);
                 } else {
-                    auto lit = online::g_race_lobbies.find(race_id);
                     if (lit != online::g_race_lobbies.end() && lit->second.host_id == host_id) {
                         room_arcade = lit->second.arcade_mode;
                     }
@@ -2255,13 +2383,18 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                 online::g_race_lobbies.erase(race_id);
                 online::g_race_arcade_flags.erase(race_id);
                 if (online::g_local_race_lobby_id == race_id) online::g_local_race_lobby_id = 0u;
-                if (includes_me) {
-                    online::g_pending_race_launch =
-                        online::PendingRaceLaunch{race_id, host_id, ids, room_arcade, disable_specials};
+                const bool duplicate =
+                    (online::g_last_launched_race_id == race_id && now_ms < online::g_last_launched_ms + 8000ull);
+                if (includes_me && !duplicate) {
+                    online::g_pending_race_launch = online::PendingRaceLaunch{
+                        race_id, host_id, ids, room_arcade, disable_specials, launch_city, launch_loc};
                     online::g_has_pending_race_launch = true;
+                    online::g_last_launched_race_id = race_id;
+                    online::g_last_launched_ms = now_ms;
+                    launch_queued = true;
                 }
             }
-            if (includes_me) {
+            if (launch_queued) {
                 online::PushLocalSystemChat("Race starting now!");
             }
         }
@@ -2469,12 +2602,27 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                             break;
                         }
                     }
+                    bool launch_queued = false;
                     {
                         std::lock_guard<std::mutex> lock(online::g_race_room_mu);
+                        const uint64_t now_ms = online::SteadyNowMs();
                         bool room_arcade = false;
+                        int8_t launch_city = -1;
+                        int16_t launch_loc = -1;
                         auto lit = online::g_race_lobbies.find(race_id);
-                        if (lit != online::g_race_lobbies.end() && lit->second.host_id == host_id) {
-                            room_arcade = lit->second.arcade_mode;
+                        if (lit != online::g_race_lobbies.end()) {
+                            launch_city = lit->second.city;
+                            launch_loc = lit->second.loc_idx;
+                            if (lit->second.host_id == host_id) {
+                                room_arcade = lit->second.arcade_mode;
+                            }
+                        }
+                        if (launch_loc < 0) {
+                            auto mit = online::g_race_meta_cache.find(race_id);
+                            if (mit != online::g_race_meta_cache.end()) {
+                                launch_city = mit->second.first;
+                                launch_loc = mit->second.second;
+                            }
                         }
                         auto afit = online::g_race_arcade_flags.find(race_id);
                         if (afit != online::g_race_arcade_flags.end() && afit->second.first == host_id) {
@@ -2484,14 +2632,37 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                         online::g_race_lobbies.erase(race_id);
                         online::g_race_arcade_flags.erase(race_id);
                         if (online::g_local_race_lobby_id == race_id) online::g_local_race_lobby_id = 0u;
-                        if (includes_me) {
-                            online::g_pending_race_launch =
-                                online::PendingRaceLaunch{race_id, host_id, ids, room_arcade, disable_specials};
+                        const bool duplicate =
+                            (online::g_last_launched_race_id == race_id && now_ms < online::g_last_launched_ms + 8000ull);
+                        if (includes_me && !duplicate) {
+                            online::g_pending_race_launch = online::PendingRaceLaunch{
+                                race_id, host_id, ids, room_arcade, disable_specials, launch_city, launch_loc};
                             online::g_has_pending_race_launch = true;
+                            online::g_last_launched_race_id = race_id;
+                            online::g_last_launched_ms = now_ms;
+                            launch_queued = true;
                         }
                     }
-                    if (includes_me) {
+                    if (launch_queued) {
                         online::PushLocalSystemChat("Race starting now!");
+                    }
+                }
+            } else if (sub.rfind("QCHAT ", 0) == 0) {
+                std::string rest = sub.substr(6);
+                const size_t sp = rest.find(' ');
+                if (sp != std::string::npos && sp + 1u < rest.size()) {
+                    std::string sender = online::DecodeWireNick(rest.substr(0, sp));
+                    std::string chat_text = rest.substr(sp + 1u);
+                    if (sender.empty()) {
+                        std::lock_guard<std::mutex> clock(online::g_cruise_mu);
+                        auto nit = online::g_peer_names.find(sender_pid);
+                        sender = (nit != online::g_peer_names.end() && !nit->second.empty())
+                                     ? nit->second
+                                     : ("Player " + std::to_string(sender_pid));
+                    }
+                    if (!chat_text.empty()) {
+                        std::lock_guard<std::mutex> lock(online::g_chat_mu);
+                        online::PushChatLocked(sender_pid, std::move(sender), std::move(chat_text), false);
                     }
                 }
             }
@@ -2520,7 +2691,7 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
             } else {
                 const size_t sp = rest.find(' ');
                 if (sp != std::string::npos && sp + 1u < rest.size()) {
-                    sender = rest.substr(0, sp);
+                    sender = online::DecodeWireNick(rest.substr(0, sp));
                     chat_text = rest.substr(sp + 1u);
                 } else {
                     sender = known_nick.empty() ? ("Player " + std::to_string(sender_pid)) : known_nick;

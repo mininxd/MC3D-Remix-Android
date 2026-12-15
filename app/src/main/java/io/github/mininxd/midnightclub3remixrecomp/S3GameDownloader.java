@@ -148,10 +148,16 @@ final class S3GameDownloader {
         emit(listener, new Progress(STATE_LISTING, 0, 0, 0, 0, 0L, 0L, 0f, "",
                 "FETCHING FILE MANIFEST..."));
 
-        List<RemoteObject> objects = listAllObjects();
+        List<RemoteObject> rawObjects = listAllObjects();
         if (cancelled.get()) {
-            emit(listener, new Progress(STATE_ERROR, 0, objects.size(), 0, 0, 0L, 0L, 0f, "", "CANCELLED"));
+            emit(listener, new Progress(STATE_ERROR, 0, rawObjects.size(), 0, 0, 0L, 0L, 0f, "", "CANCELLED"));
             return;
+        }
+        List<RemoteObject> objects = new ArrayList<>(rawObjects.size());
+        for (RemoteObject obj : rawObjects) {
+            if (!isExcludedUserFile(obj.key)) {
+                objects.add(obj);
+            }
         }
         if (objects.isEmpty()) {
             throw new IOException("Server returned 0 game files");
@@ -493,6 +499,55 @@ final class S3GameDownloader {
         conn.setRequestProperty("x-amz-content-sha256", payloadHash);
         conn.setRequestProperty("Authorization", authorization);
         return conn;
+    }
+
+    private static boolean isExcludedUserFile(String key) {
+        if (key == null || key.isEmpty()) return true;
+        String norm = key.replace('\\', '/').trim();
+        while (norm.startsWith("/")) {
+            norm = norm.substring(1);
+        }
+        if (norm.isEmpty()) return true;
+        String lower = norm.toLowerCase(Locale.US);
+        String baseName = lower;
+        int slash = lower.lastIndexOf('/');
+        if (slash >= 0) {
+            baseName = lower.substring(slash + 1);
+        }
+        // Exclude user options, controller bindings, saves, shader caches, and runtime logs so Verify Files
+        // never checks or overwrites local settings/progress.
+        if (baseName.equals("mc3dr.toml")
+                || baseName.equals("options.toml")
+                || baseName.equals("options.cfg")
+                || baseName.equals("options.ini")
+                || baseName.equals("settings.toml")
+                || baseName.equals("settings.cfg")
+                || baseName.equals("settings.ini")
+                || baseName.equals("adjustable.cfg")
+                || baseName.equals("controller_map.bin")
+                || baseName.equals("app_logs.txt")
+                || baseName.equals("network_log.txt")
+                || baseName.equals("object_logs.txt")
+                || baseName.equals("crash_log.txt")
+                || baseName.startsWith(".")
+                || baseName.endsWith(".toml")
+                || baseName.endsWith(".log")
+                || baseName.endsWith("_log.txt")
+                || baseName.endsWith("_logs.txt")
+                || baseName.endsWith(".flag")
+                || baseName.endsWith(".part")
+                || baseName.endsWith(".tmp")
+                || baseName.endsWith(".bak")) {
+            return true;
+        }
+        if (lower.startsWith("hdd/")
+                || lower.startsWith("shadercache/")
+                || lower.startsWith("dev/")
+                || lower.startsWith("saves/")
+                || lower.startsWith("config/")) {
+            return true;
+        }
+        return false;
     }
 
     private static File safeResolve(File root, String key) {

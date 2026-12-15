@@ -48,6 +48,10 @@ X86_EXTERN_FUNC(sub_0006CC90);
 X86_EXTERN_FUNC(sub_0001ED00);
 X86_EXTERN_FUNC(sub_001E4EC0);
 X86_EXTERN_FUNC(sub_0021E160);
+X86_EXTERN_FUNC(sub_000F96C0);
+X86_EXTERN_FUNC(sub_001D6750);
+X86_EXTERN_FUNC(sub_00277990);
+X86_EXTERN_FUNC(sub_001CFD10);
 X86_EXTERN_FUNC(sub_001B3B90);
 X86_EXTERN_FUNC(sub_001B3C00);
 X86_EXTERN_FUNC(sub_00271D20);
@@ -143,6 +147,8 @@ X86_EXTERN_FUNC(__imp__sub_001D1550);
 X86_EXTERN_FUNC(__imp__sub_001D71C0);
 X86_EXTERN_FUNC(__imp__sub_001D8F20);
 X86_EXTERN_FUNC(__imp__sub_002C8DC0);
+X86_EXTERN_FUNC(__imp__sub_000D29E0);
+X86_EXTERN_FUNC(__imp__sub_00277AE0);
 X86_EXTERN_FUNC(sub_002D3FD0);
 
 namespace game::cheats {
@@ -1298,6 +1304,17 @@ bool IsUnskippableMovieName(const std::string& raw_name) {
            name.find("esrb") != std::string::npos;
 }
 
+bool IsLocalSpecialDisabledInOnlineRace() {
+    if (!online::IsInOnlineRaceSession()) return false;
+    if (online::IsOnlineRaceAllSpecialsDisabled()) return true;
+    const uint32_t car_mgr = safe_mem::Read32(0x00558814u, 0u);
+    const uint32_t player_car = car_mgr ? safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
+    const int32_t stype = (player_car && safe_mem::CanAccess(player_car + 0xF8u, 4u))
+                              ? static_cast<int32_t>(safe_mem::Read32(player_car + 0xF8u, 0xFFFFFFFFu))
+                              : -1;
+    return stype == 0;
+}
+
 void UpdateTouchTelemetry() {
     auto& tel = game::Telemetry();
 
@@ -1475,8 +1492,8 @@ void UpdateTouchTelemetry() {
             const uint32_t sfill_bits = kernel::R32(player_car + 0xD4u);
             float sfill = 0.0f;
             std::memcpy(&sfill, &sfill_bits, sizeof(sfill));
-            const bool zone_blocked = (stype == 0) && online::IsInOnlineRaceSession();
-            if (stype >= 0 && stype <= 2 && !zone_blocked) {
+            const bool special_blocked = IsLocalSpecialDisabledInOnlineRace();
+            if (stype >= 0 && stype <= 2 && !special_blocked) {
                 special_type = static_cast<int8_t>(stype);
                 special_ready = true;
                 special_full = (sstate != 3) && std::isfinite(sfill) && (sfill >= 0.99f);
@@ -1651,9 +1668,11 @@ uint32_t FloatToBits(float v);
 // so online bots and remote players ALWAYS drive real tuned MC3 cars even when 0-3 Hookmen exist!
 struct OnlineCruiseRacerPatch {
     bool active = false;
+    bool is_online_race_session = false;
     uint32_t ev_va = 0u;
     uint32_t cfg_va = 0u;
     uint32_t orig_count = 0u;
+    uint32_t online_slot_start = 0u;
     uint32_t total_count = 0u;
     uint32_t orig_opps_va = 0u;
     uint32_t orig_stats_va = 0u;
@@ -1762,7 +1781,10 @@ bool IsOnlineExtraRacerPtr(uint32_t racer_va) {
     const uint32_t ev_mode = safe_mem::Read32(cur_ev + 0x10u, 0u);
     if (ev_mode != 1u && !online::IsInOnlineRaceSession()) return false;
     const uint32_t safe_first_slot =
-        std::max(g_online_racer_patch.orig_count, safe_mem::Read32(cur_ev + 0x18u, g_online_racer_patch.orig_count));
+        g_online_racer_patch.is_online_race_session
+            ? g_online_racer_patch.online_slot_start
+            : std::max(g_online_racer_patch.orig_count,
+                       safe_mem::Read32(cur_ev + 0x18u, g_online_racer_patch.orig_count));
     const uint32_t roam_mgr = safe_mem::Read32(kRacerMgrGlobalPtr, 0u);
     if (!roam_mgr) return false;
     const int32_t count = static_cast<int32_t>(safe_mem::Read32(roam_mgr, 0u));
@@ -1802,8 +1824,21 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     const uint32_t num_players = std::clamp<uint32_t>(cfg_players > 0u ? cfg_players : 1u, 1u, 4u);
     const uint32_t max_total_racers = (num_players < 10u) ? (10u - num_players) : 0u;
     const uint32_t player_limit = std::clamp<uint32_t>(game::Opt().online_player_limit, 2u, 32u);
-    const uint32_t max_online_extra = (orig_count < max_total_racers) ? (max_total_racers - orig_count) : 0u;
-    uint32_t extra_count = std::min<uint32_t>(player_limit, max_online_extra);
+
+    // In 2+ player online races, DISABLE ALL stock MC3 AI bots (effective_orig_count = 0) and spawn ONLY
+    // the exact number of joined remote human players on the start grid! This keeps multiplayer races 100%
+    // human-vs-human AND prevents heap OOM crashes from stacking AI bots + online cars together.
+    const uint32_t effective_orig_count = is_online_race_session ? 0u : orig_count;
+    const uint32_t max_online_extra =
+        (effective_orig_count < max_total_racers) ? (max_total_racers - effective_orig_count) : 0u;
+    uint32_t extra_count = 0u;
+    if (is_online_race_session) {
+        const uint32_t other_humans = static_cast<uint32_t>(online::GetOnlineRaceOtherPlayerCount());
+        const uint32_t desired_humans = (other_humans > 0u) ? other_humans : 1u;
+        extra_count = std::min<uint32_t>(desired_humans, std::min<uint32_t>(player_limit, max_online_extra));
+    } else {
+        extra_count = std::min<uint32_t>(player_limit, max_online_extra);
+    }
 
     // Guard MC3's fixed Xbox resource heap ([0x0052B488] sysMemSimpleAllocator: +0x0C cap, +0x10 used):
     // Loading 6-8 distinct full-detail mcRacer models during Career Cruise init can exhaust the heap right
@@ -1833,7 +1868,7 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
         }
     }
     if (extra_count == 0u) return;
-    const uint32_t target_count = orig_count + extra_count;
+    const uint32_t target_count = effective_orig_count + extra_count;
 
     // Determine the player's current vehicle class & category (car vs bike)
     const uint32_t player_vdata = safe_mem::Read32(cfg + 0x120u, 0u);
@@ -1924,8 +1959,8 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     kernel::W32(new_opps_raw_va, target_count);
     const uint32_t new_opps_va = new_opps_raw_va + 4u;
     std::memset(base + new_opps_va, 0, target_count * 0x88u);
-    if (orig_count > 0u && orig_opps != 0u && safe_mem::CanAccess(orig_opps, orig_count * 0x88u)) {
-        std::memcpy(base + new_opps_va, base + orig_opps, orig_count * 0x88u);
+    if (effective_orig_count > 0u && orig_opps != 0u && safe_mem::CanAccess(orig_opps, effective_orig_count * 0x88u)) {
+        std::memcpy(base + new_opps_va, base + orig_opps, effective_orig_count * 0x88u);
     }
 
     // Expand ev->m_pRacerStats ([ev + 0x658], stride 0x60, vtable 0x004698F8) so sub_001D1870 (mcRace::Reset),
@@ -1933,11 +1968,11 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     kernel::W32(new_stats_raw_va, target_count);
     const uint32_t new_stats_va = new_stats_raw_va + 4u;
     std::memset(base + new_stats_va, 0, target_count * 0x60u);
-    if (orig_count > 0u && orig_stats != 0u && safe_mem::CanAccess(orig_stats, orig_count * 0x60u)) {
-        std::memcpy(base + new_stats_va, base + orig_stats, orig_count * 0x60u);
+    if (effective_orig_count > 0u && orig_stats != 0u && safe_mem::CanAccess(orig_stats, effective_orig_count * 0x60u)) {
+        std::memcpy(base + new_stats_va, base + orig_stats, effective_orig_count * 0x60u);
     }
     const uint32_t neg_one_bits = safe_mem::Read32(0x00448DF4u, FloatToBits(-1.0f));
-    for (uint32_t slot = orig_count; slot < target_count; ++slot) {
+    for (uint32_t slot = effective_orig_count; slot < target_count; ++slot) {
         const uint32_t st = new_stats_va + slot * 0x60u;
         kernel::W32(st + 0x00u, 0x004698F8u);  // mcRacerStats vtable (verified from sub_001D2D90 @ 001D3704)
         WriteByteFlag(st + 0x07u, 1u);
@@ -1959,7 +1994,7 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
         return std::find(unique_extra_models.begin(), unique_extra_models.end(), m) != unique_extra_models.end();
     };
     for (uint32_t e = 0; e < extra_count; ++e) {
-        const uint32_t slot = orig_count + e;
+        const uint32_t slot = effective_orig_count + e;
         const uint32_t vdata_va = new_vdata_va + e * 0x108u;
         const uint32_t opp_va = new_opps_va + slot * 0x88u;
 
@@ -2072,8 +2107,11 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
             g_online_racer_patch.slot_custom_b64[slot] = applied_custom ? custom_b64 : std::string{};
         }
 
-        if (orig_count > 0u && orig_opps != 0u && safe_mem::CanAccess(orig_opps, 0x88u)) {
-            std::memcpy(base + opp_va, base + orig_opps, 0x88u);
+        if (orig_count > 0u && orig_opps != 0u) {
+            const uint32_t tmpl_opp = orig_opps + (is_online_race_session ? (e % orig_count) * 0x88u : 0u);
+            if (safe_mem::CanAccess(tmpl_opp, 0x88u)) {
+                std::memcpy(base + opp_va, base + tmpl_opp, 0x88u);
+            }
         } else {
             // Mirror MC3's exact native opponent constructor (sub_001D2D90 @ 001D3550..001D3617)
             // so cities with 0 remaining Career Challengers (after completing all challengers) spawn cleanly!
@@ -2109,9 +2147,11 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     kernel::W32(ev + 0x658u, new_stats_va);
 
     g_online_racer_patch.active = true;
+    g_online_racer_patch.is_online_race_session = is_online_race_session;
     g_online_racer_patch.ev_va = ev;
     g_online_racer_patch.cfg_va = cfg;
     g_online_racer_patch.orig_count = orig_count;
+    g_online_racer_patch.online_slot_start = effective_orig_count;
     g_online_racer_patch.total_count = target_count;
     g_online_racer_patch.orig_opps_va = orig_opps;
     g_online_racer_patch.orig_stats_va = orig_stats;
@@ -2135,9 +2175,11 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
 
 void PostInitOnlineCruiseRacers() {
     if (!g_online_racer_patch.active) return;
-    // Immediately restore ev->num_racers (orig_count) and cfg->bHasOpponents so mcRaceHookmen::Init (sub_001D7AB0)
-    // only indexes the real Career Hookmen races (0..orig_count-1) and NEVER aborts with "race doesn't exist"!
-    // Keep ev->opponents pointing at alloc_opps_va until sub_001E4710 so sub_001E4640 stays in-bounds.
+    // In 2+ player online races, keep ev->num_racers == target_count (ONLY the joined human racers, 0 AI bots!)
+    // until CleanupOnlineCruiseRacerPatch restores the original pointers on race exit.
+    if (g_online_racer_patch.is_online_race_session) return;
+    // In Career Cruise, immediately restore ev->num_racers (orig_count) and cfg->bHasOpponents so
+    // mcRaceHookmen::Init (sub_001D7AB0) only indexes the real Career Hookmen races (0..orig_count-1).
     if (g_online_racer_patch.ev_va != 0u && safe_mem::CanAccess(g_online_racer_patch.ev_va + 0x18u, 4u)) {
         kernel::W32(g_online_racer_patch.ev_va + 0x18u, g_online_racer_patch.orig_count);
     }
@@ -2536,10 +2578,11 @@ void ApplyRemoteVehCarVisuals(X86Context& ctx, uint8_t* base, uint32_t veh_car_v
 // tuned for tight 30 Hz lane/corner/jump accuracy with minimal braking overshoot.
 void ExtrapolateAndBlendRemoteMat34(HijackedAmbientCar& hc, const online::RemoteVehicleState& peer, float dt) {
     const float raw_age_s = std::max(0.0f, static_cast<float>(peer.rx_age_ms) * 0.001f);
-    // Extrapolate accurately up to 80ms, then gently taper up to 120ms so sudden braking/wall-hits never overshoot.
-    const float lead_s = (raw_age_s <= 0.08f)
+    // Tight velocity lead (up to 70ms linear, gently tapered to 100ms) keeps high-speed cars tightly synced
+    // without corner/braking overshoot.
+    const float lead_s = (raw_age_s <= 0.07f)
                              ? raw_age_s
-                             : (0.08f + std::min(raw_age_s - 0.08f, 0.08f) * 0.5f);
+                             : (0.07f + std::min(raw_age_s - 0.07f, 0.06f) * 0.5f);
     const float vx = std::isfinite(peer.vel[0]) ? peer.vel[0] : 0.0f;
     const float vy = std::isfinite(peer.vel[1]) ? peer.vel[1] : 0.0f;
     const float vz = std::isfinite(peer.vel[2]) ? peer.vel[2] : 0.0f;
@@ -2551,7 +2594,7 @@ void ExtrapolateAndBlendRemoteMat34(HijackedAmbientCar& hc, const online::Remote
     pred_mat[11] += vz * lead_s;
 
     if (std::isfinite(peer.yaw_rate) && std::fabs(peer.yaw_rate) > 0.01f && lead_s > 0.001f) {
-        const float dyaw = std::clamp(peer.yaw_rate * lead_s, -0.28f, 0.28f);
+        const float dyaw = std::clamp(peer.yaw_rate * lead_s, -0.24f, 0.24f);
         const float cy = std::cos(dyaw);
         const float sy = std::sin(dyaw);
         const float ax = pred_mat[0], ay = pred_mat[1], az = pred_mat[2];
@@ -2569,7 +2612,7 @@ void ExtrapolateAndBlendRemoteMat34(HijackedAmbientCar& hc, const online::Remote
     const float dz = pred_mat[11] - hc.smoothed_mat34[11];
     const float dist_sq = dx * dx + dy * dy + dz * dz;
 
-    if (!hc.initialized || dist_sq > 625.0f) {  // > 25m -> clean snap
+    if (!hc.initialized || dist_sq > 196.0f) {  // > 14m -> instant clean snap (zero rubber-band trail)
         std::memcpy(hc.smoothed_mat34, pred_mat, sizeof(hc.smoothed_mat34));
         OrthonormalizeBasis(hc.smoothed_mat34);
         hc.smoothed_vel[0] = vx;
@@ -2581,7 +2624,7 @@ void ExtrapolateAndBlendRemoteMat34(HijackedAmbientCar& hc, const online::Remote
         return;
     }
 
-    const float alpha_vel = 1.0f - std::exp(-26.0f * dt);
+    const float alpha_vel = 1.0f - std::exp(-32.0f * dt);
     hc.smoothed_vel[0] += (vx - hc.smoothed_vel[0]) * alpha_vel;
     hc.smoothed_vel[1] += (vy - hc.smoothed_vel[1]) * alpha_vel;
     hc.smoothed_vel[2] += (vz - hc.smoothed_vel[2]) * alpha_vel;
@@ -2595,10 +2638,10 @@ void ExtrapolateAndBlendRemoteMat34(HijackedAmbientCar& hc, const online::Remote
     const float ey = pred_mat[10] - hc.smoothed_mat34[10];
     const float ez = pred_mat[11] - hc.smoothed_mat34[11];
     const float err = std::sqrt(ex * ex + ey * ey + ez * ez);
-    const float k_pos = (err > 1.0f) ? std::min(28.0f, 16.0f + (err - 1.0f) * 2.5f) : 16.0f;
+    const float k_pos = (err > 0.75f) ? std::min(40.0f, 24.0f + (err - 0.75f) * 3.5f) : 24.0f;
     const float alpha_pos = 1.0f - std::exp(-k_pos * dt);
-    const float alpha_y = 1.0f - std::exp(-24.0f * dt);
-    const float alpha_rot = 1.0f - std::exp(-22.0f * dt);
+    const float alpha_y = 1.0f - std::exp(-28.0f * dt);
+    const float alpha_rot = 1.0f - std::exp(-28.0f * dt);
 
     for (int k = 0; k < 9; ++k) {
         hc.smoothed_mat34[k] += (pred_mat[k] - hc.smoothed_mat34[k]) * alpha_rot;
@@ -2993,7 +3036,7 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
         s_peers.erase(
             std::remove_if(s_peers.begin(), s_peers.end(),
                            [](const online::RemoteVehicleState& p) {
-                               return !online::IsPeerInActiveOnlineRace(p.player_id);
+                               return (p.bot_mode >= 0) || !online::IsPeerInActiveOnlineRace(p.player_id);
                            }),
             s_peers.end());
     }
@@ -3054,8 +3097,10 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
          (safe_mem::Read32(live_ev + 0x10u, 0u) == 1u || online::IsInOnlineRaceSession()));
     const uint32_t live_orig_count =
         live_cruise_ev_match
-            ? std::max(g_online_racer_patch.orig_count,
-                       safe_mem::Read32(live_ev + 0x18u, g_online_racer_patch.orig_count))
+            ? (g_online_racer_patch.is_online_race_session
+                   ? g_online_racer_patch.online_slot_start
+                   : std::max(g_online_racer_patch.orig_count,
+                              safe_mem::Read32(live_ev + 0x18u, g_online_racer_patch.orig_count)))
             : racer_count;
     const bool online_racer_slots_ready =
         racer_pool_ready && g_online_racer_patch.active && live_cruise_ev_match && live_orig_count < racer_count;
@@ -3529,15 +3574,32 @@ void SyncRemoteCarsToAmbientPool(X86Context& ctx, uint8_t* base, uint32_t amb_mg
                                     ((rdx * rdx + rdy * rdy + rdz * rdz) > (220.0f * 220.0f));
                 if (game::Opt().online_show_mods && peer.bot_mode < 0 &&
                     g_online_racer_patch.alloc_vdata_va != 0u &&
-                    hc.slot_idx >= g_online_racer_patch.orig_count &&
+                    hc.slot_idx >= g_online_racer_patch.online_slot_start &&
                     hc.slot_idx < 32u) {
                     const uint32_t slot_vdata_va =
                         g_online_racer_patch.alloc_vdata_va +
-                        (hc.slot_idx - g_online_racer_patch.orig_count) * 0x108u;
-                    game::online_visuals::SyncLiveRemoteSlotVData(
-                        base, slot_vdata_va, peer.vehicle,
-                        g_online_racer_patch.slot_custom_b64[hc.slot_idx],
-                        peer.player_id);
+                        (hc.slot_idx - g_online_racer_patch.online_slot_start) * 0x108u;
+                    if (game::online_visuals::SyncLiveRemoteSlotVData(
+                            base, slot_vdata_va, g_online_racer_patch.slot_models[hc.slot_idx],
+                            peer.vehicle, g_online_racer_patch.slot_custom_b64[hc.slot_idx],
+                            peer.player_id)) {
+                        // Re-apply MC3's native vehCarModel::ApplyCustomData (sub_000F96C0) on the exact same-model
+                        // slot so bumpers, skirts, hoods, spoilers & paint rebuild cleanly with zero broken geometry!
+                        const uint32_t veh_model = safe_mem::Read32(hc.veh_car_va + 0x0Cu, 0u);
+                        if (veh_model && safe_mem::CanAccess(veh_model + 0x2F4u, 4u) &&
+                            safe_mem::Read32(veh_model + 0x2F0u, 0u) != 0u) {
+                            const SavedGuestRegs saved = SavedGuestRegs::Save(ctx);
+                            const uint32_t scratch_va = (saved.esp - 128u) & ~0xFu;
+                            if (scratch_va >= 0x10000u && safe_mem::CanAccess(scratch_va - 0x400u, 0x480u)) {
+                                ctx.esp = scratch_va;
+                                X86_PUSH32(slot_vdata_va);
+                                ctx.ecx = veh_model;
+                                X86_PUSH32(0u);
+                                sub_000F96C0(ctx, base);
+                            }
+                            saved.Restore(ctx);
+                        }
+                    }
                 }
                 ApplyRemoteVehCarVisuals(ctx, base, hc.veh_car_va, peer, hc.smoothed_vel, hc, is_far);
                 const bool effective_ghost =
@@ -3928,12 +3990,16 @@ void TickOnlineCruise() {
         static uint32_t s_prev_online_race_state = 0u;
         static float s_last_online_race_elapsed_s = 0.0f;
         static uint16_t s_tracked_online_race_id = 0u;
+        static bool s_barrier_wait_announced = false;
+        static bool s_barrier_released_announced = false;
         if (online::IsInOnlineRaceSession()) {
             const uint16_t rid = online::GetOnlineRaceSessionRaceId();
             if (rid != s_tracked_online_race_id) {
                 s_tracked_online_race_id = rid;
                 s_prev_online_race_state = 0u;
                 s_last_online_race_elapsed_s = 0.0f;
+                s_barrier_wait_announced = false;
+                s_barrier_released_announced = false;
             }
             const uint32_t race_timer = safe_mem::Read32(0x00557EECu, 0u);
             const uint32_t race_state = race_timer ? safe_mem::Read32(race_timer + 0x04u, 0u) : 0u;
@@ -3942,12 +4008,23 @@ void TickOnlineCruise() {
                 const uint32_t bits = kernel::R32(race_timer + 0x0Cu);
                 std::memcpy(&t_sec, &bits, sizeof(t_sec));
             }
-            // Start-line barrier: once on the staging grid (state 4, negative countdown), notify peers and
-            // hold countdown briefly (capped at 3s in online_client) until all room racers finish loading.
+            // Start-line barrier: once on the staging grid (state 4, negative countdown), keep notifying peers
+            // and hold countdown (up to 15s cap in online_client) until every room racer finishes loading.
             if (race_state == 0x04u && std::isfinite(t_sec) && t_sec < -0.05f && t_sec >= -10.0f) {
                 online::NotifyOnlineRaceLoaded(rid);
                 if (online::IsOnlineRaceStartBarrierWaiting() && safe_mem::CanAccess(race_timer + 0x0Cu, 4u)) {
-                    kernel::W32(race_timer + 0x0Cu, FloatToBits(-2.0f));
+                    kernel::W32(race_timer + 0x0Cu, FloatToBits(-2.5f));
+                    if (!s_barrier_wait_announced) {
+                        size_t l_cnt = 0u, t_cnt = 0u;
+                        online::GetOnlineRaceLoadCounts(l_cnt, t_cnt);
+                        char wbuf[64]{};
+                        std::snprintf(wbuf, sizeof(wbuf), "Waiting for players to load (%zu/%zu)...", l_cnt, t_cnt);
+                        online::PushLocalSystemChat(wbuf);
+                        s_barrier_wait_announced = true;
+                    }
+                } else if (s_barrier_wait_announced && !s_barrier_released_announced) {
+                    online::PushLocalSystemChat("All players loaded! Starting race...");
+                    s_barrier_released_announced = true;
                 }
             }
             if (race_state == 0x05u && std::isfinite(t_sec) && t_sec > 0.0f) {
@@ -3961,6 +4038,8 @@ void TickOnlineCruise() {
             s_tracked_online_race_id = 0u;
             s_prev_online_race_state = 0u;
             s_last_online_race_elapsed_s = 0.0f;
+            s_barrier_wait_announced = false;
+            s_barrier_released_announced = false;
         }
     }
 
@@ -4431,7 +4510,10 @@ void RefreshOnlineExtraSlotTable() {
     }
 
     const uint32_t safe_first_slot =
-        std::max(g_online_racer_patch.orig_count, safe_mem::Read32(cur_ev + 0x18u, g_online_racer_patch.orig_count));
+        g_online_racer_patch.is_online_race_session
+            ? g_online_racer_patch.online_slot_start
+            : std::max(g_online_racer_patch.orig_count,
+                       safe_mem::Read32(cur_ev + 0x18u, g_online_racer_patch.orig_count));
     const uint32_t roam_mgr = safe_mem::Read32(kRacerMgrGlobalPtr, 0u);
     if (!roam_mgr || !safe_mem::CanAccess(roam_mgr, 0x10u)) {
         g_online_extra_slot_count = 0u;
@@ -5183,16 +5265,27 @@ void PostUpdateHijackedRacer(X86Context& ctx, uint8_t* base, uint32_t racer_va) 
     }
     if (hc.native_ai_driven) return;
     // Stationary host bot or remote/guest player on a mcRacer: override AI throttle/steer cleanly
+    // and lock both visual matrix + rigid-body ICS so MC3 race physics never introduces 1-frame drift!
     ApplyVehCarBrakeLock(ctx, base, hc.veh_car_va);
     if (!hc.host_static_anchored && hc.initialized && hc.veh_mat_va != 0u) {
         WriteRawMat34(hc.veh_mat_va + 0x10u, hc.smoothed_mat34);
+        const uint32_t veh_sim = safe_mem::Read32(hc.veh_car_va + 0x08u, 0u);
+        const uint32_t collider = (veh_sim && safe_mem::CanAccess(veh_sim + 0x6Cu, 4u))
+                                      ? safe_mem::Read32(veh_sim + 0x68u, 0u)
+                                      : 0u;
+        const uint32_t ics = (collider && safe_mem::CanAccess(collider + 0x14u, 4u))
+                                 ? safe_mem::Read32(collider + 0x10u, 0u)
+                                 : 0u;
+        if (ics && safe_mem::CanAccess(ics + 0x5Cu, 48u)) {
+            WriteRawMat34(ics + 0x5Cu, hc.smoothed_mat34);
+        }
     }
 }
 
 bool ClampOnlineExtraRacersForMapDraw(uint32_t& out_roam_mgr, uint32_t& out_orig_count) {
     out_roam_mgr = 0u;
     out_orig_count = 0u;
-    if (!g_online_racer_patch.active) return false;
+    if (!g_online_racer_patch.active || g_online_racer_patch.is_online_race_session) return false;
     const uint32_t city_mgr = safe_mem::Read32(0x00533E24u, 0u);
     const uint32_t cur_ev = (city_mgr && safe_mem::CanAccess(city_mgr, 0x08u))
                                 ? safe_mem::Read32(city_mgr + 0x04u, 0u)
@@ -5201,7 +5294,10 @@ bool ClampOnlineExtraRacersForMapDraw(uint32_t& out_roam_mgr, uint32_t& out_orig
     const uint32_t ev_mode = safe_mem::Read32(cur_ev + 0x10u, 0u);
     if (ev_mode != 1u && !online::IsInOnlineRaceSession()) return false;
     const uint32_t safe_first_slot =
-        std::max(g_online_racer_patch.orig_count, safe_mem::Read32(cur_ev + 0x18u, g_online_racer_patch.orig_count));
+        g_online_racer_patch.is_online_race_session
+            ? g_online_racer_patch.online_slot_start
+            : std::max(g_online_racer_patch.orig_count,
+                       safe_mem::Read32(cur_ev + 0x18u, g_online_racer_patch.orig_count));
     const uint32_t roam_mgr = safe_mem::Read32(kRacerMgrGlobalPtr, 0u);
     if (!roam_mgr || !safe_mem::CanAccess(roam_mgr, 4u)) return false;
     const uint32_t cur_count = safe_mem::Read32(roam_mgr, 0u);
@@ -6678,6 +6774,8 @@ thread_local uint16_t t_pending_launch_race_id = 0u;
 thread_local uint32_t t_pending_launch_host_id = 0u;
 thread_local bool t_pending_launch_arcade = false;
 thread_local bool t_pending_launch_disable_specials = false;
+thread_local int8_t t_pending_launch_city = -1;
+thread_local int16_t t_pending_launch_loc_idx = -1;
 thread_local uint64_t t_pending_launch_expire_ms = 0ull;
 thread_local std::vector<uint32_t> t_pending_launch_members;
 thread_local float t_opt_joined_origin_x = 0.0f;
@@ -6755,6 +6853,77 @@ void RestoreAllGreenOptFlares(uint32_t hookmen_va) {
     }
 }
 
+// Universal career-save-independent online room key for MC3 optional races:
+// MC3 loads the actual track file from (city=[entry+0x08], loc_idx=[entry+0x06]) via sub_00277AE0 -> sub_0026B8E0,
+// whereas [entry+0x04] (local race_id) varies between players' career saves! Keying rooms by (city, loc_idx)
+// guarantees every player in the room joins and launches the EXACT same track & start line.
+uint16_t MakeWireRaceRoomId(int8_t city, int16_t loc_idx, uint16_t fallback_race_id) {
+    if (city >= 0 && city < 8 && loc_idx >= 0 && loc_idx < 256) {
+        return static_cast<uint16_t>(1000u + static_cast<uint16_t>(city) * 256u + static_cast<uint16_t>(loc_idx));
+    }
+    return fallback_race_id;
+}
+
+bool ResolveCareerEntryForRaceId(uint16_t local_race_id, int8_t& out_city, int16_t& out_loc_idx) {
+    out_city = -1;
+    out_loc_idx = -1;
+    if (local_race_id == 0u) return false;
+    const uint32_t prof_mgr = game::safe_mem::Read32(0x00557F0Cu, 0u);
+    const uint32_t cmgr = prof_mgr ? game::safe_mem::Read32(prof_mgr + 0x0Cu, 0u) : 0u;
+    if (!cmgr || !game::safe_mem::CanAccess(cmgr + 0xA5Cu, 8u)) return false;
+    const uint32_t ab = game::safe_mem::Read32(cmgr + 0xA5Cu, 0u);
+    const uint32_t ae = game::safe_mem::Read32(cmgr + 0xA60u, 0u);
+    if (!ab || ae <= ab || (ae - ab) > 0x4Cu * 512u) return false;
+    const uint32_t cnt = (ae - ab) / 0x4Cu;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        const uint32_t eva = ab + i * 0x4Cu;
+        if (!game::safe_mem::CanAccess(eva, 0x0Cu)) break;
+        if (game::safe_mem::Read16(eva + 0x04u, 0u) == local_race_id) {
+            out_loc_idx = static_cast<int16_t>(game::safe_mem::Read16(eva + 0x06u, 0xFFFFu));
+            out_city = static_cast<int8_t>(game::safe_mem::Read8(eva + 0x08u, 0xFFu));
+            return (out_city >= 0 && out_city < 8 && out_loc_idx >= 0);
+        }
+    }
+    return false;
+}
+
+uint16_t ResolveWireRoomIdForLocalRace(uint16_t local_race_id, int8_t* out_city = nullptr, int16_t* out_loc = nullptr) {
+    int8_t c = -1;
+    int16_t loc = -1;
+    if (ResolveCareerEntryForRaceId(local_race_id, c, loc)) {
+        if (out_city) *out_city = c;
+        if (out_loc) *out_loc = loc;
+        return MakeWireRaceRoomId(c, loc, local_race_id);
+    }
+    if (out_city) *out_city = -1;
+    if (out_loc) *out_loc = -1;
+    return local_race_id;
+}
+
+uint16_t FindLocalRaceIdForCityLoc(int8_t city, int16_t loc_idx) {
+    if (city < 0 || city >= 8 || loc_idx < 0) return 0u;
+    const uint32_t prof_mgr = game::safe_mem::Read32(0x00557F0Cu, 0u);
+    const uint32_t cmgr = prof_mgr ? game::safe_mem::Read32(prof_mgr + 0x0Cu, 0u) : 0u;
+    if (!cmgr || !game::safe_mem::CanAccess(cmgr + 0xA5Cu, 8u)) return 0u;
+    const uint32_t ab = game::safe_mem::Read32(cmgr + 0xA5Cu, 0u);
+    const uint32_t ae = game::safe_mem::Read32(cmgr + 0xA60u, 0u);
+    if (!ab || ae <= ab || (ae - ab) > 0x4Cu * 512u) return 0u;
+    const uint32_t cnt = (ae - ab) / 0x4Cu;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        const uint32_t eva = ab + i * 0x4Cu;
+        if (!game::safe_mem::CanAccess(eva, 0x0Cu)) break;
+        const int8_t ec = static_cast<int8_t>(game::safe_mem::Read8(eva + 0x08u, 0xFFu));
+        const int16_t eloc = static_cast<int16_t>(game::safe_mem::Read16(eva + 0x06u, 0xFFFFu));
+        const int8_t st = static_cast<int8_t>(game::safe_mem::Read8(eva + 0x09u, 0xFFu));
+        const int8_t cl = static_cast<int8_t>(game::safe_mem::Read8(eva + 0x0Au, 0xFFu));
+        if (ec == city && eloc == loc_idx && st < 0 && cl < 0) {
+            const uint16_t rid = game::safe_mem::Read16(eva + 0x04u, 0u);
+            if (rid != 0u) return rid;
+        }
+    }
+    return 0u;
+}
+
 // Returns true ONLY for MC3 red-circle optional races (career entry [+0x09] < 0 && [+0x0A] < 0),
 // excluding Story/Character races ([+0x09] >= 0) and Club races ([+0x0A] >= 0).
 bool IsRedCircleOptionalRaceId(uint16_t race_id) {
@@ -6793,9 +6962,12 @@ bool IsRedCircleOptionalFlareSlot(uint32_t hookmen_va, uint32_t slot, uint16_t r
     const auto& saved = t_saved_opt_flares[slot];
     const uint32_t cur_idx = game::safe_mem::Read32(flare_sub + 0x68u, 0u);
     if (cur_idx == kFlareFillerOptPresetIdx) return true;
-    if (cur_idx == kFlareGreenPresetIdx && saved.is_green &&
-        saved.hookmen_va == hookmen_va && saved.race_id == race_id) {
-        return saved.orig_idx == kFlareFillerOptPresetIdx;
+    if (cur_idx == kFlareGreenPresetIdx) {
+        if (saved.is_green && saved.hookmen_va == hookmen_va && saved.race_id == race_id) {
+            return saved.orig_idx == kFlareFillerOptPresetIdx;
+        }
+        // Green flare already applied on an optional race (e.g., fresh slot / shadow-injected hosted room)
+        return true;
     }
     return false;
 }
@@ -6816,8 +6988,12 @@ uint32_t ForceOptFlareSlotGreenIfRoom(uint32_t hookmen_va, uint32_t slot) {
     const uint16_t race_id = game::safe_mem::Read16(hookmen_va + 0x1300u + slot * 2u, 0u);
     if (race_id == 0u || !IsRedCircleOptionalFlareSlot(hookmen_va, slot, race_id)) return 0u;
 
+    const uint16_t room_id = ResolveWireRoomIdForLocalRace(race_id);
     online::RaceRoomInfo room{};
-    if (!online::GetRaceRoomInfo(race_id, room)) return 0u;
+    if (!online::GetRaceRoomInfo(room_id, room) &&
+        (room_id == race_id || !online::GetRaceRoomInfo(race_id, room))) {
+        return 0u;
+    }
 
     const uint32_t flare_sub = flares_arr + slot * 0x120u + 0x04u;
     if (!game::safe_mem::CanAccess(flare_sub + 0x64u, 8u)) return 0u;
@@ -6875,7 +7051,11 @@ void SyncOptionalRaceFlareColorsOnly(uint32_t hookmen_va) {
 
         online::RaceRoomInfo room{};
         const bool is_red_opt = (race_id != 0u && IsRedCircleOptionalFlareSlot(hookmen_va, slot, race_id));
-        const bool has_room = (is_red_opt && online::GetRaceRoomInfo(race_id, room));
+        const uint16_t room_id = is_red_opt ? ResolveWireRoomIdForLocalRace(race_id) : 0u;
+        const bool has_room =
+            is_red_opt &&
+            (online::GetRaceRoomInfo(room_id, room) ||
+             (room_id != race_id && online::GetRaceRoomInfo(race_id, room)));
         if (has_room) {
             const uint32_t cur_idx = game::safe_mem::Read32(flare_sub + 0x68u, 0u);
             const uint32_t cur_ptr = game::safe_mem::Read32(flare_sub + 0x64u, 0u);
@@ -6926,15 +7106,16 @@ void SyncOptionalRaceFlaresAndLaunch(X86Context& ctx, uint8_t* base, uint32_t ho
     const uint64_t now_ms = game::cheats::SteadyNowMs();
 
     // Poll simultaneous multi-player race start broadcast from server/host.
-    // Do NOT set IsInOnlineRaceSession(true) yet — wait until sub_001D1550 actually consumes
-    // t_pending_launch_race_id and hands the launch off to MC3 natively!
+    // Do NOT set IsInOnlineRaceSession(true) yet — wait until launch actually fires!
     online::PendingRaceLaunch launch{};
     if (online::ConsumePendingRaceLaunch(launch) && launch.race_id != 0u) {
         t_pending_launch_race_id = launch.race_id;
         t_pending_launch_host_id = launch.host_id;
         t_pending_launch_arcade = launch.arcade_mode;
         t_pending_launch_disable_specials = launch.disable_all_specials;
-        t_pending_launch_expire_ms = now_ms + 6000ull;
+        t_pending_launch_city = launch.city;
+        t_pending_launch_loc_idx = launch.loc_idx;
+        t_pending_launch_expire_ms = now_ms + 8000ull;
         t_pending_launch_members = std::move(launch.member_ids);
         t_opt_hold_race_id = 0u;
         t_opt_hold_start_ms = 0ull;
@@ -7343,19 +7524,51 @@ struct ScopedOnlineHostedCareerEntries {
     uint32_t orig_cap = 0u;
     bool active = false;
 
-    ScopedOnlineHostedCareerEntries(X86Context& ctx, uint8_t* base) {
-        if (!game::Opt().online_mode || !online::IsConnected() ||
-            !game::cheats::g_online_cruise_active.load(std::memory_order_relaxed) ||
-            online::IsInOnlineRaceSession()) {
+    ScopedOnlineHostedCareerEntries(X86Context& ctx, uint8_t* base, bool include_active_session = false) {
+        if (!game::Opt().online_mode || !online::IsConnected()) {
+            return;
+        }
+        if (!include_active_session &&
+            (!game::cheats::g_online_cruise_active.load(std::memory_order_relaxed) ||
+             online::IsInOnlineRaceSession())) {
             return;
         }
         std::vector<online::ActiveRaceRoomMeta> metas;
-        online::CollectActiveRaceRoomMetas(metas);
-        if (metas.empty()) return;
+        if (!include_active_session) {
+            online::CollectActiveRaceRoomMetas(metas);
+        }
 
         const uint32_t city_ptr = game::safe_mem::Read32(0x0053F2E0u, 0u);
         const int32_t cur_city = city_ptr ? static_cast<int32_t>(game::safe_mem::Read32(city_ptr, 0xFFFFFFFFu)) : -1;
-        if (cur_city < 0 || cur_city >= 8) return;
+
+        auto push_meta_unique = [&](uint16_t rid, int8_t city, int16_t loc) {
+            if (rid == 0u || city < 0 || city >= 8 || loc < 0) return;
+            for (const auto& m : metas) {
+                if (m.race_id == rid || (m.city == city && m.loc_idx == loc)) return;
+            }
+            metas.push_back(online::ActiveRaceRoomMeta{rid, city, loc});
+        };
+
+        // Also inject a pending RACE_START/RL_START target race (since g_race_lobbies was already erased on start)
+        // so guests who don't have that red circle on their career save still launch cleanly via sub_00277990!
+        if (t_pending_launch_race_id != 0u) {
+            const int8_t pc = (t_pending_launch_city >= 0 && t_pending_launch_city < 8)
+                                  ? t_pending_launch_city
+                                  : static_cast<int8_t>(cur_city);
+            const int16_t pl = (t_pending_launch_loc_idx >= 0) ? t_pending_launch_loc_idx : 0;
+            push_meta_unique(t_pending_launch_race_id, pc, pl);
+        }
+        // During sub_00277AE0 (track loader), also inject the active online race session's (race_id, city, loc_idx)
+        // so guests loading a synthetic hosted race ALWAYS resolve the exact (city, loc_idx) track!
+        if (include_active_session) {
+            uint16_t active_rid = 0u;
+            int8_t active_city = -1;
+            int16_t active_loc = -1;
+            if (online::GetActiveOnlineRaceMeta(active_rid, active_city, active_loc)) {
+                push_meta_unique(active_rid, active_city, active_loc);
+            }
+        }
+        if (metas.empty()) return;
 
         const uint32_t prof_mgr = game::safe_mem::Read32(0x00557F0Cu, 0u);
         const uint32_t cmgr = prof_mgr ? game::safe_mem::Read32(prof_mgr + 0x0Cu, 0u) : 0u;
@@ -7370,6 +7583,8 @@ struct ScopedOnlineHostedCareerEntries {
                 : 0u;
 
         // Determine which hosted rooms for cur_city are missing from this player's career list.
+        // Match by exact (city, loc_idx) when browsing in cruise so a different track with a colliding local race_id
+        // NEVER suppresses the host's real track flare! When loading via sub_00277AE0, match by exact race_id.
         std::vector<online::ActiveRaceRoomMeta> missing;
         uint32_t template_entry_va = 0u;
         for (uint32_t i = 0u; i < existing_cnt; ++i) {
@@ -7382,14 +7597,27 @@ struct ScopedOnlineHostedCareerEntries {
             }
         }
         for (const auto& m : metas) {
-            if (m.race_id == 0u || m.city != cur_city || m.loc_idx < 0) continue;
+            if (m.race_id == 0u || m.loc_idx < 0) continue;
+            if (!include_active_session && (cur_city < 0 || cur_city >= 8 || m.city != cur_city)) continue;
             bool found = false;
             for (uint32_t i = 0u; i < existing_cnt; ++i) {
                 const uint32_t eva = arr_begin + i * kCareerRaceEntryBytes;
-                if (!game::safe_mem::CanAccess(eva + 0x06u, 2u)) break;
-                if (game::safe_mem::Read16(eva + 0x04u, 0u) == m.race_id) {
-                    found = true;
-                    break;
+                if (!game::safe_mem::CanAccess(eva + 0x0Cu, 1u)) break;
+                const uint16_t erid = game::safe_mem::Read16(eva + 0x04u, 0u);
+                const int16_t eloc = static_cast<int16_t>(game::safe_mem::Read16(eva + 0x06u, 0xFFFFu));
+                const int8_t ec = static_cast<int8_t>(game::safe_mem::Read8(eva + 0x08u, 0xFFu));
+                const int8_t st = static_cast<int8_t>(game::safe_mem::Read8(eva + 0x09u, 0xFFu));
+                const int8_t cl = static_cast<int8_t>(game::safe_mem::Read8(eva + 0x0Au, 0xFFu));
+                if (include_active_session) {
+                    if (erid == m.race_id && ec == m.city && eloc == m.loc_idx) {
+                        found = true;
+                        break;
+                    }
+                } else {
+                    if (ec == m.city && eloc == m.loc_idx && st < 0 && cl < 0) {
+                        found = true;
+                        break;
+                    }
                 }
             }
             if (!found) missing.push_back(m);
@@ -7485,13 +7713,14 @@ void CollectActiveRoomMapPositions(X86Context& ctx, uint8_t* base) {
                 const uint32_t entry_va = arr_begin + i * 0x4Cu;
                 if (!game::safe_mem::CanAccess(entry_va, 0x10u)) break;
                 const uint16_t rid = game::safe_mem::Read16(entry_va + 0x04u, 0u);
-                if (rid == 0u || !has_id(rid)) continue;
                 const int8_t story_id = static_cast<int8_t>(game::safe_mem::Read8(entry_va + 0x09u, 0xFFu));
                 const int8_t club_id = static_cast<int8_t>(game::safe_mem::Read8(entry_va + 0x0Au, 0xFFu));
-                if (story_id >= 0 || club_id >= 0) continue;
+                if (rid == 0u || story_id >= 0 || club_id >= 0) continue;
                 const int8_t city = static_cast<int8_t>(game::safe_mem::Read8(entry_va + 0x08u, 0xFFu));
                 const int16_t loc_idx = static_cast<int16_t>(game::safe_mem::Read16(entry_va + 0x06u, 0xFFFFu));
                 if (city < 0 || city >= 8 || loc_idx < 0) continue;
+                const uint16_t wire_id = MakeWireRaceRoomId(city, loc_idx, rid);
+                if (!has_id(wire_id) && !has_id(rid)) continue;
                 const uint32_t city_off = static_cast<uint32_t>(city) * 0x50u + 0x20u;
                 const uint32_t loc_arr = game::safe_mem::Read32(world_tbl + city_off, 0u);
                 if (!loc_arr) continue;
@@ -7515,7 +7744,8 @@ void CollectActiveRoomMapPositions(X86Context& ctx, uint8_t* base) {
         if (flares_arr != 0u) {
             for (uint32_t slot = 0u; slot < flare_count; ++slot) {
                 const uint16_t rid = game::safe_mem::Read16(hookmen_va + 0x1300u + slot * 2u, 0u);
-                if (rid == 0u || !has_id(rid) || !IsRedCircleOptionalFlareSlot(hookmen_va, slot, rid)) continue;
+                const uint16_t wire_id = (rid != 0u) ? ResolveWireRoomIdForLocalRace(rid) : 0u;
+                if (rid == 0u || (!has_id(wire_id) && !has_id(rid)) || !IsRedCircleOptionalFlareSlot(hookmen_va, slot, rid)) continue;
                 const uint32_t pos_va = flares_arr + slot * 0x120u + 0xFCu;
                 if (!game::safe_mem::CanAccess(pos_va, 12u)) continue;
                 const float wx = game::cheats::ReadGuestFloat(pos_va + 0x00u, 0.0f);
@@ -7657,38 +7887,50 @@ X86_FUNC(sub_001C7860) {
     }
 }
 
+// Hide MC3's native Special Gauge HUD (hudZoneMeter::Draw, sub_000D29E0: __thiscall ret 0) whenever
+// specials (Zone or all specials) are disabled for this player in a multiplayer race.
+X86_FUNC(sub_000D29E0) {
+    if (game::cheats::IsLocalSpecialDisabledInOnlineRace()) {
+        ctx.esp += 4u;  // __thiscall ret 0
+        return;
+    }
+    __imp__sub_000D29E0(ctx, base);
+}
+
+// Wrap mcProfileManager::LoadCareerRace (sub_00277AE0: __thiscall ret 0x04) with ScopedOnlineHostedCareerEntries
+// so guests loading a hosted online race that doesn't exist in their career save ALWAYS resolve the host's
+// exact (city, loc_idx) track entry during the loading transition!
+X86_FUNC(sub_00277AE0) {
+    ScopedOnlineHostedCareerEntries hosted_guard(ctx, base, true);
+    __imp__sub_00277AE0(ctx, base);
+}
+
 // Fair-play specials control during live 2+ player multiplayer races:
 // - If ANY racer in the room uses a Zone vehicle (Tuners, Sport Bikes, Exotics, stype == 0) or Force Zone,
 //   disable ALL specials (Zone, Agro, Roar) for every player in that race so gameplay stays 100% fair!
 // - Otherwise (all racers are Agro / Roar cars), Agro (1) and Roar (2) work normally while Zone (0) stays blocked.
 // - Arcade Mode powerups (when powerup_ready) and solo races remain fully active!
 X86_FUNC(sub_002C8DC0) {
-    if (online::IsInOnlineRaceSession()) {
+    if (game::cheats::IsLocalSpecialDisabledInOnlineRace()) {
         const uint32_t car_mgr = game::safe_mem::Read32(0x00558814u, 0u);
         const uint32_t player_car = car_mgr ? game::safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
-        const int32_t stype = (player_car && game::safe_mem::CanAccess(player_car + 0xF8u, 4u))
-                                  ? static_cast<int32_t>(game::safe_mem::Read32(player_car + 0xF8u, 0xFFFFFFFFu))
-                                  : -1;
-        const bool block_special = online::IsOnlineRaceAllSpecialsDisabled() || (stype == 0);
-        if (block_special) {
-            const uint32_t veh_p14 = player_car ? game::safe_mem::Read32(player_car + 0x14u, 0u) : 0u;
-            const uint32_t powerup = veh_p14 ? game::safe_mem::Read32(veh_p14 + 0x44u, 0u) : 0u;
-            bool powerup_ready = false;
-            if (powerup != 0u && game::safe_mem::CanAccess(powerup + 0x3Cu, 0x48u)) {
-                const uint32_t held_id = game::safe_mem::Read32(powerup + 0x3Cu, 0x10u);
-                const uint32_t active1 = game::safe_mem::Read32(powerup + 0x78u, 0u);
-                const uint32_t active2 = game::safe_mem::Read32(powerup + 0x80u, 0u);
-                powerup_ready = (held_id < 0x10u && active1 == 0u && active2 == 0u);
+        const uint32_t veh_p14 = player_car ? game::safe_mem::Read32(player_car + 0x14u, 0u) : 0u;
+        const uint32_t powerup = veh_p14 ? game::safe_mem::Read32(veh_p14 + 0x44u, 0u) : 0u;
+        bool powerup_ready = false;
+        if (powerup != 0u && game::safe_mem::CanAccess(powerup + 0x3Cu, 0x48u)) {
+            const uint32_t held_id = game::safe_mem::Read32(powerup + 0x3Cu, 0x10u);
+            const uint32_t active1 = game::safe_mem::Read32(powerup + 0x78u, 0u);
+            const uint32_t active2 = game::safe_mem::Read32(powerup + 0x80u, 0u);
+            powerup_ready = (held_id < 0x10u && active1 == 0u && active2 == 0u);
+        }
+        if (!powerup_ready) {
+            const uint32_t input_va = ctx.ecx;
+            if (input_va != 0u && game::safe_mem::CanAccess(input_va + 0x28u, 4u)) {
+                const uint32_t flags = game::safe_mem::Read32(input_va + 0x28u, 0u);
+                kernel::W32(input_va + 0x28u, flags & 0xFFFFE7EFu);
             }
-            if (!powerup_ready) {
-                const uint32_t input_va = ctx.ecx;
-                if (input_va != 0u && game::safe_mem::CanAccess(input_va + 0x28u, 4u)) {
-                    const uint32_t flags = game::safe_mem::Read32(input_va + 0x28u, 0u);
-                    kernel::W32(input_va + 0x28u, flags & 0xFFFFE7EFu);
-                }
-                ctx.esp += 4u;  // __thiscall ret 0
-                return;
-            }
+            ctx.esp += 4u;  // __thiscall ret 0
+            return;
         }
     }
     __imp__sub_002C8DC0(ctx, base);
@@ -7696,10 +7938,88 @@ X86_FUNC(sub_002C8DC0) {
 
 // Hook optional race update (sub_001D8F20) to force-spawn missing hosted green flares, sync colors & poll launch.
 X86_FUNC(sub_001D8F20) {
-    ScopedOnlineHostedCareerEntries hosted_guard(ctx, base);
     const uint32_t hookmen_va = ctx.ecx;
+    // Poll pending launch BEFORE ScopedOnlineHostedCareerEntries so a guest who lacks this red circle in their
+    // career save still gets t_pending_launch_race_id injected into [cmgr+0xA5C] for sub_001D8F20 & sub_00277990!
     SyncOptionalRaceFlaresAndLaunch(ctx, base, hookmen_va);
+    ScopedOnlineHostedCareerEntries hosted_guard(ctx, base);
     __imp__sub_001D8F20(ctx, base);
+
+    // Guaranteed native direct race launch fallback (mirrors MC3's exact 001D915C..001D9188 sequence):
+    // If sub_001D1550 wasn't hit for t_pending_launch_race_id (e.g., guest parked away/angled from flare,
+    // flare slot >= 16, or missing from local career save), invoke MC3's native sub_00277990 launcher directly!
+    if (t_pending_launch_race_id != 0u && hookmen_va != 0u &&
+        game::safe_mem::CanAccess(hookmen_va + 0x0Eu, 1u) &&
+        game::safe_mem::Read8(hookmen_va + 0x0Du, 1u) == 0u) {
+        const uint32_t prof_mgr = game::safe_mem::Read32(0x00557F0Cu, 0u);
+        if (prof_mgr != 0u) {
+            const uint16_t launch_wire_id = t_pending_launch_race_id;
+            const int8_t launch_city = t_pending_launch_city;
+            const int16_t launch_loc = t_pending_launch_loc_idx;
+            const std::vector<uint32_t> members = t_pending_launch_members;
+            const uint32_t launch_host_id = t_pending_launch_host_id;
+            const bool launch_arcade = t_pending_launch_arcade;
+            const bool launch_disable_specials = t_pending_launch_disable_specials;
+            t_pending_launch_race_id = 0u;
+            t_pending_launch_host_id = 0u;
+            t_pending_launch_arcade = false;
+            t_pending_launch_disable_specials = false;
+            t_pending_launch_city = -1;
+            t_pending_launch_loc_idx = -1;
+            t_pending_launch_expire_ms = 0ull;
+            t_pending_launch_members.clear();
+
+            uint16_t native_launch_id = FindLocalRaceIdForCityLoc(launch_city, launch_loc);
+            if (native_launch_id == 0u) native_launch_id = launch_wire_id;
+
+            const uint32_t my_id = online::PlayerId();
+            size_t other_players = 0u;
+            for (uint32_t pid : members) {
+                if (pid != 0u && pid != my_id) ++other_players;
+            }
+            if (other_players > 0u) {
+                online::SetOnlineRaceSession(true, launch_wire_id, members,
+                                             launch_host_id != 0u && launch_host_id == my_id,
+                                             launch_arcade, launch_disable_specials,
+                                             launch_city, launch_loc);
+                if (launch_disable_specials) {
+                    online::PushLocalSystemChat("Zone vehicle in room: all specials disabled");
+                }
+            } else {
+                online::SetOnlineRaceSession(false, 0u, {}, false, false, false);
+            }
+
+            const game::cheats::SavedGuestRegs saved = game::cheats::SavedGuestRegs::Save(ctx);
+            const uint32_t call_esp = (saved.esp - 128u) & ~0xFu;
+            if (call_esp >= 0x10000u && game::safe_mem::CanAccess(call_esp - 0x1000u, 0x1080u)) {
+                ctx.esp = call_esp;
+                X86_PUSH32(0x0046A5CCu);
+                ctx.ecx = hookmen_va;
+                X86_PUSH32(0u);
+                sub_001D6750(ctx, base);
+
+                ctx.esp = call_esp;
+                X86_PUSH32(static_cast<uint32_t>(native_launch_id));
+                ctx.ecx = prof_mgr;
+                X86_PUSH32(0u);
+                sub_00277990(ctx, base);
+
+                ctx.esp = call_esp;
+                X86_PUSH32(0u);
+                ctx.ecx = hookmen_va;
+                X86_PUSH32(0u);
+                sub_001CFD10(ctx, base);
+
+                game::cheats::WriteByteFlag(hookmen_va + 0x0Du, 1u);
+                online::LogNet("INFO", "RACE_ROOM",
+                               "Direct native launch fired for wire_id=%u native_id=%u city=%d loc=%d (members=%zu, other=%zu)",
+                               unsigned(launch_wire_id), unsigned(native_launch_id),
+                               int(launch_city), int(launch_loc), members.size(), other_players);
+            }
+            saved.Restore(ctx);
+        }
+    }
+
     SyncOptionalRaceFlareColorsOnly(hookmen_va);
 }
 
@@ -7716,20 +8036,37 @@ X86_FUNC(sub_001D1550) {
          game::safe_mem::CanAccess(hookmen_va + 0x1300u + flare_idx * 2u, 2u))
             ? game::safe_mem::Read16(hookmen_va + 0x1300u + flare_idx * 2u, 0u)
             : 0u;
-    const bool is_red_opt_race = (race_id != 0u && IsRedCircleOptionalFlareSlot(hookmen_va, flare_idx, race_id));
+    int8_t flare_city = -1;
+    int16_t flare_loc = -1;
+    const uint16_t room_id = (race_id != 0u) ? ResolveWireRoomIdForLocalRace(race_id, &flare_city, &flare_loc) : 0u;
+    online::RaceRoomInfo active_room_check{};
+    const bool has_active_room =
+        (room_id != 0u && online::GetRaceRoomInfo(room_id, active_room_check)) ||
+        (race_id != 0u && race_id != room_id && online::GetRaceRoomInfo(race_id, active_room_check));
+    const bool is_red_opt_race =
+        has_active_room || (race_id != 0u && IsRedCircleOptionalFlareSlot(hookmen_va, flare_idx, race_id));
 
-    // 1. Simultaneous launch triggered by room host -> let MC3 launch natively!
+    // 1. Simultaneous launch triggered by room host -> let MC3 launch natively (no fragile preset gate)!
+    // Match by canonical track room_id OR local race_id so every player launches the exact same track.
     // If at least 1 other player joined the room, run as a live Multiplayer Race;
     // if nobody else joined (solo/own race), treat as a Singleplayer Race so Pause freezes the game normally.
-    if (t_pending_launch_race_id != 0u && is_red_opt_race && race_id == t_pending_launch_race_id) {
+    if (t_pending_launch_race_id != 0u &&
+        (room_id == t_pending_launch_race_id || race_id == t_pending_launch_race_id ||
+         (t_pending_launch_city >= 0 && t_pending_launch_loc_idx >= 0 &&
+          flare_city == t_pending_launch_city && flare_loc == t_pending_launch_loc_idx))) {
+        const uint16_t launch_wire_id = (t_pending_launch_race_id != 0u) ? t_pending_launch_race_id : room_id;
         const std::vector<uint32_t> members = t_pending_launch_members;
         const uint32_t launch_host_id = t_pending_launch_host_id;
         const bool launch_arcade = t_pending_launch_arcade;
         const bool launch_disable_specials = t_pending_launch_disable_specials;
+        const int8_t launch_city = (flare_city >= 0) ? flare_city : t_pending_launch_city;
+        const int16_t launch_loc = (flare_loc >= 0) ? flare_loc : t_pending_launch_loc_idx;
         t_pending_launch_race_id = 0u;
         t_pending_launch_host_id = 0u;
         t_pending_launch_arcade = false;
         t_pending_launch_disable_specials = false;
+        t_pending_launch_city = -1;
+        t_pending_launch_loc_idx = -1;
         t_pending_launch_expire_ms = 0ull;
         t_pending_launch_members.clear();
         const uint32_t my_id = online::PlayerId();
@@ -7738,8 +8075,8 @@ X86_FUNC(sub_001D1550) {
             if (pid != 0u && pid != my_id) ++other_players;
         }
         if (other_players > 0u) {
-            online::SetOnlineRaceSession(true, race_id, members, launch_host_id != 0u && launch_host_id == my_id,
-                                         launch_arcade, launch_disable_specials);
+            online::SetOnlineRaceSession(true, launch_wire_id, members, launch_host_id != 0u && launch_host_id == my_id,
+                                         launch_arcade, launch_disable_specials, launch_city, launch_loc);
             if (launch_disable_specials) {
                 online::PushLocalSystemChat("Zone vehicle in room: all specials disabled");
             }
@@ -7760,7 +8097,7 @@ X86_FUNC(sub_001D1550) {
         !online::IsInOnlineRaceSession() &&
         online::IsConnected();
 
-    // Online race rooms apply exclusively to red-circle optional races (fillercp);
+    // Online race rooms apply exclusively to red-circle optional races (fillercp) & active hosted rooms;
     // Story/Character, Club, and Tokyo Challenge progression races pass through natively.
     if (!intercept_online || !is_red_opt_race) {
         __imp__sub_001D1550(ctx, base);
@@ -7776,44 +8113,22 @@ X86_FUNC(sub_001D1550) {
 
     // 2. Run MC3's native headlight + proximity check (pure read-only predicate)
     __imp__sub_001D1550(ctx, base);
-    if ((ctx.eax & 0xFFu) != 0u && race_id != 0u) {
+    if ((ctx.eax & 0xFFu) != 0u && room_id != 0u) {
         const uint64_t now_ms = game::cheats::SteadyNowMs();
         online::RaceRoomInfo room{};
-        const bool has_room = online::GetRaceRoomInfo(race_id, room);
+        const bool has_room = online::GetRaceRoomInfo(room_id, room);
 
         if (!t_opt_flash_was_down) {
             t_opt_flash_was_down = true;
             if (!has_room || !room.local_joined) {
-                // Look up this race's exact (city, loc_idx) so other players missing this red circle on their
-                // career save still receive the green map circle + green 3D smoke flare + joinable mini-box!
-                int8_t r_city = -1;
-                int16_t r_loc = -1;
-                const uint32_t prof_mgr = game::safe_mem::Read32(0x00557F0Cu, 0u);
-                const uint32_t cmgr = prof_mgr ? game::safe_mem::Read32(prof_mgr + 0x0Cu, 0u) : 0u;
-                if (cmgr && game::safe_mem::CanAccess(cmgr + 0xA5Cu, 8u)) {
-                    const uint32_t ab = game::safe_mem::Read32(cmgr + 0xA5Cu, 0u);
-                    const uint32_t ae = game::safe_mem::Read32(cmgr + 0xA60u, 0u);
-                    if (ab != 0u && ae > ab && (ae - ab) <= 0x4Cu * 512u) {
-                        const uint32_t cnt = (ae - ab) / 0x4Cu;
-                        for (uint32_t i = 0u; i < cnt; ++i) {
-                            const uint32_t eva = ab + i * 0x4Cu;
-                            if (!game::safe_mem::CanAccess(eva + 0x0Cu, 1u)) break;
-                            if (game::safe_mem::Read16(eva + 0x04u, 0u) == race_id) {
-                                r_loc = static_cast<int16_t>(game::safe_mem::Read16(eva + 0x06u, 0xFFFFu));
-                                r_city = static_cast<int8_t>(game::safe_mem::Read8(eva + 0x08u, 0xFFu));
-                                break;
-                            }
-                        }
-                    }
-                }
                 const uint32_t cm = game::safe_mem::Read32(0x00558814u, 0u);
                 const uint32_t pc = cm ? game::safe_mem::Read32(cm + 0x08u, 0u) : 0u;
                 const int32_t stype = (pc && game::safe_mem::CanAccess(pc + 0xF8u, 4u))
                                           ? static_cast<int32_t>(game::safe_mem::Read32(pc + 0xF8u, 0xFFFFFFFFu))
                                           : -1;
                 const bool local_zone = (stype == 0) || (game::safe_mem::Read32(0x004B361Cu, 0xFFFFFFFFu) == 0u);
-                online::RaceRoomJoinOrCreate(race_id, game::cheats::IsLocalArcadeCheatEnabled(),
-                                             r_city, r_loc, local_zone);
+                online::RaceRoomJoinOrCreate(room_id, game::cheats::IsLocalArcadeCheatEnabled(),
+                                             flare_city, flare_loc, local_zone);
                 t_opt_joined_at_ms = now_ms;
                 if (game::cheats::g_local_car_valid.load(std::memory_order_relaxed)) {
                     t_opt_joined_origin_x = game::cheats::g_local_car_x.load(std::memory_order_relaxed);
@@ -7827,7 +8142,7 @@ X86_FUNC(sub_001D1550) {
                 online::PushLocalSystemChat(has_room ? "Joined race room" : "Created race room (Host)");
             } else if (room.local_is_host) {
                 t_opt_flash_require_release = false;
-                t_opt_hold_race_id = race_id;
+                t_opt_hold_race_id = room_id;
                 t_opt_hold_start_ms = now_ms;
                 t_opt_hold_progress = 0.01f;
             } else {
@@ -7835,13 +8150,13 @@ X86_FUNC(sub_001D1550) {
             }
         } else if (!t_opt_flash_require_release &&
                    t_opt_hold_start_ms != 0ull &&
-                   t_opt_hold_race_id == race_id &&
+                   t_opt_hold_race_id == room_id &&
                    has_room && room.local_is_host) {
             const uint64_t elapsed = (now_ms >= t_opt_hold_start_ms) ? (now_ms - t_opt_hold_start_ms) : 0ull;
             t_opt_hold_progress = std::clamp(static_cast<float>(elapsed) / static_cast<float>(kOptRaceHoldToStartMs),
                                              0.0f, 1.0f);
             if (elapsed >= kOptRaceHoldToStartMs) {
-                online::RaceRoomStart(race_id);
+                online::RaceRoomStart(room_id);
                 t_opt_flash_require_release = true;
                 t_opt_hold_race_id = 0u;
                 t_opt_hold_start_ms = 0ull;
@@ -8048,13 +8363,19 @@ X86_FUNC(sub_001DB0D0) {
             }
         }
 
+        const uint16_t room_id = (race_id != 0u) ? ResolveWireRoomIdForLocalRace(race_id) : 0u;
+        online::RaceRoomInfo room{};
+        const bool has_room =
+            (room_id != 0u && online::GetRaceRoomInfo(room_id, room)) ||
+            (race_id != 0u && race_id != room_id && online::GetRaceRoomInfo(race_id, room));
         const bool is_red_opt =
-            (race_id != 0u) &&
-            ((hookmen_va != 0u && slot_idx < 16u)
-                 ? IsRedCircleOptionalFlareSlot(hookmen_va, slot_idx, race_id)
-                 : IsRedCircleOptionalRaceId(race_id));
+            has_room ||
+            ((race_id != 0u) &&
+             ((hookmen_va != 0u && slot_idx < 16u)
+                  ? IsRedCircleOptionalFlareSlot(hookmen_va, slot_idx, race_id)
+                  : IsRedCircleOptionalRaceId(race_id)));
 
-        // Cache flare world coordinates for auto-leave distance check
+        // Cache flare world coordinates under canonical room_id for auto-leave distance check
         const uint32_t target_pos_va = game::safe_mem::Read32(entry_esp + 0x08u, 0u);
         if (is_red_opt && target_pos_va != 0u && game::safe_mem::CanAccess(target_pos_va, 12u)) {
             CachedFlarePos fp{};
@@ -8063,14 +8384,13 @@ X86_FUNC(sub_001DB0D0) {
             fp.z = read_f32(target_pos_va, 0x08u);
             fp.valid = std::isfinite(fp.x) && std::isfinite(fp.y) && std::isfinite(fp.z);
             if (fp.valid) {
-                t_opt_flare_pos_cache[race_id] = fp;
+                if (room_id != 0u) t_opt_flare_pos_cache[room_id] = fp;
+                if (race_id != 0u) t_opt_flare_pos_cache[race_id] = fp;
             }
         }
 
         const uint32_t scratch = is_red_opt ? EnsureOptRaceUiScratch(ctx, base) : 0u;
         if (scratch != 0u && game::safe_mem::CanAccess(entry_esp + 0x04u, 0x28u)) {
-            online::RaceRoomInfo room{};
-            const bool has_room = online::GetRaceRoomInfo(race_id, room);
             if (!has_room) {
                 WriteGuestUtf16Ascii(scratch + kOptRaceLine4Off, 96u, "Flash headlights to create room");
                 kernel::W32(entry_esp + 0x28u, scratch + kOptRaceLine4Off);
@@ -8087,7 +8407,7 @@ X86_FUNC(sub_001DB0D0) {
                 // Line 3 (medium-range always-visible slot): Dynamic action prompt
                 std::string prompt;
                 if (room.local_is_host) {
-                    if (t_opt_hold_race_id == race_id && t_opt_hold_progress > 0.02f) {
+                    if ((t_opt_hold_race_id == room_id || t_opt_hold_race_id == race_id) && t_opt_hold_progress > 0.02f) {
                         const int pct = std::clamp(static_cast<int>(t_opt_hold_progress * 100.0f), 1, 100);
                         char pbuf[64]{};
                         std::snprintf(pbuf, sizeof(pbuf), "Hold headlights to start... %d%%", pct);

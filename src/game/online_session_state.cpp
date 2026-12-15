@@ -19,7 +19,7 @@ constexpr uint32_t kCityMgrPtrAddr = 0x00533E24u;    // +0x04 -> mcEventData* (+
 constexpr uint32_t kRaceTimerPtrAddr = 0x00557EECu;  // +0x04: race state machine
 
 std::atomic<uint8_t> g_last_activity{static_cast<uint8_t>(Activity::Offline)};
-std::atomic<bool> g_saw_online_race_active{false};
+std::atomic<uint32_t> g_saw_online_race_gen{0u};
 
 }  // namespace
 
@@ -42,6 +42,8 @@ StateSnapshot Evaluate(uint32_t veh_phys_va, bool has_car, uint32_t city_id) {
 
     if (!game::Opt().online_mode) {
         st.activity = Activity::Offline;
+        g_saw_online_race_gen.store(0u, std::memory_order_relaxed);
+        online::SetOnlineRaceSession(false);
         g_last_activity.store(static_cast<uint8_t>(st.activity), std::memory_order_relaxed);
         return st;
     }
@@ -74,6 +76,16 @@ StateSnapshot Evaluate(uint32_t veh_phys_va, bool has_car, uint32_t city_id) {
         st.activity = Activity::ReplayOrCutscene;
     } else if (ui_ctx == game::UiContext::Garage) {
         st.activity = Activity::Garage;
+        if (online::IsInOnlineRaceSession()) {
+            g_saw_online_race_gen.store(0u, std::memory_order_relaxed);
+            online::SetOnlineRaceSession(false);
+        }
+    } else if (st.game_mode == 0u) {
+        st.activity = Activity::MenuOrLoading;
+        if (online::IsInOnlineRaceSession()) {
+            g_saw_online_race_gen.store(0u, std::memory_order_relaxed);
+            online::SetOnlineRaceSession(false);
+        }
     } else if (in_save_screen || (st.app_state != 0x02u && st.app_state != 0x03u)) {
         st.activity = Activity::MenuOrLoading;
     } else if (st.game_mode == 1u) {
@@ -96,12 +108,15 @@ StateSnapshot Evaluate(uint32_t veh_phys_va, bool has_car, uint32_t city_id) {
             st.activity = Activity::CareerRace;
             if (online::IsInOnlineRaceSession() && has_car && veh_phys_va != 0u) {
                 st.allow_cruise_sync = true;
-                g_saw_online_race_active.store(true, std::memory_order_relaxed);
+                g_saw_online_race_gen.store(online::GetOnlineRaceSessionGen(), std::memory_order_relaxed);
             }
         } else if (has_car && veh_phys_va != 0u) {
             st.activity = Activity::CareerCruise;
             st.allow_cruise_sync = true;
-            if (g_saw_online_race_active.exchange(false, std::memory_order_relaxed)) {
+            const uint32_t cur_gen = online::GetOnlineRaceSessionGen();
+            if (online::IsInOnlineRaceSession() && cur_gen != 0u &&
+                g_saw_online_race_gen.load(std::memory_order_relaxed) == cur_gen) {
+                g_saw_online_race_gen.store(0u, std::memory_order_relaxed);
                 online::SetOnlineRaceSession(false);
             }
         } else {

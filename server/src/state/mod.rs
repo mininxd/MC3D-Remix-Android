@@ -201,6 +201,8 @@ pub(crate) struct RaceLobby {
     pub(crate) race_id: u16,
     pub(crate) host_id: u32,
     pub(crate) members: Vec<u32>,
+    pub(crate) city: Option<i8>,
+    pub(crate) loc_idx: Option<i16>,
 }
 
 pub(crate) struct ServerState {
@@ -211,6 +213,9 @@ pub(crate) struct ServerState {
     pub(crate) players: Mutex<HashMap<u32, Player>>,
     pub(crate) rooms: Mutex<HashMap<u32, Room>>,
     pub(crate) race_lobbies: Mutex<HashMap<(u32, u16), RaceLobby>>,
+    /// Active multiplayer race membership (`player_id -> (room_id, race_id)`) so racers in the same
+    /// active race receive unthrottled full-rate position sync regardless of spatial distance.
+    pub(crate) active_race_players: Mutex<HashMap<u32, (u32, u16)>>,
     pub(crate) room_anchors: Mutex<HashMap<u32, RoomAnchor>>,
     pub(crate) spatial_far_sent: Mutex<HashMap<(u32, u32), Instant>>,
     pub(crate) bots: Mutex<Vec<BotInfo>>,
@@ -248,6 +253,7 @@ impl ServerState {
             players: Mutex::new(HashMap::new()),
             rooms: Mutex::new(HashMap::new()),
             race_lobbies: Mutex::new(HashMap::new()),
+            active_race_players: Mutex::new(HashMap::new()),
             room_anchors: Mutex::new(HashMap::new()),
             spatial_far_sent: Mutex::new(HashMap::new()),
             bots: Mutex::new(Vec::new()),

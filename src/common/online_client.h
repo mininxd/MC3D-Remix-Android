@@ -154,6 +154,8 @@ struct PendingRaceLaunch {
     std::vector<uint32_t> member_ids;
     bool arcade_mode = false;
     bool disable_all_specials = false;
+    int8_t city = -1;
+    int16_t loc_idx = -1;
 };
 
 struct ChatMessage {
@@ -182,13 +184,19 @@ bool IsOnlineRaceHost();
 bool IsOnlineRaceArcadeMode();
 bool IsOnlineRaceAllSpecialsDisabled();
 uint16_t GetOnlineRaceSessionRaceId();
+uint32_t GetOnlineRaceSessionGen();
+bool GetActiveOnlineRaceMeta(uint16_t& race_id_out, int8_t& city_out, int16_t& loc_idx_out);
+size_t GetOnlineRaceOtherPlayerCount();
 void SetOnlineRaceSession(bool active, uint16_t race_id = 0u,
                           const std::vector<uint32_t>& member_ids = {},
                           bool local_is_host = false,
                           bool arcade_mode = false,
-                          bool disable_all_specials = false);
+                          bool disable_all_specials = false,
+                          int8_t city = -1,
+                          int16_t loc_idx = -1);
 void NotifyOnlineRaceLoaded(uint16_t race_id);
 bool IsOnlineRaceStartBarrierWaiting();
+void GetOnlineRaceLoadCounts(size_t& loaded_out, size_t& total_out);
 void NotifyOnlineRaceFinished(uint16_t race_id, uint32_t finish_ms);
 bool IsPeerInActiveOnlineRace(uint32_t player_id);
 

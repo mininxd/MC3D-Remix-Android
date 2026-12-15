@@ -57,10 +57,21 @@ impl QueueState {
         true
     }
 
-    /// Returns `true` if a stale binary frame had to be evicted to make room.
+    /// Returns `true` if a stale binary frame had to be evicted/coalesced to make room.
     fn push_binary(&mut self, data: Vec<u8>) -> Option<bool> {
         if self.closed {
             return None;
+        }
+        // Coalesce queued vehicle-state frames per sender player_id ("MC3U" + u32 pid) so a slower mobile
+        // socket ALWAYS receives the freshest car position instead of draining seconds of stale positions!
+        if data.len() >= 8 && &data[0..4] == b"MC3U" {
+            let sender_pid = &data[4..8];
+            for existing in self.binary.iter_mut() {
+                if existing.len() >= 8 && &existing[0..4] == b"MC3U" && &existing[4..8] == sender_pid {
+                    *existing = data;
+                    return Some(true);
+                }
+            }
         }
         let mut evicted = false;
         if self.binary.len() >= MAX_BINARY_QUEUE {

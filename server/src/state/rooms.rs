@@ -94,7 +94,13 @@ impl ServerState {
         }
     }
 
-    pub(crate) fn join_or_create_race_lobby(&self, player_id: u32, race_id: u16) {
+    pub(crate) fn join_or_create_race_lobby(
+        &self,
+        player_id: u32,
+        race_id: u16,
+        city: Option<i8>,
+        loc_idx: Option<i16>,
+    ) {
         if race_id == 0 {
             self.send_to_player(player_id, "ERR invalid_race_id");
             return;
@@ -149,7 +155,15 @@ impl ServerState {
                     race_id,
                     host_id: player_id,
                     members: Vec::new(),
+                    city,
+                    loc_idx,
                 });
+            if entry.city.is_none() && city.is_some() {
+                entry.city = city;
+            }
+            if entry.loc_idx.is_none() && loc_idx.is_some() {
+                entry.loc_idx = loc_idx;
+            }
             if !entry.members.contains(&player_id) {
                 if entry.members.len() >= MAX_RACE_LOBBY_PLAYERS {
                     drop(lobbies);
@@ -225,6 +239,20 @@ impl ServerState {
                 "[RACE_START room={room_id} race={race_id}] host=#{} starting for members={ids_csv}",
                 lobby.host_id
             );
+            if lobby.members.len() > 1 {
+                if let Ok(mut active) = self.active_race_players.lock() {
+                    for &mid in &lobby.members {
+                        active.insert(mid, (room_id, lobby.race_id));
+                    }
+                }
+            }
+            if let (Some(c), Some(loc)) = (lobby.city, lobby.loc_idx) {
+                self.broadcast_room(
+                    room_id,
+                    None,
+                    &format!("STATE {} RL_META {} {} {}", lobby.host_id, lobby.race_id, c, loc),
+                );
+            }
             self.broadcast_room(
                 room_id,
                 None,
@@ -234,8 +262,15 @@ impl ServerState {
         }
     }
 
+    pub(crate) fn end_player_active_race(&self, player_id: u32) {
+        if let Ok(mut active) = self.active_race_players.lock() {
+            active.remove(&player_id);
+        }
+    }
+
     pub(crate) fn leave_room(&self, player_id: u32) -> Option<u32> {
         self.remove_player_from_race_lobbies(player_id, None);
+        self.end_player_active_race(player_id);
         let room_id = {
             let mut players = self.players.lock().ok()?;
             let pl = players.get_mut(&player_id)?;
@@ -438,6 +473,12 @@ impl ServerState {
         for lobby in existing_lobbies {
             let line = self.format_race_lobby_line(&lobby);
             self.send_to_player(player_id, &line);
+            if let (Some(c), Some(loc)) = (lobby.city, lobby.loc_idx) {
+                self.send_to_player(
+                    player_id,
+                    &format!("STATE {} RL_META {} {} {}", lobby.host_id, lobby.race_id, c, loc),
+                );
+            }
         }
         self.broadcast_room(
             room_id,

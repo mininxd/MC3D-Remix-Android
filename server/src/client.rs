@@ -283,12 +283,14 @@ pub(crate) fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &s
             }
         }
         "RACE_JOIN" => {
-            let race_id = arg
-                .split_whitespace()
+            let mut parts = arg.split_whitespace();
+            let race_id = parts
                 .next()
                 .and_then(|s| s.parse::<u16>().ok())
                 .unwrap_or(0);
-            state.join_or_create_race_lobby(player_id, race_id);
+            let city = parts.next().and_then(|s| s.parse::<i8>().ok());
+            let loc_idx = parts.next().and_then(|s| s.parse::<i16>().ok());
+            state.join_or_create_race_lobby(player_id, race_id, city, loc_idx);
         }
         "RACE_LEAVE" => {
             let race_id = arg
@@ -306,17 +308,21 @@ pub(crate) fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &s
                 .unwrap_or(0);
             state.start_race_lobby(player_id, race_id);
         }
+        "RACE_END" => {
+            state.end_player_active_race(player_id);
+        }
         "CHAT" => {
             let msg = sanitize_token(arg, "", 160);
             if msg.is_empty() {
                 return true;
             }
-            let (nick, room_id) = state
+            let (raw_nick, room_id) = state
                 .players
                 .lock()
                 .ok()
                 .and_then(|p| p.get(&player_id).map(|pl| (pl.nickname.clone(), pl.room_id)))
                 .unwrap_or_else(|| (format!("Player{player_id}"), None));
+            let nick = crate::protocol::sanitize_chat_nick(&raw_nick, player_id);
             let out = format!("CHAT {player_id} {nick} {msg}");
             if let Some(rid) = room_id {
                 state.broadcast_room(rid, None, &out);

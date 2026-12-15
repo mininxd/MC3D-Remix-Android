@@ -410,11 +410,32 @@ impl ServerState {
                 .unwrap_or_default()
         };
 
+        let sender_active_race = self
+            .active_race_players
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&sender_id).copied());
+        let active_race_snap: Option<std::collections::HashMap<u32, (u32, u16)>> =
+            if sender_active_race.is_some() {
+                self.active_race_players.lock().ok().map(|m| m.clone())
+            } else {
+                None
+            };
+
         let now = Instant::now();
         if let Ok(mut players) = self.players.lock() {
             let mut far_map = self.spatial_far_sent.lock().ok();
             for pid in recipients {
                 if let Some(p) = players.get_mut(&pid) {
+                    let same_active_race = sender_active_race.is_some()
+                        && active_race_snap
+                            .as_ref()
+                            .and_then(|m| m.get(&pid).copied())
+                            == sender_active_race;
+                    if same_active_race {
+                        p.write_binary(payload);
+                        continue;
+                    }
                     let recv_pos = if p.has_pos { Some(p.pos) } else { None };
                     let prev = far_map
                         .as_ref()
