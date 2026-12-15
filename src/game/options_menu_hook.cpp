@@ -31,6 +31,8 @@ extern "C" void __imp__sub_00163830(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00163C40(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_0018DD50(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_0018DB10(X86Context& ctx, uint8_t* base);
+extern "C" void __imp__sub_0018F160(X86Context& ctx, uint8_t* base);
+extern "C" void __imp__sub_0018F0B0(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00186A30(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00186A80(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_001869D0(X86Context& ctx, uint8_t* base);
@@ -77,6 +79,7 @@ constexpr uint32_t kActionOnlineOptions = 0x7F51u;
 constexpr uint32_t kActionVerifyFiles = 0x7F52u;
 constexpr uint32_t kFnMenuAction = 0x00163830u;
 constexpr uint32_t kFnSettingCallback = 0x0018DB10u;
+constexpr uint32_t kFnAudioOptionCallback = 0x0018F0B0u;
 constexpr uint32_t kMaxListItems = 16u;
 constexpr uint32_t kMaxRootListItems = 20u;
 constexpr uint32_t kScratchBytes = 192u;
@@ -115,6 +118,13 @@ thread_local uint32_t g_audio_list_va = 0u;
 thread_local uint32_t g_audio_owner_va = 0u;
 thread_local bool g_rebuilding_options = false;
 thread_local bool g_backing_to_networking = false;
+thread_local bool g_in_audio_options_populate = false;
+thread_local bool g_inserted_audio_engine = false;
+thread_local uint32_t g_audio_options_screen_va = 0u;
+std::atomic<uint32_t> g_audio_engine_list_va{0u};
+std::atomic<uint32_t> g_audio_engine_screen_va{0u};
+std::atomic<uint32_t> g_audio_engine_handle{0u};
+std::atomic<uint32_t> g_audio_engine_idx{UINT32_MAX};
 
 struct ScopedMainMenuPopulate {
     ScopedMainMenuPopulate() {
@@ -377,7 +387,7 @@ void AppendCustomOptionsFallback(X86Context& ctx, uint8_t* base) {
     if (!g_inserted_cheat_collections && IsFrontendOptionsMenu()) {
         AppendRootOptionItem(ctx, base, list_va, owner_va, kActionCheatCollections, "Cheat Collections");
     }
-    if (!g_inserted_verify_files) {
+    if (!g_inserted_verify_files && IsFrontendOptionsMenu()) {
         AppendRootOptionItem(ctx, base, list_va, owner_va, kActionVerifyFiles, "Verify Files");
     }
 }
@@ -659,6 +669,52 @@ extern "C" void sub_0018C770(X86Context& ctx, uint8_t* base) {
 //  - Options Menu: track Audio Options (0x09) and Cheat Codes (0x32) so custom submenus
 //    insert cleanly underneath them with contiguous row indices.
 extern "C" void sub_00348BE0(X86Context& ctx, uint8_t* base) {
+    if (g_in_audio_options_populate) {
+        const uint32_t list_va = ctx.ecx;
+        if (!g_inserted_audio_engine && list_va != 0u && g_audio_options_screen_va != 0u &&
+            ctx.esp > kScratchBytes + 64u) {
+            g_inserted_audio_engine = true;
+            const SavedRegs saved = SavedRegs::Save(ctx);
+            const uint32_t scratch_va = saved.esp - kScratchBytes;
+            if (game::safe_mem::CanAccess(scratch_va, kScratchBytes)) {
+                ctx.esp = scratch_va;
+                X86_PUSH32(4u);
+                X86_PUSH32(0u);
+                X86_PUSH32(kFnAudioOptionCallback);
+                X86_PUSH32(g_audio_options_screen_va);
+                X86_PUSH32(2u);
+                X86_PUSH32(0u);
+                X86_PUSH32(0u);  // index 0: very top of Audio Options
+                ctx.ecx = list_va;
+                X86_PUSH32(0u);
+                __imp__sub_00348BE0(ctx, base);
+
+                const uint32_t handle = ctx.eax;
+                if (handle != 0u && game::safe_mem::CanAccess(handle, 16u)) {
+                    const std::string label = "Audio Engine: " + app::rows::AudioEngineValue(0);
+                    ctx.esp = scratch_va;
+                    WriteGuestUtf16Ascii(scratch_va, label.c_str(), kScratchBytes / 2u);
+                    X86_PUSH32(scratch_va);
+                    X86_PUSH32(2u);
+                    X86_PUSH32(handle);
+                    ctx.ecx = list_va;
+                    X86_PUSH32(0u);
+                    __imp__sub_00348D70(ctx, base);
+
+                    g_audio_engine_list_va.store(list_va, std::memory_order_relaxed);
+                    g_audio_engine_screen_va.store(g_audio_options_screen_va, std::memory_order_relaxed);
+                    g_audio_engine_handle.store(handle, std::memory_order_relaxed);
+                    g_audio_engine_idx.store(0u, std::memory_order_relaxed);
+                }
+            }
+            saved.Restore(ctx);
+        }
+        if (g_inserted_audio_engine && game::safe_mem::CanAccess(ctx.esp + 4u, 4u)) {
+            X86_MEM32(ctx.esp + 4u) = X86_MEM32(ctx.esp + 4u) + 1u;
+        }
+        __imp__sub_00348BE0(ctx, base);
+        return;
+    }
     if (g_in_options_populate) {
         const uint32_t cb_obj = game::safe_mem::Read32(ctx.esp + 16u, 0u);
         const uint32_t cb_fn = game::safe_mem::Read32(ctx.esp + 20u, 0u);
@@ -683,7 +739,7 @@ extern "C" void sub_00348BE0(X86Context& ctx, uint8_t* base) {
                 g_inserted_cheat_collections = true;
                 ++g_options_shift;
             }
-            if (!g_inserted_verify_files) {
+            if (IsFrontendOptionsMenu() && !g_inserted_verify_files) {
                 AppendRootOptionItem(ctx, base, list_va, cb_obj, kActionVerifyFiles, "Verify Files");
                 g_inserted_verify_files = true;
                 ++g_options_shift;
@@ -1347,4 +1403,54 @@ extern "C" void sub_0018DB10(X86Context& ctx, uint8_t* base) {
     }
 
     ctx.esp += 8u;  // __thiscall ret 0x04 (matches cb_type=2 tail-jump from sub_0020ED50)
+}
+
+// Populate MC3 native Audio Options screen (sub_0018F160: __thiscall ret 0) with "Audio Engine" at row 0 (very top).
+extern "C" void sub_0018F160(X86Context& ctx, uint8_t* base) {
+    g_audio_engine_list_va.store(0u, std::memory_order_relaxed);
+    g_audio_engine_screen_va.store(0u, std::memory_order_relaxed);
+    g_audio_engine_handle.store(0u, std::memory_order_relaxed);
+    g_audio_engine_idx.store(UINT32_MAX, std::memory_order_relaxed);
+    g_in_audio_options_populate = true;
+    g_inserted_audio_engine = false;
+    g_audio_options_screen_va = ctx.ecx;
+    __imp__sub_0018F160(ctx, base);
+    g_in_audio_options_populate = false;
+    g_inserted_audio_engine = false;
+    g_audio_options_screen_va = 0u;
+}
+
+// Handle Left (-1) / Right (+1) / A-button click on row 0 ("Audio Engine") inside Audio Options;
+// forward all other rows cleanly to MC3's stock Player Vehicle Volume callback (__imp__sub_0018F0B0).
+extern "C" void sub_0018F0B0(X86Context& ctx, uint8_t* base) {
+    const uint32_t screen_va = ctx.ecx;
+    const uint32_t expected_list = g_audio_engine_list_va.load(std::memory_order_relaxed);
+    const uint32_t expected_idx = g_audio_engine_idx.load(std::memory_order_relaxed);
+    const uint32_t handle = g_audio_engine_handle.load(std::memory_order_relaxed);
+
+    if (screen_va != 0u && screen_va == g_audio_engine_screen_va.load(std::memory_order_relaxed) &&
+        expected_list != 0u && expected_idx != UINT32_MAX) {
+        const uint32_t list_va = GetOptionScreenList();
+        if (list_va == expected_list) {
+            const uint32_t col = game::safe_mem::Read32(list_va + 0x25Cu, 0u);
+            const uint32_t sel_idx = (col < 4u)
+                ? game::safe_mem::Read32(list_va + (col << 4) + 0x268u, UINT32_MAX)
+                : UINT32_MAX;
+            if (sel_idx == expected_idx) {
+                const int32_t raw_dir = static_cast<int32_t>(game::safe_mem::Read32(ctx.esp + 4u, 1u));
+                const int step = (raw_dir < 0) ? -1 : 1;
+                const std::string label = "Audio Engine: " + app::rows::AudioEngineValue(step);
+                if (handle != 0u && IsValidMenuItemHandle(handle)) {
+                    UpdateListRowText(ctx, base, list_va, handle, label);
+                }
+                if (game::safe_mem::CanAccess(list_va + 0x331u, 1u)) {
+                    X86_MEM8(list_va + 0x331u) = 1u;
+                }
+                ctx.esp += 8u;  // __thiscall ret 0x04
+                return;
+            }
+        }
+    }
+
+    __imp__sub_0018F0B0(ctx, base);
 }

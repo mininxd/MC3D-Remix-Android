@@ -586,16 +586,16 @@ void Render(float* out, uint32_t frames) {
     float rev_peak = 0.0f;
     {
         std::unique_lock<SoundMutex> lock(g_lock, std::defer_lock);
-        if (lock.try_lock_for(std::chrono::milliseconds(2))) {
+        if (lock.try_lock_for(std::chrono::milliseconds(8))) {
             const int64_t now_ms = NowMs();
             for (auto& slot : g_voices) {
                 Voice& v = *slot.voice;
                 if (v.paused || v.sync || (!v.stream && !v.playing)) continue;
                 if (v.stream) {
                     if (v.rebuffering) {
-                        const uint32_t target_pkts = std::min<uint32_t>(v.max_packets, 3u);
+                        const uint32_t target_pkts = std::min<uint32_t>(v.max_packets, 2u);
                         if (v.packets.size() >= target_pkts || v.ending || v.max_packets < 2u ||
-                            (v.rebuffer_start_ms != 0 && (now_ms - v.rebuffer_start_ms) >= 180)) {
+                            (v.rebuffer_start_ms != 0 && (now_ms - v.rebuffer_start_ms) >= 90)) {
                             v.rebuffering = false;
                             v.rebuffer_start_ms = 0;
                         } else {

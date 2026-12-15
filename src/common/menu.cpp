@@ -103,6 +103,7 @@ const char* const kScreenFilterNames[] = {"Off",  "CRT Light", "CRT Strong",   "
 constexpr uint32_t kAudioOutputs[] = {audio::kOutputAuto, audio::kOutputMono, audio::kOutputStereo,
                                       audio::kOutputSurround};
 const char* const kAudioOutputNames[] = {"AUTOMATIC", "MONO", "2.0 STEREO", "5.1 SURROUND"};
+constexpr uint32_t kAudioEngines[] = {audio::kEngineAuto, audio::kEngineOpenSLES, audio::kEngineAAudio};
 const char* const kLanguageNames[] = {"ENGLISH", "FRENCH", "GERMAN", "ITALIAN", "SPANISH",
                                       "INDONESIAN"};  // as game::kLanguages
 constexpr uint32_t kFpsCaps[] = {30, 60, 90, 120, 144};
@@ -163,6 +164,7 @@ void SyncDynamicResolutionBounds(game::Options& o, uint32_t fps_cap) {
 void Changed() {
     game::Options& o = game::Opt();
     audio::SetOutputMode(o.audio_output);
+    audio::SetAudioEngine(o.audio_engine);
     online::SetPlayerRenderLimit(o.online_player_limit);
     online::SyncConfig(o.online_mode, o.online_server, game::cheats::EffectiveOnlineNickname(), game::cheats::EffectiveOnlineRoom());
     Save();
@@ -924,6 +926,15 @@ bool rows::SyncNetworkingEdits() {
     if (has_room) o.online_room = room;
     Changed();
     return true;
+}
+
+std::string rows::AudioEngineValue(int step) {
+    game::Options& o = game::Opt();
+    const int idx = StepTable(kAudioEngines, o.audio_engine, step);
+    if (step) Changed();
+    if (kAudioEngines[idx] == audio::kEngineOpenSLES) return "OpenSL ES";
+    if (kAudioEngines[idx] == audio::kEngineAAudio) return "AAudio";
+    return "Auto";
 }
 
 bool MenuOpen() { return false; }
