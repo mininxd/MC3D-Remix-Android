@@ -112,6 +112,7 @@ void Frame();        // vulkan thread, each present
 // controllers through SDL (input.cpp): the main thread hands over their plug events
 namespace input {
 void OnPadEvent(const SDL_Event& e);
+void NotifyOverlayClosed();
 }
 
 // GPU shader/pipeline/object cache hooks (vulkan.cpp)
@@ -148,6 +149,8 @@ bool LookActive();  // in play, in front, no menu or panel up
 bool Firing();      // a fire button of the touch controls, or a controller's right trigger, is held
 // an external controller was used: smoothly fades out touch controls over 200ms
 void PadUsed();
+// clear all held touch fingers & keyboard keys (on overlay open/close or window focus loss)
+void ClearAllInputs();
 // the layout's settings in the game's options (src/common/menu.cpp), saved at once
 const char* LayoutName();
 void StepLayout(int step);

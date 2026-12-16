@@ -223,6 +223,12 @@ public class MC3DActivity extends SDLActivity {
     public void openAdvancedOptions() {
         runOnUiThread(() -> {
             try {
+                if (!mBrokenLibraries) {
+                    try {
+                        nativeLooseRelease();
+                    } catch (Throwable ignored) {
+                    }
+                }
                 if (mLayout != null && !isFinishing()) {
                     advancedOptionsOverlay.show(mLayout);
                 } else {
@@ -236,6 +242,25 @@ public class MC3DActivity extends SDLActivity {
                 }
             }
         });
+    }
+
+    // Called by AdvancedOptionsOverlay when dismissed so SDL surface reclaims focus cleanly
+    // and no controller/virtual button stays latched.
+    public void onAdvancedOptionsOverlayDismissed() {
+        if (!mBrokenLibraries) {
+            try {
+                nativeLooseRelease();
+            } catch (Throwable ignored) {
+            }
+            try {
+                nativeOnAdvancedOptionsClosed();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (mSurface != null) {
+            mSurface.setFocusableInTouchMode(true);
+            mSurface.requestFocus();
+        }
     }
 
     // Called via JNI or AdvancedOptionsOverlay ("Import Driver .zip" button)
@@ -283,6 +308,25 @@ public class MC3DActivity extends SDLActivity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
+        boolean pad = KeyEvent.isGamepadButton(e.getKeyCode()) || (e.getKeyCode() >= KeyEvent.KEYCODE_DPAD_UP
+                && e.getKeyCode() <= KeyEvent.KEYCODE_DPAD_RIGHT);
+        boolean isSdlPad = !mBrokenLibraries && SDLControllerManager.isDeviceSDLJoystick(e.getDeviceId());
+        boolean isLoosePad = pad && loose(e, InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_JOYSTICK);
+
+        // Critical: NEVER drop a controller button ACTION_UP when an overlay/dialog has stolen View focus
+        // from mSurface (SDLSurface), otherwise SDL3 keeps the button permanently stuck DOWN (e.g. Confirm spam)!
+        if (e.getAction() == KeyEvent.ACTION_UP) {
+            if (isSdlPad && (advancedOptionsOverlay.isOpen() || (mSurface != null && !mSurface.hasFocus()))) {
+                try {
+                    SDLControllerManager.onNativePadUp(e.getDeviceId(), e.getKeyCode(), e.getScanCode());
+                } catch (Throwable ignored) {
+                }
+            }
+            if (isLoosePad) {
+                nativeLooseKey(e.getKeyCode(), false);
+            }
+        }
+
         if (advancedOptionsOverlay.isOpen()) {
             if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
                 if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) {
@@ -290,11 +334,14 @@ public class MC3DActivity extends SDLActivity {
                 }
                 return true;
             }
+            // Swallow gamepad button presses while the touch Miuix overlay is open so neither SDL nor
+            // Compose focus steals/latches confirm buttons.
+            if (pad || isSdlPad || isLoosePad) {
+                return true;
+            }
             return super.dispatchKeyEvent(e);
         }
-        boolean pad = KeyEvent.isGamepadButton(e.getKeyCode()) || (e.getKeyCode() >= KeyEvent.KEYCODE_DPAD_UP
-                && e.getKeyCode() <= KeyEvent.KEYCODE_DPAD_RIGHT);
-        if (pad && loose(e, InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_JOYSTICK)) {
+        if (isLoosePad) {
             if (e.getRepeatCount() == 0) nativeLooseKey(e.getKeyCode(), e.getAction() == KeyEvent.ACTION_DOWN);
             return true;
         }

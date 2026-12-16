@@ -624,7 +624,7 @@ void ClearAllSessionCheats() {
     g_state.zero_cost.store(false, std::memory_order_relaxed);
     g_state.arcade_powerups.store(false, std::memory_order_relaxed);
     g_state.delivery.store(false, std::memory_order_relaxed);
-    g_state.beta_ver.store(false, std::memory_order_relaxed);
+    g_state.beta_ver.store(game::Opt().beta_features, std::memory_order_relaxed);
     g_state.im_the_cops.store(false, std::memory_order_relaxed);
     g_state.native_roadtrip.store(false, std::memory_order_relaxed);
     if (safe_mem::CanAccess(kNativeSpecialAddr, 4u)) kernel::W32(kNativeSpecialAddr, 0xFFFFFFFFu);
@@ -1039,6 +1039,12 @@ bool TryHandleCheatCode(const std::string& raw) {
         else if (id == CheatId::Arcade) RestoreArcadeSettings();
         else if (id == CheatId::Delivery) SyncUnlockAllCitiesFlags();
     }
+    if (id == CheatId::BetaVer) {
+        game::Opt().beta_features = on;
+        app::Save();
+        LOGI("[OK] cheats: %s -> %s (persisted)", GetCheatCodeName(id), on ? "ON" : "OFF");
+        return true;
+    }
     LOGI("[OK] cheats: %s -> %s (session-only)", GetCheatCodeName(id), on ? "ON" : "OFF");
     return true;
 }
@@ -1270,8 +1276,14 @@ std::string FormatCollectionRowValue(int row_id, int step) {
             if (step != 0) SyncUnlockAllCitiesFlags();
             return res;
         }
-        case kRowBetaVer:
-            return StepAtomicToggle(g_state.beta_ver, step);
+        case kRowBetaVer: {
+            const char* res = StepAtomicToggle(g_state.beta_ver, step);
+            if (step != 0) {
+                game::Opt().beta_features = g_state.beta_ver.load(std::memory_order_relaxed);
+                app::Save();
+            }
+            return res;
+        }
         case kRowImTheCops:
             return StepAtomicToggle(g_state.im_the_cops, step);
         case kRowRoadtrip: {
@@ -1304,6 +1316,14 @@ std::string FormatCollectionRowValue(int row_id, int step) {
 
 bool BetaFeaturesActive() {
     return g_state.beta_ver.load(std::memory_order_relaxed);
+}
+
+void SyncPersistedBetaCheat() {
+    const bool on = game::Opt().beta_features;
+    g_state.beta_ver.store(on, std::memory_order_relaxed);
+    if (on) {
+        RecordCollectedBit(CollectBit::BetaVer);
+    }
 }
 
 std::string ActiveSaveName() {

@@ -20,6 +20,7 @@ bool IsCollectionRow(int row_id);
 const app::rows::Row* CollectionRows(size_t* count);
 std::string FormatCollectionRowValue(int row_id, int step);
 bool BetaFeaturesActive();
+void SyncPersistedBetaCheat();
 bool IsOnlineCruiseActive();
 bool ShouldSkipOnlineRemoteGlowDraw();
 std::string ActiveSaveName();

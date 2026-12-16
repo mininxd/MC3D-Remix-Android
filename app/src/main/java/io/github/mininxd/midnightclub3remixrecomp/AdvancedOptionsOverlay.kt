@@ -313,10 +313,7 @@ class AdvancedOptionsOverlay(private val activity: MC3DActivity) :
         composeView = null
         val parent = view.parent as? ViewGroup
         parent?.removeView(view)
-        try {
-            MC3DActivity.nativeOnAdvancedOptionsClosed()
-        } catch (_: Throwable) {
-        }
+        activity.onAdvancedOptionsOverlayDismissed()
     }
 
     fun handleBackPressed(): Boolean {

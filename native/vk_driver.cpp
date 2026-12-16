@@ -652,10 +652,33 @@ bool WriteConfigFile(const std::string& path, const DriverConfig& cfg) {
     return true;
 }
 
+bool IsUserStorageAccessibleLocked() {
+    for (const char* parent : {"/storage/emulated/0/mc3dr", "/sdcard/mc3dr"}) {
+        struct stat st{};
+        if (stat(parent, &st) == 0 && S_ISDIR(st.st_mode) && access(parent, R_OK) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool WriteConfigToDiskLocked(const DriverConfig& cfg) {
-    bool ok_internal = WriteConfigFile(InternalConfigFilePathLocked(), cfg);
-    (void)WriteConfigFile(UserConfigFilePathLocked(), cfg);
-    return ok_internal;
+    const std::string user_cfg = UserConfigFilePathLocked();
+    const std::string int_cfg = InternalConfigFilePathLocked();
+    std::error_code ec;
+    if (!cfg.use_custom && !cfg.HasPackage()) {
+        if (!user_cfg.empty()) std::filesystem::remove(user_cfg, ec);
+        if (!int_cfg.empty()) std::filesystem::remove(int_cfg, ec);
+        return true;
+    }
+    const bool ok_user = WriteConfigFile(user_cfg, cfg);
+    if (ok_user) {
+        // Keep mc3dr/drivers/active_driver.cfg as the single source of truth whenever shared storage
+        // is writable, so deleting active_driver.cfg always reverts to System Stock Driver.
+        if (!int_cfg.empty()) std::filesystem::remove(int_cfg, ec);
+        return true;
+    }
+    return WriteConfigFile(int_cfg, cfg);
 }
 
 DriverConfig ReadAndSyncConfigFromDiskLocked() {
@@ -664,6 +687,23 @@ DriverConfig ReadAndSyncConfigFromDiskLocked() {
     const std::string int_cfg_path = InternalConfigFilePathLocked();
     const bool has_user_cfg = ParseConfigFile(user_cfg_path, cfg);
     if (!has_user_cfg) {
+        if (IsUserStorageAccessibleLocked()) {
+            // Shared storage mc3dr/ IS accessible, yet mc3dr/drivers/active_driver.cfg is absent
+            // (deleted by user or never configured). Wipe any stale internal config/cache from
+            // earlier builds and revert cleanly to System (Stock) Driver!
+            std::error_code ec;
+            const bool had_stale_int = !int_cfg_path.empty() && std::filesystem::exists(int_cfg_path, ec);
+            const std::string exec_dir = InternalExecDirLocked();
+            const bool had_stale_exec = !exec_dir.empty() && std::filesystem::exists(exec_dir, ec);
+            if (had_stale_int || had_stale_exec) {
+                LogDriver("[INFO] [SYNC] active_driver.cfg missing from mc3dr/drivers (removed by user) - wiping internal cache and reverting to System Driver");
+                if (!int_cfg_path.empty()) std::filesystem::remove(int_cfg_path, ec);
+                if (!exec_dir.empty()) std::filesystem::remove_all(exec_dir, ec);
+                const std::string guard = BootGuardPathLocked();
+                if (!guard.empty()) std::filesystem::remove(guard, ec);
+            }
+            return DriverConfig{};
+        }
         if (!ParseConfigFile(int_cfg_path, cfg)) {
             return DriverConfig{};
         }

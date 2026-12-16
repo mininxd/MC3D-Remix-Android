@@ -5,8 +5,11 @@
 #include <jni.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <mutex>
 
@@ -79,6 +82,19 @@ struct Loose {
 };
 std::mutex g_loose_lock;
 Loose g_loose;
+
+// Post-overlay anti-stuck-button latch: if any gamepad/loose/touch button was still physically held
+// (or missed ACTION_UP due to overlay focus change) when an overlay closes, suppress it until it
+// actually reads released, plus a brief grace window blocking Confirm (A) so closing never clicks behind.
+std::atomic<bool> g_overlay_latch_armed{false};
+std::atomic<uint64_t> g_overlay_close_grace_until_ms{0};
+uint16_t g_suppress_buttons = 0;
+bool g_suppress_analog[8] = {};
+
+uint64_t InputNowMs() {
+    auto since = std::chrono::steady_clock::now().time_since_epoch();
+    return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(since).count()) + 1u;
+}
 
 // Android's key code as the pad's: a button bit (dpad, start, back, thumbs) or an analog button, -1 for neither
 void LooseKey(int code, int& bit, int& analog) {
@@ -203,6 +219,17 @@ void OnPadEvent(const SDL_Event& e) {
     else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) RemovePad(e.gdevice.which);
 }
 
+void NotifyOverlayClosed() {
+    {
+        std::lock_guard lock(g_loose_lock);
+        const bool seen = g_loose.seen;
+        g_loose = {};
+        g_loose.seen = seen;
+    }
+    g_overlay_close_grace_until_ms.store(InputNowMs() + 240u, std::memory_order_relaxed);
+    g_overlay_latch_armed.store(true, std::memory_order_release);
+}
+
 Pad Poll(int port) {
     Pad p;
     {
@@ -219,6 +246,38 @@ Pad Poll(int port) {
     if (port == 0 && p.connected) game::cheats::ProcessGamepadQuickChat(p);
     touch::Apply(port, p);
     if (app::kGame.pad) app::kGame.pad(port, p);
+    if (port == 0) {
+        if (host::IsAdvancedOptionsOpen()) {
+            p.buttons = 0;
+            std::memset(p.analog, 0, sizeof(p.analog));
+            p.lx = p.ly = p.rx = p.ry = 0;
+        } else {
+            if (g_overlay_latch_armed.exchange(false, std::memory_order_acq_rel)) {
+                g_suppress_buttons |= p.buttons;
+                for (int i = 0; i < 8; ++i) {
+                    if (p.analog[i] > 0x40) g_suppress_analog[i] = true;
+                }
+            }
+            if (g_suppress_buttons != 0u) {
+                g_suppress_buttons &= p.buttons;
+                p.buttons &= static_cast<uint16_t>(~g_suppress_buttons);
+            }
+            for (int i = 0; i < 8; ++i) {
+                if (g_suppress_analog[i]) {
+                    if (p.analog[i] <= 0x40) {
+                        g_suppress_analog[i] = false;
+                    } else {
+                        p.analog[i] = 0;
+                    }
+                }
+            }
+            const uint64_t grace_until = g_overlay_close_grace_until_ms.load(std::memory_order_relaxed);
+            if (grace_until != 0u && InputNowMs() < grace_until) {
+                p.analog[0] = 0;  // Suppress stray Confirm (A) immediately after closing overlay
+                p.analog[1] = 0;  // Suppress stray Back (B) immediately after closing overlay
+            }
+        }
+    }
     return p;
 }
 

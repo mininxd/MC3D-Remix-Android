@@ -765,7 +765,11 @@ void Dispatch(const SDL_Event& e) {
             break;
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
             SetForeground(false);
+            touch::ClearAllInputs();
             gpu::FlushShaderCaches();
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            touch::ClearAllInputs();
             break;
         case SDL_EVENT_DID_ENTER_FOREGROUND:
             SetForeground(true);

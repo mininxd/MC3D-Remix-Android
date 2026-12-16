@@ -333,7 +333,7 @@ bool TakeMouse(float& dx, float& dy) {
 }
 
 void Keyboard(Pad& p) {
-    if (!Active()) {
+    if (!Active() || host::IsAdvancedOptionsOpen()) {
         g_settle = true;
         return;
     }
@@ -4458,6 +4458,21 @@ void Pump() {
     input::g_text_shown = false;
 }
 
+void ClearAllInputsLocked() {
+    g_fingers.clear();
+    Recount();
+    g_stick_raw_x = g_stick_raw_y = g_stick_x = g_stick_y = 0.0f;
+    g_back_until = 0;
+    g_fmv_skip_pulse_until = 0;
+    for (auto& d : input::g_down) d.store(false, std::memory_order_relaxed);
+    input::g_confirm_until.store(0, std::memory_order_relaxed);
+}
+
+void ClearAllInputs() {
+    std::lock_guard lock(g_lock);
+    ClearAllInputsLocked();
+}
+
 }  // namespace touch
 
 namespace host {
@@ -4465,17 +4480,20 @@ namespace host {
 void OpenAdvancedOptions() {
     {
         std::lock_guard lock(touch::g_lock);
-        touch::g_fingers.clear();
+        touch::ClearAllInputsLocked();
         touch::g_advanced_open.store(true, std::memory_order_relaxed);
     }
-    vkdrv::LogDriver("[UI] Opening Miuix Compose Advanced Options activity");
+    vkdrv::LogDriver("[UI] Opening Miuix Compose Advanced Options overlay");
     host::OpenAdvancedOptionsActivity();
 }
 
 void CloseAdvancedOptions() {
-    std::lock_guard lock(touch::g_lock);
-    touch::g_advanced_open.store(false, std::memory_order_relaxed);
-    touch::g_fingers.clear();
+    {
+        std::lock_guard lock(touch::g_lock);
+        touch::ClearAllInputsLocked();
+        touch::g_advanced_open.store(false, std::memory_order_relaxed);
+    }
+    input::NotifyOverlayClosed();
 }
 
 bool IsAdvancedOptionsOpen() {
