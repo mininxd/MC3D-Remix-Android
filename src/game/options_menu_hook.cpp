@@ -944,7 +944,7 @@ extern "C" void sub_00348D70(X86Context& ctx, uint8_t* base) {
     if (g_in_main_menu_populate && !g_inserted_advanced_options &&
         g_mm_options_handle != 0u && handle == g_mm_options_handle) {
         g_mm_options_handle = 0u;
-        if (game::cheats::BetaFeaturesEnabled() && g_mm_options_list_va && g_mm_options_owner_va) {
+        if (game::cheats::BetaFeaturesActive() && g_mm_options_list_va && g_mm_options_owner_va) {
             AppendRootOptionItem(ctx, base, g_mm_options_list_va, g_mm_options_owner_va,
                                  kActionAdvancedOptions, "Advanced Options");
             g_main_menu_shift += 1u;
