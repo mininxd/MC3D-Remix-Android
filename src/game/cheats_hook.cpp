@@ -1513,7 +1513,7 @@ void UpdateTouchTelemetry() {
     }
 
     if ((app_state == 0x06u || app_state == 0x07u) && !in_save_screen) {
-        online::NotifyMainMenuEntered(game::Opt().online_server, EffectiveOnlineNickname());
+        online::NotifyMainMenuEntered(game::EffectiveOnlineServer(game::Opt()), EffectiveOnlineNickname());
     }
 
     bool has_nos = false;
@@ -4811,7 +4811,7 @@ void TickOnlineCruise() {
         if (moved_to_public_cheat && online::GetLocalJoinedRaceId() != 0u) {
             online::RaceRoomLeave();
         }
-        online::SyncConfig(true, o.online_server, eff_nick, eff_room);
+        online::SyncConfig(true, game::EffectiveOnlineServer(o), eff_nick, eff_room);
         if (moved_to_public_cheat && g_online_cruise_active.load(std::memory_order_relaxed)) {
             online::PushLocalSystemChat("Cheats active: Public room locked (PublicCheat)");
         }

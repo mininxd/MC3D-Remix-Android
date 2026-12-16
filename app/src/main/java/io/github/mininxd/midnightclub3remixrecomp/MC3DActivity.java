@@ -439,7 +439,7 @@ public class MC3DActivity extends SDLActivity {
             container.setPadding(padH, padV, padH, padV);
             container.addView(input);
 
-            dialog = new AlertDialog.Builder(this)
+            AlertDialog.Builder builder = new AlertDialog.Builder(this)
                     .setTitle(title != null ? title : "")
                     .setView(container)
                     .setPositiveButton("Save", (d, w) -> {
@@ -447,8 +447,17 @@ public class MC3DActivity extends SDLActivity {
                         nativeOnOnlineFieldEdited(field, val);
                     })
                     .setNegativeButton("Cancel", null)
-                    .setOnDismissListener(d -> hideSoftKeyboard())
-                    .create();
+                    .setOnDismissListener(d -> {
+                        hideSoftKeyboard();
+                        if (mSurface != null) {
+                            mSurface.setFocusableInTouchMode(true);
+                            mSurface.requestFocus();
+                        }
+                    });
+            if (field == 1) {
+                builder.setNeutralButton("Use Default", (d, w) -> nativeOnOnlineFieldEdited(1, ""));
+            }
+            dialog = builder.create();
             if (dialog.getWindow() != null) {
                 dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
             }

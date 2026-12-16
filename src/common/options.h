@@ -69,10 +69,27 @@ struct Options {
     bool online_ghost_mode = false;    // beta feature: disable car-vs-car collisions with online players/bots (OFF by default)
     bool beta_features = false;        // persisted "betaver" cheat state (unlocks Networking, Advanced Options, beta toggles)
     std::string online_nickname;  // empty = automatically use active savefile name
-    std::string online_server = "server-mc3dr.mininxd.tech";
+    std::string online_server;    // empty = Default built-in server (hidden from UI as "Default")
     std::string online_room;
     std::map<std::string, std::string> keys;
 };
+
+inline constexpr const char* kDefaultOnlineServer = "server-mc3dr.mininxd.tech";
+
+inline bool IsDefaultOnlineServerValue(const std::string& raw) {
+    if (raw.empty()) return true;
+    std::string low;
+    low.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c >= 'A' && c <= 'Z') low.push_back(static_cast<char>(c - 'A' + 'a'));
+        else if (c != ' ' && c != '\t' && c != '\r' && c != '\n') low.push_back(static_cast<char>(c));
+    }
+    return low.empty() || low == "default" || low == kDefaultOnlineServer;
+}
+
+inline std::string EffectiveOnlineServer(const Options& o) {
+    return IsDefaultOnlineServerValue(o.online_server) ? std::string(kDefaultOnlineServer) : o.online_server;
+}
 
 Options& Opt();
 const std::string& BootLanguage();

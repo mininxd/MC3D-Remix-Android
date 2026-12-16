@@ -167,7 +167,7 @@ void Changed() {
     audio::SetOutputMode(o.audio_output);
     audio::SetAudioEngine(o.audio_engine);
     online::SetPlayerRenderLimit(o.online_player_limit);
-    online::SyncConfig(o.online_mode, o.online_server, game::cheats::EffectiveOnlineNickname(), game::cheats::EffectiveOnlineRoom());
+    online::SyncConfig(o.online_mode, game::EffectiveOnlineServer(o), game::cheats::EffectiveOnlineNickname(), game::cheats::EffectiveOnlineRoom());
     Save();
 }
 
@@ -215,6 +215,7 @@ constexpr Row kGameOptionsRows[] = {
 constexpr Row kNetworkingRows[] = {
     {Kind::Value, kOnlineMode, "Online Mode"},
     {Kind::Action, kOnlineNickname, "Username"},
+    {Kind::Action, kOnlineServer, "Server"},
     {Kind::Action, kOnlineRoom, "Room Name"},
     {Kind::Value, kOnlinePlayerLimit, "Player Limit"},
     {Kind::Value, kOnlineShowNames, "Show Player Name"},
@@ -226,6 +227,7 @@ constexpr Row kNetworkingRows[] = {
 constexpr Row kNetworkingRowsBeta[] = {
     {Kind::Value, kOnlineMode, "Online Mode"},
     {Kind::Action, kOnlineNickname, "Username"},
+    {Kind::Action, kOnlineServer, "Server"},
     {Kind::Action, kOnlineRoom, "Room Name"},
     {Kind::Value, kOnlinePlayerLimit, "Player Limit"},
     {Kind::Value, kOnlineShowNames, "Show Player Name"},
@@ -638,10 +640,12 @@ void StepInputRow(int id, int step, char (&text)[64]) {
             std::snprintf(text, sizeof(text), "%s", eff.c_str());
             break;
         }
-        case kOnlineServer:
-            if (step) host::PromptOnlineServer(o.online_server);
-            std::snprintf(text, sizeof(text), "%s", o.online_server.empty() ? "server-mc3dr.mininxd.tech" : o.online_server.c_str());
+        case kOnlineServer: {
+            const bool is_default = game::IsDefaultOnlineServerValue(o.online_server);
+            if (step) host::PromptOnlineServer(is_default ? std::string{} : o.online_server);
+            std::snprintf(text, sizeof(text), "%s", is_default ? "Default" : o.online_server.c_str());
             break;
+        }
         case kOnlineRoom: {
             const std::string eff = game::cheats::EffectiveOnlineRoom();
             if (step) host::PromptOnlineRoom(eff);
@@ -666,7 +670,7 @@ void StepInputRow(int id, int step, char (&text)[64]) {
         case kOnlineReset:
             if (step) {
                 o.online_room.clear();
-                o.online_server = "server-mc3dr.mininxd.tech";
+                o.online_server.clear();
                 o.online_show_names = true;
                 o.online_show_mods = true;
                 o.online_name_size = 3u;
@@ -680,10 +684,12 @@ void StepInputRow(int id, int step, char (&text)[64]) {
             if (step && o.online_mode) online::RequestCityStats();
             std::snprintf(text, sizeof(text), "%s", online::StatusText().c_str());
             break;
-        case kStatServer:
+        case kStatServer: {
             if (step && o.online_mode) online::RequestCityStats();
-            std::snprintf(text, sizeof(text), "Official");
+            const bool is_default = game::IsDefaultOnlineServerValue(o.online_server);
+            std::snprintf(text, sizeof(text), "%s", is_default ? "Default" : o.online_server.c_str());
             break;
+        }
         case kStatRoom: {
             if (step && o.online_mode) online::RequestCityStats();
             const std::string eff_room = game::cheats::EffectiveOnlineRoom();
@@ -925,7 +931,13 @@ bool rows::SyncNetworkingEdits() {
             o.online_nickname = nick;
         }
     }
-    if (has_server) o.online_server = server.empty() ? "server-mc3dr.mininxd.tech" : server;
+    if (has_server) {
+        if (game::IsDefaultOnlineServerValue(server)) {
+            o.online_server.clear();
+        } else {
+            o.online_server = server;
+        }
+    }
     if (has_room) {
         if (game::cheats::IsPublicRoomName(room)) {
             o.online_room.clear();

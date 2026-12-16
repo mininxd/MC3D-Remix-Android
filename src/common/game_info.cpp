@@ -76,7 +76,10 @@ void Load(const void* table) {
     o.online_ghost_mode = t["online_ghost_mode"].value_or(o.online_ghost_mode);
     o.beta_features = t["beta_features"].value_or(o.beta_features);
     o.online_nickname = t["online_nickname"].value_or(o.online_nickname);
-    o.online_server = "server-mc3dr.mininxd.tech";
+    {
+        std::string srv = t["online_server"].value_or(std::string{});
+        o.online_server = IsDefaultOnlineServerValue(srv) ? std::string{} : srv;
+    }
     o.online_room = t["online_room"].value_or(o.online_room);
     if (o.online_nickname == "Player") o.online_nickname.clear();
     if (const toml::table* keys = t["keys"].as_table())
@@ -101,7 +104,7 @@ void Init() {
     }
     const bool online_enabled = Opt().online_mode;
     online::SetPlayerRenderLimit(Opt().online_player_limit);
-    online::SyncConfig(online_enabled, Opt().online_server, cheats::EffectiveOnlineNickname(), cheats::EffectiveOnlineRoom());
+    online::SyncConfig(online_enabled, EffectiveOnlineServer(Opt()), cheats::EffectiveOnlineNickname(), cheats::EffectiveOnlineRoom());
 }
 
 void Save(void* table) {
