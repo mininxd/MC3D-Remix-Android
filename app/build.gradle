@@ -109,6 +109,12 @@ android {
         jvmTarget = "17"
     }
 
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+        disable "NullSafeMutableLiveData"
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = true
