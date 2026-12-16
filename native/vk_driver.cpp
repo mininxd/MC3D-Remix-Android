@@ -43,9 +43,254 @@ std::string g_native_lib_dir;
 
 void* g_vk_handle = nullptr;
 void* g_nramv_handle = nullptr;
+using PFN_nramv_init = int (*)();
+using PFN_nramv_apply_profile = int (*)(int);
+using PFN_nramv_flush = int (*)();
+using PFN_nramv_version = const char* (*)();
+PFN_nramv_flush g_nramv_flush = nullptr;
+
 PFN_vkGetInstanceProcAddr g_vk_gipa = nullptr;
+PFN_vkGetInstanceProcAddr g_base_gipa = nullptr;
+PFN_vkGetDeviceProcAddr g_base_gdpa = nullptr;
+VkInstance g_chained_instance = VK_NULL_HANDLE;
+bool g_layer_chain_active = false;
 bool g_init_attempted = false;
 bool g_init_ok = false;
+
+// Standard Khronos vk_layer.h ABI v2 (verified against libLayer_Helix.so & libVkLayer_VortekXclipse.so)
+enum LayerFunction : uint32_t {
+    kLayerLinkInfo = 0,
+    kLoaderDataCallback = 1,
+};
+
+struct LayerInstanceLink {
+    LayerInstanceLink* pNext;
+    PFN_vkGetInstanceProcAddr pfnNextGetInstanceProcAddr;
+    void* pfnNextGetPhysicalDeviceProcAddr;
+};
+
+struct LayerInstanceCreateInfo {
+    VkStructureType sType;  // VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO (47)
+    const void* pNext;
+    LayerFunction function;
+    union {
+        LayerInstanceLink* pLayerInfo;
+        void* pfnSetInstanceLoaderData;
+    } u;
+};
+
+struct LayerDeviceLink {
+    LayerDeviceLink* pNext;
+    PFN_vkGetInstanceProcAddr pfnNextGetInstanceProcAddr;
+    PFN_vkGetDeviceProcAddr pfnNextGetDeviceProcAddr;
+};
+
+struct LayerDeviceCreateInfo {
+    VkStructureType sType;  // VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO (48)
+    const void* pNext;
+    LayerFunction function;
+    union {
+        LayerDeviceLink* pLayerInfo;
+        void* pfnSetDeviceLoaderData;
+    } u;
+};
+
+struct NegotiateLayerInterface {
+    uint32_t sType;  // 1 = LAYER_NEGOTIATE_INTERFACE_STRUCT
+    void* pNext;
+    uint32_t loaderLayerInterfaceVersion;
+    PFN_vkGetInstanceProcAddr pfnGetInstanceProcAddr;
+    PFN_vkGetDeviceProcAddr pfnGetDeviceProcAddr;
+    void* pfnGetPhysicalDeviceProcAddr;
+};
+
+using PFN_vkNegotiateLoaderLayerInterfaceVersion = VkResult(VKAPI_PTR*)(NegotiateLayerInterface*);
+
+struct ChainedLayer {
+    void* handle = nullptr;
+    std::string lib_name;
+    PFN_vkGetInstanceProcAddr gipa = nullptr;
+    PFN_vkGetDeviceProcAddr gdpa = nullptr;
+};
+
+std::vector<ChainedLayer> g_chained_layers;
+thread_local const void* tl_orig_inst_pnext = nullptr;
+thread_local const void* tl_orig_dev_pnext = nullptr;
+
+VKAPI_ATTR VkResult VKAPI_CALL TerminatorCreateInstance(
+    const VkInstanceCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkInstance* pInstance) {
+    if (!g_base_gipa) return VK_ERROR_INITIALIZATION_FAILED;
+    auto base_ci = reinterpret_cast<PFN_vkCreateInstance>(g_base_gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    if (!base_ci) return VK_ERROR_INITIALIZATION_FAILED;
+    VkInstanceCreateInfo clean = *pCreateInfo;
+    // Strip our synthetic VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO before reaching stock libvulkan.so
+    if (clean.pNext) {
+        const auto* hdr = reinterpret_cast<const VkBaseInStructure*>(clean.pNext);
+        if (hdr->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO) {
+            clean.pNext = hdr->pNext;
+        }
+    }
+    return base_ci(&clean, pAllocator, pInstance);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL TerminatorCreateDevice(
+    VkPhysicalDevice physicalDevice,
+    const VkDeviceCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkDevice* pDevice) {
+    if (!g_base_gipa) return VK_ERROR_INITIALIZATION_FAILED;
+    auto base_cd = reinterpret_cast<PFN_vkCreateDevice>(g_base_gipa(g_chained_instance, "vkCreateDevice"));
+    if (!base_cd) return VK_ERROR_INITIALIZATION_FAILED;
+    VkDeviceCreateInfo clean = *pCreateInfo;
+    if (clean.pNext) {
+        const auto* hdr = reinterpret_cast<const VkBaseInStructure*>(clean.pNext);
+        if (hdr->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO) {
+            clean.pNext = hdr->pNext;
+        }
+    }
+    return base_cd(physicalDevice, &clean, pAllocator, pDevice);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL TerminatorGetInstanceProcAddr(
+    VkInstance instance, const char* pName) {
+    if (pName) {
+        if (std::strcmp(pName, "vkCreateInstance") == 0) {
+            return reinterpret_cast<PFN_vkVoidFunction>(TerminatorCreateInstance);
+        }
+        if (std::strcmp(pName, "vkCreateDevice") == 0) {
+            return reinterpret_cast<PFN_vkVoidFunction>(TerminatorCreateDevice);
+        }
+    }
+    return g_base_gipa ? g_base_gipa(instance, pName) : nullptr;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL TerminatorGetDeviceProcAddr(
+    VkDevice device, const char* pName) {
+    return g_base_gdpa ? g_base_gdpa(device, pName) : nullptr;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL ChainedGetDeviceProcAddr(
+    VkDevice device, const char* pName) {
+    if (g_layer_chain_active && !g_chained_layers.empty() && g_chained_layers[0].gdpa) {
+        PFN_vkVoidFunction fn = g_chained_layers[0].gdpa(device, pName);
+        if (fn) return fn;
+    }
+    return g_base_gdpa ? g_base_gdpa(device, pName) : nullptr;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ChainedCreateInstance(
+    const VkInstanceCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkInstance* pInstance) {
+    if (g_layer_chain_active && !g_chained_layers.empty() && g_chained_layers[0].gipa) {
+        auto layer_ci = reinterpret_cast<PFN_vkCreateInstance>(
+            g_chained_layers[0].gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+        if (layer_ci) {
+            const size_t n = g_chained_layers.size();
+            std::vector<LayerInstanceLink> links(n);
+            for (size_t i = 0; i < n; ++i) {
+                links[i].pNext = (i + 1 < n) ? &links[i + 1] : nullptr;
+                links[i].pfnNextGetInstanceProcAddr =
+                    (i + 1 < n) ? g_chained_layers[i + 1].gipa : TerminatorGetInstanceProcAddr;
+                links[i].pfnNextGetPhysicalDeviceProcAddr = nullptr;
+            }
+            LayerInstanceCreateInfo lci{};
+            lci.sType = VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO;
+            lci.pNext = pCreateInfo->pNext;
+            lci.function = kLayerLinkInfo;
+            lci.u.pLayerInfo = links.data();
+
+            VkInstanceCreateInfo wrapped = *pCreateInfo;
+            wrapped.pNext = &lci;
+            tl_orig_inst_pnext = pCreateInfo->pNext;
+            const VkResult r = layer_ci(&wrapped, pAllocator, pInstance);
+            tl_orig_inst_pnext = nullptr;
+            if (r == VK_SUCCESS && pInstance && *pInstance != VK_NULL_HANDLE) {
+                g_chained_instance = *pInstance;
+                g_base_gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+                    g_base_gipa(g_chained_instance, "vkGetDeviceProcAddr"));
+                LogDriver("[OK] [LAYER] In-process chained vkCreateInstance succeeded through %zu layer(s)", n);
+                return r;
+            }
+            LogDriver("[WARN] [LAYER] Chained vkCreateInstance failed (VkResult=%d); falling back to direct loader",
+                      int(r));
+            g_layer_chain_active = false;
+        }
+    }
+    const VkResult r = TerminatorCreateInstance(pCreateInfo, pAllocator, pInstance);
+    if (r == VK_SUCCESS && pInstance && *pInstance != VK_NULL_HANDLE) {
+        g_chained_instance = *pInstance;
+        g_base_gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+            g_base_gipa(g_chained_instance, "vkGetDeviceProcAddr"));
+    }
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ChainedCreateDevice(
+    VkPhysicalDevice physicalDevice,
+    const VkDeviceCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkDevice* pDevice) {
+    if (g_layer_chain_active && !g_chained_layers.empty() && g_chained_layers[0].gipa) {
+        auto layer_cd = reinterpret_cast<PFN_vkCreateDevice>(
+            g_chained_layers[0].gipa(g_chained_instance, "vkCreateDevice"));
+        if (layer_cd) {
+            const size_t n = g_chained_layers.size();
+            std::vector<LayerDeviceLink> links(n);
+            for (size_t i = 0; i < n; ++i) {
+                links[i].pNext = (i + 1 < n) ? &links[i + 1] : nullptr;
+                links[i].pfnNextGetInstanceProcAddr =
+                    (i + 1 < n) ? g_chained_layers[i + 1].gipa : TerminatorGetInstanceProcAddr;
+                links[i].pfnNextGetDeviceProcAddr =
+                    (i + 1 < n) ? g_chained_layers[i + 1].gdpa : TerminatorGetDeviceProcAddr;
+            }
+            LayerDeviceCreateInfo lci{};
+            lci.sType = VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO;
+            lci.pNext = pCreateInfo->pNext;
+            lci.function = kLayerLinkInfo;
+            lci.u.pLayerInfo = links.data();
+
+            VkDeviceCreateInfo wrapped = *pCreateInfo;
+            wrapped.pNext = &lci;
+            tl_orig_dev_pnext = pCreateInfo->pNext;
+            const VkResult r = layer_cd(physicalDevice, &wrapped, pAllocator, pDevice);
+            tl_orig_dev_pnext = nullptr;
+            if (r == VK_SUCCESS && pDevice && *pDevice != VK_NULL_HANDLE) {
+                LogDriver("[OK] [LAYER] In-process chained vkCreateDevice succeeded through %zu layer(s)", n);
+                return r;
+            }
+            LogDriver("[WARN] [LAYER] Chained vkCreateDevice failed (VkResult=%d); falling back to direct loader",
+                      int(r));
+            g_layer_chain_active = false;
+        }
+    }
+    return TerminatorCreateDevice(physicalDevice, pCreateInfo, pAllocator, pDevice);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL ChainedGetInstanceProcAddr(
+    VkInstance instance, const char* pName) {
+    if (pName) {
+        if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) {
+            return reinterpret_cast<PFN_vkVoidFunction>(ChainedGetInstanceProcAddr);
+        }
+        if (std::strcmp(pName, "vkCreateInstance") == 0) {
+            return reinterpret_cast<PFN_vkVoidFunction>(ChainedCreateInstance);
+        }
+        if (std::strcmp(pName, "vkCreateDevice") == 0) {
+            return reinterpret_cast<PFN_vkVoidFunction>(ChainedCreateDevice);
+        }
+        if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) {
+            return reinterpret_cast<PFN_vkVoidFunction>(ChainedGetDeviceProcAddr);
+        }
+    }
+    if (g_layer_chain_active && !g_chained_layers.empty() && g_chained_layers[0].gipa) {
+        PFN_vkVoidFunction fn = g_chained_layers[0].gipa(instance, pName);
+        if (fn) return fn;
+    }
+    return g_base_gipa ? g_base_gipa(instance, pName) : nullptr;
+}
 
 DriverRuntimeStatus g_status{};
 
@@ -469,11 +714,27 @@ void UpdatePendingRestartLocked() {
 
 void SetupCustomCompanionLibsAndEnvLocked(const DriverConfig& cfg) {
     const std::string custom_dir = StripTrailingSlash(cfg.driver_dir);
-    if (!custom_dir.empty() && !cfg.layer_names.empty()) {
+    if (!custom_dir.empty() && (!cfg.layer_names.empty() || !cfg.layer_libs.empty())) {
         setenv("VK_LAYER_PATH", custom_dir.c_str(), 1);
         setenv("VK_ADD_LAYER_PATH", custom_dir.c_str(), 1);
         LogDriver("[INFO] [LAYER] Set VK_LAYER_PATH=%s (layers=%s libs=%s)",
                   custom_dir.c_str(), cfg.layer_names.c_str(), cfg.layer_libs.c_str());
+    }
+    // Redirect Layer Helix & Vortek Xclipse cache paths into writable app cacheDir (never /data/local/tmp)
+    if (!g_cache_dir.empty() && !cfg.layer_libs.empty()) {
+        std::error_code ec;
+        const std::string helix_pipe = g_cache_dir + "/helix_cache/pipeline";
+        const std::string helix_tex = g_cache_dir + "/helix_cache/texture";
+        const std::string vortek_dir = g_cache_dir + "/vortek_cache";
+        std::filesystem::create_directories(helix_pipe, ec);
+        std::filesystem::create_directories(helix_tex, ec);
+        std::filesystem::create_directories(vortek_dir, ec);
+        setenv("PERFCACHE_PIPELINE_CACHE_DIR", helix_pipe.c_str(), 0);
+        setenv("PERFCACHE_TEXTURE_CACHE_DIR", helix_tex.c_str(), 0);
+        setenv("PERFCACHE_DRIVER_VERSIONED_CACHE", "1", 0);
+        setenv("VORTEK_XCLIPSE_CACHE_DIR", vortek_dir.c_str(), 0);
+        const std::string vortek_pipe = vortek_dir + "/pipeline.bin";
+        setenv("VORTEK_XCLIPSE_PIPELINE_CACHE_PATH", vortek_pipe.c_str(), 0);
     }
     for (const auto& pair : SplitDelim(cfg.layer_envs, ';')) {
         const size_t eq = pair.find('=');
@@ -492,14 +753,93 @@ void SetupCustomCompanionLibsAndEnvLocked(const DriverConfig& cfg) {
             void* nh = dlopen(nramv_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
             if (nh) {
                 g_nramv_handle = nh;
-                LogDriver("[OK] [NRAMV] Preloaded %s (%lld bytes, handle=%p)",
-                          nramv_path.c_str(), static_cast<long long>(st.st_size), nh);
+                auto p_ver = reinterpret_cast<PFN_nramv_version>(dlsym(nh, "nramv_version"));
+                auto p_init = reinterpret_cast<PFN_nramv_init>(dlsym(nh, "nramv_init"));
+                auto p_prof = reinterpret_cast<PFN_nramv_apply_profile>(dlsym(nh, "nramv_apply_profile"));
+                g_nramv_flush = reinterpret_cast<PFN_nramv_flush>(dlsym(nh, "nramv_flush"));
+                const char* ver_str = p_ver ? p_ver() : "unknown";
+                int init_rc = p_init ? p_init() : -99;
+                int prof_rc = (init_rc == 0 && p_prof) ? p_prof(1) : -99;  // 1 = MEDIUM (meta.json defaultProfile)
+                LogDriver("[OK] [NRAMV] Loaded %s (%lld bytes) v%s init=%d profile(MEDIUM)=%d flush=%s",
+                          nramv_path.c_str(), static_cast<long long>(st.st_size),
+                          ver_str ? ver_str : "unknown", init_rc, prof_rc,
+                          g_nramv_flush ? "ready" : "none");
             } else {
                 const char* err = dlerror();
                 LogDriver("[WARN] [NRAMV] Failed to preload %s: %s",
                           nramv_path.c_str(), err ? err : "unknown");
             }
         }
+    }
+}
+
+void LoadInProcessCustomLayersLocked(const DriverConfig& cfg) {
+    if (cfg.layer_libs.empty() || cfg.driver_dir.empty() || !g_vk_gipa) return;
+    const std::string dir = EnsureTrailingSlash(cfg.driver_dir);
+    for (const auto& lib_name : SplitDelim(cfg.layer_libs, ',')) {
+        if (lib_name.empty()) continue;
+        const std::string full = dir + lib_name;
+        struct stat st{};
+        if (stat(full.c_str(), &st) != 0 || st.st_size <= 0) {
+            LogDriver("[WARN] [LAYER] Layer .so missing: %s", full.c_str());
+            continue;
+        }
+        void* lh = dlopen(full.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!lh) {
+            const char* err = dlerror();
+            LogDriver("[WARN] [LAYER] dlopen(%s) failed: %s", full.c_str(), err ? err : "unknown");
+            continue;
+        }
+        PFN_vkGetInstanceProcAddr lgipa = nullptr;
+        PFN_vkGetDeviceProcAddr lgdpa = nullptr;
+        auto neg_fn = reinterpret_cast<PFN_vkNegotiateLoaderLayerInterfaceVersion>(
+            dlsym(lh, "vkNegotiateLoaderLayerInterfaceVersion"));
+        if (neg_fn) {
+            NegotiateLayerInterface neg{};
+            neg.sType = 1u;  // LAYER_NEGOTIATE_INTERFACE_STRUCT
+            neg.pNext = nullptr;
+            neg.loaderLayerInterfaceVersion = 2u;
+            const VkResult nr = neg_fn(&neg);
+            if (nr == VK_SUCCESS) {
+                lgipa = neg.pfnGetInstanceProcAddr;
+                lgdpa = neg.pfnGetDeviceProcAddr;
+                LogDriver("[OK] [LAYER] Negotiated %s (iface v%u, gipa=%p, gdpa=%p)",
+                          lib_name.c_str(), neg.loaderLayerInterfaceVersion,
+                          reinterpret_cast<void*>(lgipa), reinterpret_cast<void*>(lgdpa));
+            } else {
+                LogDriver("[WARN] [LAYER] vkNegotiateLoaderLayerInterfaceVersion(%s) returned %d",
+                          lib_name.c_str(), int(nr));
+            }
+        }
+        if (!lgipa) {
+            lgipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lh, "vkGetInstanceProcAddr"));
+        }
+        if (!lgdpa) {
+            lgdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(dlsym(lh, "vkGetDeviceProcAddr"));
+        }
+        if (lgipa) {
+            ChainedLayer cl{};
+            cl.handle = lh;
+            cl.lib_name = lib_name;
+            cl.gipa = lgipa;
+            cl.gdpa = lgdpa;
+            g_chained_layers.push_back(std::move(cl));
+        } else {
+            LogDriver("[WARN] [LAYER] %s has no vkGetInstanceProcAddr; unloading", lib_name.c_str());
+            dlclose(lh);
+        }
+    }
+    if (!g_chained_layers.empty()) {
+        g_base_gipa = g_vk_gipa;
+        g_layer_chain_active = true;
+        g_vk_gipa = ChainedGetInstanceProcAddr;
+        if (g_status.active_loader_mode == "Custom (AdrenoTools)") {
+            g_status.active_loader_mode = "Custom (AdrenoTools + Layer)";
+        } else {
+            g_status.active_loader_mode = "Custom Layer (In-Process)";
+        }
+        LogDriver("[OK] [LAYER] Activated in-process Khronos layer chain (%zu layer(s), mode=%s)",
+                  g_chained_layers.size(), g_status.active_loader_mode.c_str());
     }
 }
 
@@ -567,6 +907,13 @@ void LogDriver(const char* fmt, ...) {
 void FlushDriverLog() {
     std::lock_guard<std::mutex> lock(g_log_mutex);
     if (g_driver_log_file) std::fflush(g_driver_log_file);
+}
+
+void OnTrimMemory(int level) {
+    if (g_nramv_flush) {
+        const int rc = g_nramv_flush();
+        LogDriver("[INFO] [NRAMV] onTrimMemory(level=%d) -> nramv_flush() rc=%d", level, rc);
+    }
 }
 
 bool InitLoader() {
@@ -762,6 +1109,10 @@ bool InitLoader() {
                   handle, reinterpret_cast<void*>(gipa), g_status.active_loader_mode.c_str());
     }
 
+    if (attempt_custom && !cfg.layer_libs.empty() && !g_status.auto_fallback_crash_guard && !g_status.custom_load_failed) {
+        LoadInProcessCustomLayersLocked(cfg);
+    }
+
     volkInitializeCustom(g_vk_gipa);
     g_status.loader_initialized = true;
     UpdatePendingRestartLocked();
@@ -787,6 +1138,11 @@ PFN_vkGetInstanceProcAddr GetInstanceProcAddr() {
 
 std::vector<std::string> GetRequestedLayers() {
     std::lock_guard<std::mutex> lock(g_mutex);
+    // When our in-process Khronos layer chain already loaded the package's layer .so directly,
+    // do not pass them to stock libvulkan.so's ppEnabledLayerNames (which ignores VK_LAYER_PATH on Android).
+    if (g_layer_chain_active) {
+        return {};
+    }
     if (!g_status.active_is_custom || g_status.active_cfg.layer_names.empty()) {
         return {};
     }

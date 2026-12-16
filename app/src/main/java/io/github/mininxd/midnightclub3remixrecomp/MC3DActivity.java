@@ -77,6 +77,7 @@ public class MC3DActivity extends SDLActivity {
     private boolean importing;  // the file picker, extraction, or data download is up
     private boolean checking;   // a check asked from the menu is under way
     private View s3StartupOverlay;
+    private final AdvancedOptionsOverlay advancedOptionsOverlay = new AdvancedOptionsOverlay(this);
     private final OnlineClient onlineClient = new OnlineClient();
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
@@ -162,6 +163,7 @@ public class MC3DActivity extends SDLActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        advancedOptionsOverlay.onCreate(savedInstanceState);
         if (!mBrokenLibraries) {
             try {
                 String filesDir = getFilesDir() != null ? getFilesDir().getAbsolutePath() : "";
@@ -217,14 +219,17 @@ public class MC3DActivity extends SDLActivity {
         UpdateChecker.setStartupCheck(this, on);
     }
 
-    // Called via JNI from Main Menu "Advanced Options" (betaver-gated) to launch Miuix Compose settings UI
+    // Called via JNI from Main Menu "Advanced Options" (betaver-gated) to mount Miuix Compose overlay
     public void openAdvancedOptions() {
         runOnUiThread(() -> {
             try {
-                Intent intent = new Intent(this, AdvancedOptionsActivity.class);
-                startActivity(intent);
+                if (mLayout != null && !isFinishing()) {
+                    advancedOptionsOverlay.show(mLayout);
+                } else {
+                    nativeOnAdvancedOptionsClosed();
+                }
             } catch (Throwable t) {
-                Log.e("MC3DR_Driver", "Failed to open AdvancedOptionsActivity", t);
+                Log.e("MC3DR_Driver", "Failed to show AdvancedOptionsOverlay", t);
                 try {
                     nativeOnAdvancedOptionsClosed();
                 } catch (Throwable ignored) {
@@ -233,10 +238,13 @@ public class MC3DActivity extends SDLActivity {
         });
     }
 
-    // Called via JNI or AdvancedOptionsActivity ("Import Driver .zip" button)
+    // Called via JNI or AdvancedOptionsOverlay ("Import Driver .zip" button)
     public void pickCustomDriverZip() {
         runOnUiThread(() -> {
             importing = CustomDriverManager.pickDriverZip(this);
+            if (!importing) {
+                advancedOptionsOverlay.onPickZipCanceled();
+            }
         });
     }
 
@@ -275,6 +283,15 @@ public class MC3DActivity extends SDLActivity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
+        if (advancedOptionsOverlay.isOpen()) {
+            if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) {
+                    advancedOptionsOverlay.handleBackPressed();
+                }
+                return true;
+            }
+            return super.dispatchKeyEvent(e);
+        }
         boolean pad = KeyEvent.isGamepadButton(e.getKeyCode()) || (e.getKeyCode() >= KeyEvent.KEYCODE_DPAD_UP
                 && e.getKeyCode() <= KeyEvent.KEYCODE_DPAD_RIGHT);
         if (pad && loose(e, InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_JOYSTICK)) {
@@ -468,8 +485,15 @@ public class MC3DActivity extends SDLActivity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        advancedOptionsOverlay.onStart();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
+        advancedOptionsOverlay.onResume();
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         resumed = true;
         requestGameAudioFocus();
@@ -562,6 +586,7 @@ public class MC3DActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
+        advancedOptionsOverlay.onDestroy();
         if (audioManager != null && audioDeviceCallback != null) {
             try {
                 audioManager.unregisterAudioDeviceCallback(audioDeviceCallback);
@@ -577,6 +602,7 @@ public class MC3DActivity extends SDLActivity {
 
     @Override
     protected void onPause() {
+        advancedOptionsOverlay.onPause();
         resumed = false;
         if (!mBrokenLibraries) {
             try {
@@ -590,6 +616,7 @@ public class MC3DActivity extends SDLActivity {
 
     @Override
     protected void onStop() {
+        advancedOptionsOverlay.onStop();
         if (!mBrokenLibraries) {
             try {
                 nativeSetAudioPaused(true);
@@ -1119,7 +1146,9 @@ public class MC3DActivity extends SDLActivity {
             importing = false;
             Uri uri = resultCode == RESULT_OK && data != null ? data.getData() : null;
             if (uri != null) {
-                CustomDriverManager.importFromUri(this, uri);
+                CustomDriverManager.importFromUri(this, uri, advancedOptionsOverlay::onDriverImportFinished);
+            } else {
+                advancedOptionsOverlay.onPickZipCanceled();
             }
             return;
         }

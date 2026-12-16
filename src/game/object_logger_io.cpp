@@ -110,6 +110,32 @@ void PutBounded(std::unordered_map<uint32_t, std::string>& map, uint32_t key, co
     map[key] = name;
 }
 
+constexpr bool IsWarnOrErrorSeverity(logfmt::Severity lv) {
+    return lv == logfmt::Severity::Warn ||
+           lv == logfmt::Severity::Error ||
+           lv == logfmt::Severity::Danger;
+}
+
+bool FileHasLegacyOkOrInfo(const char* path) {
+    if (!path || !path[0]) return false;
+    std::FILE* rf = std::fopen(path, "r");
+    if (!rf) return false;
+    char line[512];
+    bool legacy = false;
+    int scanned = 0;
+    while (scanned < 256 && std::fgets(line, sizeof(line), rf)) {
+        ++scanned;
+        if (std::strstr(line, "[OK") != nullptr ||
+            std::strstr(line, "[INFO") != nullptr ||
+            std::strstr(line, "Levels: [INFO") != nullptr) {
+            legacy = true;
+            break;
+        }
+    }
+    std::fclose(rf);
+    return legacy;
+}
+
 }  // namespace
 
 std::mutex& IoMutex() { return g_io_mu; }
@@ -123,12 +149,14 @@ void EnsureOpenLocked() {
         "object_logs.txt",
     };
     const char* chosen = nullptr;
+    bool reset_legacy = false;
     for (const char* path : candidates) {
-        // Fresh log per session (matching app_logs.txt & network_log.txt) so new runs are never
-        // hidden by stale cross-session dedup hashes from older builds.
+        const bool had_legacy = FileHasLegacyOkOrInfo(path);
+        // Always start a clean WARN/ERROR-only log (replacing any legacy file containing OK/INFO)
         g_fp = std::fopen(path, "w");
         if (g_fp) {
             chosen = path;
+            reset_legacy = had_legacy;
             break;
         }
     }
@@ -143,10 +171,9 @@ void EnsureOpenLocked() {
     g_persisted_keys.clear();
 
     std::fprintf(g_fp, "=== MC3D-Remix Android 3D Object, Particle, Neon & Audio Accuracy Log ===\n");
+    std::fprintf(g_fp, "# Mode: WARN and ERROR only (INFO and OK filtered out)\n");
     std::fprintf(g_fp, "# Format: [SSSSS.MMM] [LEVEL ] [SECTION] key=value ...\n");
-    std::fprintf(g_fp, "# Levels: [INFO  ] asset/summary  [OK    ] clean draw  [WARN  ] minor  [ERROR ] broken draw  [DANGER] critical\n");
-    std::fprintf(g_fp, "# Sections: [LOAD_MOD] [LOAD_TEX] [PAGE_TEX] [PAGE_SHDR] [OBJ3D] [UI2D] [NEON] [PARTICLE] [RENDER_AUDIT] [AUDIO_VOICE] [AUDIO_PITCH] [AUDIO_WARN] [AUDIO_ERROR] [ONLINE_EVENT] [ONLINE_WARN] [SUMMARY] [RENDER_SUMMARY] [AUDIO_SUMMARY] [ONLINE_SUMMARY]\n");
-    std::fprintf(g_fp, "# Filter examples: grep '\\[NEON' / grep '\\[PARTICLE' / grep '\\[AUDIO' / grep '\\[ERROR' / grep '\\[WARN'\n\n");
+    std::fprintf(g_fp, "# Levels: [WARN  ] minor  [ERROR ] broken draw/audio  [DANGER] critical\n\n");
 
     const std::time_t now = std::time(nullptr);
     std::tm tm_buf{};
@@ -156,10 +183,12 @@ void EnsureOpenLocked() {
     }
     std::fprintf(g_fp, "=== SESSION START %s ===\n", ts);
     std::fflush(g_fp);
-    LOGR("[OK] object_logs: opened %s (fresh session log)", chosen);
+    LOGR("[OK] object_logs: opened %s (%s, WARN/ERROR only)",
+         chosen, reset_legacy ? "reset legacy OK/INFO file" : "fresh session log");
 }
 
 void WriteRawBodyLocked(logfmt::Severity lv, bool flush_now, const char* body) {
+    if (!IsWarnOrErrorSeverity(lv)) return;
     if (!g_fp || !body) return;
     char prefix[32];
     logfmt::FormatPrefix(lv, prefix, sizeof(prefix));
@@ -175,7 +204,7 @@ void WriteRawBodyLocked(logfmt::Severity lv, bool flush_now, const char* body) {
 
 void WriteLineVLocked(logfmt::Severity lv, bool flush_now, const char* fmt, va_list ap) {
     EnsureOpenLocked();
-    if (!g_fp) return;
+    if (!IsWarnOrErrorSeverity(lv) || !g_fp) return;
     char body[2048];
     std::vsnprintf(body, sizeof(body), fmt, ap);
     WriteRawBodyLocked(lv, flush_now, body);
@@ -190,7 +219,7 @@ void WriteLineLocked(logfmt::Severity lv, bool flush_now, const char* fmt, ...) 
 
 bool WriteUniqueLineLocked(logfmt::Severity lv, bool flush_now, const char* fmt, ...) {
     EnsureOpenLocked();
-    if (!g_fp) return false;
+    if (!IsWarnOrErrorSeverity(lv) || !g_fp) return false;
     char body[2048];
     va_list ap;
     va_start(ap, fmt);

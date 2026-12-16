@@ -8283,6 +8283,7 @@ void RequestLowMemoryTrim() {
 }  // namespace gpu
 
 extern "C" JNIEXPORT void JNICALL
-Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeOnTrimMemory(JNIEnv*, jclass, jint) {
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeOnTrimMemory(JNIEnv*, jclass, jint level) {
     gpu::RequestLowMemoryTrim();
+    vkdrv::OnTrimMemory(static_cast<int>(level));
 }

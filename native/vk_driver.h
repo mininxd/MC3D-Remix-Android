@@ -101,6 +101,7 @@ void OnSwapchainCreated(uint32_t width,
 // Thread-safe timestamped logging directly to driver_log.txt (flushed immediately).
 void LogDriver(const char* fmt, ...);
 void FlushDriverLog();
+void OnTrimMemory(int level);
 
 // Live driver status & Advanced Options overlay controls.
 DriverRuntimeStatus GetStatus();
