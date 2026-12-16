@@ -316,9 +316,10 @@ final class CustomDriverManager {
                 Log.e(TAG, "nativeOnCustomDriverImported failed", t);
             }
 
+            final String fSlug = folderSlug;
             activity.runOnUiThread(() -> Toast.makeText(
                     activity,
-                    "Saved to mc3dr/drivers/" + folderSlug + " — tap Apply & Restart",
+                    "Saved to mc3dr/drivers/" + fSlug + " — tap Apply & Restart",
                     Toast.LENGTH_LONG).show());
         } catch (Throwable t) {
             Log.e(TAG, "Driver import failed", t);
