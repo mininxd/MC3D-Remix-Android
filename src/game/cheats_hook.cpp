@@ -1544,7 +1544,9 @@ void UpdateTouchTelemetry() {
         // Native vehCarSim::GetAirTime() (sub_00120A10) reads float [veh_phys + 0x154] (seconds off ground;
         // MC3's own jump camera triggers at 0.25s). Works identically in Single-Player and Online Cruise.
         if (veh_phys && safe_mem::CanAccess(veh_phys + 0x154u, 4u)) {
-            const float air_sec = ReadGuestFloat(veh_phys + 0x154u, 0.0f);
+            const uint32_t air_bits = kernel::R32(veh_phys + 0x154u);
+            float air_sec = 0.0f;
+            std::memcpy(&air_sec, &air_bits, sizeof(air_sec));
             raw_airborne = std::isfinite(air_sec) && (air_sec >= 0.18f);
         }
         // Native cityPVS height-fallback flag (sub_000A1140 @ 0x000A19E1): [cityPVS + vp0 + 0x34] == 1
@@ -1704,8 +1706,11 @@ void UpdateTouchTelemetry() {
             s_prop_fade_scale += (target_fade - s_prop_fade_scale) * alpha;
             s_prop_cull_scale += (target_cull - s_prop_cull_scale) * alpha;
         }
-        WriteGuestFloat(0x004B2680u, s_prop_fade_scale);
-        WriteGuestFloat(0x004B2684u, s_prop_cull_scale);
+        uint32_t fade_bits = 0u, cull_bits = 0u;
+        std::memcpy(&fade_bits, &s_prop_fade_scale, sizeof(fade_bits));
+        std::memcpy(&cull_bits, &s_prop_cull_scale, sizeof(cull_bits));
+        kernel::W32(0x004B2680u, fade_bits);
+        kernel::W32(0x004B2684u, cull_bits);
     }
     static uint64_t s_gameplay_enter_ms = 0u;
     if (ctx != UiContext::Gameplay || race_intro || race_countdown) {
