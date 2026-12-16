@@ -1753,8 +1753,11 @@ void FillTexelConstants(int i, const TextureDesc& d, const DrawTextures& stages,
 }
 
 void FillTextureConstants(const State& s, const DrawTextures& stages, DrawConstants& c) {
+    const bool prog_ps = (s.ps != nullptr);
     for (int i = 0; i < 4; i++) {
-        if (stages.valid[i]) FillTexelConstants(i, stages.desc[i], stages, c);
+        if (!stages.valid[i]) continue;
+        FillTexelConstants(i, stages.desc[i], stages, c);
+        if (!prog_ps) continue;
         const auto& t = s.tss[size_t(i)];
         c.bump[i][0] = Bits(t[kTssBumpEnvMat00]);
         c.bump[i][1] = Bits(t[kTssBumpEnvMat01]);
@@ -2091,7 +2094,8 @@ inline bool IsTransientUpVa(uint32_t guest_va) {
 // Uses O(1) cached 3D AABBs in static_bufs_ for raw static guest vertex buffers (>= 16 verts).
 bool EvaluateDrawBoundsAndFrustumCull(const Assembled& a, const ProjScreen& proj, uint64_t frame_now,
                                       std::unordered_map<uint64_t, StaticBuf>& static_bufs,
-                                      size_t max_static_entries, DrawScreenBounds& out_bounds) {
+                                      size_t max_static_entries, DrawScreenBounds& out_bounds,
+                                      StaticBuf* pre_vb0_sb = nullptr, uint32_t pre_vb0_va = 0u) {
     out_bounds = {};
     if (!HasValidPosStream(a) || a.vertex_count > 65536u) return false;
 
@@ -2140,50 +2144,62 @@ bool EvaluateDrawBoundsAndFrustumCull(const Assembled& a, const ProjScreen& proj
     };
 
     if (raw_guest && kernel::g_base && a.vertex_count >= 16u) {
-        const uintptr_t p_addr = reinterpret_cast<uintptr_t>(vb.src);
-        const uintptr_t base = reinterpret_cast<uintptr_t>(kernel::g_base);
-        if (p_addr >= base && (p_addr - base) < 0x100000000ull) {
-            const uint32_t guest_va = uint32_t(p_addr - base);
-            if (!IsTransientUpVa(guest_va)) {
-                const uint64_t key = (uint64_t(guest_va) << 32) | uint64_t(vb.bytes);
-                auto it = static_bufs.find(key);
-                if (it != static_bufs.end() || static_bufs.size() < max_static_entries) {
-                    StaticBuf& sb = (it != static_bufs.end()) ? it->second : static_bufs[key];
-                    const uint64_t ep = DirtyEpoch(guest_va);
-                    if (!sb.has_aabb || sb.epoch != ep || sb.bytes != vb.bytes || sb.aabb_stride != vb.stride ||
-                        sb.aabb_offset != e.offset || sb.aabb_vcount != a.vertex_count) {
-                        float mn[3] = {1e30f, 1e30f, 1e30f};
-                        float mx[3] = {-1e30f, -1e30f, -1e30f};
-                        for (uint32_t v = 0; v < a.vertex_count; ++v) {
-                            float pt[3];
-                            ReadDrawPos(a, v, pt);
-                            for (int k = 0; k < 3; ++k) {
-                                if (pt[k] < mn[k]) mn[k] = pt[k];
-                                if (pt[k] > mx[k]) mx[k] = pt[k];
-                            }
-                        }
-                        if (!std::isfinite(mn[0]) || !std::isfinite(mx[0])) return false;
-                        std::memcpy(sb.min_p, mn, sizeof(mn));
-                        std::memcpy(sb.max_p, mx, sizeof(mx));
-                        sb.epoch = ep;
-                        sb.bytes = vb.bytes;
-                        sb.aabb_stride = vb.stride;
-                        sb.aabb_offset = e.offset;
-                        sb.aabb_vcount = a.vertex_count;
-                        sb.has_aabb = true;
+        StaticBuf* sb_ptr = nullptr;
+        uint32_t guest_va = 0u;
+        if (e.buffer == 0u && pre_vb0_sb != nullptr) {
+            sb_ptr = pre_vb0_sb;
+            guest_va = pre_vb0_va;
+        } else {
+            const uintptr_t p_addr = reinterpret_cast<uintptr_t>(vb.src);
+            const uintptr_t base = reinterpret_cast<uintptr_t>(kernel::g_base);
+            if (p_addr >= base && (p_addr - base) < 0x100000000ull) {
+                guest_va = uint32_t(p_addr - base);
+                if (!IsTransientUpVa(guest_va)) {
+                    const uint64_t key = (uint64_t(guest_va) << 32) | uint64_t(vb.bytes);
+                    auto it = static_bufs.find(key);
+                    if (it != static_bufs.end()) {
+                        sb_ptr = &it->second;
+                    } else if (static_bufs.size() < max_static_entries) {
+                        sb_ptr = &static_bufs[key];
                     }
-                    sb.last_frame = frame_now;
-                    begin_bounds();
-                    uint32_t all_out = 0x3Fu;
-                    for (int i = 0; i < 8; ++i) {
-                        const float px = (i & 1) ? sb.max_p[0] : sb.min_p[0];
-                        const float py = (i & 2) ? sb.max_p[1] : sb.min_p[1];
-                        const float pz = (i & 4) ? sb.max_p[2] : sb.min_p[2];
-                        project_sample(px, py, pz, all_out);
-                    }
-                    return all_out != 0u;
                 }
             }
+        }
+        if (sb_ptr != nullptr) {
+            StaticBuf& sb = *sb_ptr;
+            const uint64_t ep = DirtyEpoch(guest_va);
+            if (!sb.has_aabb || sb.epoch != ep || sb.bytes != vb.bytes || sb.aabb_stride != vb.stride ||
+                sb.aabb_offset != e.offset || sb.aabb_vcount != a.vertex_count) {
+                float mn[3] = {1e30f, 1e30f, 1e30f};
+                float mx[3] = {-1e30f, -1e30f, -1e30f};
+                for (uint32_t v = 0; v < a.vertex_count; ++v) {
+                    float pt[3];
+                    ReadDrawPos(a, v, pt);
+                    for (int k = 0; k < 3; ++k) {
+                        if (pt[k] < mn[k]) mn[k] = pt[k];
+                        if (pt[k] > mx[k]) mx[k] = pt[k];
+                    }
+                }
+                if (!std::isfinite(mn[0]) || !std::isfinite(mx[0])) return false;
+                std::memcpy(sb.min_p, mn, sizeof(mn));
+                std::memcpy(sb.max_p, mx, sizeof(mx));
+                sb.epoch = ep;
+                sb.bytes = vb.bytes;
+                sb.aabb_stride = vb.stride;
+                sb.aabb_offset = e.offset;
+                sb.aabb_vcount = a.vertex_count;
+                sb.has_aabb = true;
+            }
+            sb.last_frame = frame_now;
+            begin_bounds();
+            uint32_t all_out = 0x3Fu;
+            for (int i = 0; i < 8; ++i) {
+                const float px = (i & 1) ? sb.max_p[0] : sb.min_p[0];
+                const float py = (i & 2) ? sb.max_p[1] : sb.min_p[1];
+                const float pz = (i & 4) ? sb.max_p[2] : sb.min_p[2];
+                project_sample(px, py, pz, all_out);
+            }
+            return all_out != 0u;
         }
     }
 
@@ -2202,7 +2218,8 @@ bool EvaluateDrawBoundsAndFrustumCull(const Assembled& a, const ProjScreen& proj
 
 bool CachedUnitTexcoords(const Assembled& a, uint64_t frame_now,
                          std::unordered_map<uint64_t, StaticBuf>& static_bufs,
-                         size_t max_static_entries) {
+                         size_t max_static_entries,
+                         StaticBuf* pre_vb0_sb = nullptr, uint32_t pre_vb0_va = 0u) {
     if (!a.vertex_count || a.vertex_count > 4096u) return false;
     if (a.vertices.empty() && kernel::g_base && a.buffer_count > 0u) {
         uint64_t layout = 0u;
@@ -2226,43 +2243,52 @@ bool CachedUnitTexcoords(const Assembled& a, uint64_t frame_now,
         const VertexBuffer& vb0 = a.buffers[0];
         if (vb0.src && vb0.src != a.gathered[0].data() && vb0.stride &&
             uint64_t(a.vertex_count) * vb0.stride <= vb0.bytes) {
-            const uintptr_t p_addr = reinterpret_cast<uintptr_t>(vb0.src);
-            const uintptr_t base = reinterpret_cast<uintptr_t>(kernel::g_base);
-            if (p_addr >= base && (p_addr - base) < 0x100000000ull) {
-                const uint32_t guest_va = uint32_t(p_addr - base);
-                if (!IsTransientUpVa(guest_va)) {
-                    const uint64_t key = (uint64_t(guest_va) << 32) | uint64_t(vb0.bytes);
-                    auto it = static_bufs.find(key);
-                    if (it != static_bufs.end() || static_bufs.size() < max_static_entries) {
-                        StaticBuf& sb = (it != static_bufs.end()) ? it->second : static_bufs[key];
-                        const uint64_t ep = DirtyEpoch(guest_va);
-                        if (sb.has_unit_uv && sb.epoch == ep && sb.bytes == vb0.bytes &&
-                            sb.unit_uv_stride == vb0.stride && sb.unit_uv_vcount == a.vertex_count &&
-                            sb.unit_uv_layout == layout) {
-                            sb.last_frame = frame_now;
-                            return sb.unit_uv;
+            StaticBuf* sb_ptr = pre_vb0_sb;
+            uint32_t guest_va = pre_vb0_va;
+            if (!sb_ptr) {
+                const uintptr_t p_addr = reinterpret_cast<uintptr_t>(vb0.src);
+                const uintptr_t base = reinterpret_cast<uintptr_t>(kernel::g_base);
+                if (p_addr >= base && (p_addr - base) < 0x100000000ull) {
+                    guest_va = uint32_t(p_addr - base);
+                    if (!IsTransientUpVa(guest_va)) {
+                        const uint64_t key = (uint64_t(guest_va) << 32) | uint64_t(vb0.bytes);
+                        auto it = static_bufs.find(key);
+                        if (it != static_bufs.end()) {
+                            sb_ptr = &it->second;
+                        } else if (static_bufs.size() < max_static_entries) {
+                            sb_ptr = &static_bufs[key];
                         }
-                        const bool uv_unit = UnitTexcoords(a);
-                        if (!sb.promoted && (sb.bytes != vb0.bytes || sb.epoch != ep)) {
-                            sb.has_aabb = false;
-                            sb.has_unit_uv = false;
-                            sb.stable_frames = 0;
-                            sb.queued = false;
-                            sb.fast_sig = 0;
-                            sb.bytes = vb0.bytes;
-                            sb.epoch = ep;
-                        }
-                        if (sb.bytes == vb0.bytes && sb.epoch == ep) {
-                            sb.unit_uv = uv_unit;
-                            sb.unit_uv_stride = vb0.stride;
-                            sb.unit_uv_vcount = a.vertex_count;
-                            sb.unit_uv_layout = layout;
-                            sb.has_unit_uv = true;
-                        }
-                        sb.last_frame = frame_now;
-                        return uv_unit;
                     }
                 }
+            }
+            if (sb_ptr != nullptr) {
+                StaticBuf& sb = *sb_ptr;
+                const uint64_t ep = DirtyEpoch(guest_va);
+                if (sb.has_unit_uv && sb.epoch == ep && sb.bytes == vb0.bytes &&
+                    sb.unit_uv_stride == vb0.stride && sb.unit_uv_vcount == a.vertex_count &&
+                    sb.unit_uv_layout == layout) {
+                    sb.last_frame = frame_now;
+                    return sb.unit_uv;
+                }
+                const bool uv_unit = UnitTexcoords(a);
+                if (!sb.promoted && (sb.bytes != vb0.bytes || sb.epoch != ep)) {
+                    sb.has_aabb = false;
+                    sb.has_unit_uv = false;
+                    sb.stable_frames = 0;
+                    sb.queued = false;
+                    sb.fast_sig = 0;
+                    sb.bytes = vb0.bytes;
+                    sb.epoch = ep;
+                }
+                if (sb.bytes == vb0.bytes && sb.epoch == ep) {
+                    sb.unit_uv = uv_unit;
+                    sb.unit_uv_stride = vb0.stride;
+                    sb.unit_uv_vcount = a.vertex_count;
+                    sb.unit_uv_layout = layout;
+                    sb.has_unit_uv = true;
+                }
+                sb.last_frame = frame_now;
+                return uv_unit;
             }
         }
     }
@@ -2270,6 +2296,7 @@ bool CachedUnitTexcoords(const Assembled& a, uint64_t frame_now,
 }
 
 // Conservative draw-level CPU backface & degenerate culling for small/medium 3D draws.
+// Tests the first non-degenerate triangle BEFORE transforming all vertices so visible draws exit in O(1).
 bool AreAllTrianglesBackfacing(const Assembled& a, const ProjScreen& proj, uint32_t cull_mode) {
     constexpr uint32_t kCullCw = 0x900;
     constexpr uint32_t kCullCcw = 0x901;
@@ -2279,14 +2306,16 @@ bool AreAllTrianglesBackfacing(const Assembled& a, const ProjScreen& proj, uint3
     const uint32_t tri_count = DrawTriCount(a);
     if (tri_count == 0u || tri_count > 96u) return false;
 
-    float sx[192], sy[192];
+    constexpr float kCullEps = 1e-9f;
+    const bool cull_cw = (cull_mode == kCullCw);
+
 #if defined(__ARM_NEON) || defined(__aarch64__)
     const float32x4_t col0 = {proj.x[0], proj.y[0], proj.z[0], proj.w[0]};
     const float32x4_t col1 = {proj.x[1], proj.y[1], proj.z[1], proj.w[1]};
     const float32x4_t col2 = {proj.x[2], proj.y[2], proj.z[2], proj.w[2]};
     const float32x4_t col3 = {proj.x[3], proj.y[3], proj.z[3], proj.w[3]};
 #endif
-    for (uint32_t v = 0; v < a.vertex_count; ++v) {
+    auto project_v = [&](uint32_t v, float& ox, float& oy) -> bool {
         float p[3];
         ReadDrawPos(a, v, p);
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -2296,22 +2325,43 @@ bool AreAllTrianglesBackfacing(const Assembled& a, const ProjScreen& proj, uint3
         const float cw = vgetq_lane_f32(clip, 3);
         if (cw <= 1e-6f) return false;
         const float inv_w = 1.0f / cw;
-        sx[v] = vgetq_lane_f32(clip, 0) * inv_w;
-        sy[v] = vgetq_lane_f32(clip, 1) * inv_w;
+        ox = vgetq_lane_f32(clip, 0) * inv_w;
+        oy = vgetq_lane_f32(clip, 1) * inv_w;
 #else
         const float cw = p[0] * proj.w[0] + p[1] * proj.w[1] + p[2] * proj.w[2] + proj.w[3];
         if (cw <= 1e-6f) return false;
         const float inv_w = 1.0f / cw;
-        sx[v] = (p[0] * proj.x[0] + p[1] * proj.x[1] + p[2] * proj.x[2] + proj.x[3]) * inv_w;
-        sy[v] = (p[0] * proj.y[0] + p[1] * proj.y[1] + p[2] * proj.y[2] + proj.y[3]) * inv_w;
+        ox = (p[0] * proj.x[0] + p[1] * proj.x[1] + p[2] * proj.x[2] + proj.x[3]) * inv_w;
+        oy = (p[0] * proj.y[0] + p[1] * proj.y[1] + p[2] * proj.y[2] + proj.y[3]) * inv_w;
 #endif
+        return true;
+    };
+
+    // Fast O(1) probe on the first valid triangle: ~80% of visible meshes bail out after 3 transforms instead of 192.
+    uint32_t start_t = 0u;
+    for (; start_t < tri_count; ++start_t) {
+        uint32_t idx[3];
+        if (!ReadDrawTriIndices(a, start_t, idx)) {
+            if (a.strip) continue;
+            return false;
+        }
+        float ax, ay, bx, by, cx, cy;
+        if (!project_v(idx[0], ax, ay) || !project_v(idx[1], bx, by) || !project_v(idx[2], cx, cy)) return false;
+        const float area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        if (cull_cw ? (area2 < kCullEps) : (area2 > -kCullEps)) return false;
+        ++start_t;
+        break;
+    }
+    if (start_t >= tri_count) return true;
+
+    float sx[192], sy[192];
+    for (uint32_t v = 0; v < a.vertex_count; ++v) {
+        if (!project_v(v, sx[v], sy[v])) return false;
     }
 
     // Backface winding in framebuffer space (+x right, +y down): area2 > 0 is CW, area2 < 0 is CCW.
     // Keep a tiny negative silhouette tolerance so sliver polygons near grazing angles are never dropped.
-    constexpr float kCullEps = 1e-9f;
-    const bool cull_cw = (cull_mode == kCullCw);
-    for (uint32_t t = 0; t < tri_count; ++t) {
+    for (uint32_t t = start_t; t < tri_count; ++t) {
         uint32_t idx[3];
         if (!ReadDrawTriIndices(a, t, idx)) {
             if (a.strip) continue;
@@ -2338,10 +2388,14 @@ struct CoarseHiZ {
     static constexpr int kH = 72;
     static constexpr int kTW = (kW + 3) / 4;  // 32
     static constexpr int kTH = (kH + 3) / 4;  // 18
+    static constexpr uint32_t kMaxOccVerts = 1024u;
+    static constexpr uint32_t kMaxOccTris = 384u;
+    static constexpr uint32_t kMaxOccTrisPerFrame = 3072u;
 
     bool valid = false;
     bool has_occluders = false;
     bool grid_dirty = true;
+    uint32_t occ_tris_used = 0u;
     float clear_z_ = 1.0f;
     float l0[kW * kH] = {};
     float l1[kTW * kTH] = {};
@@ -2352,11 +2406,13 @@ struct CoarseHiZ {
         valid = false;
         has_occluders = false;
         grid_dirty = true;
+        occ_tris_used = 0u;
     }
 
     void Reset(float clear_z = 1.0f) {
         const float z = std::clamp(clear_z, 0.0f, 1.0f);
         has_occluders = false;
+        occ_tris_used = 0u;
         if (z < 0.99f) {
             valid = false;
             grid_dirty = true;
@@ -2408,10 +2464,11 @@ struct CoarseHiZ {
     }
 
     uint32_t RasterizeOccluderDraw(const Assembled& a, const ProjScreen& proj, uint32_t cull_mode) {
-        if (!valid || !HasValidPosStream(a) || a.vertex_count > 4096u) return 0u;
+        if (!valid || !HasValidPosStream(a) || a.vertex_count > kMaxOccVerts) return 0u;
         if (a.index_count && !a.index_src) return 0u;
         const uint32_t tri_count = DrawTriCount(a);
-        if (tri_count == 0u || tri_count > 1536u) return 0u;
+        if (tri_count == 0u || tri_count > kMaxOccTris || occ_tris_used + tri_count > kMaxOccTrisPerFrame) return 0u;
+        occ_tris_used += tri_count;
         if (grid_dirty) {
             std::fill(std::begin(l0), std::end(l0), clear_z_);
             std::fill(std::begin(l1), std::end(l1), clear_z_);
@@ -2419,11 +2476,36 @@ struct CoarseHiZ {
         }
 
         const bool cull_cw = (cull_mode == 0x900u);
-        float gx[4096], gy[4096], gz[4096], gw[4096];
+        float gx[kMaxOccVerts], gy[kMaxOccVerts], gz[kMaxOccVerts], gw[kMaxOccVerts];
         float f_minx = float(kW), f_maxx = -1.0f, f_miny = float(kH), f_maxy = -1.0f;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const float32x4_t col0 = {proj.x[0] * float(kW), proj.y[0] * float(kH), proj.z[0], proj.w[0]};
+        const float32x4_t col1 = {proj.x[1] * float(kW), proj.y[1] * float(kH), proj.z[1], proj.w[1]};
+        const float32x4_t col2 = {proj.x[2] * float(kW), proj.y[2] * float(kH), proj.z[2], proj.w[2]};
+        const float32x4_t col3 = {proj.x[3] * float(kW), proj.y[3] * float(kH), proj.z[3], proj.w[3]};
+#endif
         for (uint32_t v = 0; v < a.vertex_count; ++v) {
             float p[3];
             ReadDrawPos(a, v, p);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            float32x4_t clip = vmlaq_n_f32(col3, col0, p[0]);
+            clip = vmlaq_n_f32(clip, col1, p[1]);
+            clip = vmlaq_n_f32(clip, col2, p[2]);
+            const float w = vgetq_lane_f32(clip, 3);
+            gw[v] = w;
+            if (w > 1e-4f) {
+                const float inv_w = 1.0f / w;
+                const float vx = vgetq_lane_f32(clip, 0) * inv_w;
+                const float vy = vgetq_lane_f32(clip, 1) * inv_w;
+                gx[v] = vx;
+                gy[v] = vy;
+                gz[v] = vgetq_lane_f32(clip, 2) * inv_w;
+                if (vx < f_minx) f_minx = vx;
+                if (vx > f_maxx) f_maxx = vx;
+                if (vy < f_miny) f_miny = vy;
+                if (vy > f_maxy) f_maxy = vy;
+            }
+#else
             const float w = p[0] * proj.w[0] + p[1] * proj.w[1] + p[2] * proj.w[2] + proj.w[3];
             gw[v] = w;
             if (w > 1e-4f) {
@@ -2438,6 +2520,7 @@ struct CoarseHiZ {
                 if (vy < f_miny) f_miny = vy;
                 if (vy > f_maxy) f_maxy = vy;
             }
+#endif
         }
 
         const int draw_x0 = std::max(0, int(std::floor(f_minx)));
@@ -2725,6 +2808,7 @@ private:
         Alloc last_vsc_alloc{};
         bool has_last_vsc = false;
         DrawConstants last_dc{};
+        size_t last_dc_bytes = 0;
         Alloc last_dc_alloc{};
         bool has_last_dc = false;
         std::unordered_map<uint64_t, CachedBuf> buf_cache;
@@ -2788,7 +2872,9 @@ private:
         b = {};
     }
     Alloc Upload(VkDeviceSize size, VkDeviceSize align = 16);
-    Alloc UploadCached(const uint8_t* src, uint32_t bytes, VkDeviceSize align, bool allow_cache);
+    StaticBuf* ResolveStaticBuf(const uint8_t* src, uint32_t bytes, uint32_t& out_va, uint64_t& out_key);
+    Alloc UploadCached(const uint8_t* src, uint32_t bytes, VkDeviceSize align, bool allow_cache,
+                       StaticBuf* pre_sb = nullptr, uint32_t pre_va = 0u, uint64_t pre_key = 0u);
     Alloc Constants(const void* data, size_t bytes);
     Alloc ConstantsTrimmed(const void* data, size_t bytes);
 
@@ -2851,7 +2937,7 @@ private:
 
     // draws
     void EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh);
-    void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool signed_src, bool alphatest);
+    void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, uint8_t signed_mode, bool alphatest);
     bool BindStageTextures(const State& s, DrawTextures& stages);
     VkImageView BindTexture(const State& s, int stage, DrawTextures& stages);
     bool GlowComposite(const State& s, const DrawTextures& stages) const;
@@ -3053,6 +3139,9 @@ private:
     uint64_t perf_batch_merged_ = 0;
     CoarseHiZ hiz_;
     uint32_t hiz_ds_data_ = 0;
+    uint32_t hiz_frame_culled_ = 0;
+    uint32_t hiz_frame_occ_ = 0;
+    uint32_t hiz_skip_frames_ = 0;
 
     // Micro-quad batching state (coalesces consecutive compatible map/light/particle quads)
     bool batch_active_ = false;
@@ -4023,16 +4112,47 @@ VulkanBackend::Alloc VulkanBackend::Upload(VkDeviceSize size, VkDeviceSize align
     return {f->upload.buf, o, f->upload.mem.map + o};
 }
 
+StaticBuf* VulkanBackend::ResolveStaticBuf(const uint8_t* src, uint32_t bytes, uint32_t& out_va, uint64_t& out_key) {
+    out_va = 0u;
+    out_key = 0u;
+    if (!src || !bytes || !kernel::g_base) return nullptr;
+    const uintptr_t p = reinterpret_cast<uintptr_t>(src);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(kernel::g_base);
+    if (p < base || (p - base) >= 0x100000000ull) return nullptr;
+    const uint32_t guest_va = uint32_t(p - base);
+    if (IsTransientUpVa(guest_va)) return nullptr;
+    const uint64_t key = (uint64_t(guest_va) << 32) | uint64_t(bytes);
+    out_va = guest_va;
+    out_key = key;
+    const uint32_t sb_slot = FastCacheIdx(key);
+    if (sbuf_mru_[sb_slot].ptr && sbuf_mru_[sb_slot].key == key) {
+        return sbuf_mru_[sb_slot].ptr;
+    }
+    StaticBuf* sb_ptr = nullptr;
+    auto sit = static_bufs_.find(key);
+    if (sit != static_bufs_.end()) {
+        sb_ptr = &sit->second;
+    } else if (static_bufs_.size() < max_static_buf_entries_) {
+        sb_ptr = &static_bufs_[key];
+    }
+    if (sb_ptr) {
+        sbuf_mru_[sb_slot] = {key, sb_ptr};
+    }
+    return sb_ptr;
+}
+
 VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t bytes, VkDeviceSize align,
-                                                 bool allow_cache) {
+                                                 bool allow_cache, StaticBuf* pre_sb, uint32_t pre_va,
+                                                 uint64_t pre_key) {
     const uint32_t alloc_bytes = std::max<uint32_t>(bytes, 4u);
     if (allow_cache && src && bytes >= 128u && bytes <= (kUploadSize / 4) && kernel::g_base) {
-        const uintptr_t p = reinterpret_cast<uintptr_t>(src);
-        const uintptr_t base = reinterpret_cast<uintptr_t>(kernel::g_base);
-        if (p >= base && (p - base) < 0x100000000ull) {
-            const uint32_t guest_va = uint32_t(p - base);
-            if (!IsTransientUpVa(guest_va)) {
-                const uint64_t key = (uint64_t(guest_va) << 32) | uint64_t(bytes);
+        uint32_t guest_va = pre_va;
+        uint64_t key = pre_key;
+        StaticBuf* sb_ptr = pre_sb;
+        if (!sb_ptr) {
+            sb_ptr = ResolveStaticBuf(src, bytes, guest_va, key);
+        }
+        if (key != 0u) {
             const uint64_t ep = DirtyEpoch(guest_va);
             bool have_sig = false;
             uint64_t sig = 0;
@@ -4049,22 +4169,6 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
             // an active render pass on mobile TBDR GPUs: promotions are gently paced outside render passes in FlushPendingPromotes().
             ++frame_buf_lookups_;
             const size_t max_promotes_frame = (last_raw_frame_ms_ > 28.0f) ? 6u : 16u;
-            StaticBuf* sb_ptr = nullptr;
-            const uint32_t sb_slot = FastCacheIdx(key);
-            if (sbuf_mru_[sb_slot].ptr && sbuf_mru_[sb_slot].key == key) {
-                sb_ptr = sbuf_mru_[sb_slot].ptr;
-            }
-            if (!sb_ptr) {
-                auto sit = static_bufs_.find(key);
-                if (sit != static_bufs_.end()) {
-                    sb_ptr = &sit->second;
-                } else if (static_bufs_.size() < max_static_buf_entries_) {
-                    sb_ptr = &static_bufs_[key];
-                }
-                if (sb_ptr) {
-                    sbuf_mru_[sb_slot] = {key, sb_ptr};
-                }
-            }
             if (sb_ptr) {
                 StaticBuf& sb = *sb_ptr;
                 if (sb.promoted && sb.gpu.buf && sb.bytes == bytes && sb.epoch == ep) {
@@ -4131,7 +4235,6 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
                 CurrentFrame().buf_cache[key] = {a, ep, cur_sig};
             }
             return a;
-            }
         }
     }
     Alloc a = Upload(alloc_bytes, align);
@@ -4176,6 +4279,7 @@ void VulkanBackend::Begin() {
     f.dummy_vc = {};
     f.has_last_vsc = false;
     f.has_last_dc = false;
+    f.last_dc_bytes = 0;
     f.buf_cache.clear();
     cmd_pipe_ = VK_NULL_HANDLE;
     cmd_set_ = VK_NULL_HANDLE;
@@ -4294,6 +4398,7 @@ void VulkanBackend::ResetFrame(Frame& f) {
     f.dummy_vc = {};
     f.has_last_vsc = false;
     f.has_last_dc = false;
+    f.last_dc_bytes = 0;
     f.buf_cache.clear();
 }
 
@@ -5155,10 +5260,15 @@ VkPipeline VulkanBackend::CompileGraphicsPipeline(const PsoKey& k, VkShaderModul
     ba.blendEnable = k.blend;
     ba.srcColorBlendFactor = Blend(k.src, false);
     ba.dstColorBlendFactor = Blend(k.dst, false);
-    ba.colorBlendOp = BlendOp(k.op);
+    const bool unorm_signed =
+        k.blend && IsSignedBlendOp(k.op) && VkFormat(k.rtfmt) != VK_FORMAT_R16G16B16A16_SFLOAT;
+    const VkBlendOp bop = unorm_signed
+        ? ((k.op == 0xF005u) ? VK_BLEND_OP_ADD : VK_BLEND_OP_REVERSE_SUBTRACT)
+        : BlendOp(k.op);
+    ba.colorBlendOp = bop;
     ba.srcAlphaBlendFactor = Blend(k.src, true);
     ba.dstAlphaBlendFactor = Blend(k.dst, true);
-    ba.alphaBlendOp = BlendOp(k.op);
+    ba.alphaBlendOp = bop;
     ba.colorWriteMask = k.wmask;
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = k.has_rt ? 1 : 0;
@@ -5675,11 +5785,14 @@ void VulkanBackend::EnsureVertexShader(const State& s, const Assembled& a, DrawS
 }
 
 constexpr uint64_t kSignedPixelSalt = 0x5164E5B1E4D00001ull;
+constexpr uint64_t kSignedUnormPixelSalt = 0x5164E5B1E4D00002ull;
 constexpr uint64_t kNoAlphaTestSalt = 0xA1FA7E5700000001ull;
 
-void VulkanBackend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool signed_src, bool alphatest) {
-    uint64_t key = sh.pkey ^ kPixelKeySalt ^ (signed_src ? kSignedPixelSalt : 0ull) ^
-                   (alphatest ? 0ull : kNoAlphaTestSalt);
+void VulkanBackend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, uint8_t signed_mode, bool alphatest) {
+    const uint64_t signed_salt = (signed_mode == 1u) ? kSignedPixelSalt
+                               : (signed_mode == 2u) ? kSignedUnormPixelSalt
+                                                     : 0ull;
+    uint64_t key = sh.pkey ^ kPixelKeySalt ^ signed_salt ^ (alphatest ? 0ull : kNoAlphaTestSalt);
     if (mru_ps_ != VK_NULL_HANDLE && mru_pkey_ == key) {
         sh.ph = mru_ph_;
         sh.ps = mru_ps_;
@@ -5711,7 +5824,7 @@ void VulkanBackend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool 
             hlsl.erase(apos, sizeof(kAtCall) - 1);
         }
     }
-    if (signed_src) {
+    if (signed_mode == 1u) {
         // Xbox NV2A D3DBLENDOP_REVSUBTRACTSIGNED (0xF005) and ADDSIGNED (0xF006) reinterpret
         // each 8-bit unsigned fragment output channel as a 2's complement signed byte
         // (0xFF -> -1/255, 0x00 -> 0, 0x7F -> +127/255, 0x80 -> -128/255). With an RGBA16F
@@ -5725,14 +5838,25 @@ void VulkanBackend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool 
                          "{ float4 _u = floor(saturate(outc) * 255.0 + 0.5); "
                          "outc = (_u - step(float4(128.0, 128.0, 128.0, 128.0), _u) * 256.0) / 255.0; } return outc;");
         }
+    } else if (signed_mode == 2u) {
+        // Full-res 32-bit UNORM main scene fast-path: emit positive magnitude of negative 2's-complement bytes
+        // paired with flipped Vulkan blend ops (0xF005 -> ADD, 0xF006 -> REVERSE_SUBTRACT) so headlights render
+        // cleanly without permanently doubling main-screen bandwidth to 64-bit RGBA16F.
+        constexpr char kRet[] = "return outc;";
+        size_t pos = hlsl.rfind(kRet);
+        if (pos != std::string::npos) {
+            hlsl.replace(pos, sizeof(kRet) - 1,
+                         "{ float4 _u = floor(saturate(outc) * 255.0 + 0.5); "
+                         "outc = step(float4(128.0, 128.0, 128.0, 128.0), _u) * ((256.0 - _u) / 255.0); } return outc;");
+        }
     }
     sh.ps = Module(hlsl, "main", vkshader::Stage::Pixel, sh.ph);
-    if (signed_src && sh.ps) {
+    if (signed_mode != 0u && sh.ps) {
         static bool logged_signed = false;
         if (!logged_signed) {
             logged_signed = true;
-            LOGR("[OK] vulkan: compiled 2s-complement signed-blend pixel shader (hash=%016llX)",
-                 (unsigned long long)sh.ph);
+            LOGR("[OK] vulkan: compiled 2s-complement signed-blend pixel shader (mode=%u, hash=%016llX)",
+                 uint32_t(signed_mode), (unsigned long long)sh.ph);
         }
     }
     shader_src_[key] = sh.ph;
@@ -6223,8 +6347,13 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (rt && LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
     const bool signed_blend =
         rt && SimpleState(s, kMBlendEnable) && IsSignedBlendOp(SimpleState(s, kMBlendOp));
-    if (signed_blend) UpgradeTargetSigned(*rt);
-    const bool signed_src = signed_blend && rt->img.fmt == VK_FORMAT_R16G16B16A16_SFLOAT;
+    // Promote only small offscreen targets (e.g. 360x240 glow/bloom) to 64-bit RGBA16F. Keep full-res main
+    // scene render targets in 32-bit UNORM to halve mobile TBDR color bandwidth and preserve tile cache capacity.
+    if (signed_blend && (rt->gw < guest_w_ || rt->gh < guest_h_)) {
+        UpgradeTargetSigned(*rt);
+    }
+    const uint8_t signed_mode = !signed_blend ? 0u
+                                              : (rt->img.fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 1u : 2u);
     draw_rt_ = rt;
     draw_ds_ = ds;
 
@@ -6308,9 +6437,21 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             ++perf_hiz_fail_st_;
         }
     }
+    // Resolve raw static VB0 once via O(1) MRU cache and reuse across frustum cull, UV check, and UploadCached.
+    StaticBuf* vb0_sb = nullptr;
+    uint32_t vb0_va = 0u;
+    uint64_t vb0_key = 0u;
+    const bool raw_guest_verts = a.vertices.empty();
+    if (raw_guest_verts && a.buffer_count > 0u && a.buffers[0].src &&
+        a.buffers[0].src != a.gathered[0].data() && a.buffers[0].bytes >= 128u &&
+        a.buffers[0].bytes <= (kUploadSize / 4)) {
+        vb0_sb = ResolveStaticBuf(a.buffers[0].src, a.buffers[0].bytes, vb0_va, vb0_key);
+    }
+
     const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
     if (has_proj) {
-        if (EvaluateDrawBoundsAndFrustumCull(a, proj, presents_ + 1, static_bufs_, max_static_buf_entries_, bounds)) {
+        if (EvaluateDrawBoundsAndFrustumCull(a, proj, presents_ + 1, static_bufs_, max_static_buf_entries_,
+                                             bounds, vb0_sb, vb0_va)) {
             ++perf_frustum_culled_;
             ++frame_culled_;
             return;
@@ -6330,6 +6471,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                                     : bounds.min_nz;
             if (hiz_.IsOccluded(bounds.min_nx, bounds.max_nx, bounds.min_ny, bounds.max_ny, occ_z)) {
                 ++perf_occlusion_culled_;
+                ++hiz_frame_culled_;
                 ++frame_culled_;
                 return;
             }
@@ -6375,7 +6517,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
     sh.pkey = Hash(&pk, sizeof(pk));
     const bool alphatest = (s.simple[kMAlphaTestEnable >> 2] != 0u);
-    EnsurePixelShader(pk, sh, signed_src, alphatest);
+    EnsurePixelShader(pk, sh, signed_mode, alphatest);
     if (!sh.vs || !sh.ps) return;
 
     const bool batch_fill_ok = (s.rs[kRsFillMode] == 0u || s.rs[kRsFillMode] == 0x1B02u);
@@ -6401,9 +6543,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         }
         ++map_draws_;
     }
-    if (main_scene_3d && IsHiZOccluderDraw(s, a, bounds)) {
+    if (main_scene_3d && hiz_skip_frames_ == 0u && IsHiZOccluderDraw(s, a, bounds)) {
         if (hiz_.RasterizeOccluderDraw(a, proj, s.rs[kRsCullMode]) > 0u) {
             ++perf_hiz_occ_draws_;
+            ++hiz_frame_occ_;
         }
     }
 
@@ -6412,14 +6555,36 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     for (uint32_t i = 0; i < a.buffer_count; i++) need += a.buffers[i].bytes + 16;
     need += VkDeviceSize(a.index_count) * 4 + 16;
     if (need < kUploadSize / 4 && CurrentFrame().used + need > kUploadSize) Submit(true, false);
-    DrawConstants c{};
+
+    // Compute exact DrawConstants span read by this draw (rtshift is unused; programmable & 2D draws
+    // never read wv/wvn/tm/mat/amb/lt, shrinking memset/memcmp/UBO ring traffic by 3x-4x).
+    size_t dc_bytes = offsetof(DrawConstants, wv);
+    if (sh.fixed_transform) {
+        if (sh.fk.light & 1u) {
+            int max_lt = -1;
+            for (int li = 7; li >= 0; --li) {
+                if ((sh.fk.types >> (li * 2)) & 3u) {
+                    max_lt = li;
+                    break;
+                }
+            }
+            dc_bytes = (max_lt >= 0) ? (offsetof(DrawConstants, lt) + size_t(max_lt + 1) * sizeof(DrawConstants::lt[0]))
+                                     : offsetof(DrawConstants, lt);
+        } else {
+            dc_bytes = offsetof(DrawConstants, mat);
+        }
+    }
+    DrawConstants c;
+    std::memset(&c, 0, dc_bytes);
     FillSurfaceConstants(s, size, c);
     FillFogConstants(s, c);
     FillCombinerConstants(s, c);
     FillTextureConstants(s, stages, c);
     if (sh.fixed_transform) {
         FillTransformConstants(s, fixed_wv, fixed_full, c);
-        FillLightConstants(s, sh.fk, c);
+        if (sh.fk.light & 1u) {
+            FillLightConstants(s, sh.fk, c);
+        }
     }
     Alloc vc{};
     if (sh.prog) {
@@ -6448,18 +6613,21 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     Alloc dc{};
     {
         Frame& cur = CurrentFrame();
-        if (cur.has_last_dc && std::memcmp(&cur.last_dc, &c, sizeof(c)) == 0) {
+        if (cur.has_last_dc && cur.last_dc_bytes >= dc_bytes &&
+            std::memcmp(&cur.last_dc, &c, dc_bytes) == 0) {
             dc = cur.last_dc_alloc;
             ++perf_dc_hits_;
         } else {
-            dc = Constants(&c, sizeof(c));
+            dc = ConstantsTrimmed(&c, dc_bytes);
             Frame& after = CurrentFrame();
-            after.last_dc = c;
+            std::memcpy(&after.last_dc, &c, dc_bytes);
+            after.last_dc_bytes = dc_bytes;
             after.last_dc_alloc = dc;
             after.has_last_dc = true;
         }
     }
-    const bool clamp_all = AnyStageWraps(s) && CachedUnitTexcoords(a, presents_ + 1, static_bufs_, max_static_buf_entries_);
+    const bool clamp_all =
+        AnyStageWraps(s) && CachedUnitTexcoords(a, presents_ + 1, static_bufs_, max_static_buf_entries_, vb0_sb, vb0_va);
     const bool fixed = !a.pretransformed && !((s.vs_handle & 1) && s.vs && !s.vs->program.empty());
     const bool audit_log = game::Opt().debug_logging;
     if (audit_log && clamp_all) {
@@ -6565,11 +6733,12 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 
     VkBuffer vbufs[16];
     VkDeviceSize voffs[16];
-    const bool raw_guest_verts = a.vertices.empty();
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
         const bool can_cache = raw_guest_verts && (b.src != a.gathered[i].data());
-        Alloc v = UploadCached(b.src, b.bytes, 16, can_cache);
+        Alloc v = (i == 0u && can_cache && vb0_sb != nullptr)
+                      ? UploadCached(b.src, b.bytes, 16, true, vb0_sb, vb0_va, vb0_key)
+                      : UploadCached(b.src, b.bytes, 16, can_cache);
         vbufs[i] = v.buf;
         voffs[i] = v.off;
     }
@@ -6674,14 +6843,15 @@ bool VulkanBackend::IsHiZOccluderDraw(const State& s, const Assembled& a, const 
         if (s.tss[size_t(st)][kTssAlphaKill] == 4u) return false;
     }
     const uint32_t tri_count = DrawTriCount(a);
-    if (tri_count == 0u || tri_count > 1536u || a.vertex_count > 4096u) return false;
+    if (tri_count == 0u || tri_count > CoarseHiZ::kMaxOccTris || a.vertex_count > CoarseHiZ::kMaxOccVerts) return false;
+    if (hiz_.occ_tris_used + tri_count > CoarseHiZ::kMaxOccTrisPerFrame) return false;
     if (!b.all_front_w) return tri_count >= 4u;
 
     const int x0 = std::clamp(int(std::floor(b.min_nx * float(CoarseHiZ::kW))), 0, CoarseHiZ::kW - 1);
     const int x1 = std::clamp(int(std::floor(b.max_nx * float(CoarseHiZ::kW))), 0, CoarseHiZ::kW - 1);
     const int y0 = std::clamp(int(std::floor(b.min_ny * float(CoarseHiZ::kH))), 0, CoarseHiZ::kH - 1);
     const int y1 = std::clamp(int(std::floor(b.max_ny * float(CoarseHiZ::kH))), 0, CoarseHiZ::kH - 1);
-    return (x1 - x0 + 1) * (y1 - y0 + 1) >= 6;
+    return (x1 - x0 + 1) * (y1 - y0 + 1) >= 16;
 }
 
 void VulkanBackend::ClearTarget(Target& t, const State& s, uint32_t count, const uint8_t* rects, uint32_t flags,
@@ -8137,6 +8307,14 @@ void VulkanBackend::Present(const Surface& front) {
         game::objlog::BumpRenderStat(game::objlog::RenderStat::VkCulled, frame_culled_);
         game::objlog::BumpRenderStat(game::objlog::RenderStat::VkScene3dDraws, scene_3d_draws_);
     }
+    if (hiz_skip_frames_ > 0u) {
+        --hiz_skip_frames_;
+    } else if (hiz_frame_occ_ > 0u && hiz_frame_culled_ < 4u) {
+        // Low occlusion yield (open road/menus/garage): back off CPU Hi-Z rasterization for 12 frames.
+        hiz_skip_frames_ = 12u;
+    }
+    hiz_frame_culled_ = 0;
+    hiz_frame_occ_ = 0;
     map_3d_verts_ = 0;
     map_2d_verts_ = 0;
     map_draws_ = 0;

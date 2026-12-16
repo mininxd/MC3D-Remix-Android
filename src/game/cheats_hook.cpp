@@ -7238,7 +7238,7 @@ X86_FUNC(sub_002C5C80) {
         }
     }
 
-    // Read gamepad L2 (zoom out) / R2 (zoom in) and L1 (lower FOV) / R1 (higher FOV).
+    // Read gamepad L2 (zoom in) / R2 (zoom out) and L1 (lower FOV) / R1 (higher FOV).
     uint8_t saved_lt = 0u;
     uint8_t saved_rt = 0u;
     uint8_t saved_l1 = 0u;
@@ -7246,7 +7246,7 @@ X86_FUNC(sub_002C5C80) {
     uint32_t saved_btns = 0u;
     bool masked_triggers = false;
     bool masked_bumpers = false;
-    float trigger_zoom = 0.0f;  // positive = R2 zoom in (closer), negative = L2 zoom out (farther)
+    float trigger_zoom = 0.0f;  // positive = L2 zoom in (closer), negative = R2 zoom out (farther)
     float bumper_fov = 0.0f;    // positive = R1 higher FOV (wider), negative = L1 lower FOV (narrower)
     if (pad_base != 0u) {
         saved_lt = *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x17u));
@@ -7255,7 +7255,7 @@ X86_FUNC(sub_002C5C80) {
         saved_r1 = *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x1Au));
         saved_btns = game::safe_mem::Read32(pad_base + 0x24u, 0u);
 
-        const float raw = (static_cast<float>(saved_rt) - static_cast<float>(saved_lt)) / 255.0f;
+        const float raw = (static_cast<float>(saved_lt) - static_cast<float>(saved_rt)) / 255.0f;
         constexpr float kDeadzone = 0.08f;
         if (raw > kDeadzone) {
             trigger_zoom = (raw - kDeadzone) / (1.0f - kDeadzone);
