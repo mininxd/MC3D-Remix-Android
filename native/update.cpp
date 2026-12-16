@@ -146,6 +146,10 @@ VerifyStatusSnapshot GetVerifyStatus() {
     return snap;
 }
 
+void OpenAdvancedOptionsActivity() {
+    WithActivity("openAdvancedOptions", "()V", [](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m); });
+}
+
 void PickCustomDriverZip() {
     WithActivity("pickCustomDriverZip", "()V", [](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m); });
 }
@@ -215,4 +219,10 @@ Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeOnOnlineField
         }
     }
     host::g_online_edit_dirty.store(true, std::memory_order_release);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeOnAdvancedOptionsClosed(
+    JNIEnv*, jclass) {
+    host::CloseAdvancedOptions();
 }

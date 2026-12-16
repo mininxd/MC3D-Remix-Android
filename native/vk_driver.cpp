@@ -1123,3 +1123,100 @@ Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeOnCustomDrive
                                   s_zip.c_str(), s_lnames.c_str(), s_llibs.c_str(),
                                   s_lenvs.c_str(), s_nramv.c_str(), s_err.c_str());
 }
+
+namespace {
+std::string JsonEscape(const std::string& in) {
+    std::string out;
+    out.reserve(in.size() + 8);
+    for (unsigned char c : in) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20u) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", unsigned(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+}  // namespace
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeGetDriverStatusJson(
+    JNIEnv* env, jclass) {
+    const vkdrv::DriverRuntimeStatus st = vkdrv::GetStatus();
+    std::string j = "{";
+    auto add_bool = [&](const char* k, bool v, bool comma) {
+        if (comma) j += ",";
+        j += "\"";
+        j += k;
+        j += "\":";
+        j += (v ? "true" : "false");
+    };
+    auto add_str = [&](const char* k, const std::string& v, bool comma) {
+        if (comma) j += ",";
+        j += "\"";
+        j += k;
+        j += "\":\"";
+        j += JsonEscape(v);
+        j += "\"";
+    };
+    add_bool("activeIsCustom", st.active_is_custom, false);
+    add_bool("customLoadFailed", st.custom_load_failed, true);
+    add_bool("autoFallbackCrashGuard", st.auto_fallback_crash_guard, true);
+    add_bool("pendingRestart", st.pending_restart, true);
+    add_str("activeLoaderMode", st.active_loader_mode, true);
+    add_str("activeDriverLabel", st.active_driver_label, true);
+    add_str("lastError", st.last_error, true);
+    add_str("lastImportNotice", st.last_import_notice, true);
+    add_str("gpuName", st.gpu_name, true);
+    add_str("vkApiStr", st.vk_api_str, true);
+    add_str("vkDriverName", st.vk_driver_name, true);
+    add_str("vkDriverInfo", st.vk_driver_info, true);
+    add_str("driverLogPath", st.driver_log_path, true);
+    add_str("userDriversDir", st.user_drivers_dir, true);
+    add_bool("pendingUseCustom", st.pending_cfg.use_custom, true);
+    add_bool("hasPackage", st.pending_cfg.HasPackage(), true);
+    add_str("pendingDriverName", st.pending_cfg.driver_name, true);
+    add_str("pendingDriverVersion", st.pending_cfg.driver_version, true);
+    add_str("pendingDriverAuthor", st.pending_cfg.driver_author, true);
+    add_str("pendingDescription", st.pending_cfg.description, true);
+    add_str("pendingLibraryName", st.pending_cfg.library_name, true);
+    add_str("pendingZipName", st.pending_cfg.zip_name, true);
+    add_str("pendingLayerNames", st.pending_cfg.layer_names, true);
+    add_str("pendingNramvLib", st.pending_cfg.nramv_lib, true);
+    add_str("pendingSourceDir", st.pending_cfg.source_dir, true);
+    j += "}";
+    return env->NewStringUTF(j.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeSetPendingUseCustom(
+    JNIEnv*, jclass, jboolean use_custom) {
+    vkdrv::SetPendingUseCustom(use_custom != JNI_FALSE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeClearCustomDriver(
+    JNIEnv*, jclass) {
+    vkdrv::ClearCustomDriver();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeSavePendingDriverConfig(
+    JNIEnv*, jclass) {
+    const bool ok = vkdrv::SavePendingConfig();
+    vkdrv::FlushDriverLog();
+    return ok ? JNI_TRUE : JNI_FALSE;
+}

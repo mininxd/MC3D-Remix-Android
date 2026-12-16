@@ -84,8 +84,20 @@ final class CustomDriverManager {
     }
 
     static void importFromUri(Activity activity, Uri uri) {
+        importFromUri(activity, uri, null);
+    }
+
+    static void importFromUri(Activity activity, Uri uri, Runnable onFinished) {
         final String zipName = queryDisplayName(activity, uri);
-        new Thread(() -> doImport(activity, uri, zipName), "mc3dr-driver-import").start();
+        new Thread(() -> {
+            try {
+                doImport(activity, uri, zipName);
+            } finally {
+                if (onFinished != null) {
+                    activity.runOnUiThread(onFinished);
+                }
+            }
+        }, "mc3dr-driver-import").start();
     }
 
     private static void doImport(Activity activity, Uri uri, String zipName) {

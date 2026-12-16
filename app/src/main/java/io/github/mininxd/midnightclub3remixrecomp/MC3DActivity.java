@@ -105,6 +105,11 @@ public class MC3DActivity extends SDLActivity {
             String description, String zipName,
             String layerNames, String layerLibs, String layerEnvs, String nramvLib,
             String errorMsg);
+    public static native String nativeGetDriverStatusJson();
+    public static native void nativeSetPendingUseCustom(boolean useCustom);
+    public static native void nativeClearCustomDriver();
+    public static native boolean nativeSavePendingDriverConfig();
+    public static native void nativeOnAdvancedOptionsClosed();
 
     private static void recordJavaCrash(Thread thread, Throwable throwable) {
         StringBuilder sb = new StringBuilder();
@@ -212,27 +217,47 @@ public class MC3DActivity extends SDLActivity {
         UpdateChecker.setStartupCheck(this, on);
     }
 
-    // Called via JNI from the native Vulkan Advanced Options overlay ("Import Driver .zip" button)
+    // Called via JNI from Main Menu "Advanced Options" (betaver-gated) to launch Miuix Compose settings UI
+    public void openAdvancedOptions() {
+        runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(this, AdvancedOptionsActivity.class);
+                startActivity(intent);
+            } catch (Throwable t) {
+                Log.e("MC3DR_Driver", "Failed to open AdvancedOptionsActivity", t);
+                try {
+                    nativeOnAdvancedOptionsClosed();
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
+    // Called via JNI or AdvancedOptionsActivity ("Import Driver .zip" button)
     public void pickCustomDriverZip() {
         runOnUiThread(() -> {
             importing = CustomDriverManager.pickDriverZip(this);
         });
     }
 
-    // Called via JNI from the native Vulkan Advanced Options overlay ("Apply & Restart" button)
-    public void restartAppForDriver() {
-        runOnUiThread(() -> {
-            Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+    public static void triggerAppRestart(android.app.Activity activity) {
+        activity.runOnUiThread(() -> {
+            Intent launch = activity.getPackageManager().getLaunchIntentForPackage(activity.getPackageName());
             if (launch != null) {
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
             }
-            Intent restart = new Intent(this, RestartActivity.class);
+            Intent restart = new Intent(activity, RestartActivity.class);
             restart.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             restart.putExtra(RestartActivity.EXTRA_PARENT_PID, android.os.Process.myPid());
             restart.putExtra(RestartActivity.EXTRA_NEXT_INTENT, launch);
-            startActivity(restart);
-            finishAffinity();
+            activity.startActivity(restart);
+            activity.finishAffinity();
         });
+    }
+
+    // Called via JNI ("Apply & Restart" button)
+    public void restartAppForDriver() {
+        triggerAppRestart(this);
     }
 
     // A controller some phones' game services pass on as a virtual device (MIUI's took a DualShock 4 on a Redmi Note

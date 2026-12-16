@@ -93,10 +93,11 @@ void SetVerifyScreenOpen(bool open);
 bool IsVerifyScreenOpen();
 VerifyStatusSnapshot GetVerifyStatus();
 
-// Native Vulkan Advanced Options overlay (betaver-gated Main Menu entry) + custom Vulkan driver actions
+// Miuix Compose Advanced Options activity (betaver-gated Main Menu entry) + custom Vulkan driver actions
 void OpenAdvancedOptions();
 void CloseAdvancedOptions();
 bool IsAdvancedOptionsOpen();
+void OpenAdvancedOptionsActivity();
 void PickCustomDriverZip();
 void RestartAppForDriver();
 

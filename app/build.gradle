@@ -1,5 +1,7 @@
 plugins {
     id "com.android.application"
+    id "org.jetbrains.kotlin.android"
+    id "org.jetbrains.kotlin.plugin.compose"
 }
 
 // SDL3 at the version the SDK's Windows build uses: its Java side goes into the APK, its C side into libSDL3.so
@@ -18,11 +20,12 @@ preBuild.dependsOn "fetchSDL"
 
 android {
     namespace "io.github.mininxd.midnightclub3remixrecomp"
-    compileSdk 34
+    compileSdk 35
     ndkVersion "28.2.13676358"
 
     buildFeatures {
         buildConfig true
+        compose true
     }
 
     defaultConfig {
@@ -102,9 +105,20 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = true
         }
     }
+}
+
+dependencies {
+    implementation "androidx.activity:activity-compose:1.10.1"
+    implementation "androidx.compose.ui:ui:1.9.4"
+    implementation "androidx.compose.foundation:foundation:1.9.4"
+    implementation "top.yukonga.miuix.kmp:miuix-android:0.6.1"
 }
