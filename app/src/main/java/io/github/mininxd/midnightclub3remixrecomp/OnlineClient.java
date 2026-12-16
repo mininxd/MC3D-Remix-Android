@@ -1039,10 +1039,11 @@ public final class OnlineClient {
         }
     }
 
-    // Auto-detects ws:// vs wss:// from explicit scheme, port, or public domain name.
+    // Auto-detects ws:// vs wss:// (and default port 7777 for localhost/LAN/IP vs 443 for domains).
     private static Endpoint parseEndpoint(String raw) {
-        String s = raw.trim();
+        String s = (raw == null) ? "" : raw.trim();
         boolean explicitScheme = false;
+        boolean explicitHttp = false;
         boolean tls = false;
         int defaultPort = 7777;
 
@@ -1069,6 +1070,7 @@ public final class OnlineClient {
             s = s.substring(6);
         } else if (low.startsWith("http://")) {
             explicitScheme = true;
+            explicitHttp = true;
             tls = false;
             defaultPort = 80;
             s = s.substring(7);
@@ -1084,7 +1086,17 @@ public final class OnlineClient {
         String host = s;
         int port = -1;
         int colon = s.lastIndexOf(':');
-        if (colon > 0 && s.indexOf(']') < colon) {
+        boolean hasPort = false;
+        if (colon > 0) {
+            if (s.startsWith("[")) {
+                int closeBracket = s.indexOf(']');
+                hasPort = (closeBracket > 0 && closeBracket < colon);
+            } else {
+                // Only treat ':port' as a port if there is a single colon (leave unbracketed IPv6 like ::1 intact)
+                hasPort = (s.indexOf(':') == colon);
+            }
+        }
+        if (hasPort) {
             host = s.substring(0, colon);
             try {
                 port = Integer.parseInt(s.substring(colon + 1));
@@ -1097,21 +1109,29 @@ public final class OnlineClient {
         }
         if (host.isEmpty()) host = "localhost";
 
+        boolean localOrLan = isLocalOrLanHost(host);
         boolean autoFallbackTls = false;
         if (explicitScheme) {
-            if (port <= 0) port = defaultPort;
+            if (port <= 0) {
+                port = (explicitHttp && localOrLan) ? 7777 : defaultPort;
+            }
         } else {
-            boolean rawIpOrLocalhost = isIpLiteral(host) || "localhost".equalsIgnoreCase(host);
             if (port == 443) {
                 tls = true;
-            } else if (rawIpOrLocalhost) {
-                // Raw IP addresses and localhost stay plain ws:// unless https:// or wss:// is explicitly given
+            } else if (port == 80) {
+                tls = false;
+            } else if (localOrLan) {
+                // localhost, LAN hostnames, and IP literals default to plain ws://host:7777
                 tls = false;
                 if (port <= 0) port = 7777;
+            } else if (port > 0) {
+                // Public domain with explicit custom port (e.g. server.example.com:7777): try plain ws:// and fall back to wss://
+                tls = false;
+                autoFallbackTls = true;
             } else {
-                // Any domain name automatically uses wss:// (TLS/HTTPS tunnel) without typing https:// or wss://
+                // Public domain without scheme/port (e.g. server.example.com): auto wss:// on port 443
                 tls = true;
-                if (port <= 0) port = 443;
+                port = 443;
             }
         }
 
@@ -1129,17 +1149,20 @@ public final class OnlineClient {
     }
 
     private static boolean isIpLiteral(String host) {
+        if (host == null || host.isEmpty()) return false;
         if (host.contains(":")) return true;
         for (int i = 0; i < host.length(); i++) {
             char c = host.charAt(i);
             if (c != '.' && (c < '0' || c > '9')) return false;
         }
-        return !host.isEmpty();
+        return true;
     }
 
     private static boolean isLocalOrLanHost(String host) {
+        if (host == null || host.isEmpty()) return true;
         String h = host.toLowerCase(Locale.US);
         if ("localhost".equals(h) || "127.0.0.1".equals(h) || "::1".equals(h)) return true;
+        if (h.endsWith(".local") || h.endsWith(".lan") || h.endsWith(".home") || h.endsWith(".internal")) return true;
         if (h.startsWith("127.") || h.startsWith("10.") || h.startsWith("192.168.")) return true;
         if (h.startsWith("172.")) {
             int dot = h.indexOf('.', 4);
@@ -1151,6 +1174,8 @@ public final class OnlineClient {
                 }
             }
         }
-        return isIpLiteral(h);
+        if (isIpLiteral(h)) return true;
+        // Single-label hostnames with no dots (e.g. "my-pc") are local LAN hosts
+        return h.indexOf('.') < 0;
     }
 }

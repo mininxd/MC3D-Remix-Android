@@ -2682,17 +2682,7 @@ bool HasStencil(VkFormat f) {
 
 class VulkanBackend final : public Backend {
 public:
-    ~VulkanBackend() override {
-        pso_warm_stop_.store(true, std::memory_order_release);
-        if (pso_warm_thread_.joinable()) pso_warm_thread_.join();
-        std::lock_guard<std::mutex> lk(bg_pipes_lock_);
-        for (auto& [h, pipe] : bg_warmed_pipes_) {
-            if (pipe != VK_NULL_HANDLE && dev_ != VK_NULL_HANDLE) {
-                vkDestroyPipeline(dev_, pipe, nullptr);
-            }
-        }
-        bg_warmed_pipes_.clear();
-    }
+    ~VulkanBackend() override = default;
     bool Init(uint32_t width, uint32_t height) override;
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                uint32_t stencil) override;
@@ -2894,8 +2884,6 @@ private:
     void UploadSkin();
     void UploadXboxButtons();
     void ReleaseOldTextures();
-    void CheckMemoryBudget();
-    void DrainBackgroundPipelines();
     VkPipeline CompileGraphicsPipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps);
     void ApplySettings();
     void SavePipelineCache(bool sync = false);
@@ -2944,8 +2932,9 @@ private:
         VkSampler sampler = VK_NULL_HANDLE;
     };
     static constexpr uint32_t kFastCacheSize = 64u;
+    static_assert(kFastCacheSize == 64u, "FastCacheIdx shift assumes 64 slots");
     static uint32_t FastCacheIdx(uint64_t k) {
-        return static_cast<uint32_t>((k ^ (k >> 16) ^ (k >> 32)) & (kFastCacheSize - 1u));
+        return static_cast<uint32_t>((k * 0x9E3779B97F4A7C15ull) >> 58);
     }
     SamplerMru sampler_mru_[kFastCacheSize]{};
     Allocator alloc_;
@@ -2958,7 +2947,6 @@ private:
     bool dynamic_ = true;  // dynamic rendering; Vulkan 1.1 drivers (older Adrenos) only have render passes
     bool timeline_ok_ = true;  // without it a fence per submit stands in for the timeline's values
     bool display_timing_ok_ = false;
-    bool mem_budget_ok_ = false;
     struct Pending {
         uint64_t value;
         VkFence fence;
@@ -3012,10 +3000,7 @@ private:
     std::atomic<bool> cache_saving_{false};
     std::atomic<bool> pso_saving_{false};
     std::atomic<bool> low_mem_trim_{false};
-    std::atomic<bool> pso_warm_stop_{false};
-    std::thread pso_warm_thread_;
-    std::mutex bg_pipes_lock_;
-    std::vector<std::pair<uint64_t, VkPipeline>> bg_warmed_pipes_;
+    uint64_t last_trim_frame_ = 0;
     VkSemaphore timeline_ = VK_NULL_HANDLE;
     std::atomic<uint64_t> value_{0};
     Frame frames_[kFrames];
@@ -3407,8 +3392,6 @@ bool VulkanBackend::PickDevice() {
             is_panvk_ = IsPanVkGpu(p);
             display_timing_ok_ = !is_panvk_ && HasExtension(ext, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
             if (display_timing_ok_) dev_exts_.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
-            mem_budget_ok_ = HasExtension(ext, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
-            if (mem_budget_ok_) dev_exts_.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
             dynamic_ = dynamic;
             // the 1.1 drivers' timeline extension lost the device on the first submit (Mali-G76),
             // and Mesa PanVK kbase syncobjs have timeline+binary mixed-submit black-screen bugs: use fences there.
@@ -3452,9 +3435,9 @@ bool VulkanBackend::CreateDevice() {
     feats_.textureCompressionBC = f2.features.textureCompressionBC;
     bc_ = feats_.textureCompressionBC;
     is_powervr_ = IsPowerVrGpu(props_);
-    // Imagination PowerVR Rogue drivers have known USC FP16 register-packing & BGRA8 texture/twiddler
-    // channel-mix bugs: force native RGBA8 + full FP32 pixel combiners + exact HW buffer copy alignments.
-    vkshader::SetRelaxedPrecisionEnabled(!is_powervr_);
+    // Keep FP16 (RelaxedPrecision) pixel combiners enabled on all GPUs (including PowerVR Rogue,
+    // which gets ~2x USC ALU throughput in FP16 and rendered cleanly in v1.2.3).
+    vkshader::SetRelaxedPrecisionEnabled(true);
     {
         VkFormatProperties bgra_fp{};
         vkGetPhysicalDeviceFormatProperties(pd_, kBgra, &bgra_fp);
@@ -3463,7 +3446,7 @@ bool VulkanBackend::CreateDevice() {
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
         const bool bgra_ok = (bgra_fp.optimalTilingFeatures & kColorNeed) == kColorNeed;
-        if (is_powervr_ || is_panvk_ || !bgra_ok) {
+        if (is_panvk_ || !bgra_ok) {
             color_fmt_ = VK_FORMAT_R8G8B8A8_UNORM;
             swap_bgra_to_rgba_ = true;
         } else {
@@ -3471,15 +3454,13 @@ bool VulkanBackend::CreateDevice() {
             swap_bgra_to_rgba_ = false;
         }
         tex_copy_align_ = std::max<VkDeviceSize>(16, props_.limits.optimalBufferCopyOffsetAlignment);
-        // Only pad bufferRowLength on PowerVR; tightly packed (bufferRowLength = 0) is spec-legal everywhere
-        // and avoids Mali Valhall driver bugs on small mipmaps / LUTs where bufferRowLength > imageExtent.width.
-        tex_row_pitch_align_ = is_powervr_
-            ? std::max<VkDeviceSize>(4, props_.limits.optimalBufferCopyRowPitchAlignment)
-            : 4;
+        // Tightly packed (bufferRowLength = 0) is spec-legal on all GPUs and avoids driver bugs on small
+        // mipmaps / LUTs where bufferRowLength > imageExtent.width (both Mali Valhall and PowerVR Rogue).
+        tex_row_pitch_align_ = 4;
     }
-    LOGR("vulkan: features bc=%d dynamic=%d timeline=%d memBudget=%d displayTiming=%d powervr=%d colorFmt=%s copyAlign=%llu rowAlign=%llu",
+    LOGR("vulkan: features bc=%d dynamic=%d timeline=%d displayTiming=%d powervr=%d colorFmt=%s copyAlign=%llu rowAlign=%llu",
          bc_ ? 1 : 0, dynamic_ ? 1 : 0, timeline_ok_ ? 1 : 0,
-         mem_budget_ok_ ? 1 : 0, display_timing_ok_ ? 1 : 0, is_powervr_ ? 1 : 0,
+         display_timing_ok_ ? 1 : 0, is_powervr_ ? 1 : 0,
          color_fmt_ == VK_FORMAT_R8G8B8A8_UNORM ? "RGBA8" : "BGRA8",
          (unsigned long long)tex_copy_align_, (unsigned long long)tex_row_pitch_align_);
     VkPhysicalDeviceFeatures2 on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, chain()};
@@ -3732,9 +3713,13 @@ bool VulkanBackend::CreateLayouts() {
     pi.setLayoutCount = 1;
     pi.pSetLayouts = &set_layout_;
     VK_CHECK(vkCreatePipelineLayout(dev_, &pi, nullptr, &layout_));
-    // pipelines from earlier runs: scoped per GPU+driver so switching custom drivers never loads a foreign cache
+    // pipelines from earlier runs: scoped per GPU+driver so switching custom drivers never loads a foreign cache;
+    // on the stock system driver, fall back to legacy pipelines.bin so users upgrading from v1.2.3 keep warm PSOs.
     std::vector<char> blob;
     std::ifstream f(PipelineCachePath(), std::ios::binary);
+    if (!f && !vkdrv::GetStatus().active_is_custom) {
+        f.open(app::ExeDir() / "shadercache" / "pipelines.bin", std::ios::binary);
+    }
     if (f) blob.assign(std::istreambuf_iterator<char>(f), {});
     VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     ci.initialDataSize = blob.size();
@@ -3797,24 +3782,16 @@ void VulkanBackend::WarmShaderAndPipelineCache() {
         }
     });
 
-    // 2. Pre-warm previously encountered graphics pipelines from pso_cache_v1.bin using VkPipelineCache.
-    // Pipelines that don't fit inside the 1200ms startup budget are warmed asynchronously on a low-priority
-    // background thread (when dynamic rendering is active) so driving into new areas never hitches.
+    // 2. Pre-warm previously encountered graphics pipelines from pso_cache_v1.bin using VkPipelineCache
+    // within a bounded startup budget (no background compilation thread to avoid pso_cache_lock_ priority inversion).
     size_t warmed_pipes = 0;
     size_t total_keys = 0;
-    struct BgWarmJob {
-        uint64_t hash;
-        PsoKey key;
-        VkShaderModule vs;
-        VkShaderModule ps;
-    };
-    std::vector<BgWarmJob> bg_jobs;
     const std::filesystem::path p = app::ExeDir() / "shadercache" / "pso_cache_v1.bin";
     std::ifstream f(p, std::ios::binary);
     if (f) {
         PsoCacheHeader hdr{};
         const uint32_t want_flags = (dynamic_ ? 1u : 0u) | (feats_.fillModeNonSolid ? 2u : 0u) |
-                                    (swap_bgra_to_rgba_ ? 4u : 0u) | (is_powervr_ ? 8u : 0u);
+                                    (swap_bgra_to_rgba_ ? 4u : 0u);
         if (f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr)) && hdr.magic == kPsoCacheMagic &&
             hdr.version == kPsoCacheVersion && hdr.key_size == sizeof(PsoKey) &&
             hdr.depth_fmt == uint32_t(depth_fmt_) && hdr.vendor_id == props_.vendorID &&
@@ -3842,8 +3819,6 @@ void VulkanBackend::WarmShaderAndPipelineCache() {
                     if (EnsurePipeline(k, vit->second, pit->second, false) != VK_NULL_HANDLE) {
                         ++warmed_pipes;
                     }
-                } else if (dynamic_ && pipelines_.find(h) == pipelines_.end()) {
-                    bg_jobs.push_back({h, k, vit->second, pit->second});
                 }
             }
             pso_saved_count_ = pso_records_.size();
@@ -3851,29 +3826,9 @@ void VulkanBackend::WarmShaderAndPipelineCache() {
         }
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (warmed_mods > 0 || warmed_pipes > 0 || !bg_jobs.empty()) {
-        LOGR("[OK] vulkan: warmed %zu shader modules and %zu/%zu graphics pipelines in %.1f ms (%zu queued async)",
-             warmed_mods, warmed_pipes, total_keys, ms, bg_jobs.size());
-    }
-    if (!bg_jobs.empty() && dynamic_) {
-        pso_warm_stop_.store(false, std::memory_order_release);
-        pso_warm_thread_ = std::thread([this, jobs = std::move(bg_jobs)]() {
-            setpriority(PRIO_PROCESS, 0, 10);
-            size_t built = 0;
-            for (const BgWarmJob& j : jobs) {
-                if (pso_warm_stop_.load(std::memory_order_acquire)) break;
-                VkPipeline pipe = CompileGraphicsPipeline(j.key, j.vs, j.ps);
-                if (pipe != VK_NULL_HANDLE) {
-                    std::lock_guard<std::mutex> lk(bg_pipes_lock_);
-                    bg_warmed_pipes_.emplace_back(j.hash, pipe);
-                    ++built;
-                }
-            }
-            if (built > 0) {
-                LOGR("[OK] vulkan: async warmed %zu/%zu remaining graphics pipelines in background",
-                     built, jobs.size());
-            }
-        });
+    if (warmed_mods > 0 || warmed_pipes > 0) {
+        LOGR("[OK] vulkan: warmed %zu shader modules and %zu/%zu graphics pipelines from shadercache in %.1f ms",
+             warmed_mods, warmed_pipes, total_keys, ms);
     }
 }
 
@@ -4875,33 +4830,32 @@ VkDescriptorSet VulkanBackend::Set(const VkImageView views[4], const VkSampler s
         if (vkAllocateDescriptorSets(dev_, &ai, &set) == VK_SUCCESS) break;
         f.pool_at++;
     }
-    // Batch all 10 bindings into 3 contiguous writes (2 dynamic UBOs, 4 sampled images, 4 samplers).
-    const VkDescriptorBufferInfo bi[2] = {{f.upload.buf, 0, kUboRange}, {f.upload.buf, 0, kUboRange}};
+    // Write all 10 bindings explicitly (descriptorCount = 1 each, matching CreateLayouts).
+    // Avoids consecutive-binding overflow which breaks PowerVR Rogue and several Vulkan 1.1 mobile drivers.
+    VkDescriptorBufferInfo bi{f.upload.buf, 0, kUboRange};
     VkDescriptorImageInfo ii[4], si[4];
-    for (uint32_t s = 0; s < 4u; ++s) {
-        ii[s] = {VK_NULL_HANDLE, views[s] ? views[s] : dummy_[0].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        si[s] = {samplers[s] ? samplers[s] : point_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+    VkWriteDescriptorSet w[vkshader::kBindings];
+    for (uint32_t i = 0; i < vkshader::kBindings; i++) {
+        w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w[i].dstSet = set;
+        w[i].dstBinding = i;
+        w[i].descriptorCount = 1;
+        if (i < 2) {
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+            w[i].pBufferInfo = &bi;
+        } else if (i < vkshader::kBindingSamplers) {
+            uint32_t s = i - vkshader::kBindingTextures;
+            ii[s] = {VK_NULL_HANDLE, views[s] ? views[s] : dummy_[0].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            w[i].pImageInfo = &ii[s];
+        } else {
+            uint32_t s = i - vkshader::kBindingSamplers;
+            si[s] = {samplers[s] ? samplers[s] : point_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+            w[i].pImageInfo = &si[s];
+        }
     }
-    VkWriteDescriptorSet w[3] = {};
-    w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    w[0].dstSet = set;
-    w[0].dstBinding = 0u;
-    w[0].descriptorCount = 2u;
-    w[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-    w[0].pBufferInfo = bi;
-    w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    w[1].dstSet = set;
-    w[1].dstBinding = vkshader::kBindingTextures;
-    w[1].descriptorCount = 4u;
-    w[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    w[1].pImageInfo = ii;
-    w[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    w[2].dstSet = set;
-    w[2].dstBinding = vkshader::kBindingSamplers;
-    w[2].descriptorCount = 4u;
-    w[2].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-    w[2].pImageInfo = si;
-    vkUpdateDescriptorSets(dev_, 3u, w, 0, nullptr);
+    vkUpdateDescriptorSets(dev_, vkshader::kBindings, w, 0, nullptr);
     f.sets[key] = set;
     f.set_mru[set_slot] = {key, set};
     ++f.total_sets;
@@ -4935,9 +4889,6 @@ void VulkanBackend::BindSet(VkDescriptorSet set, VkDeviceSize vc, VkDeviceSize d
 
 VkShaderModule VulkanBackend::Module(const std::string& src, const char* entry, vkshader::Stage stage, uint64_t& hash) {
     uint64_t seed = Hash(entry, std::strlen(entry), stage == vkshader::Stage::Vertex ? 1 : 2);
-    if (is_powervr_ && stage == vkshader::Stage::Pixel) {
-        seed ^= 0x50565231ull;  // Distinct FP32 cache key on PowerVR so stale FP16 SPIR-V is never reused
-    }
     hash = Hash(src.data(), src.size(), seed);
     if (auto it = modules_.find(hash); it != modules_.end()) return it->second;
     std::vector<uint32_t> spirv;
@@ -5150,21 +5101,6 @@ VkPipeline VulkanBackend::OverlayPipeline(bool sdf, VkFormat color) {
     return pipe;
 }
 
-void VulkanBackend::DrainBackgroundPipelines() {
-    std::vector<std::pair<uint64_t, VkPipeline>> ready;
-    {
-        std::lock_guard<std::mutex> lk(bg_pipes_lock_);
-        if (bg_warmed_pipes_.empty()) return;
-        ready.swap(bg_warmed_pipes_);
-    }
-    for (auto& [h, pipe] : ready) {
-        auto [it, inserted] = pipelines_.emplace(h, pipe);
-        if (!inserted && pipe != VK_NULL_HANDLE && pipe != it->second) {
-            vkDestroyPipeline(dev_, pipe, nullptr);
-        }
-    }
-}
-
 VkPipeline VulkanBackend::CompileGraphicsPipeline(const PsoKey& k, VkShaderModule vs, VkShaderModule ps) {
     VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                              {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
@@ -5268,12 +5204,6 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
         ++perf_pso_hits_;
         return mru_pso_pipe_;
     }
-    if (auto it = pipelines_.find(h); it != pipelines_.end()) {
-        mru_pso_hash_ = h;
-        mru_pso_pipe_ = it->second;
-        return it->second;
-    }
-    DrainBackgroundPipelines();
     if (auto it = pipelines_.find(h); it != pipelines_.end()) {
         mru_pso_hash_ = h;
         mru_pso_pipe_ = it->second;
@@ -7804,21 +7734,28 @@ void VulkanBackend::FlushPendingPromotes() {
 }
 
 void VulkanBackend::ReleaseOldTextures() {
-    const bool emergency_trim = low_mem_trim_.exchange(false, std::memory_order_acq_rel);
+    bool emergency_trim = low_mem_trim_.exchange(false, std::memory_order_acq_rel);
+    if (emergency_trim && last_trim_frame_ != 0u && presents_ < last_trim_frame_ + 600u) {
+        emergency_trim = false;
+    }
     constexpr uint64_t kSweepEvery = 240;
     if (!emergency_trim && (presents_ % kSweepEvery != 0)) return;
+    if (emergency_trim) last_trim_frame_ = presents_;
 
     // Keep city models, objects, and textures resident for long play sessions (~10-20 minutes idle)
     // and only evict oldest-used entries when memory or entry counts actually approach the RAM budget.
     constexpr uint64_t kIdleFrames = 36000;
     constexpr uint64_t kUnpromotedIdleFrames = 300;
     constexpr uint64_t kRecentGuardFrames = 60;
+    bool erased_tex = false;
+    bool erased_buf = false;
 
     // 1. Always prune transient unpromoted buffers (particles/HUD/streaming dynamic verts)
     for (auto it = static_bufs_.begin(); it != static_bufs_.end();) {
         if (!it->second.promoted && !it->second.queued &&
             it->second.last_frame + kUnpromotedIdleFrames < presents_) {
             it = static_bufs_.erase(it);
+            erased_buf = true;
         } else {
             ++it;
         }
@@ -7849,6 +7786,7 @@ void VulkanBackend::ReleaseOldTextures() {
                 texture_bytes_ -= std::min<VkDeviceSize>(texture_bytes_, it->second.mem_bytes);
                 Retire(it->second.img);
                 textures_.erase(it);
+                erased_tex = true;
             }
         }
     } else if (textures_.size() > (textures_kept_ / 2u)) {
@@ -7857,6 +7795,7 @@ void VulkanBackend::ReleaseOldTextures() {
                 texture_bytes_ -= std::min<VkDeviceSize>(texture_bytes_, it->second.mem_bytes);
                 Retire(it->second.img);
                 it = textures_.erase(it);
+                erased_tex = true;
             } else {
                 ++it;
             }
@@ -7890,6 +7829,7 @@ void VulkanBackend::ReleaseOldTextures() {
                     Retire(it->second.gpu);
                 }
                 static_bufs_.erase(it);
+                erased_buf = true;
             }
         }
     } else if (static_bufs_.size() > (static_bufs_kept_ / 2u)) {
@@ -7900,16 +7840,17 @@ void VulkanBackend::ReleaseOldTextures() {
                     Retire(it->second.gpu);
                 }
                 it = static_bufs_.erase(it);
+                erased_buf = true;
             } else {
                 ++it;
             }
         }
     }
 
-    ClearTexMru();
-    ClearSbufMru();
+    if (erased_tex) ClearTexMru();
+    if (erased_buf) ClearSbufMru();
 
-    if (emergency_trim) {
+    if (emergency_trim && (erased_tex || erased_buf)) {
         LOGR("[WARN] vulkan: low-memory trim -> tex=%zu (%llu MB) objBufs=%zu (%llu MB)",
              textures_.size(), (unsigned long long)(texture_bytes_ >> 20),
              static_bufs_.size(), (unsigned long long)(static_buf_bytes_ >> 20));
@@ -8002,7 +7943,7 @@ void VulkanBackend::SavePsoKeys(bool sync) {
     hdr.device_id = props_.deviceID;
     hdr.driver_ver = props_.driverVersion;
     hdr.flags = (dynamic_ ? 1u : 0u) | (feats_.fillModeNonSolid ? 2u : 0u) |
-                (swap_bgra_to_rgba_ ? 4u : 0u) | (is_powervr_ ? 8u : 0u);
+                (swap_bgra_to_rgba_ ? 4u : 0u);
 
     const std::filesystem::path p = app::ExeDir() / "shadercache" / "pso_cache_v1.bin";
     auto write_fn = [p, hdr, keys = std::move(snap)]() mutable {
@@ -8037,22 +7978,6 @@ void VulkanBackend::FlushShaderCaches(bool sync) {
     vkshader::Flush();
     SavePipelineCache(sync);
     SavePsoKeys(sync);
-}
-
-void VulkanBackend::CheckMemoryBudget() {
-    if (!mem_budget_ok_ || pd_ == VK_NULL_HANDLE) return;
-    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-    VkPhysicalDeviceMemoryProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
-    vkGetPhysicalDeviceMemoryProperties2(pd_, &mp2);
-    for (uint32_t i = 0; i < mp2.memoryProperties.memoryHeapCount; ++i) {
-        if ((mp2.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0u) continue;
-        const VkDeviceSize b = budget.heapBudget[i];
-        const VkDeviceSize u = budget.heapUsage[i];
-        if (b > 0 && u * 100u > b * 82u) {
-            low_mem_trim_.store(true, std::memory_order_release);
-            break;
-        }
-    }
 }
 
 void VulkanBackend::RequestLowMemoryTrim() {
@@ -8153,7 +8078,7 @@ void VulkanBackend::Present(const Surface& front) {
         }
     }
     presents_++;
-    if (presents_ == 1u || presents_ == 5u || presents_ == 30u || presents_ == 120u || (presents_ % 300u) == 0u) {
+    if (presents_ == 1u || presents_ == 5u || presents_ == 30u || presents_ == 120u || (presents_ % 1800u) == 0u) {
         vkdrv::LogDriver("[INFO] [RUNTIME] present=%llu shown=%d swap=%ux%u(log=%ux%u,rot=%u) fps=%.1f pipes=%zu tex=%zu",
                          (unsigned long long)presents_, shown ? 1 : 0,
                          swap_extent_.width, swap_extent_.height,
@@ -8169,9 +8094,7 @@ void VulkanBackend::Present(const Surface& front) {
     const float gpu_wait_ms = std::chrono::duration<float, std::milli>(wait_t1 - wait_t0).count();
     vkResetCommandPool(dev_, next.pool, 0);
     Begin();
-    DrainBackgroundPipelines();
     FlushPendingPromotes();
-    if ((presents_ % 60u) == 0u) CheckMemoryBudget();
     ReleaseOldTextures();
     fps_n_++;
     auto now = std::chrono::steady_clock::now();

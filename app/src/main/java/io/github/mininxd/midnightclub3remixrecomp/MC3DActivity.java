@@ -685,7 +685,7 @@ public class MC3DActivity extends SDLActivity {
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        if (!mBrokenLibraries && level >= TRIM_MEMORY_RUNNING_LOW) {
+        if (!mBrokenLibraries && level >= TRIM_MEMORY_RUNNING_CRITICAL) {
             try {
                 nativeOnTrimMemory(level);
             } catch (UnsatisfiedLinkError ignored) {

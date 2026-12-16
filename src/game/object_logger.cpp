@@ -28,8 +28,8 @@ namespace objlog {
 
 namespace {
 
-constexpr size_t kMaxLoggedLoads = 2048;
-constexpr size_t kMaxLoggedDraws = 4096;
+constexpr size_t kMaxLoggedLoads = 1024;
+constexpr size_t kMaxLoggedDraws = 1536;
 constexpr size_t kMaxLoggedEffects = 384;
 constexpr size_t kMaxLoggedAnomalies = 512;
 constexpr size_t kMaxLoggedAudio = 384;
@@ -344,6 +344,12 @@ void LogDrawState(const gpu::State& s) {
         ? !detail::InsertBoundedLocked(g_logged_draws, sig, kMaxLoggedDraws)
         : (g_logged_draws.find(sig) != g_logged_draws.end() ||
            g_logged_anomalies.find(sig) != g_logged_anomalies.end());
+    if (g_logged_draws.size() >= kMaxLoggedDraws) {
+        s_normal_budget_full.store(true, std::memory_order_relaxed);
+    }
+    if (g_logged_effects.size() >= kMaxLoggedEffects) {
+        s_effect_budget_full.store(true, std::memory_order_relaxed);
+    }
     if (already_logged_normal && !is_new_effect) return;
 
     std::array<StageTexInspection, 4> stages{};
@@ -353,11 +359,20 @@ void LogDrawState(const gpu::State& s) {
     const AnomalyReport anom = AnalyzeDrawAnomalies(s, stages, ps_mask, vp, eff_name);
     const logfmt::Severity sev = logfmt::ClassifyAnomalyFlags(anom.flags);
     RecordAnomalyCounters(anom.flags, sev);
+    const bool is_warn_or_error =
+        sev == logfmt::Severity::Warn || sev == logfmt::Severity::Error || sev == logfmt::Severity::Danger;
+    if (!is_warn_or_error) return;
     if (!under_cap && !is_new_effect) {
         if (anom.flags == kAnomNone ||
             s_anom_budget_full.load(std::memory_order_relaxed) ||
             !detail::InsertBoundedLocked(g_logged_anomalies, sig, kMaxLoggedAnomalies)) {
+            if (g_logged_anomalies.size() >= kMaxLoggedAnomalies) {
+                s_anom_budget_full.store(true, std::memory_order_relaxed);
+            }
             return;
+        }
+        if (g_logged_anomalies.size() >= kMaxLoggedAnomalies) {
+            s_anom_budget_full.store(true, std::memory_order_relaxed);
         }
     }
 
