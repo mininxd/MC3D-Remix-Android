@@ -571,6 +571,7 @@ public class MC3DActivity extends SDLActivity {
     }
 
     public void onlineConnect(final String url, final String username) {
+        onlineClient.setVehicleCacheDir(new File(new File(resolveActiveGameDir(), "shadercache"), "veh_cache"));
         onlineClient.connect(url, username);
     }
 

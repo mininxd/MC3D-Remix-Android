@@ -231,7 +231,6 @@ bool IsBotAuthority();
 void SendBotState(uint32_t bot_pid, uint32_t city_id, const float mat34[12], float speed_mps);
 void SetPlayerRenderLimit(uint32_t limit);
 void SetLocalVehicleInfo(const VehicleAppearance& info);
-void PrefetchRoomVehicleManifest(uint32_t city_id, uint32_t wait_ms = 550u);
 void CollectKnownPeerVehicles(std::vector<VehicleAppearance>& out);
 void TickCruise(bool in_career_cruise, uint32_t city_id, bool has_car,
                 const float mat34[12], float yaw, float speed_mps,

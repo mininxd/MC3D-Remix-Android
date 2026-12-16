@@ -259,33 +259,6 @@ pub(crate) fn format_peer_veh_ref(
     format!("PEER_VEH_REF {pid} {uid} {rev} {model} {fin} {col} {rim}")
 }
 
-pub(crate) fn format_room_model_ref(
-    pid: u32,
-    uid: &str,
-    rev: &str,
-    model: &str,
-    fin: u8,
-    col: u8,
-    rim: u16,
-) -> String {
-    format!("ROOM_MODEL_REF {pid} {uid} {rev} {model} {fin} {col} {rim}")
-}
-
-pub(crate) fn format_room_model(
-    pid: u32,
-    model: &str,
-    fin: u8,
-    col: u8,
-    rim: u16,
-    custom: &str,
-) -> String {
-    if custom.is_empty() {
-        format!("ROOM_MODEL {pid} {model} {fin} {col} {rim}")
-    } else {
-        format!("ROOM_MODEL {pid} {model} {fin} {col} {rim} {custom}")
-    }
-}
-
 pub(crate) fn should_forward_spatial(
     sender_pos: Option<[f32; 3]>,
     recv_pos: Option<[f32; 3]>,

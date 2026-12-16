@@ -819,3 +819,122 @@ fn structured_vehicle_json_and_compact_mc3q_pose_roundtrip() {
     assert!((p.last_speed_kmh - 90.0).abs() < 0.2);
     assert_eq!(p.last_visual_flags, 1u32 << 2);
 }
+
+#[test]
+fn same_room_veh_get_and_veh_info_dedup() {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+
+    use crate::client::dispatch_text_command;
+    use crate::peer_writer::PeerWriter;
+    use crate::protocol::base64_encode;
+
+    let make_socket_pair = || -> (PeerWriter, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server_side, _) = listener.accept().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(120)))
+            .unwrap();
+        (PeerWriter::spawn(server_side, false), client)
+    };
+
+    let drain_lines = |stream: &mut TcpStream| -> String {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+
+    let state = ServerState::new(0);
+    let addr: SocketAddr = "127.0.0.1:42000".parse().unwrap();
+    let now = Instant::now();
+    let b64_v1 = base64_encode(&[1u8; 234]);
+    let b64_v2 = base64_encode(&[2u8; 234]);
+
+    let (w1, mut r1) = make_socket_pair();
+    let (w2, _r2) = make_socket_pair();
+    let (w3, _r3) = make_socket_pair();
+
+    {
+        let mut players = state.players.lock().unwrap();
+        for (pid, nick, uid, writer) in [
+            (301u32, "Alice", "11112222", w1),
+            (302u32, "Bob", "33334444", w2),
+            (303u32, "Carol", "55556666", w3),
+        ] {
+            players.insert(
+                pid,
+                Player {
+                    id: pid,
+                    nickname: nick.to_string(),
+                    user_id: uid.to_string(),
+                    addr,
+                    udp_addr: None,
+                    room_id: None,
+                    transport: Transport::RawTcp,
+                    writer: Some(writer),
+                    veh_model: String::new(),
+                    paint_finish: 0,
+                    paint_color: 0,
+                    rim_id: 0,
+                    veh_custom: String::new(),
+                    veh_rev: String::new(),
+                    veh_cache_capable: true,
+                    pos: [0.0; 3],
+                    has_pos: false,
+                    last_visual_flags: 0,
+                    connected_at: now,
+                    top_speed_kmh: 0.0,
+                    last_speed_kmh: 0.0,
+                    packets_sent: 0,
+                },
+            );
+        }
+    }
+
+    // Bob (302) joins SanDiego; Carol (303) joins Atlanta; Alice (301) is NOT in any room yet.
+    dispatch_text_command(&state, 302, "TEST", "JOIN_CITY SanDiego");
+    dispatch_text_command(&state, 302, "TEST", &format!("VEH_INFO vp_rx7_95 1 2 18 {b64_v1}"));
+    dispatch_text_command(&state, 303, "TEST", "JOIN_CITY Atlanta");
+    dispatch_text_command(&state, 303, "TEST", &format!("VEH_INFO vp_is300_04 0 3 12 {b64_v1}"));
+
+    // 1. Out-of-room Alice cannot fetch Bob or Carol via VEH_GET, and ROOM_MODELS returns empty.
+    dispatch_text_command(&state, 301, "TEST", "VEH_GET 33334444 302");
+    dispatch_text_command(&state, 301, "TEST", "VEH_GET 55556666 303");
+    dispatch_text_command(&state, 301, "TEST", "ROOM_MODELS SanDiego");
+    let out_not_in_room = drain_lines(&mut r1);
+    assert!(!out_not_in_room.contains("VEH_JSON"), "out-of-room VEH_GET leaked: {out_not_in_room}");
+    assert!(!out_not_in_room.contains("ROOM_MODEL_REF"), "ROOM_MODELS leaked: {out_not_in_room}");
+    assert!(out_not_in_room.contains("ROOM_MODELS_BEGIN SanDiego"));
+    assert!(out_not_in_room.contains("ROOM_MODELS_END SanDiego"));
+
+    // 2. Alice joins SanDiego (same room as Bob, different room from Carol).
+    dispatch_text_command(&state, 301, "TEST", "JOIN_CITY SanDiego");
+    let out_join = drain_lines(&mut r1);
+    assert!(out_join.contains("PEER_VEH_REF 302 33334444 "), "expected Bob PEER_VEH_REF on join: {out_join}");
+
+    // 3. Same-room VEH_GET for Bob succeeds; cross-room VEH_GET for Carol is blocked.
+    dispatch_text_command(&state, 301, "TEST", "VEH_GET 33334444 302");
+    dispatch_text_command(&state, 301, "TEST", "VEH_GET 55556666 303");
+    let out_gets = drain_lines(&mut r1);
+    assert!(out_gets.contains("VEH_JSON 302 33334444 "), "same-room VEH_GET failed: {out_gets}");
+    assert!(!out_gets.contains("55556666"), "cross-room VEH_GET leaked Carol: {out_gets}");
+
+    // 4. Duplicate VEH_INFO from Bob with identical rev does NOT re-broadcast PEER_VEH_REF.
+    dispatch_text_command(&state, 302, "TEST", &format!("VEH_INFO vp_rx7_95 1 2 18 {b64_v1}"));
+    let out_dup = drain_lines(&mut r1);
+    assert!(!out_dup.contains("PEER_VEH_REF"), "duplicate VEH_INFO rebroadcasted: {out_dup}");
+
+    // 5. Updated VEH_INFO from Bob (garage edit -> new rev) DOES broadcast new PEER_VEH_REF.
+    dispatch_text_command(&state, 302, "TEST", &format!("VEH_INFO vp_rx7_95 1 2 18 {b64_v2}"));
+    let out_edit = drain_lines(&mut r1);
+    assert!(out_edit.contains("PEER_VEH_REF 302 33334444 "), "updated VEH_INFO missing broadcast: {out_edit}");
+}

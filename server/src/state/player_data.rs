@@ -297,58 +297,59 @@ impl ServerState {
     }
 
     /// Realtime WebSocket vehicle data picker (`VEH_GET <uid_or_pid> [pid_hint]`).
-    /// Responds directly on the open WSS socket with `VEH_JSON <pid> <uid> <rev> <single_line_json>`
-    /// (zero extra HTTP connections, instant cache hydration).
+    /// Strictly restricted to connected peers currently cruising in the SAME room as the requester.
+    /// Responds directly on the open WSS socket with `VEH_JSON <pid> <uid> <rev> <single_line_json>`.
     pub(crate) fn handle_veh_get(&self, requester_id: u32, arg: &str) {
         let mut tokens = arg.split_whitespace();
         let key = tokens.next().unwrap_or("").trim();
-        let pid_hint = tokens.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
         if key.is_empty() {
             return;
         }
 
-        // First resolve live player_id & user_id if the target is currently online.
-        let mut resolved_pid = pid_hint;
-        let mut resolved_uid = if is_valid_user_id(key) {
-            key.to_string()
-        } else {
-            String::new()
-        };
-        let mut live_fallback: Option<(u32, String, u8, u8, u16, String)> = None;
-        if let Ok(players) = self.players.lock() {
-            if is_valid_user_id(key) {
-                if let Some((&pid, pl)) = players.iter().find(|(_, p)| p.user_id == key) {
-                    resolved_pid = pid;
-                    if !pl.veh_model.is_empty() {
-                        live_fallback = Some((
-                            pid,
-                            pl.veh_model.clone(),
-                            pl.paint_finish,
-                            pl.paint_color,
-                            pl.rim_id,
-                            pl.veh_custom.clone(),
-                        ));
-                    }
-                }
+        // Only serve vehicle data for a connected peer cruising in the exact same room as requester.
+        let (resolved_pid, resolved_uid, live_fallback) = {
+            let players = match self.players.lock() {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            let Some(req_room_id) = players.get(&requester_id).and_then(|p| p.room_id) else {
+                return;
+            };
+            let target = if is_valid_user_id(key) {
+                players
+                    .iter()
+                    .find(|(_, p)| p.user_id == key && p.room_id == Some(req_room_id))
+                    .map(|(&pid, pl)| (pid, pl))
             } else if let Ok(pid_num) = key.parse::<u32>() {
-                resolved_pid = pid_num;
-                if let Some(pl) = players.get(&pid_num) {
-                    if is_valid_user_id(&pl.user_id) {
-                        resolved_uid = pl.user_id.clone();
-                    }
-                    if !pl.veh_model.is_empty() {
-                        live_fallback = Some((
-                            pid_num,
-                            pl.veh_model.clone(),
-                            pl.paint_finish,
-                            pl.paint_color,
-                            pl.rim_id,
-                            pl.veh_custom.clone(),
-                        ));
-                    }
-                }
-            }
-        }
+                players
+                    .get(&pid_num)
+                    .filter(|pl| pl.room_id == Some(req_room_id))
+                    .map(|pl| (pid_num, pl))
+            } else {
+                None
+            };
+            let Some((pid, pl)) = target else {
+                return;
+            };
+            let uid = if is_valid_user_id(&pl.user_id) {
+                pl.user_id.clone()
+            } else {
+                String::new()
+            };
+            let fallback = if !pl.veh_model.is_empty() {
+                Some((
+                    pid,
+                    pl.veh_model.clone(),
+                    pl.paint_finish,
+                    pl.paint_color,
+                    pl.rim_id,
+                    pl.veh_custom.clone(),
+                ))
+            } else {
+                None
+            };
+            (pid, uid, fallback)
+        };
 
         if is_valid_user_id(&resolved_uid) {
             if let Some((rev, json)) = self.load_player_vehicle_json(&resolved_uid) {

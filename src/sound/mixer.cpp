@@ -586,7 +586,7 @@ void Render(float* out, uint32_t frames) {
     float rev_peak = 0.0f;
     {
         std::unique_lock<SoundMutex> lock(g_lock, std::defer_lock);
-        if (lock.try_lock_for(std::chrono::milliseconds(15))) {
+        if (lock.try_lock_for(std::chrono::milliseconds(3))) {
             const int64_t now_ms = NowMs();
             for (auto& slot : g_voices) {
                 Voice& v = *slot.voice;

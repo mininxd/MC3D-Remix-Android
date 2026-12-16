@@ -31,7 +31,13 @@ struct VisualSyncResult {
 };
 
 // Reads local player's full mcVehicleData appearance (model, paint, rims, and full 234-byte customization blob).
+// Zeroes the volatile dirty-mask dword (+0x08..+0x0B) so runtime dirty-flag flips never cause fake rev changes.
 bool ReadAppearanceFromVData(uint32_t vdata_va, online::VehicleAppearance& out);
+
+// Zero-allocation fast-path for per-frame Cruise ticks: hashes normalized raw mcVehicleData bytes first and
+// only builds strings / Base64 encodes when the player's actual vehicle appearance changes (or force == true).
+bool ReadAppearanceFromVDataIfChanged(uint32_t vdata_va, uint64_t& in_out_hash,
+                                      online::VehicleAppearance& out, bool force = false);
 
 // Applies a peer's custom_b64 blob (supports both 234-byte v2 and 215-byte legacy v1) into guest mcVehicleData*
 // when Options::online_show_mods is enabled. Returns true if full custom blob was applied.

@@ -109,6 +109,41 @@ uint32_t ComputeMinimalDirtyMask(const std::vector<uint8_t>& prev_blob,
     return mask & 0x3FFFu;
 }
 
+bool ReadNormalizedRawVData(uint32_t vdata_va, uint8_t raw[kV2TotalSize], bool& any_nonzero) {
+    any_nonzero = false;
+    // Skip +0x08..+0x0B (raw[0..3]): MC3 toggles this dirty-mask dword dynamically during gameplay,
+    // which otherwise produced spurious hash/rev changes and redundant VEH_INFO uploads every few seconds.
+    raw[0] = raw[1] = raw[2] = raw[3] = 0u;
+    for (uint32_t i = 4u; i < kV2HeadSize; ++i) {
+        const uint8_t b = safe_mem::Read8(vdata_va + kV2HeadOffset + i, 0u);
+        raw[i] = b;
+        if (b != 0u) any_nonzero = true;
+    }
+    for (uint32_t i = 0u; i < kV2TailSize; ++i) {
+        const uint8_t b = safe_mem::Read8(vdata_va + kV2TailOffset + i, 0u);
+        raw[kV2HeadSize + i] = b;
+        if (b != 0u) any_nonzero = true;
+    }
+    return true;
+}
+
+uint64_t HashRawAppearance(uint32_t vdata_va, const uint8_t raw[kV2TotalSize]) {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint8_t b) {
+        h ^= static_cast<uint64_t>(b);
+        h *= 1099511628211ull;
+    };
+    for (uint32_t i = 0u; i < 22u; ++i) {
+        const uint8_t ch = safe_mem::Read8(vdata_va + 0xE3u + i, 0u);
+        mix(ch);
+        if (ch == 0u) break;
+    }
+    for (uint32_t i = 0u; i < kV2TotalSize; ++i) {
+        mix(raw[i]);
+    }
+    return h ? h : 1ull;
+}
+
 }  // namespace
 
 bool ReadAppearanceFromVData(uint32_t vdata_va, online::VehicleAppearance& out) {
@@ -123,16 +158,32 @@ bool ReadAppearanceFromVData(uint32_t vdata_va, online::VehicleAppearance& out) 
 
     uint8_t raw[kV2TotalSize]{};
     bool any_nonzero = false;
-    for (uint32_t i = 0u; i < kV2HeadSize; ++i) {
-        const uint8_t b = safe_mem::Read8(vdata_va + kV2HeadOffset + i, 0u);
-        raw[i] = b;
-        if (b != 0u) any_nonzero = true;
+    ReadNormalizedRawVData(vdata_va, raw, any_nonzero);
+    out.custom_b64 = any_nonzero ? EncodeBase64(raw, kV2TotalSize) : std::string{};
+    return true;
+}
+
+bool ReadAppearanceFromVDataIfChanged(uint32_t vdata_va, uint64_t& in_out_hash,
+                                      online::VehicleAppearance& out, bool force) {
+    if (!vdata_va || !safe_mem::CanAccess(vdata_va, 0x108u)) return false;
+    if (safe_mem::Read8(vdata_va + 0xE3u, 0u) == 0u) return false;
+
+    uint8_t raw[kV2TotalSize]{};
+    bool any_nonzero = false;
+    ReadNormalizedRawVData(vdata_va, raw, any_nonzero);
+    const uint64_t h = HashRawAppearance(vdata_va, raw);
+    if (!force && in_out_hash == h) {
+        return false;
     }
-    for (uint32_t i = 0u; i < kV2TailSize; ++i) {
-        const uint8_t b = safe_mem::Read8(vdata_va + kV2TailOffset + i, 0u);
-        raw[kV2HeadSize + i] = b;
-        if (b != 0u) any_nonzero = true;
-    }
+
+    const std::string model = safe_mem::ReadSanitizedCString(vdata_va + 0xE3u, 22);
+    if (model.empty()) return false;
+
+    in_out_hash = h;
+    out.model = model;
+    out.paint_finish = safe_mem::Read8(vdata_va + 0x3Fu, 0u);
+    out.paint_color = safe_mem::Read8(vdata_va + 0x40u, 0u);
+    out.rim_id = safe_mem::Read16(vdata_va + 0x78u, 0u);
     out.custom_b64 = any_nonzero ? EncodeBase64(raw, kV2TotalSize) : std::string{};
     return true;
 }

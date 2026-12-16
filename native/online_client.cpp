@@ -188,11 +188,6 @@ std::unordered_map<uint32_t, RemotePeer> g_peers;
 std::unordered_map<uint32_t, std::string> g_peer_names;
 std::unordered_map<uint32_t, std::string> g_peer_user_ids;
 std::unordered_map<uint32_t, VehicleAppearance> g_peer_vehicles;
-std::unordered_map<uint32_t, VehicleAppearance> g_premanifest_vehicles;
-std::mutex g_premanifest_mu;
-std::condition_variable g_premanifest_cv;
-uint64_t g_premanifest_gen = 0u;
-bool g_premanifest_done = false;
 uint32_t g_pose_tx_seq = 0u;
 std::unordered_map<uint32_t, int> g_peer_bot_modes;
 std::unordered_map<uint32_t, uint64_t> g_bot_tx_last_ms;
@@ -1027,44 +1022,14 @@ void SetLocalVehicleInfo(const VehicleAppearance& info) {
         g_local_vehicle.paint_color = info.paint_color;
         g_local_vehicle.rim_id = info.rim_id;
         g_local_vehicle.custom_b64 = clean_custom;
-        if ((changed || !g_local_vehicle_sent_in_room) && g_online_enabled.load(std::memory_order_relaxed) && IsConnected()) {
+        if (g_in_cruise_room && (changed || !g_local_vehicle_sent_in_room) &&
+            g_online_enabled.load(std::memory_order_relaxed) && IsConnected()) {
             veh_cmd = FormatVehInfoCommand(g_local_vehicle);
-            if (g_in_cruise_room) g_local_vehicle_sent_in_room = true;
+            g_local_vehicle_sent_in_room = true;
         }
     }
     if (!veh_cmd.empty()) {
         SendText(veh_cmd);
-    }
-}
-
-void PrefetchRoomVehicleManifest(uint32_t city_id, uint32_t wait_ms) {
-    if (!g_online_enabled.load(std::memory_order_relaxed) || !IsConnected()) return;
-    std::string room;
-    {
-        std::lock_guard<std::mutex> lock(g_mu);
-        room = g_last_room;
-    }
-    const std::string city_name = CityNameForId(city_id);
-    uint64_t expected_gen = 0u;
-    {
-        std::lock_guard<std::mutex> plock(g_premanifest_mu);
-        expected_gen = ++g_premanifest_gen;
-        g_premanifest_done = false;
-    }
-    {
-        std::lock_guard<std::mutex> clock(g_cruise_mu);
-        g_premanifest_vehicles.clear();
-    }
-    const std::string cmd = room.empty()
-                                ? ("ROOM_MODELS " + city_name)
-                                : ("ROOM_MODELS " + city_name + " " + room);
-    SendText(cmd);
-
-    if (wait_ms > 0u) {
-        std::unique_lock<std::mutex> plock(g_premanifest_mu);
-        g_premanifest_cv.wait_for(plock, std::chrono::milliseconds(wait_ms), [&] {
-            return g_premanifest_done && g_premanifest_gen == expected_gen;
-        });
     }
 }
 
@@ -1078,7 +1043,7 @@ void CollectKnownPeerVehicles(std::vector<VehicleAppearance>& out) {
     }
     const uint32_t my_id = PlayerId();
     std::lock_guard<std::mutex> lock(g_cruise_mu);
-    out.reserve(g_peer_vehicles.size() + g_premanifest_vehicles.size());
+    out.reserve(g_peer_vehicles.size());
     std::unordered_set<uint32_t> emitted_pids;
     // When launching an online race, prioritize actual joined race participants FIRST so their exact
     // car models, customizations, and display nicknames are preloaded into the race grid slots.
@@ -1108,12 +1073,6 @@ void CollectKnownPeerVehicles(std::vector<VehicleAppearance>& out) {
         // Prioritize real human peers (skip known server bots if any)
         auto bit = g_peer_bot_modes.find(pid);
         if (bit != g_peer_bot_modes.end() && bit->second >= 0) continue;
-        emitted_pids.insert(pid);
-        out.push_back(make_peer_veh(pid, veh));
-    }
-    for (const auto& [pid, veh] : g_premanifest_vehicles) {
-        if (pid == my_id || veh.model.empty()) continue;
-        if (emitted_pids.find(pid) != emitted_pids.end()) continue;
         emitted_pids.insert(pid);
         out.push_back(make_peer_veh(pid, veh));
     }
@@ -2528,55 +2487,6 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                 online::g_peer_user_ids[static_cast<uint32_t>(upid)] = uid;
             }
         }
-    } else if (msg.rfind("ROOM_MODELS_BEGIN ", 0) == 0) {
-        std::lock_guard<std::mutex> clock(online::g_cruise_mu);
-        online::g_premanifest_vehicles.clear();
-    } else if (msg.rfind("ROOM_MODEL_REF ", 0) == 0) {
-        unsigned vpid = 0, pfin = 0, pcol = 0, prim = 0;
-        char uid_buf[16]{};
-        char rev_buf[24]{};
-        char model_buf[32]{};
-        const int matched = std::sscanf(msg.c_str() + 15, "%u %8s %20s %21s %u %u %u",
-                                        &vpid, uid_buf, rev_buf, model_buf, &pfin, &pcol, &prim);
-        if (matched >= 4 && vpid != 0u) {
-            const std::string clean_model = online::SanitizeModelToken(model_buf);
-            if (!clean_model.empty()) {
-                std::lock_guard<std::mutex> lock(online::g_cruise_mu);
-                online::VehicleAppearance& va = online::g_premanifest_vehicles[static_cast<uint32_t>(vpid)];
-                if (va.model != clean_model) va.custom_b64.clear();
-                va.model = clean_model;
-                va.paint_finish = static_cast<uint8_t>(pfin & 0xFFu);
-                va.paint_color = static_cast<uint8_t>(pcol & 0xFFu);
-                va.rim_id = static_cast<uint16_t>(prim & 0xFFFFu);
-            }
-        }
-    } else if (msg.rfind("ROOM_MODEL ", 0) == 0) {
-        unsigned vpid = 0, pfin = 0, pcol = 0, prim = 0;
-        char model_buf[32]{};
-        char custom_buf[336]{};
-        const int matched = std::sscanf(msg.c_str() + 11, "%u %21s %u %u %u %320s",
-                                        &vpid, model_buf, &pfin, &pcol, &prim, custom_buf);
-        if (matched >= 2 && vpid != 0u) {
-            const std::string clean_model = online::SanitizeModelToken(model_buf);
-            if (!clean_model.empty()) {
-                std::lock_guard<std::mutex> lock(online::g_cruise_mu);
-                online::VehicleAppearance va{};
-                va.model = clean_model;
-                va.paint_finish = static_cast<uint8_t>(pfin & 0xFFu);
-                va.paint_color = static_cast<uint8_t>(pcol & 0xFFu);
-                va.rim_id = static_cast<uint16_t>(prim & 0xFFFFu);
-                if (matched >= 6) {
-                    va.custom_b64 = online::SanitizeCustomB64Token(custom_buf);
-                }
-                online::g_premanifest_vehicles[static_cast<uint32_t>(vpid)] = std::move(va);
-            }
-        }
-    } else if (msg.rfind("ROOM_MODELS_END", 0) == 0) {
-        {
-            std::lock_guard<std::mutex> plock(online::g_premanifest_mu);
-            online::g_premanifest_done = true;
-        }
-        online::g_premanifest_cv.notify_all();
     } else if (msg.rfind("PEER_VEH_REF ", 0) == 0) {
         unsigned vpid = 0, pfin = 0, pcol = 0, prim = 0;
         char uid_buf[16]{};
@@ -2620,10 +2530,8 @@ Java_io_github_mininxd_midnightclub3remixrecomp_OnlineClient_nativeOnOnlineText(
                 if (matched >= 6) {
                     va.custom_b64 = online::SanitizeCustomB64Token(custom_buf);
                 }
-                online::g_premanifest_vehicles[static_cast<uint32_t>(vpid)] = va;
                 online::g_peer_vehicles[static_cast<uint32_t>(vpid)] = std::move(va);
             }
-            online::g_premanifest_cv.notify_all();
         }
     } else if (msg.rfind("PEER ", 0) == 0 || msg.rfind("PLAYER_JOINED ", 0) == 0) {
         const size_t prefix_len = (msg[0] == 'P' && msg[1] == 'E') ? 5u : 14u;

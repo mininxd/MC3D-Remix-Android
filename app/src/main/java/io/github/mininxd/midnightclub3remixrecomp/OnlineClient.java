@@ -28,6 +28,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -90,12 +92,32 @@ public final class OnlineClient {
     private volatile InetAddress udpHostAddr;
     private volatile long lastUdpAckMs = 0L;
     private final AtomicBoolean udpActiveLogged = new AtomicBoolean(false);
-    private final ExecutorService vehCachePool = Executors.newFixedThreadPool(2, r -> {
+    private static final class CachedPeerVehicle {
+        final String rev;
+        final String customB64;
+
+        CachedPeerVehicle(String rev, String customB64) {
+            this.rev = rev;
+            this.customB64 = customB64;
+        }
+    }
+
+    private volatile File vehicleCacheDir = new File("/storage/emulated/0/mc3dr/shadercache/veh_cache");
+    private final ConcurrentHashMap<String, CachedPeerVehicle> vehRamCache = new ConcurrentHashMap<>();
+    private final Set<String> inFlightVehGets = ConcurrentHashMap.newKeySet();
+    private final ExecutorService vehCachePool = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "mc3dr-veh-cache");
         t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
         return t;
     });
     private Thread worker;
+
+    public void setVehicleCacheDir(final File dir) {
+        if (dir != null) {
+            this.vehicleCacheDir = dir;
+        }
+    }
 
     public void setUserId(final String rawUid) {
         if (rawUid == null) {
@@ -528,6 +550,7 @@ public final class OnlineClient {
             currentGen = gen;
             activeHost = host;
             currentRoomId = 0;
+            inFlightVehGets.clear();
             udpPort = 0;
             lastUdpAckMs = 0L;
             udpActiveLogged.set(false);
@@ -702,12 +725,14 @@ public final class OnlineClient {
             notifyStatus(STATE_CONNECTED, "Connected (" + Math.max(1, onlineCount) + " online)",
                     playerId, onlineCount);
         } else if (parts.length >= 2 && "CITY_JOINED".equals(parts[0])) {
+            inFlightVehGets.clear();
             try {
                 currentRoomId = Integer.parseInt(parts[1]);
             } catch (NumberFormatException ignored) {
             }
         } else if (parts.length >= 1 && "ROOM_LEFT".equals(parts[0])) {
             currentRoomId = 0;
+            inFlightVehGets.clear();
         } else if (parts.length >= 2 && "ONLINE_COUNT".equals(parts[0])) {
             try {
                 onlineCount = Integer.parseInt(parts[1]);
@@ -715,10 +740,16 @@ public final class OnlineClient {
             }
             notifyStatus(STATE_CONNECTED, "Connected (" + Math.max(1, onlineCount) + " online)",
                     playerId, onlineCount);
-        } else if (parts.length >= 8 && ("PEER_VEH_REF".equals(parts[0]) || "ROOM_MODEL_REF".equals(parts[0]))) {
-            // Fast-path: deliver basic model/paint immediately to native, then resolve full custom_b64
-            // from local disk cache (/storage/emulated/0/mc3dr/veh_cache/<uid>.json) or in realtime over WSS (VEH_GET)!
-            final boolean isManifest = "ROOM_MODEL_REF".equals(parts[0]);
+        } else if (parts.length >= 8 && "PEER_VEH_REF".equals(parts[0])) {
+            // Only resolve/download vehicle data for connected peers cruising in the same room.
+            // Cached inside RAM + shadercache/veh_cache/<uid>.json so repeat encounters require zero network!
+            if (currentRoomId <= 0) {
+                return;
+            }
+            try {
+                nativeOnOnlineText(msg);
+            } catch (Throwable ignored) {
+            }
             final String pidStr = parts[1];
             final String peerUid = parts[2];
             final String rev = parts[3];
@@ -726,9 +757,10 @@ public final class OnlineClient {
             final String fin = parts[5];
             final String col = parts[6];
             final String rim = parts[7];
-            resolvePeerVehicleOverCacheOrWss(isManifest, pidStr, peerUid, rev, model, fin, col, rim);
+            resolvePeerVehicleOverCacheOrWss(pidStr, peerUid, rev, model, fin, col, rim);
+            return;
         } else if (msg.startsWith("VEH_JSON ")) {
-            // Realtime WSS response to `VEH_GET`: parse & apply immediately, then save to local veh_cache/<uid>.json.
+            // Realtime WSS response to `VEH_GET` (same-room peer): apply immediately, cache in RAM + shadercache.
             handleWssVehicleJson(msg);
             return;
         }
@@ -858,14 +890,39 @@ public final class OnlineClient {
         return (end > start) ? json.substring(start, end) : fallback;
     }
 
-    private void resolvePeerVehicleOverCacheOrWss(final boolean isManifest, final String pidStr,
+    private void resolvePeerVehicleOverCacheOrWss(final String pidStr,
                                                   final String peerUid, final String rev,
                                                   final String model, final String fin,
                                                   final String col, final String rim) {
         if (peerUid == null || peerUid.length() != 8 || !peerUid.matches("\\d{8}")) return;
+        if (rev == null || rev.isEmpty()) return;
+
+        // 1. Instant RAM cache hit: zero disk I/O and zero network traffic when re-encountering a peer!
+        final CachedPeerVehicle ram = vehRamCache.get(peerUid);
+        if (ram != null && rev.equals(ram.rev) && !ram.customB64.isEmpty()) {
+            final String cmd = "PEER_VEH " + pidStr + " " + model + " " + fin + " " + col + " " + rim + " " + ram.customB64;
+            try {
+                nativeOnOnlineText(cmd);
+            } catch (Throwable ignored) {
+            }
+            return;
+        }
+
+        final String reqKey = peerUid + ":" + rev;
+        if (!inFlightVehGets.add(reqKey)) {
+            return;
+        }
+
+        // 2. Check persistent shadercache/veh_cache/<uid>.json on low-priority background thread;
+        //    only download via WSS `VEH_GET` on cache miss or garage edit (new rev).
+        final File cacheDir = this.vehicleCacheDir;
+        final int roomSnap = this.currentRoomId;
         vehCachePool.execute(() -> {
             try {
-                File cacheDir = new File("/storage/emulated/0/mc3dr/veh_cache");
+                if (currentRoomId != roomSnap || roomSnap <= 0) {
+                    inFlightVehGets.remove(reqKey);
+                    return;
+                }
                 File cacheFile = new File(cacheDir, peerUid + ".json");
                 String cachedJson = null;
                 if (cacheFile.isFile() && cacheFile.length() > 0 && cacheFile.length() < 65536) {
@@ -885,20 +942,22 @@ public final class OnlineClient {
                     }
                 }
                 if (cachedJson != null) {
+                    inFlightVehGets.remove(reqKey);
                     String customB64 = extractJsonString(cachedJson, "custom_b64");
                     if (!customB64.isEmpty()) {
-                        String cmd = (isManifest ? "ROOM_MODEL " : "PEER_VEH ")
-                                + pidStr + " " + model + " " + fin + " " + col + " " + rim + " " + customB64;
+                        vehRamCache.put(peerUid, new CachedPeerVehicle(rev, customB64));
+                        String cmd = "PEER_VEH " + pidStr + " " + model + " " + fin + " " + col + " " + rim + " " + customB64;
                         try {
                             nativeOnOnlineText(cmd);
                         } catch (Throwable ignored) {
                         }
                     }
                 } else {
-                    // Cache miss or peer edited car in garage: pick vehicle.json in realtime over the open WSS socket!
+                    // Cache miss or same-room peer modified their car in garage: fetch over open WSS.
                     sendText("VEH_GET " + peerUid + " " + pidStr);
                 }
             } catch (Throwable ignored) {
+                inFlightVehGets.remove(reqKey);
             }
         });
     }
@@ -914,15 +973,23 @@ public final class OnlineClient {
 
         final String pidStr = msg.substring(9, s1).trim();
         final String peerUid = msg.substring(s1 + 1, s2).trim();
+        final String rev = msg.substring(s2 + 1, s3).trim();
         final String json = msg.substring(s3 + 1).trim();
         if (json.isEmpty()) return;
+
+        if (!peerUid.isEmpty() && !rev.isEmpty()) {
+            inFlightVehGets.remove(peerUid + ":" + rev);
+        }
 
         final String model = extractJsonString(json, "model");
         final String fin = extractJsonNumber(json, "paint_finish", "0");
         final String col = extractJsonNumber(json, "paint_color", "0");
         final String rim = extractJsonNumber(json, "rim_id", "0");
         final String customB64 = extractJsonString(json, "custom_b64");
-        if (!model.isEmpty()) {
+        if (peerUid.length() == 8 && peerUid.matches("\\d{8}") && !rev.isEmpty() && !customB64.isEmpty()) {
+            vehRamCache.put(peerUid, new CachedPeerVehicle(rev, customB64));
+        }
+        if (currentRoomId > 0 && !model.isEmpty()) {
             String synthetic = "PEER_VEH " + pidStr + " " + model + " " + fin + " " + col + " " + rim
                     + (customB64.isEmpty() ? "" : (" " + customB64));
             try {
@@ -932,9 +999,9 @@ public final class OnlineClient {
         }
 
         if (peerUid.length() == 8 && peerUid.matches("\\d{8}") && json.contains("\"custom_b64\"")) {
+            final File cacheDir = this.vehicleCacheDir;
             vehCachePool.execute(() -> {
                 try {
-                    File cacheDir = new File("/storage/emulated/0/mc3dr/veh_cache");
                     if (!cacheDir.exists()) {
                         //noinspection ResultOfMethodCallIgnored
                         cacheDir.mkdirs();
@@ -1003,6 +1070,7 @@ public final class OnlineClient {
     private void closeSocketQuietly() {
         closeUdpSocketQuietly();
         currentRoomId = 0;
+        inFlightVehGets.clear();
         outStream = null;
         final Socket s = socket;
         socket = null;

@@ -904,6 +904,7 @@ float g_orbit_vel_yaw = 0.0f;
 float g_orbit_vel_pitch = 0.0f;
 uint64_t g_orbit_last_ms = 0;
 float g_garage_pinch_dist = 0.0f;
+float g_garage_pinch_cx = 0.0f;
 
 Layout g_layout{};
 uint32_t g_skin = kOutline;
@@ -1892,6 +1893,7 @@ void FingerDown(SDL_FingerID id, float x, float y) {
             if (existing_orbit != nullptr) {
                 f.role = Role::GaragePinch;
                 g_garage_pinch_dist = std::max(std::hypot(x - existing_orbit->x, y - existing_orbit->y), 1.0f);
+                g_garage_pinch_cx = 0.5f * (x + existing_orbit->x);
                 g_orbit_vel_yaw = g_orbit_vel_pitch = 0.0f;
                 game::SetGarageTouchActive(true);
             } else {
@@ -2108,13 +2110,26 @@ void FingerMove(SDL_FingerID id, float x, float y) {
                 }
             }
             if (pinch_other != nullptr) {
-                // 2-finger pinch-to-zoom directly drives MC3D's garage FOV/zoom
+                // 2-finger pinch drives camera zoom; in Pause Freecam, 2-finger horizontal drag left/right
+                // independently adjusts FOV (left = lower FOV, right = higher FOV). Both deltas accumulate
+                // per SDL frame so single-finger event order cancels out cleanly before ConsumeGarageTouchOrbit.
                 const float dist = std::max(std::hypot(f.x - pinch_other->x, f.y - pinch_other->y), 1.0f);
+                const float cx = 0.5f * (f.x + pinch_other->x);
+                float dzoom = 0.0f;
+                float dfov = 0.0f;
                 if (g_garage_pinch_dist > 1.0f) {
                     const float norm_delta = (dist - g_garage_pinch_dist) / std::max(std::min(w, h), 1.0f);
-                    game::AddGarageTouchOrbit(0.0f, 0.0f, norm_delta * 42.0f);
+                    dzoom = norm_delta * 42.0f;
+                    if (game::Telemetry().in_game_pause.load(std::memory_order_relaxed)) {
+                        const float norm_x = (cx - g_garage_pinch_cx) / std::max(w, 1.0f);
+                        dfov = norm_x * 95.0f;
+                    }
+                    if (dzoom != 0.0f || dfov != 0.0f) {
+                        game::AddGarageTouchOrbit(0.0f, 0.0f, dzoom, dfov);
+                    }
                 }
                 g_garage_pinch_dist = dist;
+                g_garage_pinch_cx = cx;
                 f.last_x = x;
                 f.last_y = y;
                 f.last_move_ms = now;
@@ -2203,8 +2218,9 @@ void FingerUp(SDL_FingerID id) {
     }
     if (orbit_count < 2) {
         g_garage_pinch_dist = 0.0f;
+        g_garage_pinch_cx = 0.0f;
     }
-    if (orbit_count == 1 && lone_orbit != nullptr && lone_orbit->role == Role::GaragePinch) {
+    if (orbit_count == 1 && lone_orbit != nullptr) {
         // Promote remaining pinch finger cleanly to 1-finger orbit without any jump
         lone_orbit->role = Role::GarageOrbit;
         lone_orbit->last_x = lone_orbit->x;
@@ -2222,6 +2238,7 @@ void FingerUp(SDL_FingerID id) {
         g_stick_raw_x = g_stick_raw_y = g_stick_x = g_stick_y = 0.0f;
         g_orbit_vel_yaw = g_orbit_vel_pitch = 0.0f;
         g_garage_pinch_dist = 0.0f;
+        g_garage_pinch_cx = 0.0f;
         game::ClearGarageTouchOrbit();
         Recount();
         OpenEditor();

@@ -2059,15 +2059,8 @@ void PrepareOnlineCruiseRacers(X86Context& ctx, uint8_t* base) {
     const std::string& player_model = local_veh.model;
     online::SetLocalVehicleInfo(local_veh);
 
-    // Pre-fetch active room car manifest over WSS BEFORE city models allocate so MC3 loads every
-    // peer's exact car archive (`vp_*`) during the loading screen with zero clone fallback swaps!
-    if (!is_online_race_session && online::IsConnected()) {
-        const uint32_t rs_pre = safe_mem::Read32(kRaceSettingsPtrAddr, 0u);
-        const uint32_t pre_city_id = rs_pre ? safe_mem::Read32(rs_pre, 0u) : 0u;
-        online::PrefetchRoomVehicleManifest(pre_city_id, 500u);
-    }
-
-    // Gather known remote peers' exact car models & paint so entering a populated city pre-loads their real cars!
+    // Gather already-known same-room peers' car models & paint (e.g. when launching a multiplayer race
+    // from an already-joined room — never prefetch/download all players before joining a room!).
     std::vector<online::VehicleAppearance> peer_veh_targets;
     {
         std::vector<online::VehicleAppearance> raw_peer_vehs;
@@ -4899,14 +4892,17 @@ void TickOnlineCruise() {
     g_online_cruise_active.store(in_career_cruise, std::memory_order_relaxed);
     const float speed_mps = game::Telemetry().speed_kmh.load(std::memory_order_relaxed) / 3.6f;
 
-    // Sync local player's vehicle model, paint finish/color & rims (auto-deduplicated inside SetLocalVehicleInfo)
+    // Sync local player's vehicle model, paint finish/color & rims using a zero-allocation raw hash
+    // so unchanged frames skip Base64 encoding completely (forced on garage exit or first cruise frame).
     if (in_career_cruise) {
+        static uint64_t s_local_vdata_hash = 0ull;
         const uint32_t cfg = safe_mem::Read32(0x0053F2E0u, 0u);
         const uint32_t player_vdata = (cfg && safe_mem::CanAccess(cfg + 0x124u, 4u))
                                           ? safe_mem::Read32(cfg + 0x120u, 0u)
                                           : 0u;
         online::VehicleAppearance local_veh{};
-        if (game::online_visuals::ReadAppearanceFromVData(player_vdata, local_veh)) {
+        if (game::online_visuals::ReadAppearanceFromVDataIfChanged(
+                player_vdata, s_local_vdata_hash, local_veh, session.exited_garage)) {
             online::SetLocalVehicleInfo(local_veh);
             if (session.exited_garage) {
                 game::objlog::LogOnlineEvent(
@@ -5696,15 +5692,24 @@ struct ScopedDynamicRemoteCarDraw {
             return;
         }
 
-        // Prevent MC3's native LOD2 bumper-skip (sub_00106D30 @ 0x00106DFC & sub_00106F90 @ 0x001073E9:
-        // cmp lod_idx, 2; jnl skip_mask_0x24) from hiding front/rear bumpers, skirts, hoods & spoilers
-        // when many cars are active on screen! Applies to EVERY car on pass_flags == 0x100u.
+        // Only intercept bound online remote player slots. Leaving single-player / AI traffic / cop
+        // vehicles completely untouched preserves MC3's native LOD0/LOD1/LOD2/LOD3 and vehPartCull
+        // performance across the city instead of forcing distant single-player cars up to full LOD0!
         const uint32_t veh_va = safe_mem::Read32(veh_model_va - 4u, 0u);
         const OnlineExtraSlotInfo* slot =
             (veh_va && veh_va != g_online_local_player_veh_va && g_online_extra_slot_count > 0u)
                 ? FindOnlineSlotByVeh(veh_va)
                 : nullptr;
 
+        if (!slot) return;
+        if (!slot->bound) {
+            skip_draw = true;
+            return;
+        }
+
+        // Prevent MC3's native LOD2 bumper-skip (sub_00106D30 @ 0x00106DFC & sub_00106F90 @ 0x001073E9:
+        // cmp lod_idx, 2; jnl skip_mask_0x24) from hiding front/rear bumpers, skirts, hoods & spoilers
+        // on bound online remote player cars!
         if (pass_flags == 0x100u) {
             const uint32_t city_lvl = safe_mem::Read32(0x0050715Cu, 0u);
             const uint32_t vp_idx = (city_lvl && safe_mem::CanAccess(city_lvl + 0x454u, 4u))
@@ -5724,14 +5729,14 @@ struct ScopedDynamicRemoteCarDraw {
                         }
                     }
                     const uint8_t target_lod =
-                        (slot && slot->dist_cam >= 65.0f && has_lod1) ? 1u : 0u;
+                        (slot->dist_cam >= 65.0f && has_lod1) ? 1u : 0u;
                     lod_byte_va = va;
                     saved_lod_byte = cur_lod;
                     WriteByteFlag(va, target_lod);
                 }
             }
-            // Keep vehPartCull ([veh_model_va + 0x6C]) entries marked visible on pass 0x100u for ALL cars
-            // so stale plane-culling bytes never hide front/rear bumpers, skirts, hoods, or spoilers!
+            // Keep vehPartCull ([veh_model_va + 0x6C]) entries marked visible on pass 0x100u for bound remote
+            // online cars so stale plane-culling bytes never hide front/rear bumpers, skirts, hoods, or spoilers!
             if (safe_mem::CanAccess(veh_model_va + 0x6Cu, 4u)) {
                 const uint32_t part_cull = safe_mem::Read32(veh_model_va + 0x6Cu, 0u);
                 if (part_cull && safe_mem::CanAccess(part_cull, 8u)) {
@@ -5745,12 +5750,6 @@ struct ScopedDynamicRemoteCarDraw {
                     }
                 }
             }
-        }
-
-        if (!slot) return;
-        if (!slot->bound) {
-            skip_draw = true;
-            return;
         }
 
         const float dist = slot->dist_cam;
@@ -7183,18 +7182,18 @@ X86_FUNC(sub_001442A0) {
     }
 }
 
-// Native Pause Polar Camera orbit & zoom hook on mcCamMgr::UpdatePauseCamera()
+// Native Pause Polar Camera orbit, distance zoom & FOV hook on mcCamMgr::UpdatePauseCamera()
 // (__thiscall void sub_002C5C80() [ret]). Reuses the 1-finger orbit / 2-finger pinch / fling-inertia
-// pipeline from Garage (sub_001442A0) and adds smooth gamepad L2/R2 zoom in/out:
-// - Wakes MC3D's native Pause Camera ([cam_mgr + 0x64], screen 0x25) on touch drag, 2-finger pinch,
-//   or gamepad L2/R2 press (stock MC3D only woke on Right Stick).
-// - Replaces stock MC3D's tiny +/-10 deg L2/R2 FOV clamp with an expanded FOV offset
-//   ([polar + 0x10] / [pause_cam + 0x144]) paired with proportional physical camera distance scaling
-//   ([pause_cam + 0x148], consumed every frame by camTrack::Update sub_002CF760).
+// pipeline from Garage (sub_001442A0) and splits Pause Freecam into two independent controls:
+// - Distance zoom: 2-finger pinch or Gamepad L2/R2 ([pad+0x17]/[pad+0x18]) -> [pause_cam + 0x148/0x158/0x168].
+// - Lens FOV: 2-finger horizontal drag (left=lower, right=higher) or Gamepad L1/R1 ([pad+0x19]/[pad+0x1A])
+//   -> [polar + 0x10] & [pause_cam + 0x144] (added to base FOV -> [pause_cam + 0x84] in sub_002CF760).
 X86_FUNC(sub_002C5C80) {
+    static float s_pause_dist_scale = 1.0f;
+
     const uint32_t cam_mgr = ctx.ecx;
-    float dyaw = 0.0f, dpitch = 0.0f, dzoom = 0.0f;
-    const bool has_delta = game::ConsumeGarageTouchOrbit(dyaw, dpitch, dzoom);
+    float dyaw = 0.0f, dpitch = 0.0f, dzoom = 0.0f, dfov = 0.0f;
+    const bool has_delta = game::ConsumeGarageTouchOrbit(dyaw, dpitch, dzoom, &dfov);
     const bool touching = game::Telemetry().garage_orbit_touching.load(std::memory_order_relaxed);
 
     const uint32_t menu_mgr = game::safe_mem::Read32(0x0050F148u, 0u);
@@ -7219,8 +7218,9 @@ X86_FUNC(sub_002C5C80) {
         kernel::W32(va, bits);
     };
 
-    // Resolve the pausing player's ioPad so we can read L2 ([pad + 0x17]) / R2 ([pad + 0x18]) for
-    // zoom and wake Pause Camera cleanly without stock sub_002C5C80 clamping our range back to +/-10 deg.
+    // Resolve the pausing player's ioPad so we can read L2 ([pad+0x17]) / R2 ([pad+0x18]) for distance zoom
+    // and L1 ([pad+0x19], Xbox White) / R1 ([pad+0x1A], Xbox Black) for FOV adjustment without stock
+    // sub_002C5C80 clamping our range back to +/-10 deg.
     uint32_t pad_base = 0u;
     if (cam_mgr && menu_owner) {
         const int32_t slot = static_cast<int8_t>(game::safe_mem::Read8(menu_owner + 0x224u, 0u));
@@ -7231,21 +7231,30 @@ X86_FUNC(sub_002C5C80) {
                 game::safe_mem::Read32(net_mgr + static_cast<uint32_t>(slot) * 0x2Cu + 0x124u, 0xFFFFFFFFu));
             if (pad_idx >= 0 && pad_idx < 4) {
                 const uint32_t cand = 0x004AFD90u + static_cast<uint32_t>(pad_idx) * 0x38u;
-                if (game::safe_mem::CanAccess(cand + 0x17u, 0x14u)) {
+                if (game::safe_mem::CanAccess(cand + 0x17u, 0x18u)) {
                     pad_base = cand;
                 }
             }
         }
     }
 
-    // Read gamepad L2 (zoom out) and R2 (zoom in) with deadzone.
+    // Read gamepad L2 (zoom out) / R2 (zoom in) and L1 (lower FOV) / R1 (higher FOV).
     uint8_t saved_lt = 0u;
     uint8_t saved_rt = 0u;
+    uint8_t saved_l1 = 0u;
+    uint8_t saved_r1 = 0u;
+    uint32_t saved_btns = 0u;
     bool masked_triggers = false;
-    float trigger_zoom = 0.0f;  // positive = R2 zoom in, negative = L2 zoom out
+    bool masked_bumpers = false;
+    float trigger_zoom = 0.0f;  // positive = R2 zoom in (closer), negative = L2 zoom out (farther)
+    float bumper_fov = 0.0f;    // positive = R1 higher FOV (wider), negative = L1 lower FOV (narrower)
     if (pad_base != 0u) {
         saved_lt = *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x17u));
         saved_rt = *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x18u));
+        saved_l1 = *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x19u));
+        saved_r1 = *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x1Au));
+        saved_btns = game::safe_mem::Read32(pad_base + 0x24u, 0u);
+
         const float raw = (static_cast<float>(saved_rt) - static_cast<float>(saved_lt)) / 255.0f;
         constexpr float kDeadzone = 0.08f;
         if (raw > kDeadzone) {
@@ -7253,14 +7262,29 @@ X86_FUNC(sub_002C5C80) {
         } else if (raw < -kDeadzone) {
             trigger_zoom = (raw + kDeadzone) / (1.0f - kDeadzone);
         }
-        // Zero LT/RT across __imp__sub_002C5C80 so stock zoom code never overwrites/clamps our expanded range.
+        // Zero LT/RT across __imp__sub_002C5C80 so stock zoom code never overwrites/clamps our FOV or distance.
         if (saved_lt != 0u || saved_rt != 0u) {
             *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x17u)) = 0u;
             *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x18u)) = 0u;
             masked_triggers = true;
         }
+
+        const bool l1_down = (saved_l1 >= 0x40u) || ((saved_btns & 0x01u) != 0u);
+        const bool r1_down = (saved_r1 >= 0x40u) || ((saved_btns & 0x02u) != 0u);
+        if (r1_down && !l1_down) {
+            bumper_fov = 1.0f;
+        } else if (l1_down && !r1_down) {
+            bumper_fov = -1.0f;
+        }
+        if (saved_l1 != 0u || saved_r1 != 0u || (saved_btns & 0x03u) != 0u) {
+            *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x19u)) = 0u;
+            *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x1Au)) = 0u;
+            kernel::W32(pad_base + 0x24u, saved_btns & ~0x03u);
+            masked_bumpers = true;
+        }
     }
     const bool has_trigger_zoom = std::fabs(trigger_zoom) > 1e-4f;
+    const bool has_bumper_fov = std::fabs(bumper_fov) > 1e-4f;
 
     // Temporarily nudge Right-Stick X past MC3D's 0.25 deadzone on the wake frame so MC3D executes its
     // own pause-camera activation, bumper-cam body visibility restore, camera blend, and UI hide (0x25).
@@ -7269,7 +7293,7 @@ X86_FUNC(sub_002C5C80) {
     uint32_t saved_yaw_va = 0u;
     float saved_yaw = 0.0f;
 
-    if (pad_base != 0u && (has_delta || has_trigger_zoom) && (!cam_active || !in_pause_cam_screen)) {
+    if (pad_base != 0u && (has_delta || has_trigger_zoom || has_bumper_fov) && (!cam_active || !in_pause_cam_screen)) {
         const uint32_t rx_va = pad_base + 0x2Au;
         saved_rx = *static_cast<uint8_t*>(kernel::HostPtr(rx_va));
         const int rx_delta = static_cast<int>(saved_rx) - 128;
@@ -7291,6 +7315,11 @@ X86_FUNC(sub_002C5C80) {
         *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x17u)) = saved_lt;
         *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x18u)) = saved_rt;
     }
+    if (masked_bumpers) {
+        *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x19u)) = saved_l1;
+        *static_cast<uint8_t*>(kernel::HostPtr(pad_base + 0x1Au)) = saved_r1;
+        kernel::W32(pad_base + 0x24u, saved_btns);
+    }
     if (nudged_rx_va != 0u) {
         *static_cast<uint8_t*>(kernel::HostPtr(nudged_rx_va)) = saved_rx;
         if (saved_yaw_va != 0u) {
@@ -7302,7 +7331,8 @@ X86_FUNC(sub_002C5C80) {
     const uint32_t pause_cam = game::safe_mem::Read32(cam_mgr + 0x64u, 0u);
     const bool cam_now_active = game::safe_mem::Read8(cam_mgr + 0x68u, 0u) != 0u;
     if (!cam_now_active) {
-        // Cleanly restore stock Pause Camera parameters whenever Pause Camera is inactive.
+        // Cleanly restore stock Pause Camera distance & FOV parameters whenever Pause Camera is inactive.
+        s_pause_dist_scale = 1.0f;
         if (pause_cam && game::safe_mem::CanAccess(pause_cam + 0x144u, 0x8Cu)) {
             write_f32(pause_cam + 0x144u, 0.0f);
             write_f32(pause_cam + 0x148u, 1.0f);
@@ -7317,17 +7347,15 @@ X86_FUNC(sub_002C5C80) {
         return;
     }
 
-    constexpr float kMinFovOff = -22.0f;  // close-up (~18 deg FOV on 40 deg base)
-    constexpr float kMaxFovOff = 25.0f;   // wide pull-back (~65 deg FOV on 40 deg base)
-    auto apply_zoom_distance = [&](float fov_off) {
-        const float dist_scale = (fov_off < 0.0f)
-            ? (1.0f + (fov_off / -kMinFovOff) * 0.42f)   // 1.00 -> 0.58 close-up (5.0m -> 2.9m)
-            : (1.0f + (fov_off / kMaxFovOff) * 0.70f);    // 1.00 -> 1.70 wide pull-back (5.0m -> 8.5m)
-        const float clamped_scale = std::clamp(dist_scale, 0.55f, 1.75f);
-        write_f32(pause_cam + 0x144u, fov_off);
-        write_f32(pause_cam + 0x148u, clamped_scale);
-        write_f32(pause_cam + 0x158u, 5.0f * clamped_scale);
-        write_f32(pause_cam + 0x168u, std::max(1.8f, 3.0f * clamped_scale));
+    constexpr float kMinDistScale = 0.45f;  // close-up dolly (~2.25m)
+    constexpr float kMaxDistScale = 1.85f;  // wide pull-back dolly (~9.25m)
+    constexpr float kMinFovOff = -25.0f;    // narrow telephoto (~15 deg FOV on 40 deg base)
+    constexpr float kMaxFovOff = 45.0f;     // wide-angle lens (~85 deg FOV on 40 deg base)
+    auto apply_distance_scale = [&](float dist_scale) {
+        const float clamped = std::clamp(dist_scale, kMinDistScale, kMaxDistScale);
+        write_f32(pause_cam + 0x148u, clamped);
+        write_f32(pause_cam + 0x158u, 5.0f * clamped);
+        write_f32(pause_cam + 0x168u, std::max(1.5f, 3.0f * clamped));
     };
 
     // Disable MC3's 5-ray frustum collision pull-in ([pause_cam + 0x15C]) while Pause Camera is active:
@@ -7335,17 +7363,18 @@ X86_FUNC(sub_002C5C80) {
     // in front of the car, yanking the camera inward. Ground clamp ([+0xE0]) and pitch bounds still run.
     if (pause_cam && game::safe_mem::CanAccess(pause_cam + 0x144u, 0x118u)) {
         kernel::W32(pause_cam + 0x15Cu, 0u);
+        apply_distance_scale(s_pause_dist_scale);
         const uint32_t polar_now = game::safe_mem::Read32(pause_cam + 0x1C8u, 0u);
         if (polar_now && game::safe_mem::CanAccess(polar_now + 0x10u, 4u)) {
             const float cur_fov = std::clamp(read_f32(polar_now + 0x10u, 0.0f), kMinFovOff, kMaxFovOff);
-            apply_zoom_distance(cur_fov);
+            write_f32(pause_cam + 0x144u, cur_fov);
         }
     }
 
-    if (touching || has_delta || has_trigger_zoom) {
+    if (touching || has_delta || has_trigger_zoom || has_bumper_fov) {
         write_f32(0x004B4D50u, 1.0f);
     }
-    if (!has_delta && !has_trigger_zoom) return;
+    if (!has_delta && !has_trigger_zoom && !has_bumper_fov) return;
 
     const uint32_t cur_screen = menu_owner ? game::safe_mem::Read32(menu_owner + 0xD8u, 0u) : 0u;
     const uint32_t cur_parent = menu_owner ? game::safe_mem::Read32(menu_owner + 0xE0u, 0u) : 0u;
@@ -7368,16 +7397,38 @@ X86_FUNC(sub_002C5C80) {
         write_f32(polar + 0x0Cu, pitch);
     }
 
-    // 3. Unified 2-finger pinch + Gamepad L2/R2 zoom ([polar + 0x10], [pause_cam + 0x144/0x148/0x158/0x168])
+    // Soft dominance separation on summed per-frame 2-finger touch input so dragging 2 fingers left/right
+    // doesn't introduce tiny pinch jitter and pinching in/out doesn't wobble FOV.
+    if (std::fabs(dzoom) > 1e-4f && std::fabs(dfov) > 1e-4f) {
+        const float zoom_mag = std::fabs(dzoom) / 42.0f;
+        const float fov_mag = std::fabs(dfov) / 95.0f;
+        if (fov_mag > zoom_mag * 2.2f) {
+            dzoom = 0.0f;
+        } else if (zoom_mag > fov_mag * 2.2f) {
+            dfov = 0.0f;
+        }
+    }
+
     const float dt = std::clamp(read_f32(0x004B2D70u, 1.0f / 60.0f), 0.004f, 0.05f);
-    constexpr float kPinchZoomScale = 1.15f;
-    constexpr float kTriggerZoomDegPerSec = 34.0f;
-    const float total_zoom_in = dzoom * kPinchZoomScale + trigger_zoom * kTriggerZoomDegPerSec * dt;
+
+    // 3. Independent Distance Zoom: 2-finger pinch + Gamepad L2/R2 ([pause_cam + 0x148/0x158/0x168])
+    constexpr float kPinchDistScale = 0.028f;
+    constexpr float kTriggerDistSpeed = 0.90f;
+    const float total_zoom_in = dzoom * kPinchDistScale + trigger_zoom * kTriggerDistSpeed * dt;
     if (std::fabs(total_zoom_in) > 1e-6f) {
+        s_pause_dist_scale = std::clamp(s_pause_dist_scale - total_zoom_in, kMinDistScale, kMaxDistScale);
+        apply_distance_scale(s_pause_dist_scale);
+    }
+
+    // 4. Independent Lens FOV: 2-finger drag left/right + Gamepad L1/R1 ([polar + 0x10] & [pause_cam + 0x144])
+    //    Left / L1 = lower FOV (narrower telephoto), Right / R1 = higher FOV (wider angle).
+    constexpr float kBumperFovDegPerSec = 42.0f;
+    const float total_fov_delta = dfov + bumper_fov * kBumperFovDegPerSec * dt;
+    if (std::fabs(total_fov_delta) > 1e-6f) {
         const float cur_fov_off = read_f32(polar + 0x10u, 0.0f);
-        const float next_fov_off = std::clamp(cur_fov_off - total_zoom_in, kMinFovOff, kMaxFovOff);
+        const float next_fov_off = std::clamp(cur_fov_off + total_fov_delta, kMinFovOff, kMaxFovOff);
         write_f32(polar + 0x10u, next_fov_off);
-        apply_zoom_distance(next_fov_off);
+        write_f32(pause_cam + 0x144u, next_fov_off);
     }
 }
 

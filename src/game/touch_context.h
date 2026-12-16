@@ -70,11 +70,12 @@ struct TouchTelemetry {
     std::atomic<uint32_t> up_ring_bytes{0}; // transient DrawVerticesUP ring byte span
     std::array<RemapSlot, static_cast<size_t>(GameAction::Count)> bindings{};
 
-    // Native direct-touch Garage polar camera orbit/zoom deltas (bypasses Right-Stick analog simulation)
+    // Native direct-touch Garage/Pause polar camera orbit, zoom & FOV deltas (bypasses Right-Stick analog simulation)
     std::mutex garage_orbit_lock;
     float garage_orbit_dyaw = 0.0f;
     float garage_orbit_dpitch = 0.0f;
     float garage_orbit_dzoom = 0.0f;
+    float garage_orbit_dfov = 0.0f;
     std::atomic<bool> garage_orbit_touching{false};
 
     // Fullscreen City Map (navsys_x.xbck) vector prompt button capture -> HD Xbox/PlayStation icon replacement
@@ -107,12 +108,13 @@ inline TouchTelemetry& Telemetry() {
     return t;
 }
 
-inline void AddGarageTouchOrbit(float dyaw, float dpitch, float dzoom) {
+inline void AddGarageTouchOrbit(float dyaw, float dpitch, float dzoom, float dfov = 0.0f) {
     auto& t = Telemetry();
     std::lock_guard<std::mutex> lock(t.garage_orbit_lock);
     t.garage_orbit_dyaw += dyaw;
     t.garage_orbit_dpitch += dpitch;
     t.garage_orbit_dzoom += dzoom;
+    t.garage_orbit_dfov += dfov;
 }
 
 inline void SetGarageTouchActive(bool active) {
@@ -125,19 +127,23 @@ inline void ClearGarageTouchOrbit() {
     t.garage_orbit_dyaw = 0.0f;
     t.garage_orbit_dpitch = 0.0f;
     t.garage_orbit_dzoom = 0.0f;
+    t.garage_orbit_dfov = 0.0f;
     t.garage_orbit_touching.store(false, std::memory_order_relaxed);
 }
 
-inline bool ConsumeGarageTouchOrbit(float& dyaw, float& dpitch, float& dzoom) {
+inline bool ConsumeGarageTouchOrbit(float& dyaw, float& dpitch, float& dzoom, float* out_dfov = nullptr) {
     auto& t = Telemetry();
     std::lock_guard<std::mutex> lock(t.garage_orbit_lock);
     dyaw = t.garage_orbit_dyaw;
     dpitch = t.garage_orbit_dpitch;
     dzoom = t.garage_orbit_dzoom;
+    const float dfov = t.garage_orbit_dfov;
     t.garage_orbit_dyaw = 0.0f;
     t.garage_orbit_dpitch = 0.0f;
     t.garage_orbit_dzoom = 0.0f;
-    return (dyaw != 0.0f || dpitch != 0.0f || dzoom != 0.0f);
+    t.garage_orbit_dfov = 0.0f;
+    if (out_dfov) *out_dfov = dfov;
+    return (dyaw != 0.0f || dpitch != 0.0f || dzoom != 0.0f || (out_dfov != nullptr && dfov != 0.0f));
 }
 
 void NotifyFmvOpen(const char* name);

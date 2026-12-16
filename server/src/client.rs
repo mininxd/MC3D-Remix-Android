@@ -81,7 +81,14 @@ pub(crate) fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &s
             state.handle_veh_get(player_id, arg);
         }
         "ROOM_MODELS" => {
-            state.send_room_models_manifest(player_id, arg);
+            // Pre-join manifest disabled: only sync vehicles for peers connected in the same room.
+            let city = sanitize_token(
+                arg.split_whitespace().next().unwrap_or("SanDiego"),
+                "SanDiego",
+                24,
+            );
+            state.send_to_player(player_id, &format!("ROOM_MODELS_BEGIN {city}"));
+            state.send_to_player(player_id, &format!("ROOM_MODELS_END {city}"));
         }
         "PING" => {
             state.send_to_player(
@@ -151,26 +158,29 @@ pub(crate) fn dispatch_text_command(state: &ServerState, player_id: u32, tag: &s
                 .map(sanitize_custom_b64)
                 .unwrap_or_default();
             let rev = compute_vehicle_rev(&model, paint_finish, paint_color, rim_id, &custom_b64);
-            let room_id = if let Ok(mut players) = state.players.lock() {
+            let (room_id, changed) = if let Ok(mut players) = state.players.lock() {
                 if let Some(p) = players.get_mut(&player_id) {
+                    let changed = p.veh_rev != rev || p.veh_model != model;
                     p.veh_model = model.clone();
                     p.paint_finish = paint_finish;
                     p.paint_color = paint_color;
                     p.rim_id = rim_id;
                     p.veh_custom = custom_b64.clone();
                     p.veh_rev = rev;
-                    p.room_id
+                    (p.room_id, changed)
                 } else {
-                    None
+                    (None, false)
                 }
             } else {
-                None
+                (None, false)
             };
-            state.save_player_vehicle_data(player_id);
-            if let Some(rid) = room_id {
-                state.broadcast_peer_vehicle(rid, player_id);
+            if changed {
+                state.save_player_vehicle_data(player_id);
+                if let Some(rid) = room_id {
+                    state.broadcast_peer_vehicle(rid, player_id);
+                }
+                state.upsert_player_history(player_id, false);
             }
-            state.upsert_player_history(player_id, false);
         }
         "CITY_STATS" => {
             let line = state.city_counts_line();

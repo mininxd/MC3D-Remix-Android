@@ -190,9 +190,9 @@ struct ShutdownGuard {
     }
 } g_shutdown_guard;
 
-void SetRealtimePriority(const char* name) {
+void SetAudioThreadPriority(const char* name, int nice_val) {
     pthread_setname_np(pthread_self(), name);
-    setpriority(PRIO_PROCESS, 0, -16);
+    setpriority(PRIO_PROCESS, 0, nice_val);
 }
 
 inline float Sanitize(float x, uint32_t& nans) {
@@ -652,7 +652,9 @@ RunResult RunAAudio(uint32_t out_channels, bool& healthy_audio) {
 }
 
 void MixerThreadMain() {
-    SetRealtimePriority("mc3_aud_mix");
+    // Keep software mixing below the Vulkan render thread (nice -4) so audio mixing never preempts
+    // rendering or starves the game CPU thread on 2-big-core mobile SoCs (e.g. Helio G99).
+    SetAudioThreadPriority("mc3_aud_mix", -2);
     float block[kMixBlockFrames * kChannels];
 
     while (!g_stop.load(std::memory_order_acquire)) {
@@ -667,30 +669,30 @@ void MixerThreadMain() {
             continue;
         }
 
-        bool rendered_any = false;
-        while (!g_stop.load(std::memory_order_acquire) &&
-               !g_paused.load(std::memory_order_acquire) &&
-               g_ring.AvailableRead() < kTargetFillFrames &&
-               g_ring.AvailableWrite() >= kMixBlockFrames) {
-            std::memset(block, 0, sizeof(block));
-            if (g_render) {
-                g_render(block, kMixBlockFrames);
+        // Batch-fill up to kTargetFillFrames (80 ms) only when ring buffer drops to/below kLowWaterFrames (60 ms),
+        // cutting producer wakeups from ~250 Hz (4 ms polling) down to ~50 Hz while preserving the 60-80 ms cushion.
+        if (g_ring.AvailableRead() <= kLowWaterFrames && g_ring.AvailableWrite() >= kMixBlockFrames) {
+            while (!g_stop.load(std::memory_order_acquire) &&
+                   !g_paused.load(std::memory_order_acquire) &&
+                   g_ring.AvailableRead() < kTargetFillFrames &&
+                   g_ring.AvailableWrite() >= kMixBlockFrames) {
+                std::memset(block, 0, sizeof(block));
+                if (g_render) {
+                    g_render(block, kMixBlockFrames);
+                }
+                g_ring.Push(block, kMixBlockFrames);
             }
-            g_ring.Push(block, kMixBlockFrames);
-            rendered_any = true;
         }
 
-        if (!rendered_any) {
-            std::unique_lock<std::mutex> lock(g_mix_mu);
-            g_mix_sleeping.store(true, std::memory_order_release);
-            g_mix_cv.wait_for(lock, std::chrono::milliseconds(4), [] {
-                return g_stop.load(std::memory_order_acquire) ||
-                       (!g_paused.load(std::memory_order_acquire) &&
-                        g_ring.AvailableRead() < kTargetFillFrames &&
-                        g_ring.AvailableWrite() >= kMixBlockFrames);
-            });
-            g_mix_sleeping.store(false, std::memory_order_release);
-        }
+        std::unique_lock<std::mutex> lock(g_mix_mu);
+        g_mix_sleeping.store(true, std::memory_order_release);
+        g_mix_cv.wait_for(lock, std::chrono::milliseconds(20), [] {
+            return g_stop.load(std::memory_order_acquire) ||
+                   g_paused.load(std::memory_order_acquire) ||
+                   (g_ring.AvailableRead() <= kLowWaterFrames &&
+                    g_ring.AvailableWrite() >= kMixBlockFrames);
+        });
+        g_mix_sleeping.store(false, std::memory_order_release);
     }
 }
 
@@ -705,7 +707,8 @@ BackendKind PickBackend(uint32_t requested_engine, int open_failures) {
 }
 
 void OutputThreadMain() {
-    SetRealtimePriority("mc3_aud_out");
+    // Lightweight HAL buffer feed thread: moderate priority keeps queue fed without RT starvation.
+    SetAudioThreadPriority("mc3_aud_out", -6);
 
     int open_failures = 0;
     while (!g_stop.load(std::memory_order_acquire)) {

@@ -4,8 +4,7 @@ use std::sync::atomic::Ordering;
 
 use crate::config::MAX_ROOM_PLAYERS;
 use crate::protocol::{
-    format_peer_veh, format_peer_veh_ref, format_room_model, format_room_model_ref,
-    is_valid_user_id, sanitize_token, Transport,
+    format_peer_veh, format_peer_veh_ref, is_valid_user_id, sanitize_token, Transport,
 };
 
 use super::{RaceLobby, Room, ServerState};
@@ -321,85 +320,6 @@ impl ServerState {
         }
         self.broadcast_city_counts();
         Some(room_id)
-    }
-
-    /// Send active room vehicle manifest (`ROOM_MODELS <city> [room_tag]`) BEFORE the client finishes
-    /// loading a city so MC3 can preload exact opponent `vp_*` archives on the loading screen.
-    pub(crate) fn send_room_models_manifest(&self, requester_id: u32, args_raw: &str) {
-        let mut parts = args_raw.split_whitespace();
-        let city = sanitize_token(parts.next().unwrap_or("SanDiego"), "SanDiego", 24);
-        let room_tag = parts
-            .next()
-            .map(|r| sanitize_token(r, "", 24))
-            .unwrap_or_default();
-        let city_room_name = if room_tag.is_empty() {
-            format!("cruise_{}", city.to_ascii_lowercase())
-        } else {
-            format!("room_{}_{}", room_tag.to_ascii_lowercase(), city.to_ascii_lowercase())
-        };
-
-        let member_ids: Vec<u32> = self
-            .rooms
-            .lock()
-            .ok()
-            .and_then(|rooms| {
-                rooms
-                    .values()
-                    .find(|r| r.name == city_room_name)
-                    .map(|r| r.members.clone())
-            })
-            .unwrap_or_default();
-
-        let (self_cache_capable, entries): (
-            bool,
-            Vec<(u32, String, String, String, u8, u8, u16, String)>,
-        ) = match self.players.lock() {
-            Ok(players) => {
-                let cap = players
-                    .get(&requester_id)
-                    .map(|p| p.veh_cache_capable)
-                    .unwrap_or(false);
-                let list = member_ids
-                    .into_iter()
-                    .filter(|&pid| pid != requester_id)
-                    .filter_map(|pid| {
-                        let pl = players.get(&pid)?;
-                        if pl.transport == Transport::Bot || pl.veh_model.is_empty() {
-                            return None;
-                        }
-                        Some((
-                            pid,
-                            pl.user_id.clone(),
-                            pl.veh_rev.clone(),
-                            pl.veh_model.clone(),
-                            pl.paint_finish,
-                            pl.paint_color,
-                            pl.rim_id,
-                            pl.veh_custom.clone(),
-                        ))
-                    })
-                    .collect();
-                (cap, list)
-            }
-            Err(_) => (false, Vec::new()),
-        };
-
-        self.send_to_player(requester_id, &format!("ROOM_MODELS_BEGIN {city}"));
-        for (pid, uid, rev, model, fin, col, rim, custom) in entries {
-            if self_cache_capable && is_valid_user_id(&uid) && !rev.is_empty() && !custom.is_empty()
-            {
-                self.send_to_player(
-                    requester_id,
-                    &format_room_model_ref(pid, &uid, &rev, &model, fin, col, rim),
-                );
-            } else {
-                self.send_to_player(
-                    requester_id,
-                    &format_room_model(pid, &model, fin, col, rim, &custom),
-                );
-            }
-        }
-        self.send_to_player(requester_id, &format!("ROOM_MODELS_END {city}"));
     }
 
     pub(crate) fn join_city(&self, player_id: u32, args_raw: &str) {
