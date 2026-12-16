@@ -2081,6 +2081,7 @@ struct DrawScreenBounds {
     float min_nx = 0.0f, max_nx = 1.0f;
     float min_ny = 0.0f, max_ny = 1.0f;
     float min_nz = 0.0f;
+    float min_w = 1e30f;
 };
 
 inline bool IsTransientUpVa(uint32_t guest_va) {
@@ -2130,6 +2131,7 @@ bool EvaluateDrawBoundsAndFrustumCull(const Assembled& a, const ProjScreen& proj
             if (ny < out_bounds.min_ny) out_bounds.min_ny = ny;
             if (ny > out_bounds.max_ny) out_bounds.max_ny = ny;
             if (nz < out_bounds.min_nz) out_bounds.min_nz = nz;
+            if (cw < out_bounds.min_w) out_bounds.min_w = cw;
         }
     };
 
@@ -2141,6 +2143,7 @@ bool EvaluateDrawBoundsAndFrustumCull(const Assembled& a, const ProjScreen& proj
         out_bounds.min_ny = 1e30f;
         out_bounds.max_ny = -1e30f;
         out_bounds.min_nz = 1e30f;
+        out_bounds.min_w = 1e30f;
     };
 
     if (raw_guest && kernel::g_base && a.vertex_count >= 16u) {
@@ -3237,6 +3240,7 @@ private:
     Target* scene_rt_ = nullptr;
     Target* scene_ds_ = nullptr;
     uint32_t scene_3d_draws_ = 0;
+    uint32_t prev_scene_3d_draws_ = 0;
     bool scene_postfx_done_ = false;
     Image fx_half_a_;
     Image fx_vol_;
@@ -6448,7 +6452,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         vb0_sb = ResolveStaticBuf(a.buffers[0].src, a.buffers[0].bytes, vb0_va, vb0_key);
     }
 
-    const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
+    const auto& tel = game::Telemetry();
+    const bool in_city_map = tel.in_city_map.load(std::memory_order_relaxed);
     if (has_proj) {
         if (EvaluateDrawBoundsAndFrustumCull(a, proj, presents_ + 1, static_bufs_, max_static_buf_entries_,
                                              bounds, vb0_sb, vb0_va)) {
@@ -6456,13 +6461,36 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             ++frame_culled_;
             return;
         }
-        const float min_px = in_city_map ? 0.25f : 1.25f;
-        if (bounds.valid && bounds.all_front_w &&
-            (bounds.max_nx - bounds.min_nx) * float(size.w) < min_px &&
-            (bounds.max_ny - bounds.min_ny) * float(size.h) < min_px) {
-            ++perf_scissor_culled_;
-            ++frame_culled_;
-            return;
+        if (bounds.valid && bounds.all_front_w) {
+            const float w_px = (bounds.max_nx - bounds.min_nx) * float(size.w);
+            const float h_px = (bounds.max_ny - bounds.min_ny) * float(size.h);
+            float min_px = in_city_map ? 0.25f : 1.25f;
+            // Distance-aware small-object culling for distant main-scene 3D clutter:
+            // Requires perspective view depth >= 75m AND hyperbolic depth >= 0.96 so nearby objects,
+            // cars, bumpers, HUD, garage, pause freecam, skybox, and large/tall landmarks stay intact.
+            if (main_scene_3d && !in_city_map && bounds.min_w >= 75.0f && bounds.min_nz >= 0.96f &&
+                tel.ui_context.load(std::memory_order_relaxed) == static_cast<uint8_t>(game::UiContext::Gameplay) &&
+                !tel.in_game_pause.load(std::memory_order_relaxed)) {
+                const float pw_sq = proj.w[0] * proj.w[0] + proj.w[1] * proj.w[1] + proj.w[2] * proj.w[2];
+                if (pw_sq > 1e-4f) {
+                    const bool airborne = tel.player_airborne.load(std::memory_order_relaxed);
+                    const bool pvs_elev = tel.city_pvs_elevated.load(std::memory_order_relaxed);
+                    const uint32_t peak_3d = std::max(prev_scene_3d_draws_, scene_3d_draws_);
+                    float pressure = 0.0f;
+                    if (airborne || pvs_elev) {
+                        pressure = 1.0f;
+                    } else if (peak_3d > 950u) {
+                        pressure = std::min(1.0f, float(peak_3d - 950u) / 550.0f);
+                    }
+                    const float dist_t = std::clamp((bounds.min_w - 75.0f) / 165.0f, 0.0f, 1.0f);
+                    min_px = (1.25f + 2.0f * dist_t) + pressure * (1.25f + 4.75f * dist_t);
+                }
+            }
+            if (w_px < min_px && h_px < min_px) {
+                ++perf_scissor_culled_;
+                ++frame_culled_;
+                return;
+            }
         }
         if (main_scene_3d && hiz_.has_occluders && bounds.valid && bounds.all_front_w) {
             ++perf_hiz_tested_;
@@ -8173,6 +8201,9 @@ void VulkanBackend::Present(const Surface& front) {
         Transition(t->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         Transition(lut_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
+    const uint32_t frame_scene_3d_draws = scene_3d_draws_;
+    prev_scene_3d_draws_ = frame_scene_3d_draws;
+    game::Telemetry().prev_scene_3d_draws.store(frame_scene_3d_draws, std::memory_order_relaxed);
     scene_rt_ = scene_ds_ = nullptr;
     scene_3d_draws_ = 0;
     scene_postfx_done_ = false;
@@ -8305,7 +8336,7 @@ void VulkanBackend::Present(const Surface& front) {
     if (game::Opt().debug_logging) {
         game::objlog::BumpRenderStat(game::objlog::RenderStat::VkDraws, frame_draws_);
         game::objlog::BumpRenderStat(game::objlog::RenderStat::VkCulled, frame_culled_);
-        game::objlog::BumpRenderStat(game::objlog::RenderStat::VkScene3dDraws, scene_3d_draws_);
+        game::objlog::BumpRenderStat(game::objlog::RenderStat::VkScene3dDraws, frame_scene_3d_draws);
     }
     if (hiz_skip_frames_ > 0u) {
         --hiz_skip_frames_;

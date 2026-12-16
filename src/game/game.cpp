@@ -2005,8 +2005,9 @@ X86_FUNC(sub_00044230) {
     __imp__sub_00044230(ctx, base);
 }
 
-// Dynamic 256x256 cubemap reflections toggle (sub_00332EF0 + sub_00332460).
-// Reflections option: 0 = Off (seed initial cubemap only), >= 1 = On (full every-frame high reflections).
+// Dynamic 256x256 cubemap reflections toggle & jump/vista throttle (sub_00332EF0 + sub_00332460).
+// Reflections option: 0 = Off (seed initial cubemap only), >= 1 = On (full every-frame in street/garage,
+// throttled during airborne jumps & heavy panoramic vistas to preserve glossy cars without jump lag).
 namespace {
 uint32_t g_envmap_last_mgr = 0u;
 uint32_t g_envmap_frame = 0u;
@@ -2021,8 +2022,29 @@ X86_FUNC(sub_00332EF0) {
         g_envmap_frame = 0u;
     }
     const uint32_t frame = g_envmap_frame++;
-    const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
-    g_envmap_run_pass = !in_city_map && (enabled || (frame < 2u));
+    const auto& tel = game::Telemetry();
+    const bool in_city_map = tel.in_city_map.load(std::memory_order_relaxed);
+    if (in_city_map) {
+        g_envmap_run_pass = false;
+    } else if (frame < 2u) {
+        g_envmap_run_pass = true;
+    } else if (!enabled) {
+        g_envmap_run_pass = false;
+    } else {
+        const bool in_gameplay =
+            (tel.ui_context.load(std::memory_order_relaxed) == static_cast<uint8_t>(game::UiContext::Gameplay)) &&
+            !tel.in_game_pause.load(std::memory_order_relaxed);
+        const bool airborne = in_gameplay && tel.player_airborne.load(std::memory_order_relaxed);
+        const bool pvs_elev = in_gameplay && tel.city_pvs_elevated.load(std::memory_order_relaxed);
+        const uint32_t prev_3d = tel.prev_scene_3d_draws.load(std::memory_order_relaxed);
+        if (airborne) {
+            g_envmap_run_pass = ((frame % 12u) == 0u);
+        } else if (in_gameplay && (pvs_elev || prev_3d >= 1100u)) {
+            g_envmap_run_pass = ((frame % 4u) == 0u);
+        } else {
+            g_envmap_run_pass = true;
+        }
+    }
     if (!g_envmap_run_pass) {
         ctx.esp += 4u;  // __thiscall ret 0
         return;
@@ -2033,11 +2055,119 @@ X86_FUNC(sub_00332EF0) {
 X86_EXTERN_FUNC(__imp__sub_00332460);
 X86_FUNC(sub_00332460) {
     if (game::Telemetry().in_city_map.load(std::memory_order_relaxed) ||
-        (game::Opt().reflections == 0u && ctx.ecx == g_envmap_last_mgr && !g_envmap_run_pass)) {
+        (ctx.ecx == g_envmap_last_mgr && !g_envmap_run_pass)) {
         ctx.esp += 4u;  // __thiscall ret 0
         return;
     }
     __imp__sub_00332460(ctx, base);
+}
+
+// Native cityPVS::Update (sub_000A1140):
+// When camera height exceeds street PVS cells (jumps/high bridges), MC3 falls back to a 360-degree grid
+// scan of radius [pvs + vp*4 + 0x7104] clamped to [min=[pvs+0x44], max=[pvs+0x48]]. Normally it lags at
+// max_r for 5+ frames before shrinking. Pre-clamp toward MC3's own min_r when airborne/high-vista and
+// publish [pvs + 0x34] immediately so same-frame city LOD, cubemap, and Vulkan culling react on frame 0.
+X86_EXTERN_FUNC(__imp__sub_000A1140);
+X86_FUNC(sub_000A1140) {
+    const uint32_t pvs_va = ctx.ecx;
+    const uint32_t vp_idx = game::safe_mem::Read32(ctx.esp + 4u, 0xFFFFFFFFu);
+    auto& tel = game::Telemetry();
+    const bool in_gameplay =
+        (tel.ui_context.load(std::memory_order_relaxed) == static_cast<uint8_t>(game::UiContext::Gameplay)) &&
+        !tel.in_city_map.load(std::memory_order_relaxed) &&
+        !tel.in_game_pause.load(std::memory_order_relaxed);
+    if (in_gameplay && pvs_va != 0u && vp_idx < 2u) {
+        const bool airborne = tel.player_airborne.load(std::memory_order_relaxed);
+        const uint32_t prev_3d = tel.prev_scene_3d_draws.load(std::memory_order_relaxed);
+        if (airborne || prev_3d >= 1050u) {
+            float min_r = 0.0f, max_r = 0.0f, cur_r = 0.0f;
+            const uint32_t cur_va = pvs_va + vp_idx * 4u + 0x7104u;
+            if (ReadGuestFloat(base, pvs_va + 0x44u, min_r) &&
+                ReadGuestFloat(base, pvs_va + 0x48u, max_r) &&
+                ReadGuestFloat(base, cur_va, cur_r) &&
+                std::isfinite(min_r) && std::isfinite(max_r) && std::isfinite(cur_r) &&
+                min_r >= 80.0f && max_r > min_r && max_r <= 2500.0f) {
+                const float cap_r = min_r + (airborne ? 0.15f : 0.30f) * (max_r - min_r);
+                if (cur_r > cap_r) {
+                    WriteGuestFloat(base, cur_va, cap_r);
+                }
+            }
+        }
+    }
+    __imp__sub_000A1140(ctx, base);
+    if (in_gameplay && pvs_va != 0u && vp_idx == 0u && game::safe_mem::CanAccess(pvs_va + 0x34u, 1u)) {
+        if (game::safe_mem::Read8(pvs_va + 0x34u, 0u) != 0u) {
+            tel.city_pvs_elevated.store(true, std::memory_order_relaxed);
+        }
+    }
+}
+
+// Native city building / static prop draw LOD tightening (sub_0009F6D0):
+// Only called by cityBlockInst (0x0044E73C) and cityStaticPropInst (0x0044E79C); never vehicles/HUD.
+// Tightens MC3's stock 100m+radius LOD0->LOD1 threshold so distant buildings & static props switch to
+// their native low-poly LOD1 mesh earlier (sub_000A1E00 safely falls back to LOD0 if LOD1 is absent).
+X86_EXTERN_FUNC(__imp__sub_0009F6D0);
+X86_FUNC(sub_0009F6D0) {
+    const auto& tel = game::Telemetry();
+    const bool in_gameplay =
+        (tel.ui_context.load(std::memory_order_relaxed) == static_cast<uint8_t>(game::UiContext::Gameplay)) &&
+        !tel.in_city_map.load(std::memory_order_relaxed) &&
+        !tel.in_game_pause.load(std::memory_order_relaxed);
+    const uint32_t arch_va = ctx.ecx;
+    const uint32_t inst_va = game::safe_mem::Read32(ctx.esp + 4u, 0u);
+    const uint32_t pass_mask = game::safe_mem::Read32(ctx.esp + 8u, 0u);
+    if (in_gameplay && pass_mask != 0x04u && arch_va != 0u && inst_va != 0u &&
+        game::safe_mem::CanAccess(inst_va, 0x20u)) {
+        const uint8_t orig_lod = game::safe_mem::Read8(inst_va + 0x0Cu, 1u);
+        if (orig_lod == 0u) {
+            const uint32_t vt = game::safe_mem::Read32(inst_va, 0u);
+            uint32_t pos_va = 0u;
+            bool is_building = false;
+            if (vt == 0x0044E73Cu) {
+                pos_va = arch_va + 0x2Cu;  // sub_0009ECB0: building bounding sphere center
+                is_building = true;
+            } else if (vt == 0x0044E79Cu) {
+                pos_va = inst_va + 0x50u;  // sub_0009F880: static prop bounding sphere center
+            }
+            if (pos_va != 0u) {
+                float px = 0.0f, py = 0.0f, pz = 0.0f;
+                float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+                float radius = 0.0f;
+                if (ReadGuestFloat(base, pos_va + 0u, px) &&
+                    ReadGuestFloat(base, pos_va + 4u, py) &&
+                    ReadGuestFloat(base, pos_va + 8u, pz) &&
+                    ReadGuestFloat(base, 0x00559890u, cx) &&
+                    ReadGuestFloat(base, 0x00559894u, cy) &&
+                    ReadGuestFloat(base, 0x00559898u, cz) &&
+                    ReadGuestFloat(base, inst_va + 0x18u, radius) &&
+                    std::isfinite(px) && std::isfinite(py) && std::isfinite(pz) &&
+                    std::isfinite(cx) && std::isfinite(cy) && std::isfinite(cz) &&
+                    std::isfinite(radius)) {
+                    const bool airborne = tel.player_airborne.load(std::memory_order_relaxed);
+                    const bool pvs_elev = tel.city_pvs_elevated.load(std::memory_order_relaxed);
+                    const uint32_t prev_3d = tel.prev_scene_3d_draws.load(std::memory_order_relaxed);
+                    float base_dist = is_building ? 75.0f : 65.0f;
+                    if (airborne) {
+                        base_dist = is_building ? 42.0f : 30.0f;
+                    } else if (pvs_elev || prev_3d >= 1000u) {
+                        base_dist = is_building ? 50.0f : 38.0f;
+                    }
+                    const float thresh = base_dist + std::max(0.0f, radius);
+                    const float dx = px - cx;
+                    const float dy = py - cy;
+                    const float dz = pz - cz;
+                    const float dist_sq = dx * dx + dy * dy + dz * dz;
+                    if (dist_sq > thresh * thresh) {
+                        X86_MEM8(inst_va + 0x0Cu) = 1u;
+                        __imp__sub_0009F6D0(ctx, base);
+                        X86_MEM8(inst_va + 0x0Cu) = orig_lod;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    __imp__sub_0009F6D0(ctx, base);
 }
 
 // AI Dynamic Difficulty & Rubberbanding control (Game Options -> Difficulty):

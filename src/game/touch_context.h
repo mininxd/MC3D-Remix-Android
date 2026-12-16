@@ -64,6 +64,9 @@ struct TouchTelemetry {
     std::atomic<bool> in_city_map{false};    // true on Full City Map screen (show top-left < > city switch arrows)
     std::atomic<bool> in_garage_custom_color{false};  // true when Garage custom color/brightness editor is open
     std::atomic<bool> in_game_pause{false};  // true on the in-race/cruise pause menu (touch orbits the paused camera)
+    std::atomic<bool> player_airborne{false}; // true when local player vehicle is jumping/airborne (SP + Online Cruise)
+    std::atomic<bool> city_pvs_elevated{false}; // true when cityPVS is in elevated height-fallback panoramic mode
+    std::atomic<uint32_t> prev_scene_3d_draws{0}; // previous frame main-scene 3D draw count from VulkanBackend
     std::atomic<uint64_t> fmv_frame_ms{0};   // steady clock ms of last active Bink FMV frame
     std::atomic<bool> fmv_unskippable{true}; // true during unskippable boot Rockstar/Legal movie
     std::atomic<uint32_t> up_ring_va{0};   // transient DrawVerticesUP ring guest base
