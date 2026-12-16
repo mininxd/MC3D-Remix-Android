@@ -72,6 +72,15 @@ inline bool IsPowerVrGpu(const VkPhysicalDeviceProperties& p) {
            lower.find("img ") != std::string::npos;
 }
 
+inline bool IsPanVkGpu(const VkPhysicalDeviceProperties& p) {
+    std::string lower;
+    for (const char* s = p.deviceName; *s; ++s) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*s))));
+    }
+    return lower.find("panvk") != std::string::npos ||
+           lower.find("panfrost") != std::string::npos;
+}
+
 inline void CopyPixelsBgraOrSwap(uint8_t* dst, const uint8_t* src, uint32_t texel_count, bool swap_rb) {
     if (!swap_rb) {
         std::memcpy(dst, src, size_t(texel_count) * 4u);
@@ -144,12 +153,14 @@ uint32_t RotModeFromTransform(VkSurfaceTransformFlagBitsKHR t) {
 }
 
 bool ResolveSwapGeometry(const VkSurfaceCapabilitiesKHR& caps, VkSurfaceTransformFlagBitsKHR& pre_transform,
-                         VkExtent2D& phys_extent, uint32_t& log_w, uint32_t& log_h) {
+                         VkExtent2D& phys_extent, uint32_t& log_w, uint32_t& log_h, bool prefer_identity = false) {
     pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     constexpr VkSurfaceTransformFlagsKHR kRotMask =
         VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |
         VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR;
-    if ((caps.currentTransform & kRotMask) != 0 && (caps.supportedTransforms & caps.currentTransform) != 0) {
+    if (prefer_identity && (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0) {
+        pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    } else if ((caps.currentTransform & kRotMask) != 0 && (caps.supportedTransforms & caps.currentTransform) != 0) {
         pre_transform = caps.currentTransform;
     } else if ((caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) == 0) {
         pre_transform = caps.currentTransform;
@@ -2905,7 +2916,17 @@ private:
     std::vector<const char*> dev_exts_;
     bool bc_ = false;
     bool is_powervr_ = false;
+    bool is_panvk_ = false;
     bool swap_bgra_to_rgba_ = false;
+    uint32_t acquire_fail_logs_ = 0;
+    uint32_t present_fail_logs_ = 0;
+
+    std::filesystem::path PipelineCachePath() const {
+        char name[96];
+        std::snprintf(name, sizeof(name), "pipelines_%04x_%08x_%08x.bin",
+                      props_.vendorID, props_.deviceID, props_.driverVersion);
+        return app::ExeDir() / "shadercache" / name;
+    }
     VkFormat color_fmt_ = kBgra;
     VkDeviceSize tex_copy_align_ = 16;
     VkDeviceSize tex_row_pitch_align_ = 4;
@@ -3383,15 +3404,21 @@ bool VulkanBackend::PickDevice() {
                 want(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
                 want(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
             }
-            display_timing_ok_ = HasExtension(ext, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+            is_panvk_ = IsPanVkGpu(p);
+            display_timing_ok_ = !is_panvk_ && HasExtension(ext, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
             if (display_timing_ok_) dev_exts_.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
             mem_budget_ok_ = HasExtension(ext, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
             if (mem_budget_ok_) dev_exts_.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
             dynamic_ = dynamic;
-            // the 1.1 drivers' timeline extension lost the device on the first submit (Mali-G76): fences there
-            timeline_ok_ = api >= VK_API_VERSION_1_2;
+            // the 1.1 drivers' timeline extension lost the device on the first submit (Mali-G76),
+            // and Mesa PanVK kbase syncobjs have timeline+binary mixed-submit black-screen bugs: use fences there.
+            timeline_ok_ = !is_panvk_ && (api >= VK_API_VERSION_1_2);
+            if (is_panvk_) {
+                LOGR("vulkan: PanVK detected — using fence sync, FIFO present, IDENTITY transform, no display_timing");
+                vkdrv::LogDriver("[INFO] [QUIRK] PanVK detected: disabling display_timing & timelineSemaphore; forcing FIFO + IDENTITY preTransform + RGBA8");
+            }
             if (!dynamic_) LOGR("vulkan: no dynamic rendering, using render passes");
-            if (!timeline_ok_) LOGR("vulkan: Vulkan 1.1, using fences for timeline semaphores");
+            if (!timeline_ok_) LOGR("vulkan: using fences for timeline semaphores");
             return true;
         }
         LOGE("vulkan: %s has no graphics queue that can present", p.deviceName);
@@ -3436,7 +3463,7 @@ bool VulkanBackend::CreateDevice() {
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
         const bool bgra_ok = (bgra_fp.optimalTilingFeatures & kColorNeed) == kColorNeed;
-        if (is_powervr_ || !bgra_ok) {
+        if (is_powervr_ || is_panvk_ || !bgra_ok) {
             color_fmt_ = VK_FORMAT_R8G8B8A8_UNORM;
             swap_bgra_to_rgba_ = true;
         } else {
@@ -3500,7 +3527,7 @@ bool VulkanBackend::CreateDevice() {
         return (fp.optimalTilingFeatures & need) == need;
     };
     depth_fmt_ = usable(VK_FORMAT_D24_UNORM_S8_UINT) ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT_S8_UINT;
-    vkdrv::OnPhysicalDeviceSelected(instance_, pd_, props_, api_, dev_exts_, is_powervr_,
+    vkdrv::OnPhysicalDeviceSelected(instance_, pd_, props_, api_, dev_exts_, is_powervr_, is_panvk_,
                                     bc_, dynamic_, timeline_ok_, color_fmt_, depth_fmt_);
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(pd_, depth_fmt_, &fp);
@@ -3578,7 +3605,7 @@ bool VulkanBackend::CreateSwapchain() {
     VkSurfaceTransformFlagBitsKHR pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     VkExtent2D phys_extent{};
     uint32_t log_w = 0u, log_h = 0u;
-    if (!ResolveSwapGeometry(caps, pre_transform, phys_extent, log_w, log_h)) return false;
+    if (!ResolveSwapGeometry(caps, pre_transform, phys_extent, log_w, log_h, is_panvk_)) return false;
     const uint32_t rot_mode = RotModeFromTransform(pre_transform);
     const int w = int(phys_extent.width);
     const int h = int(phys_extent.height);
@@ -3588,7 +3615,7 @@ bool VulkanBackend::CreateSwapchain() {
     std::vector<VkPresentModeKHR> modes(pn);
     vkGetPhysicalDeviceSurfacePresentModesKHR(pd_, surface_, &pn, modes.data());
     VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
-    if (!vsync_) {
+    if (!vsync_ && !is_panvk_) {
         for (VkPresentModeKHR m : {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR})
             if (std::find(modes.begin(), modes.end(), m) != modes.end()) {
                 mode = m;
@@ -3598,7 +3625,8 @@ bool VulkanBackend::CreateSwapchain() {
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     ci.surface = surface_;
     // on screen, queued, drawing and recording: GPU bound, Acquire never waits for a vblank flip
-    ci.minImageCount = std::max(caps.minImageCount + 1, 4u);
+    // On PanVK Android WSI, keep image count conservative (3) to avoid gralloc/WSI stalls.
+    ci.minImageCount = is_panvk_ ? std::max(caps.minImageCount, 3u) : std::max(caps.minImageCount + 1, 4u);
     if (caps.maxImageCount) ci.minImageCount = std::min(ci.minImageCount, caps.maxImageCount);
     ci.imageFormat = chosen.format;
     ci.imageColorSpace = chosen.colorSpace;
@@ -3620,6 +3648,7 @@ bool VulkanBackend::CreateSwapchain() {
     if (sr != VK_SUCCESS) {
         if (sr == VK_ERROR_SURFACE_LOST_KHR || sr == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) surface_lost_ = true;
         LOGE("vulkan: swap chain %dx%d failed (%d)", w, h, int(sr));
+        vkdrv::LogDriver("[ERROR] [SWAPCHAIN] vkCreateSwapchainKHR %dx%d failed (VkResult=%d)", w, h, int(sr));
         return false;
     }
     DestroySwapchain();
@@ -3703,9 +3732,9 @@ bool VulkanBackend::CreateLayouts() {
     pi.setLayoutCount = 1;
     pi.pSetLayouts = &set_layout_;
     VK_CHECK(vkCreatePipelineLayout(dev_, &pi, nullptr, &layout_));
-    // pipelines from earlier runs: building them is what stutters on a phone
+    // pipelines from earlier runs: scoped per GPU+driver so switching custom drivers never loads a foreign cache
     std::vector<char> blob;
-    std::ifstream f(app::ExeDir() / "shadercache" / "pipelines.bin", std::ios::binary);
+    std::ifstream f(PipelineCachePath(), std::ios::binary);
     if (f) blob.assign(std::istreambuf_iterator<char>(f), {});
     VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     ci.initialDataSize = blob.size();
@@ -4348,8 +4377,11 @@ void VulkanBackend::Submit(bool wait, bool present) {
         std::lock_guard lock(fence_lock_);
         r = vkQueueSubmit(queue_, 1, &si, SubmitFence(signal));
     }
-    if (r != VK_SUCCESS)
+    if (r != VK_SUCCESS) {
         LOGE("vulkan: submit %llu%s failed (%d)", (unsigned long long)signal, present ? " (present)" : "", int(r));
+        vkdrv::LogDriver("[ERROR] [SUBMIT] vkQueueSubmit %llu%s failed (VkResult=%d)",
+                         (unsigned long long)signal, present ? " (present)" : "", int(r));
+    }
     f.value = signal;
     if (wait) {
         ResetFrame(f);
@@ -4367,6 +4399,7 @@ void VulkanBackend::SubmitSceneCb(Frame& f) {
     VkResult r = vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
     if (r != VK_SUCCESS) {
         LOGE("vulkan: scene submit failed (%d)", int(r));
+        vkdrv::LogDriver("[ERROR] [SUBMIT] scene vkQueueSubmit failed (VkResult=%d)", int(r));
     }
 }
 
@@ -4409,6 +4442,8 @@ void VulkanBackend::SubmitPresentCb(Frame& f, bool present) {
     if (r != VK_SUCCESS) {
         LOGE("vulkan: present submit %llu%s failed (%d)", (unsigned long long)signal, present ? " (present)" : "",
              int(r));
+        vkdrv::LogDriver("[ERROR] [SUBMIT] present vkQueueSubmit %llu%s failed (VkResult=%d)",
+                         (unsigned long long)signal, present ? " (present)" : "", int(r));
     }
     f.value = signal;
 }
@@ -7134,7 +7169,7 @@ bool VulkanBackend::AcquireImage(uint32_t& index) {
             VkSurfaceTransformFlagBitsKHR pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
             VkExtent2D phys_extent{};
             uint32_t log_w = 0u, log_h = 0u;
-            if (ResolveSwapGeometry(caps, pre_transform, phys_extent, log_w, log_h) &&
+            if (ResolveSwapGeometry(caps, pre_transform, phys_extent, log_w, log_h, is_panvk_) &&
                 (pre_transform != swap_pre_transform_ || phys_extent.width != swap_extent_.width ||
                  phys_extent.height != swap_extent_.height)) {
                 w = int(log_w);
@@ -7156,12 +7191,24 @@ bool VulkanBackend::AcquireImage(uint32_t& index) {
             CheckSwapchainSuboptimal();
             return true;
         }
-        if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;
+        if (r == VK_TIMEOUT || r == VK_NOT_READY) {
+            if (acquire_fail_logs_ < 16u || (acquire_fail_logs_ % 60u) == 0u) {
+                vkdrv::LogDriver("[WARN] [ACQUIRE] vkAcquireNextImageKHR returned %d (count=%u)",
+                                 int(r), acquire_fail_logs_ + 1u);
+            }
+            ++acquire_fail_logs_;
+            return false;
+        }
         if (r == VK_ERROR_SURFACE_LOST_KHR) {
+            vkdrv::LogDriver("[WARN] [ACQUIRE] VK_ERROR_SURFACE_LOST_KHR — scheduling surface recreate");
             surface_lost_ = true;
             return false;
         }
-        if (r != VK_ERROR_OUT_OF_DATE_KHR || !CreateSwapchain()) return false;
+        if (r != VK_ERROR_OUT_OF_DATE_KHR) {
+            vkdrv::LogDriver("[ERROR] [ACQUIRE] vkAcquireNextImageKHR failed (VkResult=%d)", int(r));
+            return false;
+        }
+        if (!CreateSwapchain()) return false;
     }
     return false;
 }
@@ -7909,7 +7956,7 @@ void VulkanBackend::SavePipelineCache(bool sync) {
         cache_saved_ = size;
         pipelines_saved_ = pipelines_created_;
     }
-    const std::filesystem::path p = app::ExeDir() / "shadercache" / "pipelines.bin";
+    const std::filesystem::path p = PipelineCachePath();
     auto write_fn = [p, data = std::move(blob)]() mutable {
         std::error_code ec;
         std::filesystem::create_directories(p.parent_path(), ec);
@@ -8089,11 +8136,30 @@ void VulkanBackend::Present(const Surface& front) {
             pi.pNext = &pti;
         }
         VkResult r = vkQueuePresentKHR(queue_, &pi);
-        if (r == VK_ERROR_OUT_OF_DATE_KHR) swap_stale_ = true;
-        else if (r == VK_SUBOPTIMAL_KHR) CheckSwapchainSuboptimal();
-        else if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
+        if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+            vkdrv::LogDriver("[WARN] [PRESENT] VK_ERROR_OUT_OF_DATE_KHR at present=%llu", (unsigned long long)presents_);
+            swap_stale_ = true;
+        } else if (r == VK_SUBOPTIMAL_KHR) {
+            CheckSwapchainSuboptimal();
+        } else if (r == VK_ERROR_SURFACE_LOST_KHR) {
+            vkdrv::LogDriver("[WARN] [PRESENT] VK_ERROR_SURFACE_LOST_KHR at present=%llu", (unsigned long long)presents_);
+            surface_lost_ = true;
+        } else if (r != VK_SUCCESS) {
+            if (present_fail_logs_ < 16u || (present_fail_logs_ % 60u) == 0u) {
+                vkdrv::LogDriver("[ERROR] [PRESENT] vkQueuePresentKHR failed (VkResult=%d, present=%llu)",
+                                 int(r), (unsigned long long)presents_);
+            }
+            ++present_fail_logs_;
+        }
     }
     presents_++;
+    if (presents_ == 1u || presents_ == 5u || presents_ == 30u || presents_ == 120u || (presents_ % 300u) == 0u) {
+        vkdrv::LogDriver("[INFO] [RUNTIME] present=%llu shown=%d swap=%ux%u(log=%ux%u,rot=%u) fps=%.1f pipes=%zu tex=%zu",
+                         (unsigned long long)presents_, shown ? 1 : 0,
+                         swap_extent_.width, swap_extent_.height,
+                         swap_logical_w_, swap_logical_h_, swap_rot_mode_,
+                         fps_, pipelines_.size(), textures_.size());
+    }
     presents_seen_.store(presents_);
     frame_++;
     Frame& next = CurrentFrame();

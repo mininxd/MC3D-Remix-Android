@@ -914,8 +914,8 @@ float g_layout_w = 1920.0f, g_layout_h = 1080.0f;
 
 std::atomic<bool> g_editing{false};
 std::atomic<bool> g_advanced_open{false};
-int g_adv_focus = 1;           // 0=Mode, 1=Import .zip, 2=Clear, 3=Apply & Restart, 4=Close
-int g_adv_pressed = -1;        // -1=none, 0..4=btn, 5=close X, 6=backdrop
+int g_adv_focus = 2;           // 0=System, 1=Custom, 2=Import .zip, 3=Delete, 4=Apply & Restart, 5=Close
+int g_adv_pressed = -1;        // -1=none, 0..5=btn, 6=close X, 7=backdrop
 uint64_t g_adv_opened_ms = 0;
 uint16_t g_adv_prev_pad_buttons = 0;
 bool g_adv_prev_pad_a = true;
@@ -925,7 +925,8 @@ bool g_adv_prev_stick_down = false;
 
 enum class AdvAction {
     None = 0,
-    ToggleMode,
+    SelectSystem,
+    SelectCustom,
     PickZip,
     ClearDriver,
     ApplyRestart,
@@ -937,91 +938,124 @@ AdvAction g_adv_deferred_action = AdvAction::None;
 struct AdvRect {
     float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     bool Contains(float x, float y) const { return x >= x0 && x <= x1 && y >= y0 && y <= y1; }
+    float W() const { return x1 - x0; }
+    float H() const { return y1 - y0; }
+    float Cx() const { return (x0 + x1) * 0.5f; }
+    float Cy() const { return (y0 + y1) * 0.5f; }
 };
 
+// Mobile-focused 2-column landscape sheet:
+// Left column: live GPU/driver/storage status cards; Right column: large thumb-friendly controls.
 struct AdvLayout {
-    AdvRect card;
+    AdvRect sheet;
     AdvRect close_x;
-    AdvRect info_box;
-    AdvRect notice_box;
-    AdvRect btn[5];  // 0=Mode, 1=Import .zip, 2=Clear, 3=Apply & Restart, 4=Close
+    AdvRect left_status;
+    AdvRect left_storage;
+    AdvRect notice_pill;
+    AdvRect seg_track;
+    AdvRect btn[6];  // 0=System, 1=Custom, 2=Import .zip, 3=Delete Custom, 4=Apply & Restart, 5=Close
     float pad = 0.0f;
     float header_h = 0.0f;
 };
 
 AdvLayout ComputeAdvancedLayout(float w, float h) {
     AdvLayout L{};
-    const float card_w = std::clamp(w * 0.72f, 480.0f, std::min(w - 36.0f, 1140.0f));
-    const float card_h = std::clamp(h * 0.84f, 380.0f, std::min(h - 28.0f, 780.0f));
-    L.card = {(w - card_w) * 0.5f, (h - card_h) * 0.5f,
-              (w + card_w) * 0.5f, (h + card_h) * 0.5f};
-    L.pad = std::max(14.0f, card_h * 0.036f);
-    L.header_h = card_h * 0.13f;
+    const float card_w = std::clamp(w * 0.86f, 540.0f, std::min(w - 32.0f, 1320.0f));
+    const float card_h = std::clamp(h * 0.84f, 360.0f, std::min(h - 28.0f, 700.0f));
+    L.sheet = {(w - card_w) * 0.5f, (h - card_h) * 0.5f,
+               (w + card_w) * 0.5f, (h + card_h) * 0.5f};
+    L.pad = std::clamp(card_h * 0.036f, 14.0f, 26.0f);
+    L.header_h = std::clamp(card_h * 0.145f, 52.0f, 84.0f);
 
-    const float close_sz = std::max(28.0f, L.header_h * 0.58f);
-    L.close_x = {L.card.x1 - L.pad - close_sz,
-                 L.card.y0 + (L.header_h - close_sz) * 0.5f,
-                 L.card.x1 - L.pad,
-                 L.card.y0 + (L.header_h + close_sz) * 0.5f};
+    const float close_sz = std::clamp(L.header_h * 0.62f, 36.0f, 54.0f);
+    L.close_x = {L.sheet.x1 - L.pad - close_sz,
+                 L.sheet.y0 + (L.header_h - close_sz) * 0.5f,
+                 L.sheet.x1 - L.pad,
+                 L.sheet.y0 + (L.header_h + close_sz) * 0.5f};
 
-    const float ix0 = L.card.x0 + L.pad;
-    const float ix1 = L.card.x1 - L.pad;
-    const float iw = ix1 - ix0;
+    const float body_x0 = L.sheet.x0 + L.pad;
+    const float body_x1 = L.sheet.x1 - L.pad;
+    const float body_y0 = L.sheet.y0 + L.header_h + L.pad * 0.75f;
+    const float body_y1 = L.sheet.y1 - L.pad;
+    const float body_w = body_x1 - body_x0;
+    const float body_h = body_y1 - body_y0;
 
-    float y = L.card.y0 + L.header_h + L.pad * 0.35f;
-    const float info_h = card_h * 0.32f;
-    L.info_box = {ix0, y, ix1, y + info_h};
-    y += info_h + L.pad * 0.40f;
+    const float col_gap = std::clamp(body_w * 0.028f, 14.0f, 26.0f);
+    const float left_w = (body_w - col_gap) * 0.47f;
+    const float lx0 = body_x0;
+    const float lx1 = lx0 + left_w;
+    const float rx0 = lx1 + col_gap;
+    const float rx1 = body_x1;
+    const float rw = rx1 - rx0;
 
-    const float notice_h = card_h * 0.068f;
-    L.notice_box = {ix0, y, ix1, y + notice_h};
-    y += notice_h + L.pad * 0.42f;
+    // Left column: Status card (top 57%) + Storage/Logs card (bottom 43%)
+    const float lgap = std::clamp(body_h * 0.034f, 10.0f, 18.0f);
+    const float st_h = (body_h - lgap) * 0.58f;
+    L.left_status = {lx0, body_y0, lx1, body_y0 + st_h};
+    L.left_storage = {lx0, body_y0 + st_h + lgap, lx1, body_y1};
+    const float np_pad = L.pad * 0.62f;
+    const float np_h = std::clamp(L.left_storage.H() * 0.28f, 30.0f, 46.0f);
+    L.notice_pill = {L.left_storage.x0 + np_pad, L.left_storage.y1 - np_pad - np_h,
+                     L.left_storage.x1 - np_pad, L.left_storage.y1 - np_pad};
 
-    const float avail_h = (L.card.y1 - L.pad) - y;
-    const float gap = std::max(8.0f, avail_h * 0.055f);
-    const float row_h = std::max(34.0f, (avail_h - gap * 3.0f) * 0.25f);
+    // Right column: Segmented Mode | Import .zip Hero | Delete Driver | Apply & Restart + Close
+    const float rgap = std::clamp(body_h * 0.036f, 10.0f, 18.0f);
+    const float seg_h = std::clamp(body_h * 0.175f, 48.0f, 76.0f);
+    const float cta_h = std::clamp(body_h * 0.175f, 48.0f, 76.0f);
+    const float rem_h = std::max(96.0f, body_h - seg_h - cta_h - rgap * 3.0f);
+    const float import_h = rem_h * 0.56f;
+    const float clear_h = rem_h - import_h;
 
-    L.btn[0] = {ix0, y, ix1, y + row_h};
-    y += row_h + gap;
-    L.btn[1] = {ix0, y, ix1, y + row_h};
-    y += row_h + gap;
-    L.btn[2] = {ix0, y, ix1, y + row_h};
-    y += row_h + gap;
+    float ry = body_y0;
+    L.seg_track = {rx0, ry, rx1, ry + seg_h};
+    const float sp = 5.0f;
+    const float seg_w = (rw - sp * 3.0f) * 0.5f;
+    L.btn[0] = {rx0 + sp, ry + sp, rx0 + sp + seg_w, ry + seg_h - sp};
+    L.btn[1] = {rx0 + sp * 2.0f + seg_w, ry + sp, rx1 - sp, ry + seg_h - sp};
+    ry += seg_h + rgap;
 
-    const float split_gap = std::max(12.0f, L.pad * 0.7f);
-    const float left_w = (iw - split_gap) * 0.60f;
-    L.btn[3] = {ix0, y, ix0 + left_w, y + row_h};
-    L.btn[4] = {ix0 + left_w + split_gap, y, ix1, y + row_h};
+    L.btn[2] = {rx0, ry, rx1, ry + import_h};
+    ry += import_h + rgap;
+
+    L.btn[3] = {rx0, ry, rx1, ry + clear_h};
+    ry += clear_h + rgap;
+
+    const float cgap = std::clamp(rw * 0.03f, 10.0f, 18.0f);
+    const float apply_w = (rw - cgap) * 0.63f;
+    L.btn[4] = {rx0, ry, rx0 + apply_w, body_y1};
+    L.btn[5] = {rx0 + apply_w + cgap, ry, rx1, body_y1};
     return L;
 }
 
 int HitAdvancedTarget(const AdvLayout& L, float x, float y) {
-    if (L.close_x.Contains(x, y)) return 5;
-    for (int i = 0; i < 5; ++i) {
+    if (L.close_x.Contains(x, y)) return 6;
+    for (int i = 0; i < 6; ++i) {
         if (L.btn[i].Contains(x, y)) return i;
     }
-    if (!L.card.Contains(x, y)) return 6;
+    if (!L.sheet.Contains(x, y)) return 7;
     return -1;
 }
 
 AdvAction ResolveAdvancedButtonAction(int target, const vkdrv::DriverRuntimeStatus& st) {
-    if (target == 0) return AdvAction::ToggleMode;
-    if (target == 1) return AdvAction::PickZip;
-    if (target == 2) {
+    if (target == 0) return AdvAction::SelectSystem;
+    if (target == 1) return AdvAction::SelectCustom;
+    if (target == 2) return AdvAction::PickZip;
+    if (target == 3) {
         return st.pending_cfg.HasPackage() ? AdvAction::ClearDriver : AdvAction::None;
     }
-    if (target == 3) return AdvAction::ApplyRestart;
-    if (target == 4 || target == 5 || target == 6) return AdvAction::Close;
+    if (target == 4) return AdvAction::ApplyRestart;
+    if (target == 5 || target == 6 || target == 7) return AdvAction::Close;
     return AdvAction::None;
 }
 
 void ExecuteAdvancedAction(AdvAction act) {
     switch (act) {
-        case AdvAction::ToggleMode: {
-            const vkdrv::DriverRuntimeStatus st = vkdrv::GetStatus();
-            vkdrv::SetPendingUseCustom(!st.pending_cfg.use_custom);
+        case AdvAction::SelectSystem:
+            vkdrv::SetPendingUseCustom(false);
             break;
-        }
+        case AdvAction::SelectCustom:
+            vkdrv::SetPendingUseCustom(true);
+            break;
         case AdvAction::PickZip:
             host::PickCustomDriverZip();
             break;
@@ -1858,7 +1892,7 @@ void FingerDown(SDL_FingerID id, float x, float y) {
     if (g_advanced_open.load(std::memory_order_relaxed)) {
         const AdvLayout L = ComputeAdvancedLayout(Width(), Height());
         g_adv_pressed = HitAdvancedTarget(L, x, y);
-        if (g_adv_pressed >= 0 && g_adv_pressed < 5) g_adv_focus = g_adv_pressed;
+        if (g_adv_pressed >= 0 && g_adv_pressed < 6) g_adv_focus = g_adv_pressed;
         g_fingers.push_back(f);
         return;
     }
@@ -2659,179 +2693,256 @@ void EmitAdvancedOptionsOverlay(std::vector<Quad>& out, float w, float h, uint64
     if (!g_skin_ready.load(std::memory_order_relaxed)) return;
     const AdvLayout L = ComputeAdvancedLayout(w, h);
     const vkdrv::DriverRuntimeStatus st = vkdrv::GetStatus();
-    const float card_h = L.card.y1 - L.card.y0;
-    const float rad = std::max(10.0f, card_h * 0.022f);
-    const float btn_rad = std::max(8.0f, card_h * 0.016f);
+    const float card_h = L.sheet.H();
+    const float sheet_rad = std::clamp(card_h * 0.036f, 16.0f, 26.0f);
+    const float sub_rad = std::clamp(card_h * 0.024f, 12.0f, 18.0f);
+    const float pill_rad = std::clamp(card_h * 0.020f, 10.0f, 16.0f);
+    const bool has_pkg = st.pending_cfg.HasPackage();
+    const float pulse = 0.5f + 0.5f * std::sin(float(now_ms % 1800u) * (6.283185f / 1800.0f));
 
-    // 1. Fullscreen dim backdrop
-    EmitPanel(out, 0, 0, w, h, 0.02f, 0.03f, 0.05f, 0.74f, 0.0f);
+    // 1. Fullscreen dim scrim
+    EmitPanel(out, 0, 0, w, h, 0.015f, 0.020f, 0.032f, 0.78f, 0.0f);
 
-    // 2. Main card + top MC3 crimson accent strip
-    EmitPanel(out, L.card.x0, L.card.y0, L.card.x1, L.card.y1,
-              0.07f, 0.085f, 0.115f, 0.96f, rad,
-              2.0f, 0.34f, 0.40f, 0.50f, 0.45f);
-    EmitPanel(out, L.card.x0 + 2.0f, L.card.y0 + 2.0f, L.card.x1 - 2.0f, L.card.y0 + 7.0f,
-              0.88f, 0.16f, 0.18f, 0.95f, 2.0f);
+    // 2. Elevated mobile sheet container (Material-3 dark surface + clean subtle hairline border)
+    EmitPanel(out, L.sheet.x0, L.sheet.y0, L.sheet.x1, L.sheet.y1,
+              0.068f, 0.076f, 0.098f, 0.97f, sheet_rad,
+              1.6f, 0.30f, 0.35f, 0.45f, 0.42f);
 
-    // 3. Header: title + Vulkan badge + X close button
-    const float hdr_cy = L.card.y0 + L.header_h * 0.54f;
-    const float title_h = std::clamp(L.header_h * 0.38f, 18.0f, 34.0f);
-    EmitTextLeft(out, L.card.x0 + L.pad, hdr_cy, title_h,
-                 0.97f, 0.98f, 1.00f, 1.0f, "ADVANCED OPTIONS");
+    // 3. Header bar: Title + subtitle on left, status pill + circular X button on right
+    const float hdr_y1 = L.sheet.y0 + L.header_h;
+    const float hdr_cy = L.sheet.y0 + L.header_h * 0.50f;
+    const float title_h = std::clamp(L.header_h * 0.36f, 18.0f, 29.0f);
+    const float sub_h = std::clamp(L.header_h * 0.21f, 11.0f, 16.0f);
 
-    const float badge_h = std::clamp(L.header_h * 0.24f, 12.0f, 20.0f);
-    const char* badge_txt = "VULKAN DRIVER";
-    const float badge_w = MeasureTextWidth(badge_h, badge_txt) + 24.0f;
+    EmitTextLeft(out, L.sheet.x0 + L.pad, hdr_cy - sub_h * 0.48f, title_h,
+                 0.97f, 0.98f, 1.00f, 1.0f, "Advanced Options");
+    EmitTextLeft(out, L.sheet.x0 + L.pad, hdr_cy + title_h * 0.54f, sub_h,
+                 0.58f, 0.64f, 0.74f, 0.95f, "Vulkan GPU Driver Manager");
+
+    // Live active status pill
+    const char* status_badge = st.active_is_custom
+        ? "CUSTOM ACTIVE"
+        : ((st.custom_load_failed || st.auto_fallback_crash_guard) ? "FALLBACK STOCK" : "SYSTEM STOCK");
+    const float sbr = st.active_is_custom ? 0.16f : (st.custom_load_failed ? 0.92f : 0.44f);
+    const float sbg = st.active_is_custom ? 0.84f : (st.custom_load_failed ? 0.62f : 0.56f);
+    const float sbb = st.active_is_custom ? 0.52f : (st.custom_load_failed ? 0.18f : 0.74f);
+    const float badge_h = std::clamp(L.header_h * 0.23f, 11.0f, 17.0f);
+    const float badge_w = MeasureTextWidth(badge_h, status_badge) + 26.0f;
     const float bx1 = L.close_x.x0 - L.pad * 0.65f;
     const float bx0 = bx1 - badge_w;
-    EmitPanel(out, bx0, hdr_cy - badge_h * 0.85f, bx1, hdr_cy + badge_h * 0.85f,
-              0.86f, 0.16f, 0.18f, 0.24f, badge_h * 0.75f,
-              1.2f, 0.94f, 0.28f, 0.28f, 0.65f);
+    EmitPanel(out, bx0, hdr_cy - badge_h * 0.92f, bx1, hdr_cy + badge_h * 0.92f,
+              sbr * 0.22f, sbg * 0.22f, sbb * 0.22f, 0.90f, badge_h * 0.92f,
+              1.3f, sbr, sbg, sbb, 0.68f);
     EmitTextCentered(out, (bx0 + bx1) * 0.5f, hdr_cy, badge_h,
-                     1.0f, 0.76f, 0.76f, 0.98f, badge_txt);
+                     std::min(1.0f, sbr + 0.35f), std::min(1.0f, sbg + 0.20f), std::min(1.0f, sbb + 0.25f),
+                     0.98f, status_badge);
 
-    const bool x_pressed = (g_adv_pressed == 5);
+    // Circular mobile Close button (X)
+    const bool x_pressed = (g_adv_pressed == 6);
     EmitPanel(out, L.close_x.x0, L.close_x.y0, L.close_x.x1, L.close_x.y1,
-              x_pressed ? 0.85f : 0.16f, x_pressed ? 0.18f : 0.19f, x_pressed ? 0.20f : 0.25f, 0.92f,
-              btn_rad, 1.2f, 0.55f, 0.60f, 0.70f, 0.45f);
-    EmitTextCentered(out, (L.close_x.x0 + L.close_x.x1) * 0.5f,
-                     (L.close_x.y0 + L.close_x.y1) * 0.5f,
-                     title_h * 0.72f, 0.95f, 0.96f, 0.98f, 0.98f, "X");
+              x_pressed ? 0.82f : 0.14f, x_pressed ? 0.18f : 0.16f, x_pressed ? 0.20f : 0.21f, 0.95f,
+              L.close_x.H() * 0.5f, 1.3f, 0.46f, 0.52f, 0.62f, 0.45f);
+    EmitTextCentered(out, L.close_x.Cx(), L.close_x.Cy(), title_h * 0.70f,
+                     0.94f, 0.96f, 0.98f, 0.98f, "X");
 
-    // 4. Live Vulkan driver telemetry box
-    EmitPanel(out, L.info_box.x0, L.info_box.y0, L.info_box.x1, L.info_box.y1,
-              0.04f, 0.05f, 0.075f, 0.92f, btn_rad,
-              1.2f, 0.26f, 0.31f, 0.40f, 0.45f);
+    // Subtle header divider line
+    EmitPanel(out, L.sheet.x0 + L.pad, hdr_y1, L.sheet.x1 - L.pad, hdr_y1 + 1.2f,
+              0.38f, 0.44f, 0.56f, 0.26f, 0.0f);
 
-    const float info_h = L.info_box.y1 - L.info_box.y0;
-    const float row_step = info_h * 0.25f;
-    const float lbl_h = std::clamp(row_step * 0.42f, 12.0f, 22.0f);
-    const float lx = L.info_box.x0 + L.pad * 0.75f;
-    const float rx = L.info_box.x1 - L.pad * 0.75f;
-    const float max_val_w = (rx - lx) * 0.68f;
+    // 4. LEFT COLUMN: Card A (Active GPU & Driver) + Card B (Storage, Revert & Logs)
+    EmitPanel(out, L.left_status.x0, L.left_status.y0, L.left_status.x1, L.left_status.y1,
+              0.044f, 0.052f, 0.070f, 0.95f, sub_rad,
+              1.2f, 0.24f, 0.29f, 0.38f, 0.40f);
+
+    const float cp = L.pad * 0.70f;
+    const float l_max_w = L.left_status.W() - cp * 2.0f;
+    const float micro_h = std::clamp(L.left_status.H() * 0.068f, 10.0f, 14.5f);
+    const float val_h = std::clamp(L.left_status.H() * 0.095f, 13.0f, 20.0f);
 
     std::string gpu_line = st.gpu_name.empty() ? "Detecting GPU..." : st.gpu_name;
-    if (!st.vk_api_str.empty()) gpu_line += " (" + st.vk_api_str + ")";
+    if (!st.vk_api_str.empty()) gpu_line += "  |  " + st.vk_api_str;
 
-    std::string active_line = st.active_loader_mode.empty() ? "System (Stock)" : st.active_loader_mode;
+    std::string loader_line = st.active_loader_mode.empty() ? "System (Stock)" : st.active_loader_mode;
     if (!st.vk_driver_name.empty()) {
-        active_line += " - " + st.vk_driver_name;
-    } else if (!st.active_driver_label.empty() && st.active_is_custom) {
-        active_line += " - " + st.active_driver_label;
+        loader_line += " (" + st.vk_driver_name + ")";
     }
 
-    std::string imported_line = "None imported";
-    const bool has_pkg = st.pending_cfg.HasPackage();
+    std::string saved_line = "None (System Stock)";
     if (has_pkg) {
-        imported_line = !st.pending_cfg.driver_name.empty()
+        saved_line = !st.pending_cfg.driver_name.empty()
             ? st.pending_cfg.driver_name
             : (!st.pending_cfg.library_name.empty() ? st.pending_cfg.library_name : st.pending_cfg.layer_names);
         if (!st.pending_cfg.driver_version.empty() &&
-            imported_line.find(st.pending_cfg.driver_version) == std::string::npos) {
-            imported_line += " " + st.pending_cfg.driver_version;
+            saved_line.find(st.pending_cfg.driver_version) == std::string::npos) {
+            saved_line += " " + st.pending_cfg.driver_version;
         }
     }
 
-    std::string log_line = st.driver_log_path.empty() ? "/sdcard/mc3dr/driver_log.txt" : st.driver_log_path;
-
-    auto draw_info_row = [&](int idx, const char* k, const std::string& v,
-                             float vr, float vg, float vb, bool keep_tail) {
-        const float cy = L.info_box.y0 + row_step * (float(idx) + 0.5f);
-        EmitTextLeft(out, lx, cy, lbl_h, 0.62f, 0.68f, 0.78f, 0.96f, k);
-        const std::string clipped = TruncateTextToWidth(lbl_h, v, max_val_w, keep_tail);
-        EmitTextRight(out, rx, cy, lbl_h, vr, vg, vb, 0.98f, clipped.c_str());
+    auto draw_stacked_info = [&](float top_y, float slot_h, const char* label, const std::string& value,
+                                 float vr, float vg, float vb, bool keep_tail) {
+        const float y_lbl = top_y + slot_h * 0.26f;
+        const float y_val = top_y + slot_h * 0.68f;
+        EmitTextLeft(out, L.left_status.x0 + cp, y_lbl, micro_h, 0.54f, 0.60f, 0.72f, 0.95f, label);
+        const std::string clip = TruncateTextToWidth(val_h, value, l_max_w, keep_tail);
+        EmitTextLeft(out, L.left_status.x0 + cp, y_val, val_h, vr, vg, vb, 0.98f, clip.c_str());
     };
 
-    draw_info_row(0, "GPU", gpu_line, 0.94f, 0.96f, 1.0f, false);
-    if (st.active_is_custom) {
-        draw_info_row(1, "ACTIVE DRIVER", active_line, 0.42f, 0.94f, 0.62f, false);
-    } else if (st.custom_load_failed || st.auto_fallback_crash_guard) {
-        draw_info_row(1, "ACTIVE DRIVER", active_line, 1.0f, 0.72f, 0.34f, false);
-    } else {
-        draw_info_row(1, "ACTIVE DRIVER", active_line, 0.86f, 0.90f, 0.96f, false);
-    }
-    draw_info_row(2, "CUSTOM DRIVER", imported_line,
-                  !has_pkg ? 0.58f : 0.52f,
-                  !has_pkg ? 0.62f : 0.86f,
-                  !has_pkg ? 0.70f : 1.0f, false);
-    draw_info_row(3, "DRIVER LOG", log_line, 0.74f, 0.80f, 0.90f, true);
+    const float st_inner_y0 = L.left_status.y0 + cp * 0.65f;
+    const float st_slot_h = (L.left_status.H() - cp * 1.3f) / 3.0f;
+    draw_stacked_info(st_inner_y0 + st_slot_h * 0.0f, st_slot_h, "GPU & VULKAN API", gpu_line, 0.95f, 0.97f, 1.0f, false);
+    draw_stacked_info(st_inner_y0 + st_slot_h * 1.0f, st_slot_h, "ACTIVE LOADER", loader_line,
+                      st.active_is_custom ? 0.42f : (st.custom_load_failed ? 1.0f : 0.86f),
+                      st.active_is_custom ? 0.94f : (st.custom_load_failed ? 0.74f : 0.90f),
+                      st.active_is_custom ? 0.64f : (st.custom_load_failed ? 0.36f : 0.96f), false);
+    draw_stacked_info(st_inner_y0 + st_slot_h * 2.0f, st_slot_h, "SAVED DRIVER (mc3dr/drivers)", saved_line,
+                      has_pkg ? 0.56f : 0.60f, has_pkg ? 0.86f : 0.64f, has_pkg ? 1.0f : 0.72f, false);
 
-    // 5. Notice / status banner
-    std::string notice_text = "Import an AdrenoTools / Turnip .zip driver and tap Apply & Restart";
-    float nr = 0.68f, ng = 0.74f, nb = 0.84f;
-    float nbr = 0.24f, nbg = 0.28f, nbb = 0.36f;
+    // Card B: Storage folder + driver_log.txt + live status pill
+    EmitPanel(out, L.left_storage.x0, L.left_storage.y0, L.left_storage.x1, L.left_storage.y1,
+              0.044f, 0.052f, 0.070f, 0.95f, sub_rad,
+              1.2f, 0.24f, 0.29f, 0.38f, 0.40f);
+
+    const float b_top = L.left_storage.y0 + cp * 0.7f;
+    const float b_avail = (L.notice_pill.y0 - cp * 0.45f) - b_top;
+    const float b_line_h = std::clamp(b_avail * 0.24f, 11.0f, 16.0f);
+    EmitTextLeft(out, L.left_storage.x0 + cp, b_top + b_avail * 0.16f, micro_h,
+                 0.54f, 0.60f, 0.72f, 0.95f, "QUICK REVERT & DIAGNOSTICS");
+    const std::string drv_hint = TruncateTextToWidth(b_line_h, "Folder: mc3dr/drivers (delete to revert)", l_max_w, false);
+    EmitTextLeft(out, L.left_storage.x0 + cp, b_top + b_avail * 0.52f, b_line_h,
+                 0.82f, 0.86f, 0.94f, 0.96f, drv_hint.c_str());
+    const std::string log_hint = TruncateTextToWidth(
+        b_line_h, "Log: " + (st.driver_log_path.empty() ? std::string("/sdcard/mc3dr/driver_log.txt") : st.driver_log_path),
+        l_max_w, true);
+    EmitTextLeft(out, L.left_storage.x0 + cp, b_top + b_avail * 0.84f, b_line_h,
+                 0.64f, 0.72f, 0.84f, 0.95f, log_hint.c_str());
+
+    // Live notice / alert pill inside Card B
+    std::string notice_text = "Ready - import a .zip or switch driver";
+    float nr = 0.72f, ng = 0.78f, nb = 0.88f;
+    float nbr = 0.28f, nbg = 0.34f, nbb = 0.44f;
     if (!st.last_error.empty()) {
         notice_text = st.last_error;
-        nr = 1.0f; ng = 0.56f; nb = 0.56f;
-        nbr = 0.90f; nbg = 0.26f; nbb = 0.28f;
+        nr = 1.0f; ng = 0.58f; nb = 0.58f;
+        nbr = 0.92f; nbg = 0.26f; nbb = 0.28f;
     } else if (!st.last_import_notice.empty()) {
         notice_text = st.last_import_notice;
-        nr = 0.52f; ng = 0.96f; nb = 0.68f;
-        nbr = 0.26f; nbg = 0.78f; nbb = 0.48f;
+        nr = 0.48f; ng = 0.96f; nb = 0.66f;
+        nbr = 0.22f; nbg = 0.78f; nbb = 0.48f;
     } else if (st.pending_restart) {
-        notice_text = "Driver selection changed - tap Apply & Restart to activate";
+        notice_text = "Changes pending - tap Apply & Restart";
         nr = 1.0f; ng = 0.84f; nb = 0.38f;
         nbr = 0.94f; nbg = 0.70f; nbb = 0.20f;
     }
-    EmitPanel(out, L.notice_box.x0, L.notice_box.y0, L.notice_box.x1, L.notice_box.y1,
-              nbr * 0.16f, nbg * 0.16f, nbb * 0.16f, 0.88f, btn_rad * 0.8f,
-              1.2f, nbr, nbg, nbb, 0.55f);
-    const float notice_h = std::clamp((L.notice_box.y1 - L.notice_box.y0) * 0.48f, 11.0f, 19.0f);
-    const std::string notice_clipped = TruncateTextToWidth(
-        notice_h, notice_text, (L.notice_box.x1 - L.notice_box.x0) - L.pad * 1.2f, false);
-    EmitTextCentered(out, (L.notice_box.x0 + L.notice_box.x1) * 0.5f,
-                     (L.notice_box.y0 + L.notice_box.y1) * 0.5f,
-                     notice_h, nr, ng, nb, 0.98f, notice_clipped.c_str());
+    EmitPanel(out, L.notice_pill.x0, L.notice_pill.y0, L.notice_pill.x1, L.notice_pill.y1,
+              nbr * 0.18f, nbg * 0.18f, nbb * 0.18f, 0.92f, L.notice_pill.H() * 0.35f,
+              1.2f, nbr, nbg, nbb, 0.60f);
+    const float np_txt_h = std::clamp(L.notice_pill.H() * 0.40f, 11.0f, 16.0f);
+    const std::string np_clip = TruncateTextToWidth(np_txt_h, notice_text, L.notice_pill.W() - 20.0f, false);
+    EmitTextCentered(out, L.notice_pill.Cx(), L.notice_pill.Cy(), np_txt_h, nr, ng, nb, 0.98f, np_clip.c_str());
 
-    // 6. Interactive buttons
-    const float btn_txt_h = std::clamp((L.btn[0].y1 - L.btn[0].y0) * 0.40f, 14.0f, 24.0f);
-    const bool has_custom = has_pkg;
-    const float pulse = 0.5f + 0.5f * std::sin(float(now_ms % 1800u) * (6.283185f / 1800.0f));
+    // 5. RIGHT COLUMN: Mobile Segmented Mode Switcher + Large Thumb-Friendly Action Cards
+    EmitPanel(out, L.seg_track.x0, L.seg_track.y0, L.seg_track.x1, L.seg_track.y1,
+              0.036f, 0.042f, 0.058f, 0.96f, pill_rad + 3.0f,
+              1.2f, 0.24f, 0.29f, 0.38f, 0.45f);
 
-    auto draw_btn = [&](int idx, const char* label, const char* right_badge,
-                        float r, float g, float b, bool enabled, bool highlight_pulse) {
+    auto draw_seg = [&](int idx, const char* label, bool selected, bool enabled,
+                        float sr, float sg, float sb) {
         const AdvRect& rc = L.btn[idx];
         const bool focused = (g_adv_focus == idx);
         const bool pressed = (g_adv_pressed == idx);
-        const float mul = !enabled ? 0.55f : (pressed ? 1.28f : (focused ? 1.12f : 1.0f));
-        const float br = focused ? 1.0f : (highlight_pulse ? (0.95f + 0.05f * pulse) : 0.44f);
-        const float bg = focused ? 0.86f : (highlight_pulse ? (0.48f + 0.25f * pulse) : 0.50f);
-        const float bb = focused ? 0.36f : (highlight_pulse ? 0.22f : 0.62f);
-        const float bw = focused ? 2.6f : (highlight_pulse ? 2.0f : 1.2f);
-        const float ba = !enabled ? 0.20f : (focused ? 0.95f : (highlight_pulse ? (0.65f + 0.30f * pulse) : 0.42f));
+        const float mul = pressed ? 1.18f : (focused ? 1.08f : 1.0f);
+        if (selected || focused || pressed) {
+            EmitPanel(out, rc.x0, rc.y0, rc.x1, rc.y1,
+                      selected ? std::min(1.0f, sr * mul) : 0.12f,
+                      selected ? std::min(1.0f, sg * mul) : 0.14f,
+                      selected ? std::min(1.0f, sb * mul) : 0.19f,
+                      selected ? 0.95f : 0.65f, pill_rad,
+                      focused ? 2.4f : 1.4f,
+                      focused ? 1.0f : sr, focused ? 0.86f : sg, focused ? 0.36f : sb,
+                      focused ? 0.95f : (selected ? 0.78f : 0.30f));
+        }
+        const float lh = std::clamp(rc.H() * 0.34f, 13.0f, 21.0f);
+        const float ta = !enabled ? 0.42f : (selected ? 1.0f : 0.72f);
+        EmitTextCentered(out, rc.Cx(), rc.Cy(), lh, 0.96f, 0.98f, 1.0f, ta, label);
+    };
+    draw_seg(0, "System Driver", !st.pending_cfg.use_custom, true, 0.22f, 0.30f, 0.44f);
+    draw_seg(1, "Custom Driver", st.pending_cfg.use_custom, has_pkg, 0.12f, 0.56f, 0.36f);
 
+    // Hero Button 2: Import Custom Driver (.zip)
+    {
+        const AdvRect& rc = L.btn[2];
+        const bool focused = (g_adv_focus == 2);
+        const bool pressed = (g_adv_pressed == 2);
+        const float mul = pressed ? 1.22f : (focused ? 1.10f : 1.0f);
+        EmitPanel(out, rc.x0, rc.y0, rc.x1, rc.y1,
+                  std::min(1.0f, 0.12f * mul), std::min(1.0f, 0.36f * mul), std::min(1.0f, 0.66f * mul),
+                  0.96f, sub_rad,
+                  focused ? 2.6f : 1.5f,
+                  focused ? 1.0f : 0.34f, focused ? 0.86f : 0.64f, focused ? 0.36f : 0.98f,
+                  focused ? 0.96f : 0.58f);
+        const float lh = std::clamp(rc.H() * 0.28f, 15.0f, 24.0f);
+        const float sh = std::clamp(rc.H() * 0.17f, 10.5f, 15.0f);
+        EmitTextCentered(out, rc.Cx(), rc.Cy() - sh * 0.58f, lh,
+                         0.98f, 0.99f, 1.0f, 1.0f, "+ Import Custom Driver (.zip)");
+        EmitTextCentered(out, rc.Cx(), rc.Cy() + lh * 0.58f, sh,
+                         0.76f, 0.88f, 1.0f, 0.90f, "Turnip  |  PanVK  |  Xclipse  |  Vulkan Layers");
+    }
+
+    // Button 3: Delete Custom Driver (from mc3dr/drivers)
+    {
+        const AdvRect& rc = L.btn[3];
+        const bool focused = (g_adv_focus == 3);
+        const bool pressed = (g_adv_pressed == 3);
+        const float mul = !has_pkg ? 0.65f : (pressed ? 1.24f : (focused ? 1.10f : 1.0f));
+        EmitPanel(out, rc.x0, rc.y0, rc.x1, rc.y1,
+                  std::min(1.0f, 0.18f * mul), std::min(1.0f, 0.11f * mul), std::min(1.0f, 0.13f * mul),
+                  has_pkg ? 0.92f : 0.52f, sub_rad,
+                  focused ? 2.4f : 1.3f,
+                  focused ? 1.0f : 0.78f, focused ? 0.86f : 0.28f, focused ? 0.36f : 0.30f,
+                  !has_pkg ? 0.18f : (focused ? 0.95f : 0.45f));
+        const float lh = std::clamp(rc.H() * 0.31f, 13.0f, 20.0f);
+        const float sh = std::clamp(rc.H() * 0.19f, 10.0f, 13.5f);
+        const float ta = has_pkg ? 0.96f : 0.42f;
+        EmitTextCentered(out, rc.Cx(), rc.Cy() - sh * 0.50f, lh, 0.98f, 0.78f, 0.80f, ta, "Delete Custom Driver");
+        EmitTextCentered(out, rc.Cx(), rc.Cy() + lh * 0.52f, sh, 0.74f, 0.64f, 0.68f, ta * 0.88f,
+                         "Removes from mc3dr/drivers & reverts to System");
+    }
+
+    // Bottom CTA Row: Button 4 (Apply & Restart) + Button 5 (Close)
+    {
+        const AdvRect& rc = L.btn[4];
+        const bool focused = (g_adv_focus == 4);
+        const bool pressed = (g_adv_pressed == 4);
+        const float mul = pressed ? 1.20f : (focused ? 1.10f : 1.0f);
+        const float r = st.pending_restart ? 0.84f : 0.60f;
+        const float g = st.pending_restart ? 0.18f : 0.16f;
+        const float b = st.pending_restart ? 0.20f : 0.19f;
+        const float br = focused ? 1.0f : (st.pending_restart ? (0.96f + 0.04f * pulse) : 0.72f);
+        const float bg = focused ? 0.86f : (st.pending_restart ? (0.48f + 0.26f * pulse) : 0.34f);
+        const float bb = focused ? 0.36f : (st.pending_restart ? 0.22f : 0.36f);
         EmitPanel(out, rc.x0, rc.y0, rc.x1, rc.y1,
                   std::min(1.0f, r * mul), std::min(1.0f, g * mul), std::min(1.0f, b * mul),
-                  enabled ? 0.94f : 0.62f, btn_rad, bw, br, bg, bb, ba);
-
-        const float cy = (rc.y0 + rc.y1) * 0.5f;
-        const float ta = enabled ? 0.99f : 0.48f;
-        if (right_badge && right_badge[0]) {
-            EmitTextLeft(out, rc.x0 + L.pad * 0.85f, cy, btn_txt_h, 0.96f, 0.97f, 1.0f, ta, label);
-            EmitTextRight(out, rc.x1 - L.pad * 0.85f, cy, btn_txt_h * 0.92f,
-                          st.pending_cfg.use_custom ? 0.46f : 0.78f,
-                          st.pending_cfg.use_custom ? 0.95f : 0.84f,
-                          st.pending_cfg.use_custom ? 0.66f : 0.94f,
-                          ta, right_badge);
-        } else {
-            EmitTextCentered(out, (rc.x0 + rc.x1) * 0.5f, cy, btn_txt_h, 0.98f, 0.98f, 1.0f, ta, label);
-        }
-    };
-
-    draw_btn(0, "DRIVER MODE",
-             st.pending_cfg.use_custom ? "CUSTOM DRIVER" : "SYSTEM (STOCK)",
-             0.14f, 0.17f, 0.23f, true, false);
-    draw_btn(1, "CUSTOM DRIVER  (IMPORT .ZIP)", nullptr,
-             0.14f, 0.34f, 0.58f, true, false);
-    draw_btn(2, "CLEAR CUSTOM DRIVER", nullptr,
-             0.16f, 0.17f, 0.21f, has_custom, false);
-    draw_btn(3, st.pending_restart ? "APPLY & RESTART *" : "APPLY & RESTART", nullptr,
-             st.pending_restart ? 0.82f : 0.62f,
-             st.pending_restart ? 0.18f : 0.16f,
-             st.pending_restart ? 0.18f : 0.18f,
-             true, st.pending_restart);
-    draw_btn(4, "CLOSE", nullptr,
-             0.18f, 0.20f, 0.25f, true, false);
+                  0.96f, pill_rad,
+                  focused ? 2.6f : (st.pending_restart ? 2.2f : 1.3f),
+                  br, bg, bb, focused ? 0.98f : (st.pending_restart ? (0.68f + 0.30f * pulse) : 0.42f));
+        const float lh = std::clamp(rc.H() * 0.34f, 14.0f, 22.0f);
+        EmitTextCentered(out, rc.Cx(), rc.Cy(), lh, 1.0f, 0.98f, 0.98f, 1.0f,
+                         st.pending_restart ? "Apply & Restart *" : "Apply & Restart");
+    }
+    {
+        const AdvRect& rc = L.btn[5];
+        const bool focused = (g_adv_focus == 5);
+        const bool pressed = (g_adv_pressed == 5);
+        const float mul = pressed ? 1.22f : (focused ? 1.10f : 1.0f);
+        EmitPanel(out, rc.x0, rc.y0, rc.x1, rc.y1,
+                  std::min(1.0f, 0.16f * mul), std::min(1.0f, 0.18f * mul), std::min(1.0f, 0.24f * mul),
+                  0.94f, pill_rad,
+                  focused ? 2.4f : 1.2f,
+                  focused ? 1.0f : 0.42f, focused ? 0.86f : 0.48f, focused ? 0.36f : 0.58f,
+                  focused ? 0.95f : 0.42f);
+        const float lh = std::clamp(rc.H() * 0.34f, 14.0f, 22.0f);
+        EmitTextCentered(out, rc.Cx(), rc.Cy(), lh, 0.92f, 0.94f, 0.98f, 0.98f, "Close");
+    }
 }
 
 // Server Status renders natively inside MC3 via sub_000EAE40 (options_menu_hook.cpp).
@@ -3568,12 +3679,22 @@ void Apply(int port, input::Pad& pad) {
             const bool b_edge = b_now && !g_adv_prev_pad_b;
 
             if (grace_ok) {
-                if (up_edge) g_adv_focus = (g_adv_focus + 4) % 5;
-                if (dn_edge) g_adv_focus = (g_adv_focus + 1) % 5;
-                if (g_adv_focus == 0 && (lf_edge || rt_edge)) {
-                    pad_act = AdvAction::ToggleMode;
-                } else if ((g_adv_focus == 3 || g_adv_focus == 4) && (lf_edge || rt_edge)) {
-                    g_adv_focus = (g_adv_focus == 3) ? 4 : 3;
+                if (up_edge) {
+                    if (g_adv_focus == 0 || g_adv_focus == 1) g_adv_focus = 4;
+                    else if (g_adv_focus == 2) g_adv_focus = 0;
+                    else if (g_adv_focus == 3) g_adv_focus = 2;
+                    else g_adv_focus = 3;
+                }
+                if (dn_edge) {
+                    if (g_adv_focus == 0 || g_adv_focus == 1) g_adv_focus = 2;
+                    else if (g_adv_focus == 2) g_adv_focus = 3;
+                    else if (g_adv_focus == 3) g_adv_focus = 4;
+                    else g_adv_focus = 0;
+                }
+                if ((g_adv_focus == 0 || g_adv_focus == 1) && (lf_edge || rt_edge)) {
+                    g_adv_focus = (g_adv_focus == 0) ? 1 : 0;
+                } else if ((g_adv_focus == 4 || g_adv_focus == 5) && (lf_edge || rt_edge)) {
+                    g_adv_focus = (g_adv_focus == 4) ? 5 : 4;
                 } else if (a_edge) {
                     const vkdrv::DriverRuntimeStatus st = vkdrv::GetStatus();
                     pad_act = ResolveAdvancedButtonAction(g_adv_focus, st);
@@ -4869,7 +4990,7 @@ void OpenAdvancedOptions() {
     touch::g_fingers.clear();
     touch::g_adv_pressed = -1;
     touch::g_adv_deferred_action = touch::AdvAction::None;
-    touch::g_adv_focus = 1;
+    touch::g_adv_focus = 2;
     touch::g_adv_opened_ms = touch::NowMs();
     touch::g_adv_prev_pad_buttons = 0xFFFFu;
     touch::g_adv_prev_pad_a = true;

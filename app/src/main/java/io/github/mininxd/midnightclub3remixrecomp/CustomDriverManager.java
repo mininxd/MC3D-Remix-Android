@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
 import android.provider.OpenableColumns;
 import android.util.Log;
 import android.widget.Toast;
@@ -31,15 +32,36 @@ import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
-// Imports AdrenoTools / Turnip / PanVK / MdiEx Vortek / Layer-only custom Vulkan driver .zip packages
-// into private internal storage (filesDir/custom_drivers/active/) so libadrenotools and Vulkan layers
-// can be loaded without root or SELinux denials.
+// Imports custom Vulkan driver .zip packages (Turnip, PanVK, MdiEx Vortek, Layer-only) into
+// the user-visible game folder (/storage/emulated/0/mc3dr/drivers/<pkg>/) AND stages an
+// executable copy in private internal storage (filesDir/custom_drivers/active/) for SELinux/dlopen.
+// Deleting the driver from mc3dr/drivers automatically reverts back to the System Driver on boot.
 final class CustomDriverManager {
     static final int REQUEST_PICK_ZIP = 0x8A12;
     private static final String TAG = "MC3DR_Driver";
     private static final long MAX_EXTRACT_BYTES = 256L * 1024L * 1024L;
 
     private CustomDriverManager() {}
+
+    static File resolveUserDriversRoot(Activity activity) {
+        File ext = new File(Environment.getExternalStorageDirectory(), MC3DActivity.SHARED + "/drivers");
+        if (ext.exists() || ext.mkdirs()) {
+            if (ext.canWrite()) return ext;
+        }
+        File sd = new File("/sdcard/" + MC3DActivity.SHARED + "/drivers");
+        if (sd.exists() || sd.mkdirs()) {
+            if (sd.canWrite()) return sd;
+        }
+        File own = activity.getExternalFilesDir(null);
+        if (own != null) {
+            File fallback = new File(own, "drivers");
+            fallback.mkdirs();
+            return fallback;
+        }
+        File internal = new File(activity.getFilesDir(), "drivers");
+        internal.mkdirs();
+        return internal;
+    }
 
     static boolean pickDriverZip(Activity activity) {
         try {
@@ -67,9 +89,9 @@ final class CustomDriverManager {
     }
 
     private static void doImport(Activity activity, Uri uri, String zipName) {
-        File baseDir = new File(activity.getFilesDir(), "custom_drivers");
-        File stagingDir = new File(baseDir, "staging");
-        File activeDir = new File(baseDir, "active");
+        File internalBase = new File(activity.getFilesDir(), "custom_drivers");
+        File stagingDir = new File(internalBase, "staging");
+        File execDir = new File(internalBase, "active");
 
         deleteRecursive(stagingDir);
         if (!stagingDir.mkdirs()) {
@@ -162,7 +184,7 @@ final class CustomDriverManager {
                 throw new IOException("No .so Vulkan driver or layer library found inside .zip");
             }
 
-            // Validate ELF64 AArch64 on every .so packaged inside the driver archive
+            // Validate ELF64 AArch64 on every .so packaged inside the archive
             for (File so : allSo) {
                 validateElf64Aarch64(so);
             }
@@ -186,7 +208,6 @@ final class CustomDriverManager {
                     throw new IOException("meta.json libraryName '" + libraryName + "' not found in .zip");
                 }
             } else if (layerNames.isEmpty()) {
-                // No meta.json libraryName and no Vulkan layers: auto-detect *vulkan*.so or single .so
                 for (File f : allSo) {
                     String lower = f.getName().toLowerCase(Locale.ROOT);
                     if (lower.contains("vulkan") && !lower.contains("layer") && lower.endsWith(".so")) {
@@ -203,10 +224,27 @@ final class CustomDriverManager {
                 libraryName = primarySo.getName();
             }
 
-            // Prepare clean active/ directory and install all files from the package root
-            deleteRecursive(activeDir);
-            if (!activeDir.mkdirs()) {
-                throw new IOException("Failed to create active custom driver directory");
+            if (name.isEmpty()) {
+                name = stripZipExtension(zipName);
+                if (name.isEmpty()) name = !libraryName.isEmpty() ? libraryName : "Custom Vulkan Package";
+            }
+
+            // 1. Save user-visible driver package into mc3dr/drivers/<folder>/ (so deleting it reverts to System Driver!)
+            File userDriversRoot = resolveUserDriversRoot(activity);
+            String folderSlug = sanitizeFolderSlug(stripZipExtension(zipName));
+            if (folderSlug.isEmpty()) folderSlug = sanitizeFolderSlug(name);
+            if (folderSlug.isEmpty()) folderSlug = "custom_driver";
+            File userPkgDir = new File(userDriversRoot, folderSlug);
+
+            // Keep mc3dr/drivers clean: remove previously installed driver folders before installing the new one
+            File[] existing = userDriversRoot.listFiles();
+            if (existing != null) {
+                for (File f : existing) {
+                    if (f.isDirectory()) deleteRecursive(f);
+                }
+            }
+            if (!userPkgDir.mkdirs()) {
+                throw new IOException("Failed to create driver folder in mc3dr/drivers/" + folderSlug);
             }
 
             File srcRoot = (primarySo != null && primarySo.getParentFile() != null)
@@ -216,21 +254,26 @@ final class CustomDriverManager {
                         : allSo.get(0).getParentFile());
 
             if (srcRoot != null && srcRoot.isDirectory()) {
-                copyDirectoryContents(srcRoot, activeDir);
+                copyDirectoryContents(srcRoot, userPkgDir, false);
             } else {
                 for (File f : allSo) {
-                    copyFile(f, new File(activeDir, f.getName()));
+                    copyFile(f, new File(userPkgDir, f.getName()));
                 }
             }
             if (metaFile != null && metaFile.isFile()) {
-                File dstMeta = new File(activeDir, "meta.json");
-                if (!dstMeta.exists()) {
-                    copyFile(metaFile, dstMeta);
-                }
+                File dstMeta = new File(userPkgDir, "meta.json");
+                if (!dstMeta.exists()) copyFile(metaFile, dstMeta);
             }
 
+            // 2. Stage executable copy in private internal storage (required by Android SELinux W^X for dlopen)
+            deleteRecursive(execDir);
+            if (!execDir.mkdirs()) {
+                throw new IOException("Failed to create internal driver cache directory");
+            }
+            copyDirectoryContents(userPkgDir, execDir, true);
+
             if (!libraryName.isEmpty()) {
-                File installedPrimary = new File(activeDir, libraryName);
+                File installedPrimary = new File(execDir, libraryName);
                 if (!installedPrimary.isFile()) {
                     throw new IOException("Installed driver library missing after copy: " + libraryName);
                 }
@@ -238,23 +281,21 @@ final class CustomDriverManager {
                 installedPrimary.setExecutable(true, false);
             }
 
-            if (name.isEmpty()) {
-                name = stripZipExtension(zipName);
-                if (name.isEmpty()) name = !libraryName.isEmpty() ? libraryName : "Custom Vulkan Package";
-            }
-
-            String activeDirWithSlash = activeDir.getAbsolutePath();
-            if (!activeDirWithSlash.endsWith("/")) activeDirWithSlash += "/";
+            String execDirWithSlash = execDir.getAbsolutePath();
+            if (!execDirWithSlash.endsWith("/")) execDirWithSlash += "/";
+            String sourceDirWithSlash = userPkgDir.getAbsolutePath();
+            if (!sourceDirWithSlash.endsWith("/")) sourceDirWithSlash += "/";
 
             String layerNamesCsv = joinCsv(layerNames);
             String layerLibsCsv = joinCsv(layerLibs);
             String layerEnvsStr = joinEnvPairs(layerEnvs);
 
-            Log.i(TAG, "Imported custom driver: name=" + name + " ver=" + driverVersion
-                    + " lib=" + libraryName + " layers=" + layerNamesCsv
-                    + " nramv=" + nramvLib + " dir=" + activeDirWithSlash);
+            Log.i(TAG, "Imported custom driver into " + sourceDirWithSlash + ": name=" + name
+                    + " ver=" + driverVersion + " lib=" + libraryName
+                    + " layers=" + layerNamesCsv + " nramv=" + nramvLib);
 
-            final String fDir = activeDirWithSlash;
+            final String fExecDir = execDirWithSlash;
+            final String fSourceDir = sourceDirWithSlash;
             final String fLib = libraryName;
             final String fName = name;
             final String fVer = driverVersion;
@@ -266,9 +307,10 @@ final class CustomDriverManager {
             final String fLayerEnvs = layerEnvsStr;
             final String fNramv = nramvLib;
 
+            // Only notify native UI state — NEVER auto-restart; user explicitly taps Apply & Restart.
             try {
                 MC3DActivity.nativeOnCustomDriverImported(
-                        true, fDir, fLib, fName, fVer, fAuth, fDesc, fZip,
+                        true, fExecDir, fSourceDir, fLib, fName, fVer, fAuth, fDesc, fZip,
                         fLayerNames, fLayerLibs, fLayerEnvs, fNramv, "");
             } catch (Throwable t) {
                 Log.e(TAG, "nativeOnCustomDriverImported failed", t);
@@ -276,7 +318,7 @@ final class CustomDriverManager {
 
             activity.runOnUiThread(() -> Toast.makeText(
                     activity,
-                    "Imported driver: " + fName + " - tap Apply & Restart",
+                    "Saved to mc3dr/drivers/" + folderSlug + " — tap Apply & Restart",
                     Toast.LENGTH_LONG).show());
         } catch (Throwable t) {
             Log.e(TAG, "Driver import failed", t);
@@ -291,11 +333,28 @@ final class CustomDriverManager {
     private static void notifyNativeError(Activity activity, String msg) {
         try {
             MC3DActivity.nativeOnCustomDriverImported(
-                    false, "", "", "", "", "", "", "", "", "", "", "", msg);
+                    false, "", "", "", "", "", "", "", "", "", "", "", "", msg);
         } catch (Throwable ignored) {
         }
         activity.runOnUiThread(() -> Toast.makeText(
                 activity, "Driver import failed: " + msg, Toast.LENGTH_LONG).show());
+    }
+
+    private static String sanitizeFolderSlug(String raw) {
+        if (raw == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < raw.length() && sb.length() < 48; i++) {
+            char c = raw.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+                sb.append(c);
+            } else if (c == ' ') {
+                sb.append('_');
+            }
+        }
+        String res = sb.toString().replace("..", "_");
+        while (res.startsWith(".")) res = res.substring(1);
+        return res;
     }
 
     private static String joinCsv(Set<String> items) {
@@ -405,17 +464,17 @@ final class CustomDriverManager {
         }
     }
 
-    private static void copyDirectoryContents(File srcDir, File dstDir) throws IOException {
+    private static void copyDirectoryContents(File srcDir, File dstDir, boolean markExec) throws IOException {
         File[] children = srcDir.listFiles();
         if (children == null) return;
         for (File f : children) {
             File target = new File(dstDir, f.getName());
             if (f.isDirectory()) {
                 target.mkdirs();
-                copyDirectoryContents(f, target);
+                copyDirectoryContents(f, target, markExec);
             } else if (f.isFile()) {
                 copyFile(f, target);
-                if (f.getName().endsWith(".so")) {
+                if (markExec && f.getName().endsWith(".so")) {
                     target.setReadable(true, false);
                     target.setExecutable(true, false);
                 }

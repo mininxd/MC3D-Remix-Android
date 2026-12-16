@@ -93,9 +93,35 @@ std::string SysProp(const char* key) {
     return buf;
 }
 
-std::string ConfigFilePathLocked() {
+std::string ResolveUserDriversDirLocked() {
+    for (const char* cand : {"/storage/emulated/0/mc3dr/drivers", "/sdcard/mc3dr/drivers"}) {
+        struct stat st{};
+        if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
+            return cand;
+        }
+    }
+    // Check if parent mc3dr exists and is writable
+    for (const char* parent : {"/storage/emulated/0/mc3dr", "/sdcard/mc3dr"}) {
+        struct stat st{};
+        if (stat(parent, &st) == 0 && S_ISDIR(st.st_mode) && access(parent, W_OK) == 0) {
+            return std::string(parent) + "/drivers";
+        }
+    }
+    return "/storage/emulated/0/mc3dr/drivers";
+}
+
+std::string UserConfigFilePathLocked() {
+    return StripTrailingSlash(ResolveUserDriversDirLocked()) + "/active_driver.cfg";
+}
+
+std::string InternalConfigFilePathLocked() {
     if (g_files_dir.empty()) return {};
     return StripTrailingSlash(g_files_dir) + "/custom_driver.cfg";
+}
+
+std::string InternalExecDirLocked() {
+    if (g_files_dir.empty()) return {};
+    return StripTrailingSlash(g_files_dir) + "/custom_drivers/active/";
 }
 
 std::string BootGuardPathLocked() {
@@ -239,12 +265,73 @@ void WriteDriverLogLine(const char* line) {
     __android_log_print(ANDROID_LOG_INFO, "MC3DR_Driver", "%s", line);
 }
 
-DriverConfig ReadConfigFromDiskLocked() {
-    DriverConfig cfg{};
-    const std::string path = ConfigFilePathLocked();
-    if (path.empty()) return cfg;
+bool ValidateDriverFilesPresent(const std::string& dir, const DriverConfig& cfg) {
+    if (dir.empty()) return false;
+    struct stat st{};
+    const std::string base = EnsureTrailingSlash(dir);
+    if (!cfg.library_name.empty()) {
+        const std::string full = base + cfg.library_name;
+        return (stat(full.c_str(), &st) == 0 && st.st_size > 0);
+    }
+    if (!cfg.layer_libs.empty()) {
+        auto libs = SplitDelim(cfg.layer_libs, ',');
+        if (libs.empty()) return false;
+        for (const auto& l : libs) {
+            const std::string full = base + l;
+            if (stat(full.c_str(), &st) != 0 || st.st_size <= 0) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool SyncSourceDirToInternalExecLocked(const std::string& src_dir, const std::string& dst_dir) {
+    if (src_dir.empty() || dst_dir.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(src_dir, ec)) return false;
+    std::filesystem::create_directories(dst_dir, ec);
+    if (ec) return false;
+
+    bool copied_any = false;
+    for (const auto& entry : std::filesystem::directory_iterator(src_dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::filesystem::path src = entry.path();
+        const std::filesystem::path dst = std::filesystem::path(dst_dir) / src.filename();
+        bool need_copy = true;
+        if (std::filesystem::exists(dst, ec)) {
+            const auto s_sz = std::filesystem::file_size(src, ec);
+            const auto d_sz = std::filesystem::file_size(dst, ec);
+            const auto s_mt = std::filesystem::last_write_time(src, ec);
+            const auto d_mt = std::filesystem::last_write_time(dst, ec);
+            if (!ec && s_sz == d_sz && d_mt >= s_mt) {
+                need_copy = false;
+            }
+        }
+        if (need_copy) {
+            std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec) {
+                LogDriver("[WARN] [SYNC] Failed to copy %s -> %s: %s",
+                          src.c_str(), dst.c_str(), ec.message().c_str());
+                return false;
+            }
+            copied_any = true;
+        }
+        const std::string fn = dst.filename().string();
+        if (fn.size() > 3 && fn.substr(fn.size() - 3) == ".so") {
+            chmod(dst.c_str(), 0755);
+        }
+    }
+    if (copied_any) {
+        LogDriver("[INFO] [SYNC] Synced driver files from %s -> %s", src_dir.c_str(), dst_dir.c_str());
+    }
+    return true;
+}
+
+bool ParseConfigFile(const std::string& path, DriverConfig& out) {
+    if (path.empty()) return false;
     std::ifstream in(path);
-    if (!in.is_open()) return cfg;
+    if (!in.is_open()) return false;
+    DriverConfig cfg{};
     std::string line;
     while (std::getline(in, line)) {
         const size_t eq = line.find('=');
@@ -255,6 +342,8 @@ DriverConfig ReadConfigFromDiskLocked() {
             cfg.use_custom = (v == "1" || v == "true" || v == "TRUE" || v == "yes");
         } else if (k == "driver_dir") {
             cfg.driver_dir = v.empty() ? "" : EnsureTrailingSlash(v);
+        } else if (k == "source_dir") {
+            cfg.source_dir = v.empty() ? "" : EnsureTrailingSlash(v);
         } else if (k == "library_name") {
             cfg.library_name = v;
         } else if (k == "driver_name") {
@@ -277,41 +366,24 @@ DriverConfig ReadConfigFromDiskLocked() {
             cfg.nramv_lib = v;
         }
     }
-
-    // Validate that the referenced ICD or layer .so files still exist on disk
-    bool files_ok = false;
-    if (!cfg.driver_dir.empty()) {
-        struct stat st{};
-        if (!cfg.library_name.empty()) {
-            const std::string full = EnsureTrailingSlash(cfg.driver_dir) + cfg.library_name;
-            files_ok = (stat(full.c_str(), &st) == 0 && st.st_size > 0);
-        } else if (!cfg.layer_libs.empty()) {
-            auto libs = SplitDelim(cfg.layer_libs, ',');
-            files_ok = !libs.empty();
-            for (const auto& l : libs) {
-                const std::string full = EnsureTrailingSlash(cfg.driver_dir) + l;
-                if (stat(full.c_str(), &st) != 0 || st.st_size <= 0) {
-                    files_ok = false;
-                    break;
-                }
-            }
-        }
-    }
-    if (!files_ok) {
-        cfg = DriverConfig{};
-    }
-    return cfg;
+    out = std::move(cfg);
+    return true;
 }
 
-bool WriteConfigToDiskLocked(const DriverConfig& cfg) {
-    const std::string path = ConfigFilePathLocked();
+bool WriteConfigFile(const std::string& path, const DriverConfig& cfg) {
     if (path.empty()) return false;
+    std::error_code ec;
+    std::filesystem::path fp(path);
+    if (fp.has_parent_path()) {
+        std::filesystem::create_directories(fp.parent_path(), ec);
+    }
     const std::string tmp = path + ".tmp";
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out.is_open()) return false;
         out << "use_custom=" << (cfg.use_custom ? "1" : "0") << "\n";
         out << "driver_dir=" << SanitizeValue(cfg.driver_dir.empty() ? "" : EnsureTrailingSlash(cfg.driver_dir)) << "\n";
+        out << "source_dir=" << SanitizeValue(cfg.source_dir.empty() ? "" : EnsureTrailingSlash(cfg.source_dir)) << "\n";
         out << "library_name=" << SanitizeValue(cfg.library_name) << "\n";
         out << "driver_name=" << SanitizeValue(cfg.driver_name) << "\n";
         out << "driver_version=" << SanitizeValue(cfg.driver_version) << "\n";
@@ -325,13 +397,61 @@ bool WriteConfigToDiskLocked(const DriverConfig& cfg) {
         out.flush();
         if (!out.good()) return false;
     }
-    std::error_code ec;
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
+        // FAT/FUSE rename fallback
+        std::filesystem::copy_file(tmp, path, std::filesystem::copy_options::overwrite_existing, ec);
         std::filesystem::remove(tmp, ec);
-        return false;
+        return !ec;
     }
     return true;
+}
+
+bool WriteConfigToDiskLocked(const DriverConfig& cfg) {
+    bool ok_internal = WriteConfigFile(InternalConfigFilePathLocked(), cfg);
+    (void)WriteConfigFile(UserConfigFilePathLocked(), cfg);
+    return ok_internal;
+}
+
+DriverConfig ReadAndSyncConfigFromDiskLocked() {
+    DriverConfig cfg{};
+    const std::string user_cfg_path = UserConfigFilePathLocked();
+    const std::string int_cfg_path = InternalConfigFilePathLocked();
+    const bool has_user_cfg = ParseConfigFile(user_cfg_path, cfg);
+    if (!has_user_cfg) {
+        if (!ParseConfigFile(int_cfg_path, cfg)) {
+            return DriverConfig{};
+        }
+    }
+
+    // Source of truth check: if the driver was saved inside mc3dr/drivers/ and the user deleted
+    // mc3dr/drivers or deleted that driver folder, IMMEDIATELY wipe the internal exec copy and
+    // revert to System (Stock) Driver!
+    if (!cfg.source_dir.empty()) {
+        if (!ValidateDriverFilesPresent(cfg.source_dir, cfg)) {
+            LogDriver("[INFO] [SYNC] Driver missing from %s (deleted by user) - clearing cache and reverting to System Driver",
+                      cfg.source_dir.c_str());
+            std::error_code ec;
+            const std::string exec_dir = InternalExecDirLocked();
+            if (!exec_dir.empty()) std::filesystem::remove_all(exec_dir, ec);
+            if (!int_cfg_path.empty()) std::filesystem::remove(int_cfg_path, ec);
+            if (!user_cfg_path.empty()) std::filesystem::remove(user_cfg_path, ec);
+            const std::string guard = BootGuardPathLocked();
+            if (!guard.empty()) std::filesystem::remove(guard, ec);
+            return DriverConfig{};
+        }
+        // Ensure private internal exec dir is synced with mc3dr/drivers/<pkg>/
+        const std::string exec_dir = cfg.driver_dir.empty() ? InternalExecDirLocked() : cfg.driver_dir;
+        if (!exec_dir.empty()) {
+            cfg.driver_dir = EnsureTrailingSlash(exec_dir);
+            SyncSourceDirToInternalExecLocked(cfg.source_dir, exec_dir);
+        }
+    }
+
+    if (!ValidateDriverFilesPresent(cfg.driver_dir, cfg)) {
+        return DriverConfig{};
+    }
+    return cfg;
 }
 
 void UpdatePendingRestartLocked() {
@@ -339,7 +459,8 @@ void UpdatePendingRestartLocked() {
     const DriverConfig& p = g_status.pending_cfg;
     const bool mode_diff = (g_status.active_is_custom != p.use_custom);
     const bool pkg_diff = p.use_custom &&
-                          (a.driver_dir != p.driver_dir ||
+                          (a.source_dir != p.source_dir ||
+                           a.driver_dir != p.driver_dir ||
                            a.library_name != p.library_name ||
                            a.layer_names != p.layer_names ||
                            a.driver_name != p.driver_name);
@@ -351,7 +472,7 @@ void SetupCustomCompanionLibsAndEnvLocked(const DriverConfig& cfg) {
     if (!custom_dir.empty() && !cfg.layer_names.empty()) {
         setenv("VK_LAYER_PATH", custom_dir.c_str(), 1);
         setenv("VK_ADD_LAYER_PATH", custom_dir.c_str(), 1);
-        LogDriver("[LAYER] Set VK_LAYER_PATH=%s (layers=%s libs=%s)",
+        LogDriver("[INFO] [LAYER] Set VK_LAYER_PATH=%s (layers=%s libs=%s)",
                   custom_dir.c_str(), cfg.layer_names.c_str(), cfg.layer_libs.c_str());
     }
     for (const auto& pair : SplitDelim(cfg.layer_envs, ';')) {
@@ -361,7 +482,7 @@ void SetupCustomCompanionLibsAndEnvLocked(const DriverConfig& cfg) {
         const std::string v = Trim(pair.substr(eq + 1));
         if (!k.empty()) {
             setenv(k.c_str(), v.c_str(), 1);
-            LogDriver("[LAYER] Set env %s=%s", k.c_str(), v.c_str());
+            LogDriver("[INFO] [LAYER] Set env %s=%s", k.c_str(), v.c_str());
         }
     }
     if (!cfg.nramv_lib.empty() && !cfg.driver_dir.empty()) {
@@ -371,11 +492,11 @@ void SetupCustomCompanionLibsAndEnvLocked(const DriverConfig& cfg) {
             void* nh = dlopen(nramv_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
             if (nh) {
                 g_nramv_handle = nh;
-                LogDriver("[NRAMV][OK] Preloaded %s (%lld bytes, handle=%p)",
+                LogDriver("[OK] [NRAMV] Preloaded %s (%lld bytes, handle=%p)",
                           nramv_path.c_str(), static_cast<long long>(st.st_size), nh);
             } else {
                 const char* err = dlerror();
-                LogDriver("[NRAMV][WARN] Failed to preload %s: %s",
+                LogDriver("[WARN] [NRAMV] Failed to preload %s: %s",
                           nramv_path.c_str(), err ? err : "unknown");
             }
         }
@@ -459,16 +580,18 @@ bool InitLoader() {
         OpenDriverLogLocked();
         g_status.driver_log_path = g_driver_log_path;
     }
+    g_status.user_drivers_dir = ResolveUserDriversDirLocked();
 
-    LogDriver("[INIT] files_dir=%s", g_files_dir.empty() ? "(empty)" : g_files_dir.c_str());
-    LogDriver("[INIT] cache_dir=%s", g_cache_dir.empty() ? "(empty)" : g_cache_dir.c_str());
-    LogDriver("[INIT] native_lib_dir=%s", g_native_lib_dir.empty() ? "(empty)" : g_native_lib_dir.c_str());
+    LogDriver("[INFO] [INIT] files_dir=%s", g_files_dir.empty() ? "(empty)" : g_files_dir.c_str());
+    LogDriver("[INFO] [INIT] cache_dir=%s", g_cache_dir.empty() ? "(empty)" : g_cache_dir.c_str());
+    LogDriver("[INFO] [INIT] native_lib_dir=%s", g_native_lib_dir.empty() ? "(empty)" : g_native_lib_dir.c_str());
+    LogDriver("[INFO] [INIT] user_drivers_dir=%s", g_status.user_drivers_dir.c_str());
 
-    DriverConfig cfg = ReadConfigFromDiskLocked();
+    DriverConfig cfg = ReadAndSyncConfigFromDiskLocked();
     g_status.active_cfg = cfg;
     g_status.pending_cfg = cfg;
 
-    LogDriver("[CFG] use_custom=%d name=\"%s\" ver=\"%s\" author=\"%s\" zip=\"%s\" icd=\"%s\" layers=\"%s\" nramv=\"%s\" dir=\"%s\"",
+    LogDriver("[INFO] [CFG] use_custom=%d name=\"%s\" ver=\"%s\" author=\"%s\" zip=\"%s\" icd=\"%s\" layers=\"%s\" nramv=\"%s\" src=\"%s\" exec=\"%s\"",
               cfg.use_custom ? 1 : 0,
               cfg.driver_name.c_str(),
               cfg.driver_version.c_str(),
@@ -477,6 +600,7 @@ bool InitLoader() {
               cfg.library_name.c_str(),
               cfg.layer_names.c_str(),
               cfg.nramv_lib.c_str(),
+              cfg.source_dir.c_str(),
               cfg.driver_dir.c_str());
 
     // Crash-guard check: if a previous boot crashed inside custom Vulkan driver initialization,
@@ -503,7 +627,6 @@ bool InitLoader() {
     const bool is_layer_only_pkg = attempt_custom && cfg.library_name.empty() && !cfg.layer_names.empty();
 
     if (attempt_custom) {
-        // Write crash-guard sentinel before touching any third-party driver/layer binary
         if (!guard_path.empty()) {
             std::ofstream gf(guard_path, std::ios::binary | std::ios::trunc);
             if (gf.is_open()) {
@@ -527,7 +650,7 @@ bool InitLoader() {
         const bool has_hook_impl = !g_native_lib_dir.empty() && (stat(hook_impl_path.c_str(), &st_hook) == 0);
         const bool has_custom_so = (stat(full_so.c_str(), &st_so) == 0 && st_so.st_size > 0);
 
-        LogDriver("[CUSTOM] Pre-flight check: custom_so=%s (%lld bytes) libmain_hook=%d libhook_impl=%d",
+        LogDriver("[INFO] [CUSTOM] Pre-flight check: custom_so=%s (%lld bytes) libmain_hook=%d libhook_impl=%d",
                   full_so.c_str(),
                   has_custom_so ? static_cast<long long>(st_so.st_size) : 0LL,
                   has_main_hook ? 1 : 0,
@@ -547,7 +670,7 @@ bool InitLoader() {
                 std::error_code ec;
                 std::filesystem::create_directories(tmp_dir, ec);
             }
-            LogDriver("[CUSTOM] Calling adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, tmp=%s, hook=%s, dir=%s, lib=%s)",
+            LogDriver("[INFO] [CUSTOM] Calling adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, tmp=%s, hook=%s, dir=%s, lib=%s)",
                       tmp_dir.empty() ? "nullptr" : tmp_dir.c_str(),
                       hook_dir.c_str(),
                       custom_dir.c_str(),
@@ -598,10 +721,9 @@ bool InitLoader() {
         }
     }
 
-    // Stock system Vulkan loader (used for Stock mode, Layer-only packages like MdiEx Nativo, or custom ICD fallback)
     if (!g_vk_gipa) {
         const bool was_fallback = (!is_layer_only_pkg) && (attempt_custom || g_status.auto_fallback_crash_guard);
-        LogDriver("[SYSTEM] Opening system libvulkan.so via dlopen (layer_only=%d fallback=%d)",
+        LogDriver("[INFO] [SYSTEM] Opening system libvulkan.so via dlopen (layer_only=%d fallback=%d)",
                   is_layer_only_pkg ? 1 : 0, was_fallback ? 1 : 0);
         void* handle = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
         if (!handle) {
@@ -688,6 +810,7 @@ void OnPhysicalDeviceSelected(VkInstance instance,
                               uint32_t negotiated_api,
                               const std::vector<const char*>& enabled_dev_exts,
                               bool is_powervr,
+                              bool is_panvk,
                               bool bc_ok,
                               bool dynamic_ok,
                               bool timeline_ok,
@@ -761,8 +884,9 @@ void OnPhysicalDeviceSelected(VkInstance instance,
         LogDriver("[INFO] [DRIVER] VkPhysicalDeviceDriverProperties not reported by driver");
     }
 
-    LogDriver("[INFO] [FEATURES] bc=%d dynamicRendering=%d timelineSemaphore=%d powervrQuirk=%d colorFmt=%s depthFmt=%s",
-              bc_ok ? 1 : 0, dynamic_ok ? 1 : 0, timeline_ok ? 1 : 0, is_powervr ? 1 : 0,
+    LogDriver("[INFO] [FEATURES] bc=%d dynamicRendering=%d timelineSemaphore=%d powervrQuirk=%d panvkQuirk=%d colorFmt=%s depthFmt=%s",
+              bc_ok ? 1 : 0, dynamic_ok ? 1 : 0, timeline_ok ? 1 : 0,
+              is_powervr ? 1 : 0, is_panvk ? 1 : 0,
               VkFormatName(color_fmt), VkFormatName(depth_fmt));
     LogDriver("[INFO] [LIMITS] maxImageDim2D=%u maxTexelBuf=%u maxBoundDescSets=%u maxUboRange=%u "
               "minUboAlign=%llu bufCopyOffAlign=%llu bufCopyRowAlign=%llu maxAniso=%.1f",
@@ -824,14 +948,13 @@ DriverRuntimeStatus GetStatus() {
 void SetPendingUseCustom(bool use_custom) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (use_custom && !g_status.pending_cfg.HasPackage()) {
-        g_status.last_import_notice = "Import a Custom Driver (.zip) first";
+        g_status.last_import_notice = "Import a driver .zip first";
         return;
     }
     g_status.pending_cfg.use_custom = use_custom;
     UpdatePendingRestartLocked();
-    WriteConfigToDiskLocked(g_status.pending_cfg);
-    LogDriver("[INFO] [UI] Driver mode toggled -> %s (restart_required=%d)",
-              use_custom ? "Custom Driver" : "System (Stock)",
+    LogDriver("[INFO] [UI] Selected driver mode -> %s (pending_restart=%d, saved on Apply & Restart)",
+              use_custom ? "Custom Driver" : "System Driver",
               g_status.pending_restart ? 1 : 0);
 }
 
@@ -840,11 +963,12 @@ bool SavePendingConfig() {
     QueryAndroidPathsViaJniIfMissingLocked();
     const bool ok = WriteConfigToDiskLocked(g_status.pending_cfg);
     UpdatePendingRestartLocked();
-    LogDriver("[INFO] [CFG] SavePendingConfig ok=%d use_custom=%d icd=%s layers=%s",
+    LogDriver("[INFO] [CFG] Apply & Save config ok=%d use_custom=%d icd=%s layers=%s src=%s",
               ok ? 1 : 0,
               g_status.pending_cfg.use_custom ? 1 : 0,
               g_status.pending_cfg.library_name.c_str(),
-              g_status.pending_cfg.layer_names.c_str());
+              g_status.pending_cfg.layer_names.c_str(),
+              g_status.pending_cfg.source_dir.c_str());
     FlushDriverLog();
     return ok;
 }
@@ -852,20 +976,32 @@ bool SavePendingConfig() {
 void ClearCustomDriver() {
     std::lock_guard<std::mutex> lock(g_mutex);
     QueryAndroidPathsViaJniIfMissingLocked();
-    if (!g_files_dir.empty()) {
-        std::error_code ec;
-        std::filesystem::remove_all(StripTrailingSlash(g_files_dir) + "/custom_drivers/active", ec);
-        std::filesystem::remove(BootGuardPathLocked(), ec);
+    std::error_code ec;
+    if (!g_status.pending_cfg.source_dir.empty()) {
+        std::filesystem::remove_all(StripTrailingSlash(g_status.pending_cfg.source_dir), ec);
     }
+    const std::string user_dir = ResolveUserDriversDirLocked();
+    if (!user_dir.empty() && std::filesystem::is_directory(user_dir, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(user_dir, ec)) {
+            std::filesystem::remove_all(entry.path(), ec);
+        }
+    }
+    const std::string exec_dir = InternalExecDirLocked();
+    if (!exec_dir.empty()) std::filesystem::remove_all(exec_dir, ec);
+    const std::string guard = BootGuardPathLocked();
+    if (!guard.empty()) std::filesystem::remove(guard, ec);
+
     g_status.pending_cfg = DriverConfig{};
-    g_status.last_import_notice = "Custom driver cleared (System selected)";
+    g_status.last_error.clear();
+    g_status.last_import_notice = "Deleted from mc3dr/drivers (System selected)";
     WriteConfigToDiskLocked(g_status.pending_cfg);
     UpdatePendingRestartLocked();
-    LogDriver("[INFO] [UI] Custom driver cleared; pending mode set to System (Stock)");
+    LogDriver("[INFO] [UI] Deleted custom driver from mc3dr/drivers & cache; reverted to System Driver");
 }
 
 void OnCustomDriverImported(bool ok,
                             const char* driver_dir,
+                            const char* source_dir,
                             const char* library_name,
                             const char* driver_name,
                             const char* driver_version,
@@ -887,6 +1023,7 @@ void OnCustomDriverImported(bool ok,
     DriverConfig cfg{};
     cfg.use_custom = true;
     cfg.driver_dir = (driver_dir && driver_dir[0]) ? EnsureTrailingSlash(driver_dir) : "";
+    cfg.source_dir = (source_dir && source_dir[0]) ? EnsureTrailingSlash(source_dir) : "";
     cfg.library_name = library_name ? library_name : "";
     cfg.layer_names = layer_names ? layer_names : "";
     cfg.layer_libs = layer_libs ? layer_libs : "";
@@ -900,17 +1037,18 @@ void OnCustomDriverImported(bool ok,
     cfg.description = description ? description : "";
     cfg.zip_name = zip_name ? zip_name : "";
 
+    // Stage in pending_cfg ONLY (do NOT commit use_custom=1 to disk until user taps Apply & Restart,
+    // so importing never silently activates or triggers an unintended boot switch!)
     g_status.pending_cfg = cfg;
     g_status.last_error.clear();
-    g_status.last_import_notice = "Imported: " + cfg.driver_name + (cfg.driver_version.empty() ? "" : (" " + cfg.driver_version));
-    WriteConfigToDiskLocked(cfg);
+    g_status.last_import_notice = "Saved to mc3dr/drivers - tap Apply & Restart";
     const std::string guard_path = BootGuardPathLocked();
     if (!guard_path.empty()) {
         std::error_code ec;
         std::filesystem::remove(guard_path, ec);
     }
     UpdatePendingRestartLocked();
-    LogDriver("[OK] [IMPORT] zip=\"%s\" name=\"%s\" ver=\"%s\" author=\"%s\" icd=\"%s\" layers=\"%s\" nramv=\"%s\" dir=\"%s\" (Apply & Restart to activate)",
+    LogDriver("[OK] [IMPORT] zip=\"%s\" name=\"%s\" ver=\"%s\" author=\"%s\" icd=\"%s\" layers=\"%s\" nramv=\"%s\" src=\"%s\" exec=\"%s\" (awaiting Apply & Restart)",
               cfg.zip_name.c_str(),
               cfg.driver_name.c_str(),
               cfg.driver_version.c_str(),
@@ -918,6 +1056,7 @@ void OnCustomDriverImported(bool ok,
               cfg.library_name.c_str(),
               cfg.layer_names.c_str(),
               cfg.nramv_lib.c_str(),
+              cfg.source_dir.c_str(),
               cfg.driver_dir.c_str());
 }
 
@@ -945,6 +1084,7 @@ Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeOnCustomDrive
     JNIEnv* env, jclass,
     jboolean ok,
     jstring driver_dir,
+    jstring source_dir,
     jstring library_name,
     jstring driver_name,
     jstring driver_version,
@@ -965,6 +1105,7 @@ Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeOnCustomDrive
         return out;
     };
     const std::string s_dir = to_utf8(driver_dir);
+    const std::string s_src = to_utf8(source_dir);
     const std::string s_lib = to_utf8(library_name);
     const std::string s_name = to_utf8(driver_name);
     const std::string s_ver = to_utf8(driver_version);
@@ -977,7 +1118,7 @@ Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeOnCustomDrive
     const std::string s_nramv = to_utf8(nramv_lib);
     const std::string s_err = to_utf8(error_msg);
     vkdrv::OnCustomDriverImported(ok != JNI_FALSE,
-                                  s_dir.c_str(), s_lib.c_str(), s_name.c_str(),
+                                  s_dir.c_str(), s_src.c_str(), s_lib.c_str(), s_name.c_str(),
                                   s_ver.c_str(), s_auth.c_str(), s_desc.c_str(),
                                   s_zip.c_str(), s_lnames.c_str(), s_llibs.c_str(),
                                   s_lenvs.c_str(), s_nramv.c_str(), s_err.c_str());

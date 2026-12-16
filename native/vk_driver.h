@@ -13,7 +13,8 @@ namespace vkdrv {
 
 struct DriverConfig {
     bool use_custom = false;
-    std::string driver_dir;      // Internal storage dir containing extracted .so/.json (always trailing '/')
+    std::string driver_dir;      // Private internal storage dir for dlopen (always trailing '/')
+    std::string source_dir;      // User-visible dir in /storage/emulated/0/mc3dr/drivers/<pkg>/ (always trailing '/')
     std::string library_name;    // Primary Vulkan ICD .so filename (empty for layer-only packages like MdiEx Nativo)
     std::string driver_name;     // Human-readable name (e.g. "Turnip v27.0.0-R4-patched", "PanVK", "MdiEx Nativo v3.2")
     std::string driver_version;  // Version string from meta.json
@@ -26,7 +27,7 @@ struct DriverConfig {
     std::string nramv_lib;       // Companion NRAMV library filename (e.g. "libnramv.so") if enabled
 
     bool HasPackage() const {
-        return !driver_dir.empty() && (!library_name.empty() || !layer_names.empty());
+        return (!driver_dir.empty() || !source_dir.empty()) && (!library_name.empty() || !layer_names.empty());
     }
 };
 
@@ -51,16 +52,18 @@ struct DriverRuntimeStatus {
     uint32_t driver_version_raw = 0;
 
     std::string driver_log_path;
+    std::string user_drivers_dir;     // e.g. "/storage/emulated/0/mc3dr/drivers"
 
     DriverConfig active_cfg{};   // Config that was active at boot
-    DriverConfig pending_cfg{};  // Current saved/edited config (takes effect after restart)
+    DriverConfig pending_cfg{};  // Current in-memory/edited config (saved & activated on Apply & Restart)
 };
 
 // Called early from MC3DActivity.onCreate via JNI (and auto-queried as fallback if not set yet).
 void SetAndroidPaths(const char* files_dir, const char* cache_dir, const char* native_lib_dir);
 
-// Opens libvulkan (custom via libadrenotools or stock system libvulkan.so), preloads companion
-// NRAMV / layer env vars, initializes volk, and starts driver_log.txt. Idempotent.
+// Opens libvulkan (custom via libadrenotools or stock system libvulkan.so), syncs from mc3dr/drivers
+// (auto-reverting to System Driver if the user deleted the driver from mc3dr/drivers), preloads
+// companion NRAMV / layer env vars, initializes volk, and starts driver_log.txt. Idempotent.
 bool InitLoader();
 
 // Returns the loaded vkGetInstanceProcAddr from whichever Vulkan loader InitLoader() opened.
@@ -79,6 +82,7 @@ void OnPhysicalDeviceSelected(VkInstance instance,
                               uint32_t negotiated_api,
                               const std::vector<const char*>& enabled_dev_exts,
                               bool is_powervr,
+                              bool is_panvk,
                               bool bc_ok,
                               bool dynamic_ok,
                               bool timeline_ok,
@@ -105,6 +109,7 @@ bool SavePendingConfig();
 void ClearCustomDriver();
 void OnCustomDriverImported(bool ok,
                             const char* driver_dir,
+                            const char* source_dir,
                             const char* library_name,
                             const char* driver_name,
                             const char* driver_version,

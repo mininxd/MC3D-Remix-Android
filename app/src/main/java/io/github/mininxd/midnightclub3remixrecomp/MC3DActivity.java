@@ -100,7 +100,7 @@ public class MC3DActivity extends SDLActivity {
     private static native void nativeOnTrimMemory(int level);
     public static native void nativeSetDriverPaths(String filesDir, String cacheDir, String nativeLibDir);
     public static native void nativeOnCustomDriverImported(
-            boolean ok, String driverDir, String libraryName,
+            boolean ok, String driverDir, String sourceDir, String libraryName,
             String driverName, String driverVersion, String driverAuthor,
             String description, String zipName,
             String layerNames, String layerLibs, String layerEnvs, String nramvLib,
@@ -212,9 +212,11 @@ public class MC3DActivity extends SDLActivity {
         UpdateChecker.setStartupCheck(this, on);
     }
 
-    // Called via JNI from the native Vulkan Advanced Options overlay ("Custom Driver" button)
+    // Called via JNI from the native Vulkan Advanced Options overlay ("Import Driver .zip" button)
     public void pickCustomDriverZip() {
-        runOnUiThread(() -> CustomDriverManager.pickDriverZip(this));
+        runOnUiThread(() -> {
+            importing = CustomDriverManager.pickDriverZip(this);
+        });
     }
 
     // Called via JNI from the native Vulkan Advanced Options overlay ("Apply & Restart" button)
@@ -1089,6 +1091,7 @@ public class MC3DActivity extends SDLActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode == CustomDriverManager.REQUEST_PICK_ZIP) {
+            importing = false;
             Uri uri = resultCode == RESULT_OK && data != null ? data.getData() : null;
             if (uri != null) {
                 CustomDriverManager.importFromUri(this, uri);
