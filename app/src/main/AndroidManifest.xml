@@ -27,7 +27,7 @@
         android:roundIcon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:hardwareAccelerated="true"
-        android:extractNativeLibs="false"
+        android:extractNativeLibs="true"
         android:requestLegacyExternalStorage="true"
         android:appCategory="game"
         android:isGame="true"
@@ -47,5 +47,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".RestartActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:process=":restart"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
     </application>
 </manifest>

@@ -5,7 +5,10 @@
 #include <mutex>
 #include <vector>
 
-#if defined(__ANDROID__) || (defined(__has_include) && __has_include(<vulkan/vulkan.h>))
+#if defined(__ANDROID__)
+#include "vk_driver.h"
+#define MC3DR_HAS_VULKAN_HEADER 1
+#elif defined(__has_include) && __has_include(<vulkan/vulkan.h>)
 #include <vulkan/vulkan.h>
 #define MC3DR_HAS_VULKAN_HEADER 1
 #else
@@ -23,6 +26,14 @@ VkVertexFormatReport g_report{};
 void RunProbeOnce() {
     g_report.probed = true;
 #if MC3DR_HAS_VULKAN_HEADER
+#if defined(__ANDROID__)
+    PFN_vkGetInstanceProcAddr gipa = vkdrv::GetInstanceProcAddr();
+    if (!gipa) return;
+    auto fn_create_inst = reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    if (!fn_create_inst) return;
+#else
+    auto fn_create_inst = &vkCreateInstance;
+#endif
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "mc3dr_probe";
     app.apiVersion = VK_API_VERSION_1_0;
@@ -31,25 +42,41 @@ void RunProbeOnce() {
     ici.pApplicationInfo = &app;
 
     VkInstance inst = VK_NULL_HANDLE;
-    if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS || inst == VK_NULL_HANDLE) {
+    if (fn_create_inst(&ici, nullptr, &inst) != VK_SUCCESS || inst == VK_NULL_HANDLE) {
         return;
     }
 
+#if defined(__ANDROID__)
+    auto fn_enum_pd = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(gipa(inst, "vkEnumeratePhysicalDevices"));
+    auto fn_get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(gipa(inst, "vkGetPhysicalDeviceProperties"));
+    auto fn_get_fmt = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(gipa(inst, "vkGetPhysicalDeviceFormatProperties"));
+    auto fn_destroy_inst = reinterpret_cast<PFN_vkDestroyInstance>(gipa(inst, "vkDestroyInstance"));
+    if (!fn_enum_pd || !fn_get_props || !fn_get_fmt || !fn_destroy_inst) {
+        if (fn_destroy_inst) fn_destroy_inst(inst, nullptr);
+        return;
+    }
+#else
+    auto fn_enum_pd = &vkEnumeratePhysicalDevices;
+    auto fn_get_props = &vkGetPhysicalDeviceProperties;
+    auto fn_get_fmt = &vkGetPhysicalDeviceFormatProperties;
+    auto fn_destroy_inst = &vkDestroyInstance;
+#endif
+
     uint32_t count = 0;
-    if (vkEnumeratePhysicalDevices(inst, &count, nullptr) == VK_SUCCESS && count > 0) {
+    if (fn_enum_pd(inst, &count, nullptr) == VK_SUCCESS && count > 0) {
         std::vector<VkPhysicalDevice> gpus(count);
-        if (vkEnumeratePhysicalDevices(inst, &count, gpus.data()) == VK_SUCCESS && count > 0) {
+        if (fn_enum_pd(inst, &count, gpus.data()) == VK_SUCCESS && count > 0) {
             VkPhysicalDevice chosen = gpus[0];
             VkPhysicalDeviceProperties props{};
             for (VkPhysicalDevice d : gpus) {
-                vkGetPhysicalDeviceProperties(d, &props);
+                fn_get_props(d, &props);
                 if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
                     props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
                     chosen = d;
                     break;
                 }
             }
-            vkGetPhysicalDeviceProperties(chosen, &props);
+            fn_get_props(chosen, &props);
 
             std::snprintf(g_report.device_name, sizeof(g_report.device_name), "%s", props.deviceName);
             g_report.api_version = props.apiVersion;
@@ -59,7 +86,7 @@ void RunProbeOnce() {
 
             auto check_vb = [&](VkFormat fmt, uint32_t* out_bits) -> bool {
                 VkFormatProperties fp{};
-                vkGetPhysicalDeviceFormatProperties(chosen, fmt, &fp);
+                fn_get_fmt(chosen, fmt, &fp);
                 if (out_bits) *out_bits = static_cast<uint32_t>(fp.bufferFeatures);
                 return (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
             };
@@ -72,7 +99,7 @@ void RunProbeOnce() {
         }
     }
 
-    vkDestroyInstance(inst, nullptr);
+    fn_destroy_inst(inst, nullptr);
 #endif
 }
 

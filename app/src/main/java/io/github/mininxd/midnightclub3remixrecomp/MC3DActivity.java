@@ -98,6 +98,13 @@ public class MC3DActivity extends SDLActivity {
     private static native void nativeSetAudioPaused(boolean paused);
     private static native void nativeOnAudioRouteChanged();
     private static native void nativeOnTrimMemory(int level);
+    public static native void nativeSetDriverPaths(String filesDir, String cacheDir, String nativeLibDir);
+    public static native void nativeOnCustomDriverImported(
+            boolean ok, String driverDir, String libraryName,
+            String driverName, String driverVersion, String driverAuthor,
+            String description, String zipName,
+            String layerNames, String layerLibs, String layerEnvs, String nramvLib,
+            String errorMsg);
 
     private static void recordJavaCrash(Thread thread, Throwable throwable) {
         StringBuilder sb = new StringBuilder();
@@ -150,6 +157,17 @@ public class MC3DActivity extends SDLActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (!mBrokenLibraries) {
+            try {
+                String filesDir = getFilesDir() != null ? getFilesDir().getAbsolutePath() : "";
+                String cacheDir = getCacheDir() != null ? getCacheDir().getAbsolutePath() : "";
+                String nativeLibDir = getApplicationInfo() != null && getApplicationInfo().nativeLibraryDir != null
+                        ? getApplicationInfo().nativeLibraryDir : "";
+                nativeSetDriverPaths(filesDir, cacheDir, nativeLibDir);
+            } catch (Throwable t) {
+                Log.w("MC3DR_Driver", "nativeSetDriverPaths failed: " + t);
+            }
+        }
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
         setupAudioRoutingAndFocus();
@@ -192,6 +210,27 @@ public class MC3DActivity extends SDLActivity {
 
     public void setStartupCheckEnabled(boolean on) {
         UpdateChecker.setStartupCheck(this, on);
+    }
+
+    // Called via JNI from the native Vulkan Advanced Options overlay ("Custom Driver" button)
+    public void pickCustomDriverZip() {
+        runOnUiThread(() -> CustomDriverManager.pickDriverZip(this));
+    }
+
+    // Called via JNI from the native Vulkan Advanced Options overlay ("Apply & Restart" button)
+    public void restartAppForDriver() {
+        runOnUiThread(() -> {
+            Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            }
+            Intent restart = new Intent(this, RestartActivity.class);
+            restart.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            restart.putExtra(RestartActivity.EXTRA_PARENT_PID, android.os.Process.myPid());
+            restart.putExtra(RestartActivity.EXTRA_NEXT_INTENT, launch);
+            startActivity(restart);
+            finishAffinity();
+        });
     }
 
     // A controller some phones' game services pass on as a virtual device (MIUI's took a DualShock 4 on a Redmi Note
@@ -1049,6 +1088,13 @@ public class MC3DActivity extends SDLActivity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == CustomDriverManager.REQUEST_PICK_ZIP) {
+            Uri uri = resultCode == RESULT_OK && data != null ? data.getData() : null;
+            if (uri != null) {
+                CustomDriverManager.importFromUri(this, uri);
+            }
+            return;
+        }
         if (requestCode != GameImporter.REQUEST) {
             super.onActivityResult(requestCode, resultCode, data);
             return;

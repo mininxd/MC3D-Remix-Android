@@ -1,9 +1,8 @@
 // The title's Direct3D 8 calls drawn with Vulkan 1.1, dynamic rendering and a timeline semaphore. The SDK's
 // translated shaders are HLSL, which glslang turns into SPIR-V (vk_shader.cpp).
-#include <vulkan/vulkan.h>
+#include "vk_driver.h"
 
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_vulkan.h>
 #include <jni.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -3175,6 +3174,7 @@ private:
         VkResult _r = (x);                                             \
         if (_r != VK_SUCCESS) {                                        \
             LOGE("vulkan: %s failed (%d)", #x, int(_r));               \
+            vkdrv::LogDriver("[ERROR] %s failed (VkResult=%d)", #x, int(_r)); \
             return false;                                              \
         }                                                              \
     } while (0)
@@ -3222,31 +3222,79 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     guest_h_ = height;
     InitCacheBudgets();
     vkshader::Init(app::ExeDir() / "shadercache");
+    if (!vkdrv::InitLoader()) return false;
     if (!CreateInstance() || !CreateSurface() || !PickDevice() || !CreateDevice()) return false;
     alloc_.Init(pd_, dev_);
     if (!CreateLayouts() || !CreateFrames() || !CreateSwapchain() || !CreateFixedImages()) return false;
+    vkdrv::MarkBootHealthy();
     Begin();
     scale_ = app::RenderScale(guest_h_);
     LOGI("vulkan: %ux%u guest, %ux%u screen, render scale %.3f", width, height, swap_extent_.width,
          swap_extent_.height, scale_);
+    vkdrv::LogDriver("[READY] Render backend ready: guest=%ux%u swapchain=%ux%u scale=%.3f",
+                     width, height, swap_extent_.width, swap_extent_.height, scale_);
     return true;
 }
 
 bool VulkanBackend::CreateInstance() {
-    uint32_t n = 0;
-    const char* const* sdl = SDL_Vulkan_GetInstanceExtensions(&n);
-    std::vector<const char*> exts(sdl, sdl + n);
+    std::vector<const char*> exts = {
+        VK_KHR_SURFACE_EXTENSION_NAME,
+        VK_KHR_ANDROID_SURFACE_EXTENSION_NAME,
+    };
     uint32_t loader = VK_API_VERSION_1_1;
-    vkEnumerateInstanceVersion(&loader);
+    if (vkEnumerateInstanceVersion) {
+        vkEnumerateInstanceVersion(&loader);
+    }
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     ai.pApplicationName = app::kGame.log;
     ai.pEngineName = "XboxXBE-Recomp";
     ai.apiVersion = std::min<uint32_t>(loader, VK_API_VERSION_1_3);
+    // Enumerate instance layers and enable any custom driver layers (e.g. VK_LAYER_HELIX, VK_LAYER_VORTEK_XCLIPSE)
+    // that the active Vulkan loader discovered via VK_LAYER_PATH.
+    std::vector<std::string> requested_layers = vkdrv::GetRequestedLayers();
+    std::vector<const char*> enabled_layers;
+    if (!requested_layers.empty() && vkEnumerateInstanceLayerProperties) {
+        uint32_t layer_cnt = 0;
+        std::vector<VkLayerProperties> avail_layers;
+        if (vkEnumerateInstanceLayerProperties(&layer_cnt, nullptr) == VK_SUCCESS && layer_cnt > 0) {
+            avail_layers.resize(layer_cnt);
+            if (vkEnumerateInstanceLayerProperties(&layer_cnt, avail_layers.data()) != VK_SUCCESS) {
+                avail_layers.clear();
+            }
+        }
+        std::string avail_str;
+        for (size_t i = 0; i < avail_layers.size(); ++i) {
+            if (i > 0) avail_str += ", ";
+            avail_str += avail_layers[i].layerName;
+        }
+        vkdrv::LogDriver("[INFO] [LAYER] Loader enumerated %zu instance layers: %s",
+                         avail_layers.size(), avail_str.empty() ? "(none)" : avail_str.c_str());
+        for (const std::string& req : requested_layers) {
+            const bool found = std::any_of(avail_layers.begin(), avail_layers.end(), [&](const VkLayerProperties& lp) {
+                return req == lp.layerName;
+            });
+            if (found) {
+                enabled_layers.push_back(req.c_str());
+                vkdrv::LogDriver("[OK] [LAYER] Enabling Vulkan instance layer: %s", req.c_str());
+            } else {
+                vkdrv::LogDriver("[WARN] [LAYER] Requested layer \"%s\" not enumerated by loader (skipped)", req.c_str());
+            }
+        }
+    }
+
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo = &ai;
+    ci.enabledLayerCount = uint32_t(enabled_layers.size());
+    ci.ppEnabledLayerNames = enabled_layers.empty() ? nullptr : enabled_layers.data();
     ci.enabledExtensionCount = uint32_t(exts.size());
     ci.ppEnabledExtensionNames = exts.data();
     VK_CHECK(vkCreateInstance(&ci, nullptr, &instance_));
+    volkLoadInstance(instance_);
+    vkdrv::LogDriver("[INSTANCE] VkInstance created (requested API=%u.%u.%u, loader=%u.%u.%u)",
+                     VK_API_VERSION_MAJOR(ai.apiVersion), VK_API_VERSION_MINOR(ai.apiVersion),
+                     VK_API_VERSION_PATCH(ai.apiVersion),
+                     VK_API_VERSION_MAJOR(loader), VK_API_VERSION_MINOR(loader),
+                     VK_API_VERSION_PATCH(loader));
     return true;
 }
 
@@ -3261,9 +3309,16 @@ bool VulkanBackend::CreateSurface() {
         if (surface_failures_++ == 0) LOGI("vulkan: waiting for Android's window");
         return false;
     }
-    if (!SDL_Vulkan_CreateSurface(host::Window(), instance_, nullptr, &surface_)) {
+    VkAndroidSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+    sci.window = static_cast<ANativeWindow*>(anw);
+    VkResult sr = vkCreateAndroidSurfaceKHR ? vkCreateAndroidSurfaceKHR(instance_, &sci, nullptr, &surface_)
+                                            : VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (sr != VK_SUCCESS || surface_ == VK_NULL_HANDLE) {
         surface_ = VK_NULL_HANDLE;
-        if (surface_failures_++ == 0) LOGE("vulkan: no surface: %s", SDL_GetError());
+        if (surface_failures_++ == 0) {
+            LOGE("vulkan: vkCreateAndroidSurfaceKHR failed (%d)", int(sr));
+            vkdrv::LogDriver("[ERROR] vkCreateAndroidSurfaceKHR failed (VkResult=%d)", int(sr));
+        }
         return false;
     }
     if (surface_failures_) LOGI("vulkan: surface made after %u tries", surface_failures_ + 1);
@@ -3415,6 +3470,7 @@ bool VulkanBackend::CreateDevice() {
     ci.enabledExtensionCount = uint32_t(dev_exts_.size());
     ci.ppEnabledExtensionNames = dev_exts_.data();
     VK_CHECK(vkCreateDevice(pd_, &ci, nullptr, &dev_));
+    volkLoadDevice(dev_);
     vkGetDeviceQueue(dev_, qfam_, 0, &queue_);
     bool core13 = api_ >= VK_API_VERSION_1_3, core12 = api_ >= VK_API_VERSION_1_2;
     begin_rendering_ = reinterpret_cast<PFN_vkCmdBeginRenderingKHR>(
@@ -3444,6 +3500,8 @@ bool VulkanBackend::CreateDevice() {
         return (fp.optimalTilingFeatures & need) == need;
     };
     depth_fmt_ = usable(VK_FORMAT_D24_UNORM_S8_UINT) ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT_S8_UINT;
+    vkdrv::OnPhysicalDeviceSelected(instance_, pd_, props_, api_, dev_exts_, is_powervr_,
+                                    bc_, dynamic_, timeline_ok_, color_fmt_, depth_fmt_);
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(pd_, depth_fmt_, &fp);
     depth_linear_ = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
@@ -3568,6 +3626,8 @@ bool VulkanBackend::CreateSwapchain() {
     swap_ = fresh;
     swap_fmt_ = chosen.format;
     swap_extent_ = ci.imageExtent;
+    vkdrv::OnSwapchainCreated(swap_extent_.width, swap_extent_.height, swap_fmt_, mode,
+                              ci.minImageCount, pre_transform, modes);
     swap_pre_transform_ = pre_transform;
     swap_rot_mode_ = rot_mode;
     swap_logical_w_ = log_w;

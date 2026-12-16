@@ -93,6 +93,13 @@ void SetVerifyScreenOpen(bool open);
 bool IsVerifyScreenOpen();
 VerifyStatusSnapshot GetVerifyStatus();
 
+// Native Vulkan Advanced Options overlay (betaver-gated Main Menu entry) + custom Vulkan driver actions
+void OpenAdvancedOptions();
+void CloseAdvancedOptions();
+bool IsAdvancedOptionsOpen();
+void PickCustomDriverZip();
+void RestartAppForDriver();
+
 }  // namespace host
 
 // the render resolution following the frame rate (dynamic_resolution.cpp)

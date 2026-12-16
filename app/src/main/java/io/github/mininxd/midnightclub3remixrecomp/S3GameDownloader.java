@@ -529,6 +529,7 @@ final class S3GameDownloader {
                 || baseName.equals("network_log.txt")
                 || baseName.equals("object_logs.txt")
                 || baseName.equals("crash_log.txt")
+                || baseName.equals("driver_log.txt")
                 || baseName.startsWith(".")
                 || baseName.endsWith(".toml")
                 || baseName.endsWith(".log")

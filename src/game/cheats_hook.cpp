@@ -7282,16 +7282,44 @@ X86_FUNC(sub_002C5C80) {
     const uint32_t pause_cam = game::safe_mem::Read32(cam_mgr + 0x64u, 0u);
     const bool cam_now_active = game::safe_mem::Read8(cam_mgr + 0x68u, 0u) != 0u;
     if (!cam_now_active) {
-        // Cleanly reset custom zoom/distance whenever Pause Camera is inactive so next pause starts fresh.
+        // Cleanly restore stock Pause Camera parameters whenever Pause Camera is inactive.
         if (pause_cam && game::safe_mem::CanAccess(pause_cam + 0x144u, 0x8Cu)) {
             write_f32(pause_cam + 0x144u, 0.0f);
             write_f32(pause_cam + 0x148u, 1.0f);
+            write_f32(pause_cam + 0x158u, 5.0f);
+            kernel::W32(pause_cam + 0x15Cu, 1u);
+            write_f32(pause_cam + 0x168u, 3.5f);
             const uint32_t polar = game::safe_mem::Read32(pause_cam + 0x1C8u, 0u);
             if (polar && game::safe_mem::CanAccess(polar + 0x10u, 4u)) {
                 write_f32(polar + 0x10u, 0.0f);
             }
         }
         return;
+    }
+
+    constexpr float kMinFovOff = -22.0f;  // close-up (~18 deg FOV on 40 deg base)
+    constexpr float kMaxFovOff = 25.0f;   // wide pull-back (~65 deg FOV on 40 deg base)
+    auto apply_zoom_distance = [&](float fov_off) {
+        const float dist_scale = (fov_off < 0.0f)
+            ? (1.0f + (fov_off / -kMinFovOff) * 0.42f)   // 1.00 -> 0.58 close-up (5.0m -> 2.9m)
+            : (1.0f + (fov_off / kMaxFovOff) * 0.70f);    // 1.00 -> 1.70 wide pull-back (5.0m -> 8.5m)
+        const float clamped_scale = std::clamp(dist_scale, 0.55f, 1.75f);
+        write_f32(pause_cam + 0x144u, fov_off);
+        write_f32(pause_cam + 0x148u, clamped_scale);
+        write_f32(pause_cam + 0x158u, 5.0f * clamped_scale);
+        write_f32(pause_cam + 0x168u, std::max(1.8f, 3.0f * clamped_scale));
+    };
+
+    // Disable MC3's 5-ray frustum collision pull-in ([pause_cam + 0x15C]) while Pause Camera is active:
+    // the stock rays originate low at car_Y+0.65m and falsely clip the car's own hood/bumper when orbiting
+    // in front of the car, yanking the camera inward. Ground clamp ([+0xE0]) and pitch bounds still run.
+    if (pause_cam && game::safe_mem::CanAccess(pause_cam + 0x144u, 0x118u)) {
+        kernel::W32(pause_cam + 0x15Cu, 0u);
+        const uint32_t polar_now = game::safe_mem::Read32(pause_cam + 0x1C8u, 0u);
+        if (polar_now && game::safe_mem::CanAccess(polar_now + 0x10u, 4u)) {
+            const float cur_fov = std::clamp(read_f32(polar_now + 0x10u, 0.0f), kMinFovOff, kMaxFovOff);
+            apply_zoom_distance(cur_fov);
+        }
     }
 
     if (touching || has_delta || has_trigger_zoom) {
@@ -7307,55 +7335,29 @@ X86_FUNC(sub_002C5C80) {
     const uint32_t polar = game::safe_mem::Read32(pause_cam + 0x1C8u, 0u);
     if (!polar || !game::safe_mem::CanAccess(polar + 0x08u, 0x0Cu)) return;
 
-    const uint32_t col = game::safe_mem::Read32(pause_cam + 0x218u, 0u);
-
-    // 1. Direct 1:1 Yaw ([polar + 0x08]) respecting MC3D's collision mask (0x20 + 0x10/0x08)
+    // 1. Direct 1:1 Yaw ([polar + 0x08])
     if (std::fabs(dyaw) > 1e-6f) {
-        const bool blocked = ((col & 0x20u) != 0u) &&
-                             (((col & 0x10u) != 0u && dyaw > 0.0f) ||
-                              ((col & 0x08u) != 0u && dyaw < 0.0f));
-        if (!blocked) {
-            write_f32(polar + 0x08u, read_f32(polar + 0x08u, 0.0f) + dyaw);
-        }
+        write_f32(polar + 0x08u, read_f32(polar + 0x08u, 0.0f) + dyaw);
     }
 
-    // 2. Direct 1:1 Pitch ([polar + 0x0C]) with MC3D's exact bounds & collision mask (0x20 + 0x04/0x02)
+    // 2. Direct 1:1 Pitch ([polar + 0x0C]) with MC3D's exact bounds
     if (std::fabs(dpitch) > 1e-6f) {
-        const bool blocked = ((col & 0x20u) != 0u) &&
-                             (((col & 0x04u) != 0u && dpitch < 0.0f) ||
-                              ((col & 0x02u) != 0u && dpitch > 0.0f));
-        if (!blocked) {
-            const float min_pitch = read_f32(0x0044D084u, -0.7853982f);
-            const float max_pitch = read_f32(0x004766C8u, 1.2566371f);
-            const float pitch = std::clamp(read_f32(polar + 0x0Cu, 0.25f) + dpitch, min_pitch, max_pitch);
-            write_f32(polar + 0x0Cu, pitch);
-        }
+        const float min_pitch = read_f32(0x0044D084u, -0.7853982f);
+        const float max_pitch = read_f32(0x004766C8u, 1.2566371f);
+        const float pitch = std::clamp(read_f32(polar + 0x0Cu, 0.25f) + dpitch, min_pitch, max_pitch);
+        write_f32(polar + 0x0Cu, pitch);
     }
 
-    // 3. Unified 2-finger pinch + Gamepad L2/R2 zoom ([polar + 0x10], [pause_cam + 0x144], [pause_cam + 0x148])
+    // 3. Unified 2-finger pinch + Gamepad L2/R2 zoom ([polar + 0x10], [pause_cam + 0x144/0x148/0x158/0x168])
     const float dt = std::clamp(read_f32(0x004B2D70u, 1.0f / 60.0f), 0.004f, 0.05f);
     constexpr float kPinchZoomScale = 1.15f;
     constexpr float kTriggerZoomDegPerSec = 34.0f;
     const float total_zoom_in = dzoom * kPinchZoomScale + trigger_zoom * kTriggerZoomDegPerSec * dt;
     if (std::fabs(total_zoom_in) > 1e-6f) {
-        constexpr float kMinFovOff = -22.0f;  // close-up (~18 deg FOV on 40 deg base)
-        constexpr float kMaxFovOff = 25.0f;   // wide pull-back (~65 deg FOV on 40 deg base)
         const float cur_fov_off = read_f32(polar + 0x10u, 0.0f);
-        // Always allow zooming IN (closer to car) and returning to default (<= 0);
-        // only block zooming farther OUT past default when actively colliding with a wall (col & 0x20).
-        const bool wall_blocked_out = ((col & 0x20u) != 0u) && (total_zoom_in < 0.0f) && (cur_fov_off >= 0.0f);
-        if (!wall_blocked_out) {
-            float next_fov_off = std::clamp(cur_fov_off - total_zoom_in, kMinFovOff, kMaxFovOff);
-            if (((col & 0x20u) != 0u) && total_zoom_in < 0.0f && next_fov_off > 0.0f) {
-                next_fov_off = 0.0f;
-            }
-            write_f32(polar + 0x10u, next_fov_off);
-            write_f32(pause_cam + 0x144u, next_fov_off);
-            const float dist_scale = (next_fov_off < 0.0f)
-                ? (1.0f + (next_fov_off / -kMinFovOff) * 0.42f)   // 1.00 -> 0.58 close-up
-                : (1.0f + (next_fov_off / kMaxFovOff) * 0.70f);   // 1.00 -> 1.70 wide pull-back
-            write_f32(pause_cam + 0x148u, std::clamp(dist_scale, 0.55f, 1.75f));
-        }
+        const float next_fov_off = std::clamp(cur_fov_off - total_zoom_in, kMinFovOff, kMaxFovOff);
+        write_f32(polar + 0x10u, next_fov_off);
+        apply_zoom_distance(next_fov_off);
     }
 }
 

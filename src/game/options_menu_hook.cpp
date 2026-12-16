@@ -37,6 +37,8 @@ void StartVerifyFiles();
 void SetVerifyScreenOpen(bool open);
 bool IsVerifyScreenOpen();
 VerifyStatusSnapshot GetVerifyStatus();
+void OpenAdvancedOptions();
+void CloseAdvancedOptions();
 }  // namespace host
 
 extern "C" void __imp__sub_00154E40(X86Context& ctx, uint8_t* base);
@@ -98,6 +100,7 @@ constexpr uint32_t kActionCheatCollections = 0x7F4Fu;
 constexpr uint32_t kActionServerStatus = 0x7F50u;
 constexpr uint32_t kActionOnlineOptions = 0x7F51u;
 constexpr uint32_t kActionVerifyFiles = 0x7F52u;
+constexpr uint32_t kActionAdvancedOptions = 0x7F53u;
 constexpr uint32_t kFnMenuAction = 0x00163830u;
 constexpr uint32_t kFnSettingCallback = 0x0018DB10u;
 constexpr uint32_t kFnAudioOptionCallback = 0x0018F0B0u;
@@ -127,6 +130,11 @@ std::string g_last_mm_status_text;
 bool g_server_status_credits_active = false;
 
 thread_local bool g_in_main_menu_populate = false;
+thread_local uint32_t g_main_menu_shift = 0u;
+thread_local bool g_inserted_advanced_options = false;
+thread_local uint32_t g_mm_options_handle = 0u;
+thread_local uint32_t g_mm_options_list_va = 0u;
+thread_local uint32_t g_mm_options_owner_va = 0u;
 
 thread_local bool g_in_options_populate = false;
 thread_local bool g_skipped_controller = false;
@@ -150,9 +158,19 @@ std::atomic<uint32_t> g_audio_engine_idx{UINT32_MAX};
 struct ScopedMainMenuPopulate {
     ScopedMainMenuPopulate() {
         g_in_main_menu_populate = true;
+        g_main_menu_shift = 0u;
+        g_inserted_advanced_options = false;
+        g_mm_options_handle = 0u;
+        g_mm_options_list_va = 0u;
+        g_mm_options_owner_va = 0u;
     }
     ~ScopedMainMenuPopulate() {
         g_in_main_menu_populate = false;
+        g_main_menu_shift = 0u;
+        g_inserted_advanced_options = false;
+        g_mm_options_handle = 0u;
+        g_mm_options_list_va = 0u;
+        g_mm_options_owner_va = 0u;
     }
 };
 
@@ -762,6 +780,22 @@ extern "C" void sub_0016BFA0(X86Context& ctx, uint8_t* base) {
 //  - Options Menu: track Audio Options (0x09) and Cheat Codes (0x32) so custom submenus
 //    insert cleanly underneath them with contiguous row indices.
 extern "C" void sub_00348BE0(X86Context& ctx, uint8_t* base) {
+    if (g_in_main_menu_populate) {
+        const uint32_t cb_obj = game::safe_mem::Read32(ctx.esp + 16u, 0u);
+        const uint32_t cb_fn = game::safe_mem::Read32(ctx.esp + 20u, 0u);
+        const uint32_t stored_param = game::safe_mem::Read32(ctx.esp + 24u, 0u);
+        const uint32_t list_va = ctx.ecx;
+        if (g_main_menu_shift > 0u && game::safe_mem::CanAccess(ctx.esp + 4u, 4u)) {
+            X86_MEM32(ctx.esp + 4u) = X86_MEM32(ctx.esp + 4u) + g_main_menu_shift;
+        }
+        __imp__sub_00348BE0(ctx, base);
+        if (cb_fn == kFnMenuAction && stored_param == kActionOptionsRoot && ctx.eax != 0u) {
+            g_mm_options_handle = ctx.eax;
+            g_mm_options_list_va = list_va;
+            g_mm_options_owner_va = cb_obj;
+        }
+        return;
+    }
     if (g_in_audio_options_populate) {
         const uint32_t list_va = ctx.ecx;
         if (!g_inserted_audio_engine && list_va != 0u && g_audio_options_screen_va != 0u &&
@@ -906,6 +940,17 @@ extern "C" void sub_00348D70(X86Context& ctx, uint8_t* base) {
         return;
     }
     __imp__sub_00348D70(ctx, base);
+
+    if (g_in_main_menu_populate && !g_inserted_advanced_options &&
+        g_mm_options_handle != 0u && handle == g_mm_options_handle) {
+        g_mm_options_handle = 0u;
+        if (game::cheats::BetaFeaturesEnabled() && g_mm_options_list_va && g_mm_options_owner_va) {
+            AppendRootOptionItem(ctx, base, g_mm_options_list_va, g_mm_options_owner_va,
+                                 kActionAdvancedOptions, "Advanced Options");
+            g_main_menu_shift += 1u;
+            g_inserted_advanced_options = true;
+        }
+    }
 
     if (g_in_options_populate && !g_inserted_audio_subitems &&
         g_audio_handle != 0u && handle == g_audio_handle) {
@@ -1098,6 +1143,12 @@ extern "C" void sub_0018D590(X86Context& ctx, uint8_t* base) {
 // Route custom Options pages through mcMenuGameOptions host screen (0x41).
 extern "C" void sub_00163830(X86Context& ctx, uint8_t* base) {
     const uint32_t action = game::safe_mem::Read32(ctx.esp + 4u, 0u);
+    if (action == kActionAdvancedOptions) {
+        host::OpenAdvancedOptions();
+        LOGI("[OK] options_menu: opening native Vulkan Advanced Options overlay");
+        ctx.esp += 8u;  // __thiscall ret 0x04
+        return;
+    }
     if (action == kActionDisplayOptions) {
         g_native_page.store(static_cast<int>(NativePage::Display));
         if (game::safe_mem::CanAccess(ctx.esp + 4u, 4u)) X86_MEM32(ctx.esp + 4u) = kActionGameOptions;

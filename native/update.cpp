@@ -146,6 +146,14 @@ VerifyStatusSnapshot GetVerifyStatus() {
     return snap;
 }
 
+void PickCustomDriverZip() {
+    WithActivity("pickCustomDriverZip", "()V", [](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m); });
+}
+
+void RestartAppForDriver() {
+    WithActivity("restartAppForDriver", "()V", [](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m); });
+}
+
 }  // namespace host
 
 extern "C" JNIEXPORT void JNICALL

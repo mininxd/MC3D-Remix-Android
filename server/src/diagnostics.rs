@@ -225,7 +225,7 @@ pub(crate) fn parse_csv_query_tokens(
                 return Err((
                     400,
                     format!(
-                        "{{\"error\":\"{err_code}\",\"usage\":\"/download_log?type=crash,object,app&filter=warn,error&c=9ec3167\"}}\n"
+                        "{{\"error\":\"{err_code}\",\"usage\":\"/download_log?type=crash,object,app,driver&filter=warn,error&c=9ec3167\"}}\n"
                     ),
                 ));
             }
@@ -239,7 +239,7 @@ pub(crate) fn parse_csv_query_tokens(
             return Err((
                 400,
                 format!(
-                    "{{\"error\":\"{err_code}\",\"usage\":\"/download_log?type=crash,object,app&filter=warn,error&c=9ec3167\"}}\n"
+                    "{{\"error\":\"{err_code}\",\"usage\":\"/download_log?type=crash,object,app,driver&filter=warn,error&c=9ec3167\"}}\n"
                 ),
             ));
         }
@@ -267,6 +267,7 @@ pub(crate) fn matches_diagnostic_log_type(fname: &str, types: &[String]) -> bool
             "app" => low == "log.txt" || low == "logs.txt" || low.contains("app"),
             "crash" => low.contains("crash"),
             "object" | "objects" => low.contains("object"),
+            "driver" | "drivers" | "vulkan" => low.contains("driver"),
             "network" | "net" | "online" => low.contains("network") || low.contains("online"),
             other => low.contains(other),
         };
@@ -387,7 +388,8 @@ pub(crate) fn folder_matches_build_commit(folder_path: &std::path::Path, commits
         return true;
     }
     let commit = extract_build_commit_from_file(&folder_path.join("app_logs.txt"))
-        .or_else(|| extract_build_commit_from_file(&folder_path.join("crash_log.txt")));
+        .or_else(|| extract_build_commit_from_file(&folder_path.join("crash_log.txt")))
+        .or_else(|| extract_build_commit_from_file(&folder_path.join("driver_log.txt")));
     let Some(commit) = commit else {
         return false;
     };

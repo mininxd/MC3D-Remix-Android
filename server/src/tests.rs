@@ -241,6 +241,11 @@ fn download_log_filters_and_zips_all_players() {
     std::fs::write(p1.join("crash_log.txt"), "Signal: 6\n[ERROR] guest trap\n").unwrap();
     std::fs::write(p1.join("log.txt"), "[  1.0] [WARN ] app warning\n").unwrap();
     std::fs::write(p1.join("network_log.txt"), "[  1.0] [ERROR] ws closed\n").unwrap();
+    std::fs::write(
+        p1.join("driver_log.txt"),
+        " Build Commit : dae7867\n[01:02:03.004] [OK] [CUSTOM] Turnip loaded\n[01:02:03.050] [WARN] [LAYER] skipped\n",
+    )
+    .unwrap();
     std::fs::write(p2.join("object_logs.txt"), "[  1.0] [INFO ] all good\n").unwrap();
 
     // Filtered by type=crash,object,app + filter=warn,error (excludes network_log.txt and bob's info-only log)
@@ -271,12 +276,30 @@ fn download_log_filters_and_zips_all_players() {
     assert_eq!(u16::from_le_bytes([crash_zip[crash_eocd + 10], crash_zip[crash_eocd + 11]]), 1);
     assert!(String::from_utf8_lossy(&crash_zip).contains("Signal: 6"));
 
-    // Unfiltered download includes all 5 files across both players
+    // Filtered by type=driver only
+    let (drv_name, drv_zip) =
+        build_http_all_diagnostics_zip_from_dir(&tmp, Some("driver"), None, None).unwrap();
+    assert_eq!(drv_name, "all-player-logs-driver.zip");
+    let drv_eocd = drv_zip.len() - 22;
+    assert_eq!(u16::from_le_bytes([drv_zip[drv_eocd + 10], drv_zip[drv_eocd + 11]]), 1);
+    let drv_text = String::from_utf8_lossy(&drv_zip);
+    assert!(drv_text.contains("Turnip loaded"));
+    assert!(!drv_text.contains("Signal: 6"));
+
+    // Filtered by type=driver + filter=warn + commit=dae7867
+    let (drv_f_name, drv_f_zip) =
+        build_http_all_diagnostics_zip_from_dir(&tmp, Some("driver"), Some("warn"), Some("dae7867")).unwrap();
+    assert_eq!(drv_f_name, "all-player-logs-driver-warn-c_dae7867.zip");
+    let drv_f_text = String::from_utf8_lossy(&drv_f_zip);
+    assert!(drv_f_text.contains("[WARN] [LAYER] skipped"));
+    assert!(!drv_f_text.contains("Turnip loaded"));
+
+    // Unfiltered download includes all 6 files across both players
     let (all_name, all_zip) =
         build_http_all_diagnostics_zip_from_dir(&tmp, None, None, None).unwrap();
     assert_eq!(all_name, "all-player-logs.zip");
     let all_eocd = all_zip.len() - 22;
-    assert_eq!(u16::from_le_bytes([all_zip[all_eocd + 10], all_zip[all_eocd + 11]]), 5);
+    assert_eq!(u16::from_le_bytes([all_zip[all_eocd + 10], all_zip[all_eocd + 11]]), 6);
 
     // Invalid filter / type / branch returns 400
     let err = build_http_all_diagnostics_zip_from_dir(&tmp, None, Some("warn;rm -rf"), None).unwrap_err();
