@@ -1527,8 +1527,6 @@ void UpdateTouchTelemetry() {
     bool is_bike = false;
     bool race_intro = false;
     bool race_countdown = false;
-    bool raw_airborne = false;
-    bool raw_pvs_elevated = false;
 
     if (ctx == UiContext::Gameplay && player_car != 0u) {
         const uint32_t veh_p14 = safe_mem::Read32(player_car + 0x14u, 0u);
@@ -1540,21 +1538,6 @@ void UpdateTouchTelemetry() {
             if (std::isfinite(speed_mps)) {
                 speed_kmh = std::fabs(speed_mps) * 3.6f;
             }
-        }
-        // Native vehCarSim::GetAirTime() (sub_00120A10) reads float [veh_phys + 0x154] (seconds off ground;
-        // MC3's own jump camera triggers at 0.25s). Works identically in Single-Player and Online Cruise.
-        if (veh_phys && safe_mem::CanAccess(veh_phys + 0x154u, 4u)) {
-            const uint32_t air_bits = kernel::R32(veh_phys + 0x154u);
-            float air_sec = 0.0f;
-            std::memcpy(&air_sec, &air_bits, sizeof(air_sec));
-            raw_airborne = std::isfinite(air_sec) && (air_sec >= 0.18f);
-        }
-        // Native cityPVS height-fallback flag (sub_000A1140 @ 0x000A19E1): [cityPVS + vp0 + 0x34] == 1
-        // whenever camera Y rises above street-level PVS cells into panoramic 360-degree grid fallback.
-        const uint32_t city_level = safe_mem::Read32(0x0050715Cu, 0u);
-        const uint32_t city_pvs = city_level ? safe_mem::Read32(city_level + 0x1Cu, 0u) : 0u;
-        if (city_pvs != 0u && safe_mem::CanAccess(city_pvs + 0x34u, 1u)) {
-            raw_pvs_elevated = (safe_mem::Read8(city_pvs + 0x34u, 0u) != 0u);
         }
 
         // Exact MC3D IsMotorcycle() check (sub_000FF200): [[[player_car + 0x14] + 0x4C] + 0x08] + 0x3808 == 2 wheels.
@@ -1649,69 +1632,6 @@ void UpdateTouchTelemetry() {
     tel.is_bike.store(is_bike, std::memory_order_relaxed);
     tel.race_intro.store(race_intro, std::memory_order_relaxed);
     tel.race_countdown.store(race_countdown, std::memory_order_relaxed);
-
-    // Jump/vista state with brief landing hysteresis (prevents bounce-landing LOD/reflection flicker).
-    static uint64_t s_last_airborne_ms = 0u;
-    static uint64_t s_last_pvs_elev_ms = 0u;
-    static uint64_t s_prop_lod_prev_ms = 0u;
-    static float s_prop_fade_scale = 0.75f;
-    static float s_prop_cull_scale = 1.00f;
-    bool airborne_active = false;
-    bool pvs_elev_active = false;
-    if (ctx == UiContext::Gameplay && player_car != 0u && !race_intro) {
-        if (raw_airborne) s_last_airborne_ms = now_ms;
-        if (raw_pvs_elevated) s_last_pvs_elev_ms = now_ms;
-        airborne_active = (s_last_airborne_ms != 0u && now_ms >= s_last_airborne_ms &&
-                           (now_ms - s_last_airborne_ms) <= 350u);
-        pvs_elev_active = (s_last_pvs_elev_ms != 0u && now_ms >= s_last_pvs_elev_ms &&
-                           (now_ms - s_last_pvs_elev_ms) <= 300u);
-    } else {
-        s_last_airborne_ms = 0u;
-        s_last_pvs_elev_ms = 0u;
-    }
-    tel.player_airborne.store(airborne_active, std::memory_order_relaxed);
-    tel.city_pvs_elevated.store(pvs_elev_active, std::memory_order_relaxed);
-
-    // Tighten MC3's native breakable/street prop fade & cull distance multipliers (sub_0019A730):
-    //   0x004B2680 = detail/shadow fade scale (stock 0.75f), 0x004B2684 = max cull scale (stock 1.00f).
-    // sub_0019A730 smoothly alpha-fades props over [0.75*cull, 1.0*cull], so smoothly scaling these
-    // globals gently dissolves distant street clutter during jumps & panoramic vistas with zero pop-in.
-    if (safe_mem::CanAccess(0x004B2680u, 8u)) {
-        const uint32_t prev_3d = tel.prev_scene_3d_draws.load(std::memory_order_relaxed);
-        float target_fade = 0.75f;
-        float target_cull = 1.00f;
-        if (ctx == UiContext::Gameplay && player_car != 0u && !race_intro) {
-            if (airborne_active) {
-                target_fade = 0.45f;
-                target_cull = 0.62f;
-            } else if (pvs_elev_active || prev_3d >= 1000u) {
-                target_fade = 0.52f;
-                target_cull = 0.72f;
-            } else {
-                target_fade = 0.70f;
-                target_cull = 0.92f;
-            }
-        }
-        const float dt_sec = (s_prop_lod_prev_ms != 0u && now_ms > s_prop_lod_prev_ms)
-                                 ? std::clamp(float(now_ms - s_prop_lod_prev_ms) * 0.001f, 0.001f, 0.1f)
-                                 : 0.016f;
-        s_prop_lod_prev_ms = now_ms;
-        if (ctx != UiContext::Gameplay) {
-            s_prop_fade_scale = target_fade;
-            s_prop_cull_scale = target_cull;
-        } else {
-            // Tighten quickly when jumping (~8/s), recover smoothly on landing (~4/s).
-            const float rate = (target_cull < s_prop_cull_scale) ? 8.0f : 4.0f;
-            const float alpha = std::clamp(dt_sec * rate, 0.0f, 1.0f);
-            s_prop_fade_scale += (target_fade - s_prop_fade_scale) * alpha;
-            s_prop_cull_scale += (target_cull - s_prop_cull_scale) * alpha;
-        }
-        uint32_t fade_bits = 0u, cull_bits = 0u;
-        std::memcpy(&fade_bits, &s_prop_fade_scale, sizeof(fade_bits));
-        std::memcpy(&cull_bits, &s_prop_cull_scale, sizeof(cull_bits));
-        kernel::W32(0x004B2680u, fade_bits);
-        kernel::W32(0x004B2684u, cull_bits);
-    }
     static uint64_t s_gameplay_enter_ms = 0u;
     if (ctx != UiContext::Gameplay || race_intro || race_countdown) {
         s_gameplay_enter_ms = 0u;
