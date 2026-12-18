@@ -1793,15 +1793,19 @@ constexpr size_t kTsProjection = 3;
 constexpr size_t kTsTexture0 = 16;
 constexpr size_t kTsWorld = 256;
 
-void ComputeFixedMatrices(const State& s, GuestExtent size, float wv[16], float full[16]) {
+void ComputeFixedMatricesWorld(const State& s, const float world[16], GuestExtent size, float wv[16], float full[16]) {
     float wvp[16];
-    MatMul(s.transforms[kTsWorld].data(), s.transforms[kTsView].data(), wv);
+    MatMul(world, s.transforms[kTsView].data(), wv);
     MatMul(wv, s.transforms[kTsProjection].data(), wvp);
     const auto& v = s.viewport;
     float sx = float(v.w) / size.w, sy = float(v.h) / size.h;
     float ox = (2.0f * v.x + v.w) / size.w - 1, oy = 1 - (2.0f * v.y + v.h) / size.h;
     float vpm[16] = {sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, v.max_z - v.min_z, 0, ox, oy, v.min_z, 1};
     MatMul(wvp, vpm, full);
+}
+
+void ComputeFixedMatrices(const State& s, GuestExtent size, float wv[16], float full[16]) {
+    ComputeFixedMatricesWorld(s, s.transforms[kTsWorld].data(), size, wv, full);
 }
 
 // Unified screen-normalized projection matrix: maps local (px, py, pz, 1) -> (nx*w, ny*w, nz*w, w),
@@ -3070,6 +3074,7 @@ private:
     uint32_t batch_stencil_ = 0;
     uint32_t batch_stride_ = 0;
     uint32_t batch_verts_ = 0;
+    bool batch_bake_ = false;  // this batch bakes the fixed world transform into its vertices (city-map sprites)
     std::vector<uint8_t> batch_buf_;
 
     // Cached batched 2D touch overlay pipelines & pre-pass vertex buffers
@@ -6387,6 +6392,15 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                                (a.buffers[0].src != nullptr) && (a.buffers[0].stride > 0u && a.buffers[0].stride <= 64u);
     const bool can_batch = batch_4strip || batch_trilist;
 
+    // Fullscreen city-map sprite quads: bake the fixed-function world transform into the vertices so markers with
+    // different world transforms can share one transform-constant block and batch into a single draw. Unlit,
+    // unblended fixed-function 4-vertex strips with an XYZ float3 position only; anything else falls back.
+    const float* map_world = s.transforms[kTsWorld].data();
+    const bool bake_map = game::Opt().map_sprite_batch && in_city_map && batch_4strip && sh.fixed_transform &&
+                          (sh.fk.light & 1u) == 0u && s.rs[kRsVertexBlend] == 0u &&
+                          (a.elements[0].buffer == 0u) && (a.elements[0].offset == 0u) &&
+                          (a.elements[0].format == uint8_t(DXGI_FORMAT_R32G32B32_FLOAT));
+
     PsoKey k;
     BuildPipelineKey(s, a, sh, k);
     if (batch_4strip) k.topo = uint32_t(Topology::Triangles);
@@ -6418,7 +6432,14 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     FillCombinerConstants(s, c);
     FillTextureConstants(s, stages, c);
     if (sh.fixed_transform) {
-        FillTransformConstants(s, fixed_wv, fixed_full, c);
+        if (bake_map) {
+            static const float kMapIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+            float map_wv[16], map_full[16];
+            ComputeFixedMatricesWorld(s, kMapIdentity, size, map_wv, map_full);
+            FillTransformConstants(s, map_wv, map_full, c);
+        } else {
+            FillTransformConstants(s, fixed_wv, fixed_full, c);
+        }
         FillLightConstants(s, sh.fk, c);
     }
     Alloc vc{};
@@ -6501,7 +6522,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (can_batch) {
         const uint32_t stride = a.buffers[0].stride;
         const uint32_t emit_verts = batch_4strip ? 6u : a.draw_count;
-        const bool match = batch_active_ && batch_pipe_ == pipe && batch_set_ == set &&
+        const bool match = batch_active_ && batch_bake_ == bake_map &&
+                           batch_pipe_ == pipe && batch_set_ == set &&
                            batch_vc_ == vc.off && batch_dc_ == dc.off &&
                            batch_rt_att_ == rt_att && batch_ds_att_ == ds_att && batch_rt_res_ == rt_res &&
                            batch_vp_w_ == W && batch_vp_h_ == H &&
@@ -6529,6 +6551,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             std::memcpy(batch_bf_, bf, sizeof(bf));
             batch_stencil_ = sref;
             batch_stride_ = stride;
+            batch_bake_ = bake_map;
             batch_verts_ = 0;
         } else {
             ++perf_batch_merged_;
@@ -6554,6 +6577,22 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             std::memcpy(dst_v + 3u * stride, src_v + 2u * stride, stride);
             std::memcpy(dst_v + 4u * stride, src_v + 1u * stride, stride);
             std::memcpy(dst_v + 5u * stride, src_v + 3u * stride, stride);
+            if (bake_map) {
+                auto bake_pos = [&](uint8_t* v) {
+                    float px, py, pz;
+                    std::memcpy(&px, v + 0, 4);
+                    std::memcpy(&py, v + 4, 4);
+                    std::memcpy(&pz, v + 8, 4);
+                    const float* m = map_world;
+                    const float nx = px * m[0] + py * m[4] + pz * m[8] + m[12];
+                    const float ny = px * m[1] + py * m[5] + pz * m[9] + m[13];
+                    const float nz = px * m[2] + py * m[6] + pz * m[10] + m[14];
+                    std::memcpy(v + 0, &nx, 4);
+                    std::memcpy(v + 4, &ny, 4);
+                    std::memcpy(v + 8, &nz, 4);
+                };
+                for (uint32_t vi = 0; vi < 6u; ++vi) bake_pos(dst_v + size_t(vi) * stride);
+            }
         } else {
             std::memcpy(dst_v, src_v, add_bytes);
         }

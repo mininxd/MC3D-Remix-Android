@@ -30,6 +30,7 @@ struct Options {
     uint32_t anti_aliasing = 0;  // 0 Off, 1 FXAA, 2 MSAA, 4 SSAA
     uint32_t volumetric = 0;     // 0 Off, 1 Low, 2 High
     uint32_t draw_distance = 1;
+    bool map_sprite_batch = true;  // bake the fullscreen city-map sprite world transform into vertices so marker quads batch
     bool dynamic_resolution = false;
     bool frameskip = false;       // auto frameskip targeting 30 FPS when FPS drops below 30
     uint32_t dynamic_target_fps = 60;

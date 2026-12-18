@@ -72,6 +72,7 @@ void Load(const void* table) {
         static_cast<uint32_t>(t["online_name_size"].value_or(int64_t(o.online_name_size))), 1u, 10u);
     o.online_player_limit = std::clamp<uint32_t>(
         static_cast<uint32_t>(t["online_player_limit"].value_or(int64_t(o.online_player_limit))), 2u, 32u);
+    o.map_sprite_batch = t["map_sprite_batch"].value_or(o.map_sprite_batch);
     o.online_dynamic_lod = t["online_dynamic_lod"].value_or(o.online_dynamic_lod);
     o.online_ghost_mode = t["online_ghost_mode"].value_or(o.online_ghost_mode);
     o.beta_features = t["beta_features"].value_or(o.beta_features);
@@ -119,6 +120,7 @@ void Save(void* table) {
     t.insert("left_stick_sensitivity", double(o.left_sensitivity));
     t.insert("right_stick_sensitivity", double(o.right_sensitivity));
     t.insert("language", o.language);
+    t.insert("map_sprite_batch", o.map_sprite_batch);
     t.insert("online_mode", o.online_mode);
     t.insert("online_show_names", o.online_show_names);
     t.insert("online_show_mods", o.online_show_mods);
