@@ -88,6 +88,7 @@ extern "C" void sub_000C3E70(X86Context& ctx, uint8_t* base) {
 // 6c. Full City Map outer renderers -> exempt map tiles/markers from 3D world skip.
 extern "C" void __imp__sub_000C4530(X86Context& ctx, uint8_t* base);
 extern "C" void sub_000C4530(X86Context& ctx, uint8_t* base) {
+    game::cheats::NoteCityMapRendered();
     game::aspect_fix::ScopedCityMapDraw map_guard;
     __imp__sub_000C4530(ctx, base);
 }

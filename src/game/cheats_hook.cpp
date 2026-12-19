@@ -194,6 +194,9 @@ constexpr uint32_t kVehicleListCountAddr = 0x00557EB4u;
 
 std::atomic<uint32_t> g_full_map_obj{0};
 std::atomic<bool> g_full_map_open{false};
+// Timestamp of the last Full City Map renderer call (sub_000C4530). The map can be opened through paths that do
+// not call NavSys::SetOpen (e.g. the touch Back-button shortcut), so this renderer latch is the reliable signal.
+std::atomic<uint64_t> g_city_map_render_ms{0};
 std::atomic<uint32_t> g_button_prompts_table_va{0};
 std::atomic<uint64_t> g_flash_challenge_ms{0};
 extern std::atomic<bool> g_online_cruise_active;
@@ -1387,6 +1390,10 @@ uint64_t SteadyNowMs() {
     return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(since).count()) + 1u;
 }
 
+void NoteCityMapRendered() {
+    g_city_map_render_ms.store(SteadyNowMs(), std::memory_order_relaxed);
+}
+
 bool IsUnskippableMovieName(const std::string& raw_name) {
     if (raw_name.empty()) return false;
     const size_t slash = raw_name.find_last_of("\\/");
@@ -1472,6 +1479,16 @@ void UpdateTouchTelemetry() {
         }
     } else if (app_state != 0x02u && app_state != 0x03u) {
         game::cheats::g_full_map_open.store(false, std::memory_order_relaxed);
+    }
+
+    // Renderer latch: sub_000C4530 (Full City Map outer renderer) runs every frame while the map is up, including
+    // paths that never call NavSys::SetOpen. Treat a recent map render as the map being open so the 3D world is
+    // skipped and the map sprite batch applies. Expires shortly after the map closes.
+    if (!in_city_map && (app_state == 0x02u || app_state == 0x03u)) {
+        const uint64_t map_render_ms = game::cheats::g_city_map_render_ms.load(std::memory_order_relaxed);
+        if (map_render_ms != 0u && now_ms >= map_render_ms && (now_ms - map_render_ms) < 250u) {
+            in_city_map = true;
+        }
     }
 
     // Verified from default.xbe jump table @ 0x0001FEDC:

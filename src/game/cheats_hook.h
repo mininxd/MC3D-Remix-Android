@@ -23,6 +23,7 @@ bool BetaFeaturesActive();
 void SyncPersistedBetaCheat();
 bool IsOnlineCruiseActive();
 bool ShouldSkipOnlineRemoteGlowDraw();
+void NoteCityMapRendered();
 std::string ActiveSaveName();
 std::string EffectiveOnlineNickname();
 bool HasGameplayCheatsActive();
