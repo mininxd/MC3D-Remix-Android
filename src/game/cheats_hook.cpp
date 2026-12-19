@@ -197,6 +197,9 @@ std::atomic<bool> g_full_map_open{false};
 // Timestamp of the last Full City Map renderer call (sub_000C4530). The map can be opened through paths that do
 // not call NavSys::SetOpen (e.g. the touch Back-button shortcut), so this renderer latch is the reliable signal.
 std::atomic<uint64_t> g_city_map_render_ms{0};
+// The renderer latch may only be trusted while a map session is open. NavSys::SetOpen(false) clears this so a
+// closing map's fade-out frames no longer suppress the 3D world (which used to leave the screen blank).
+std::atomic<bool> g_city_map_latch_enabled{true};
 std::atomic<uint32_t> g_button_prompts_table_va{0};
 std::atomic<uint64_t> g_flash_challenge_ms{0};
 extern std::atomic<bool> g_online_cruise_active;
@@ -1483,8 +1486,10 @@ void UpdateTouchTelemetry() {
 
     // Renderer latch: sub_000C4530 (Full City Map outer renderer) runs every frame while the map is up, including
     // paths that never call NavSys::SetOpen. Treat a recent map render as the map being open so the 3D world is
-    // skipped and the map sprite batch applies. Expires shortly after the map closes.
-    if (!in_city_map && (app_state == 0x02u || app_state == 0x03u)) {
+    // skipped and the map sprite batch applies. Disabled as soon as NavSys::SetOpen(false) fires so the map's
+    // close fade does not keep the world hidden.
+    if (!in_city_map && (app_state == 0x02u || app_state == 0x03u) &&
+        game::cheats::g_city_map_latch_enabled.load(std::memory_order_relaxed)) {
         const uint64_t map_render_ms = game::cheats::g_city_map_render_ms.load(std::memory_order_relaxed);
         if (map_render_ms != 0u && now_ms >= map_render_ms && (now_ms - map_render_ms) < 250u) {
             in_city_map = true;
@@ -7458,6 +7463,11 @@ X86_FUNC(sub_000B2F80) {
         game::cheats::g_full_map_obj.store(nav_mgr, std::memory_order_relaxed);
         game::cheats::g_full_map_open.store(open, std::memory_order_relaxed);
     }
+    // Closing (SetOpen(false)) must end the world-skip at once. The map keeps compositing its ~1s close fade
+    // afterwards, and while the renderer latch stayed armed that fade kept the 3D world hidden -> blank screen.
+    // Opening re-arms the latch; the renderer latch then handles open paths that skip this call.
+    game::cheats::g_city_map_latch_enabled.store(open, std::memory_order_relaxed);
+    if (!open) game::cheats::g_city_map_render_ms.store(0u, std::memory_order_relaxed);
     __imp__sub_000B2F80(ctx, base);
 }
 

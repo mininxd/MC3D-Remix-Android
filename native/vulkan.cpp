@@ -3173,6 +3173,11 @@ private:
     uint64_t map_2d_verts_ = 0;
     uint32_t map_draws_ = 0;
     uint32_t map_frame_streak_ = 0;
+    // CityMap hitch diagnostics: per-frame present interval stats while the fullscreen map is up.
+    uint32_t map_perf_frames_ = 0;
+    double map_perf_ms_sum_ = 0.0;
+    float map_perf_worst_ms_ = 0.0f;
+    uint32_t map_perf_hitches_ = 0;  // frames slower than 40 ms (below the ~30 fps vsync budget)
     double fps_ = 0;
     float ema_frame_ms_ = 16.67f;
     std::chrono::steady_clock::time_point last_present_t_ = std::chrono::steady_clock::now();
@@ -8168,8 +8173,34 @@ void VulkanBackend::Present(const Surface& front) {
                  (unsigned long long)frame_verts_, (unsigned long long)map_3d_verts_,
                  (unsigned long long)map_2d_verts_, map_draws_, frame_culled_);
         }
+        // Frame-interval stats while the map is up: a high average FPS can still hide hitches that make map
+        // panning feel laggy, so report worst-case intervals and how many frames blew the ~30 fps budget.
+        if (raw_frame_ms > 0.2f && raw_frame_ms < 2000.0f) {
+            ++map_perf_frames_;
+            map_perf_ms_sum_ += raw_frame_ms;
+            if (raw_frame_ms > map_perf_worst_ms_) map_perf_worst_ms_ = raw_frame_ms;
+            if (raw_frame_ms > 40.0f) ++map_perf_hitches_;
+            if (map_perf_frames_ >= 150u) {
+                LOGI("[INFO] CityMap perf: frames=%u avg=%.1fms worst=%.1fms hitches>40ms=%u draws=%u",
+                     map_perf_frames_, float(map_perf_ms_sum_ / map_perf_frames_), map_perf_worst_ms_,
+                     map_perf_hitches_, frame_draws_);
+                map_perf_frames_ = 0;
+                map_perf_ms_sum_ = 0.0;
+                map_perf_worst_ms_ = 0.0f;
+                map_perf_hitches_ = 0;
+            }
+        }
     } else {
         map_frame_streak_ = 0;
+        if (map_perf_frames_ >= 20u) {
+            LOGI("[INFO] CityMap perf: frames=%u avg=%.1fms worst=%.1fms hitches>40ms=%u draws=%u (on close)",
+                 map_perf_frames_, float(map_perf_ms_sum_ / map_perf_frames_), map_perf_worst_ms_,
+                 map_perf_hitches_, frame_draws_);
+        }
+        map_perf_frames_ = 0;
+        map_perf_ms_sum_ = 0.0;
+        map_perf_worst_ms_ = 0.0f;
+        map_perf_hitches_ = 0;
     }
     if (game::Opt().debug_logging) {
         game::objlog::BumpRenderStat(game::objlog::RenderStat::VkDraws, frame_draws_);
