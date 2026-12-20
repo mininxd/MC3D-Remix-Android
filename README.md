@@ -48,6 +48,32 @@ The game's x86 code in `default.xbe` (Microsoft XDK 5849) is statically recompil
 
 ---
 
+## Modding SDK
+
+Open **Advanced Options → Mods** from the Main Menu to manage installed mods, toggle them on/off, rescan storage, or switch to the **Vulkan Driver** tab.
+
+Mods are installed under `mc3dr/mods/<mod name>/` on device storage (for example, the auto-seeded sample mod at `mc3dr/mods/hello world/` which adds a **Hello World** button to the Main Menu):
+
+```json
+{
+  "mod_name": "Hello World",
+  "description": "Sample test mod that adds a Hello World button to the Main Menu.",
+  "author": "MC3DR Team",
+  "version": "1.0.0",
+  "main_menu_buttons": [
+    {
+      "label": "Hello World",
+      "title": "Hello World",
+      "message": "Hello from mc3dr/mods/hello world! The Modding SDK is working."
+    }
+  ]
+}
+```
+
+Mods can add Main Menu buttons (`main_menu_buttons`), override disc assets such as cars, textures, tuning, UI, or audio (`override/`), and tune vehicle/race multipliers (`car_tweaks`). See [mods/README.md](mods/README.md) for the full Modding SDK specification, load ordering, and examples.
+
+---
+
 ## Architecture
 
 ```text

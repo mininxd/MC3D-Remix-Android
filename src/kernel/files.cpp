@@ -7,6 +7,7 @@
 #include <map>
 #include <unordered_map>
 
+#include "game/mod_sdk.h"
 #include "kernel/disc.h"
 #include "kernel/kernel.h"
 #include "kernel/exports.h"
@@ -242,21 +243,24 @@ std::string ReadCString(uint32_t va, size_t max) {
 }
 
 void MountDefaults(const std::string& game_dir, const std::string& data_dir) {
-    std::lock_guard<std::mutex> lock(g_links_lock);
-    fs::path d = data_dir;
-    g_devices[kCdRom] = game_dir;
-    g_devices["\\DEVICE\\HARDDISK0\\PARTITION1"] = d / "E";
-    g_devices["\\DEVICE\\HARDDISK0\\PARTITION2"] = d / "C";
-    g_devices["\\DEVICE\\HARDDISK0\\PARTITION3"] = d / "X";
-    g_devices["\\DEVICE\\HARDDISK0\\PARTITION4"] = d / "Y";
-    g_devices["\\DEVICE\\HARDDISK0\\PARTITION5"] = d / "Z";
-    for (auto& [k, v] : g_devices) {
-        std::error_code ec;
-        fs::create_directories(v, ec);
+    {
+        std::lock_guard<std::mutex> lock(g_links_lock);
+        fs::path d = data_dir;
+        g_devices[kCdRom] = game_dir;
+        g_devices["\\DEVICE\\HARDDISK0\\PARTITION1"] = d / "E";
+        g_devices["\\DEVICE\\HARDDISK0\\PARTITION2"] = d / "C";
+        g_devices["\\DEVICE\\HARDDISK0\\PARTITION3"] = d / "X";
+        g_devices["\\DEVICE\\HARDDISK0\\PARTITION4"] = d / "Y";
+        g_devices["\\DEVICE\\HARDDISK0\\PARTITION5"] = d / "Z";
+        for (auto& [k, v] : g_devices) {
+            std::error_code ec;
+            fs::create_directories(v, ec);
+        }
+        g_links["\\??\\D:"] = "\\Device\\CdRom0";
+        const Disc* disc = MountedDisc();
+        LOGI("files: D: is %s, hard disk under %s", disc ? disc->Path().string().c_str() : game_dir.c_str(), data_dir.c_str());
     }
-    g_links["\\??\\D:"] = "\\Device\\CdRom0";
-    const Disc* disc = MountedDisc();
-    LOGI("files: D: is %s, hard disk under %s", disc ? disc->Path().string().c_str() : game_dir.c_str(), data_dir.c_str());
+    game::mods::Init();
 }
 
 bool CreateSymbolicLink(const std::string& link, const std::string& target) {
@@ -322,8 +326,13 @@ Target Resolve(const std::string& xbox_path, uint32_t root_handle) {
     // no Xbox name holds ':', and fs::path would take "D:" as a host drive
     for (auto& part : parts)
         if (part.find(':') != std::string::npos) return {};
-    if (best->first == kCdRom)
+    if (best->first == kCdRom) {
+        const std::string mod_override = game::mods::ResolveAssetOverride(parts);
+        if (!mod_override.empty()) {
+            return {mod_override, false, nullptr};
+        }
         if (const Disc* disc = MountedDisc()) return {{}, true, disc->Find(parts)};
+    }
     return {MatchCase(best->second, parts).string()};
 }
 

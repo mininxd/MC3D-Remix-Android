@@ -15,6 +15,7 @@
 #include "cpu/x86_ops.h"
 #include "game/cheats_hook.h"
 #include "game/guest_mem_safe.h"
+#include "game/mod_sdk.h"
 #include "kernel/memory.h"
 
 namespace host {
@@ -102,6 +103,8 @@ constexpr uint32_t kActionServerStatus = 0x7F50u;
 constexpr uint32_t kActionOnlineOptions = 0x7F51u;
 constexpr uint32_t kActionVerifyFiles = 0x7F52u;
 constexpr uint32_t kActionAdvancedOptions = 0x7F53u;
+constexpr uint32_t kActionModBase = 0x7F80u;
+constexpr uint32_t kMaxModButtons = 16u;
 constexpr uint32_t kFnMenuAction = 0x00163830u;
 constexpr uint32_t kFnSettingCallback = 0x0018DB10u;
 constexpr uint32_t kFnAudioOptionCallback = 0x0018F0B0u;
@@ -1021,10 +1024,17 @@ extern "C" void sub_00348D70(X86Context& ctx, uint8_t* base) {
     if (g_in_main_menu_populate && !g_inserted_advanced_options &&
         g_mm_options_handle != 0u && handle == g_mm_options_handle) {
         g_mm_options_handle = 0u;
-        if (game::cheats::BetaFeaturesActive() && g_mm_options_list_va && g_mm_options_owner_va) {
+        if (g_mm_options_list_va && g_mm_options_owner_va) {
             AppendRootOptionItem(ctx, base, g_mm_options_list_va, g_mm_options_owner_va,
                                  kActionAdvancedOptions, "Advanced Options");
             g_main_menu_shift += 1u;
+            const auto mod_buttons = game::mods::GetMainMenuButtons();
+            for (size_t i = 0; i < mod_buttons.size() && i < kMaxModButtons; ++i) {
+                AppendRootOptionItem(ctx, base, g_mm_options_list_va, g_mm_options_owner_va,
+                                     kActionModBase + static_cast<uint32_t>(i),
+                                     mod_buttons[i].label.c_str());
+                g_main_menu_shift += 1u;
+            }
             g_inserted_advanced_options = true;
         }
     }
@@ -1222,7 +1232,12 @@ extern "C" void sub_00163830(X86Context& ctx, uint8_t* base) {
     const uint32_t action = game::safe_mem::Read32(ctx.esp + 4u, 0u);
     if (action == kActionAdvancedOptions) {
         host::OpenAdvancedOptions();
-        LOGI("[OK] options_menu: opening native Vulkan Advanced Options overlay");
+        LOGI("[OK] options_menu: opening Advanced Options overlay");
+        ctx.esp += 8u;  // __thiscall ret 0x04
+        return;
+    }
+    if (action >= kActionModBase && action < kActionModBase + kMaxModButtons) {
+        game::mods::TriggerMainMenuButton(static_cast<size_t>(action - kActionModBase));
         ctx.esp += 8u;  // __thiscall ret 0x04
         return;
     }

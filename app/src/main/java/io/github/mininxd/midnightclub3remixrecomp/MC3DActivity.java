@@ -111,6 +111,9 @@ public class MC3DActivity extends SDLActivity {
     public static native void nativeClearCustomDriver();
     public static native boolean nativeSavePendingDriverConfig();
     public static native void nativeOnAdvancedOptionsClosed();
+    public static native String nativeGetModsJson();
+    public static native boolean nativeSetModEnabled(String folder, boolean enabled);
+    public static native void nativeReloadMods();
 
     private static void recordJavaCrash(Thread thread, Throwable throwable) {
         StringBuilder sb = new StringBuilder();
@@ -219,7 +222,7 @@ public class MC3DActivity extends SDLActivity {
         UpdateChecker.setStartupCheck(this, on);
     }
 
-    // Called via JNI from Main Menu "Advanced Options" (betaver-gated) to mount Miuix Compose overlay
+    // Called via JNI from Main Menu "Advanced Options" to mount Miuix Compose overlay
     public void openAdvancedOptions() {
         runOnUiThread(() -> {
             try {
@@ -240,6 +243,28 @@ public class MC3DActivity extends SDLActivity {
                     nativeOnAdvancedOptionsClosed();
                 } catch (Throwable ignored) {
                 }
+            }
+        });
+    }
+
+    // Called via JNI from a mod's Main Menu button (e.g. "Hello World")
+    public void showModDialog(String title, String message) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            try {
+                if (!mBrokenLibraries) {
+                    try {
+                        nativeLooseRelease();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        .setTitle(title != null && !title.isEmpty() ? title : "Mod")
+                        .setMessage(message != null ? message : "")
+                        .setPositiveButton("OK", null)
+                        .show();
+            } catch (Throwable t) {
+                Log.w("MC3DR_Mods", "showModDialog failed: " + t);
             }
         });
     }

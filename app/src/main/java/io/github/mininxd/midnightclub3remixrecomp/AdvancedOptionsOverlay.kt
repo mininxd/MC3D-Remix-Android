@@ -59,6 +59,7 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import org.json.JSONArray
 import org.json.JSONObject
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.BasicComponentDefaults
@@ -79,6 +80,64 @@ import top.yukonga.miuix.kmp.theme.darkColorScheme
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
+
+@Immutable
+private data class ModEntryUi(
+    val folder: String,
+    val modName: String,
+    val description: String,
+    val author: String,
+    val version: String,
+    val loadOrder: Int,
+    val enabled: Boolean,
+    val overrideCount: Int,
+    val menuButtonCount: Int,
+    val hasCarTweaks: Boolean,
+)
+
+@Immutable
+private data class ModsStatusUi(
+    val modsDir: String = "/storage/emulated/0/mc3dr/mods",
+    val pendingRestart: Boolean = false,
+    val mods: List<ModEntryUi> = emptyList(),
+)
+
+private fun loadModsStatus(): ModsStatusUi {
+    return try {
+        val raw = MC3DActivity.nativeGetModsJson()
+        if (raw.isNullOrBlank()) return ModsStatusUi()
+        val o = JSONObject(raw)
+        val arr = o.optJSONArray("mods") ?: JSONArray()
+        val list = ArrayList<ModEntryUi>(arr.length())
+        for (i in 0 until arr.length()) {
+            val m = arr.optJSONObject(i) ?: continue
+            val folder = m.optString("folder", "")
+            if (folder.isBlank()) continue
+            list.add(
+                ModEntryUi(
+                    folder = folder,
+                    modName = m.optString("modName", folder).ifBlank { folder },
+                    description = m.optString("description", ""),
+                    author = m.optString("author", "Unknown").ifBlank { "Unknown" },
+                    version = m.optString("version", "1.0.0").ifBlank { "1.0.0" },
+                    loadOrder = m.optInt("loadOrder", 100),
+                    enabled = m.optBoolean("enabled", true),
+                    overrideCount = m.optInt("overrideCount", 0),
+                    menuButtonCount = m.optInt("menuButtonCount", 0),
+                    hasCarTweaks = m.optBoolean("hasCarTweaks", false),
+                ),
+            )
+        }
+        ModsStatusUi(
+            modsDir = o.optString("modsDir", "/storage/emulated/0/mc3dr/mods")
+                .ifBlank { "/storage/emulated/0/mc3dr/mods" },
+            pendingRestart = o.optBoolean("pendingRestart", false),
+            mods = list,
+        )
+    } catch (_: Throwable) {
+        ModsStatusUi()
+    }
+}
 
 @Immutable
 private data class DriverStatusUi(
@@ -199,6 +258,7 @@ class AdvancedOptionsOverlay(private val activity: MC3DActivity) :
 
     private var composeView: ComposeView? = null
     private val statusState: MutableState<DriverStatusUi> = mutableStateOf(DriverStatusUi())
+    private val modsState: MutableState<ModsStatusUi> = mutableStateOf(ModsStatusUi())
     private val importingState: MutableState<Boolean> = mutableStateOf(false)
     private var attached = false
 
@@ -232,6 +292,7 @@ class AdvancedOptionsOverlay(private val activity: MC3DActivity) :
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
         if (composeView != null) {
             statusState.value = loadDriverStatus()
+            modsState.value = loadModsStatus()
         }
     }
 
@@ -259,6 +320,7 @@ class AdvancedOptionsOverlay(private val activity: MC3DActivity) :
     fun show(container: ViewGroup) {
         if (!attached) onCreate(null)
         statusState.value = loadDriverStatus()
+        modsState.value = loadModsStatus()
         importingState.value = false
 
         val existing = composeView
@@ -280,8 +342,17 @@ class AdvancedOptionsOverlay(private val activity: MC3DActivity) :
                 MiuixTheme(colors = darkColorScheme()) {
                     AdvancedOptionsOverlayContent(
                         status = statusState.value,
+                        modsStatus = modsState.value,
                         importing = importingState.value,
                         onRefresh = { statusState.value = loadDriverStatus() },
+                        onRefreshMods = {
+                            MC3DActivity.nativeReloadMods()
+                            modsState.value = loadModsStatus()
+                        },
+                        onToggleMod = { folder, enabled ->
+                            MC3DActivity.nativeSetModEnabled(folder, enabled)
+                            modsState.value = loadModsStatus()
+                        },
                         onPickZip = {
                             importingState.value = true
                             activity.pickCustomDriverZip()
@@ -333,36 +404,71 @@ class AdvancedOptionsOverlay(private val activity: MC3DActivity) :
 }
 
 @Composable
+private fun ModTagChip(text: String, bg: Color, fg: Color) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(bg)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    ) {
+        Text(
+            text = text,
+            color = fg,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
 private fun AdvancedOptionsOverlayContent(
     status: DriverStatusUi,
+    modsStatus: ModsStatusUi,
     importing: Boolean,
     onRefresh: () -> Unit,
+    onRefreshMods: () -> Unit,
+    onToggleMod: (String, Boolean) -> Unit,
     onPickZip: () -> Unit,
     onApplyAndRestart: () -> Unit,
     onClose: () -> Unit,
 ) {
+    var activeTab by remember { mutableStateOf("mods") }
     val showDeleteDialog = remember { mutableStateOf(false) }
     val showLogDialog = remember { mutableStateOf(false) }
     var logContent by remember { mutableStateOf("") }
 
+    val enabledModCount = modsStatus.mods.count { it.enabled }
     val badgeText: String
     val badgeBg: Color
     val badgeFg: Color
-    when {
-        status.activeIsCustom -> {
-            badgeText = "Custom Active"
+    if (activeTab == "mods") {
+        if (enabledModCount > 0) {
+            badgeText = "$enabledModCount Active"
             badgeBg = Color(0xFF1A3A2A)
             badgeFg = Color(0xFF5CE69A)
-        }
-        status.customLoadFailed || status.autoFallbackCrashGuard -> {
-            badgeText = "Fallback Stock"
-            badgeBg = Color(0xFF3E2D12)
-            badgeFg = Color(0xFFFFCA58)
-        }
-        else -> {
-            badgeText = "System Stock"
+        } else {
+            badgeText = "${modsStatus.mods.size} Installed"
             badgeBg = Color(0xFF232C3B)
             badgeFg = Color(0xFF8AB8FF)
+        }
+    } else {
+        when {
+            status.activeIsCustom -> {
+                badgeText = "Custom Active"
+                badgeBg = Color(0xFF1A3A2A)
+                badgeFg = Color(0xFF5CE69A)
+            }
+            status.customLoadFailed || status.autoFallbackCrashGuard -> {
+                badgeText = "Fallback Stock"
+                badgeBg = Color(0xFF3E2D12)
+                badgeFg = Color(0xFFFFCA58)
+            }
+            else -> {
+                badgeText = "System Stock"
+                badgeBg = Color(0xFF232C3B)
+                badgeFg = Color(0xFF8AB8FF)
+            }
         }
     }
 
@@ -433,15 +539,207 @@ private fun AdvancedOptionsOverlayContent(
                     )
                 },
             ) { innerPadding ->
-                BoxWithConstraints(
+                Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
                         .padding(horizontal = 16.dp),
                 ) {
-                    val twoColumn = maxWidth >= 600.dp
+                    // Clean 2-tab segmented switcher: Mods (default) | Vulkan Driver
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp, bottom = 10.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color.White.copy(alpha = 0.06f))
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val tabs = listOf(
+                            "mods" to "Mods",
+                            "driver" to "Vulkan Driver",
+                        )
+                        tabs.forEach { (id, label) ->
+                            val selected = activeTab == id
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(
+                                        if (selected) MiuixTheme.colorScheme.primary else Color.Transparent,
+                                    )
+                                    .clickable { activeTab = id }
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (selected) Color.White else MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
 
-                    val driverControlsColumn: @Composable (Modifier) -> Unit = { colModifier ->
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    ) {
+                        val twoColumn = maxWidth >= 600.dp
+
+                        val modsListColumn: @Composable (Modifier) -> Unit = { colModifier ->
+                            Column(modifier = colModifier) {
+                                SmallTitle(
+                                    text = "INSTALLED MODS (${modsStatus.mods.size})",
+                                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                )
+                                if (modsStatus.mods.isEmpty()) {
+                                    Card(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        insideMargin = PaddingValues(18.dp),
+                                    ) {
+                                        Text(
+                                            text = "No mods installed",
+                                            color = MiuixTheme.colorScheme.onSurface,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        Text(
+                                            text = "Place a mod folder containing mod_data.json inside:\n${modsStatus.modsDir}/<mod name>/",
+                                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                            fontSize = 14.sp,
+                                            lineHeight = 20.sp,
+                                        )
+                                    }
+                                } else {
+                                    Card(modifier = Modifier.fillMaxWidth()) {
+                                        modsStatus.mods.forEachIndexed { idx, mod ->
+                                            if (idx > 0) {
+                                                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                                            }
+                                            Column(modifier = Modifier.fillMaxWidth()) {
+                                                SuperSwitch(
+                                                    checked = mod.enabled,
+                                                    onCheckedChange = { enabled ->
+                                                        onToggleMod(mod.folder, enabled)
+                                                    },
+                                                    title = "${mod.modName}  v${mod.version}",
+                                                    summary = buildString {
+                                                        append("by ").append(mod.author)
+                                                        if (mod.description.isNotBlank()) {
+                                                            append('\n').append(mod.description)
+                                                        }
+                                                    },
+                                                )
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                ) {
+                                                    ModTagChip(
+                                                        text = mod.folder,
+                                                        bg = Color.White.copy(alpha = 0.08f),
+                                                        fg = Color(0xFFD0D6E2),
+                                                    )
+                                                    if (mod.menuButtonCount > 0) {
+                                                        ModTagChip(
+                                                            text = "Main Menu",
+                                                            bg = Color(0xFF1D3554),
+                                                            fg = Color(0xFF8AB8FF),
+                                                        )
+                                                    }
+                                                    if (mod.overrideCount > 0) {
+                                                        val label = if (mod.overrideCount == 1) "1 override" else "${mod.overrideCount} overrides"
+                                                        ModTagChip(
+                                                            text = label,
+                                                            bg = Color(0xFF1A3A2A),
+                                                            fg = Color(0xFF5CE69A),
+                                                        )
+                                                    }
+                                                    if (mod.hasCarTweaks) {
+                                                        ModTagChip(
+                                                            text = "Car Tweaks",
+                                                            bg = Color(0xFF3E2D12),
+                                                            fg = Color(0xFFFFCA58),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(16.dp))
+                            }
+                        }
+
+                        val modsInfoColumn: @Composable (Modifier) -> Unit = { colModifier ->
+                            Column(modifier = colModifier) {
+                                SmallTitle(
+                                    text = "MODS FOLDER & ACTIONS",
+                                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                )
+                                Card(modifier = Modifier.fillMaxWidth()) {
+                                    BasicComponent(
+                                        title = "Install Path",
+                                        summary = "${modsStatus.modsDir}/<mod name>/mod_data.json",
+                                    )
+                                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                                    BasicComponent(
+                                        title = "Asset Overrides & Tweaks",
+                                        summary = "Add an override/ folder to replace cars, textures, tuning, UI, or audio. See mods/README.md for the Modding SDK.",
+                                    )
+                                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                                    SuperArrow(
+                                        title = "Rescan Mods Folder",
+                                        summary = "Reloads mod_data.json manifests and override index from storage",
+                                        rightText = "Refresh",
+                                        onClick = onRefreshMods,
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.height(12.dp))
+
+                                SmallTitle(
+                                    text = "APPLY & RESTART",
+                                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                )
+                                Card(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    insideMargin = PaddingValues(16.dp),
+                                ) {
+                                    Text(
+                                        text = if (modsStatus.pendingRestart) {
+                                            "Mod state changed — tap Apply & Restart to reload Main Menu buttons and asset overrides."
+                                        } else {
+                                            "Main Menu buttons and car overrides load cleanly on startup. Toggling a mod saves a .disabled marker inside its folder."
+                                        },
+                                        color = if (modsStatus.pendingRestart) Color(0xFFFFCA58) else MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                        fontSize = 14.sp,
+                                        lineHeight = 20.sp,
+                                    )
+                                    Spacer(modifier = Modifier.height(14.dp))
+                                    TextButton(
+                                        text = if (modsStatus.pendingRestart) "Apply & Restart *" else "Apply & Restart",
+                                        onClick = onApplyAndRestart,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        minHeight = 48.dp,
+                                        colors = if (modsStatus.pendingRestart) {
+                                            ButtonDefaults.textButtonColorsPrimary()
+                                        } else {
+                                            ButtonDefaults.textButtonColors()
+                                        },
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(16.dp))
+                            }
+                        }
+
+                        val driverControlsColumn: @Composable (Modifier) -> Unit = { colModifier ->
                         Column(modifier = colModifier) {
                             SmallTitle(
                                 text = "VULKAN DRIVER",
@@ -636,30 +934,60 @@ private fun AdvancedOptionsOverlayContent(
                         }
                     }
 
-                    if (twoColumn) {
-                        Row(
-                            modifier = Modifier.fillMaxSize(),
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                            driverControlsColumn(
-                                Modifier
-                                    .weight(1.05f)
-                                    .verticalScroll(rememberScrollState()),
-                            )
-                            diagnosticsColumn(
-                                Modifier
-                                    .weight(0.95f)
-                                    .verticalScroll(rememberScrollState()),
-                            )
-                        }
-                    } else {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .verticalScroll(rememberScrollState()),
-                        ) {
-                            driverControlsColumn(Modifier.fillMaxWidth())
-                            diagnosticsColumn(Modifier.fillMaxWidth())
+                        if (activeTab == "mods") {
+                            if (twoColumn) {
+                                Row(
+                                    modifier = Modifier.fillMaxSize(),
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                ) {
+                                    modsListColumn(
+                                        Modifier
+                                            .weight(1.1f)
+                                            .verticalScroll(rememberScrollState()),
+                                    )
+                                    modsInfoColumn(
+                                        Modifier
+                                            .weight(0.9f)
+                                            .verticalScroll(rememberScrollState()),
+                                    )
+                                }
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(rememberScrollState()),
+                                ) {
+                                    modsListColumn(Modifier.fillMaxWidth())
+                                    modsInfoColumn(Modifier.fillMaxWidth())
+                                }
+                            }
+                        } else {
+                            if (twoColumn) {
+                                Row(
+                                    modifier = Modifier.fillMaxSize(),
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                ) {
+                                    driverControlsColumn(
+                                        Modifier
+                                            .weight(1.05f)
+                                            .verticalScroll(rememberScrollState()),
+                                    )
+                                    diagnosticsColumn(
+                                        Modifier
+                                            .weight(0.95f)
+                                            .verticalScroll(rememberScrollState()),
+                                    )
+                                }
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(rememberScrollState()),
+                                ) {
+                                    driverControlsColumn(Modifier.fillMaxWidth())
+                                    diagnosticsColumn(Modifier.fillMaxWidth())
+                                }
+                            }
                         }
                     }
                 }

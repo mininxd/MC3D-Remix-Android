@@ -93,13 +93,14 @@ void SetVerifyScreenOpen(bool open);
 bool IsVerifyScreenOpen();
 VerifyStatusSnapshot GetVerifyStatus();
 
-// Miuix Compose Advanced Options activity (betaver-gated Main Menu entry) + custom Vulkan driver actions
+// Miuix Compose Advanced Options overlay (Mods & Vulkan Driver manager)
 void OpenAdvancedOptions();
 void CloseAdvancedOptions();
 bool IsAdvancedOptionsOpen();
 void OpenAdvancedOptionsActivity();
 void PickCustomDriverZip();
 void RestartAppForDriver();
+void ShowModMessageDialog(const std::string& title, const std::string& message);
 
 }  // namespace host
 

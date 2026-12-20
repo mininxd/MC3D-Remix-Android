@@ -10,6 +10,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_system.h>
 
+#include "game/mod_sdk.h"
 #include "host.h"
 
 namespace host {
@@ -158,7 +159,39 @@ void RestartAppForDriver() {
     WithActivity("restartAppForDriver", "()V", [](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m); });
 }
 
+void ShowModMessageDialog(const std::string& title, const std::string& message) {
+    WithActivity("showModDialog", "(Ljava/lang/String;Ljava/lang/String;)V",
+                 [&](JNIEnv* env, jobject a, jmethodID m) {
+                     jstring jt = env->NewStringUTF(title.c_str());
+                     jstring jm = env->NewStringUTF(message.c_str());
+                     env->CallVoidMethod(a, m, jt, jm);
+                     if (jt) env->DeleteLocalRef(jt);
+                     if (jm) env->DeleteLocalRef(jm);
+                 });
+}
+
 }  // namespace host
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeGetModsJson(JNIEnv* env, jclass) {
+    return env->NewStringUTF(game::mods::GetModsJson().c_str());
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeSetModEnabled(
+    JNIEnv* env, jclass, jstring jfolder, jboolean enabled) {
+    if (!jfolder) return JNI_FALSE;
+    const char* chars = env->GetStringUTFChars(jfolder, nullptr);
+    if (!chars) return JNI_FALSE;
+    const std::string folder(chars);
+    env->ReleaseStringUTFChars(jfolder, chars);
+    return game::mods::SetModEnabled(folder, enabled != JNI_FALSE) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeReloadMods(JNIEnv*, jclass) {
+    game::mods::Reload();
+}
 
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeOnVerifyProgress(

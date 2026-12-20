@@ -6,6 +6,7 @@
 #include "game/difficulty_profile.h"
 #include "game/guest_fmt.h"
 #include "game/guest_mem_safe.h"
+#include "game/mod_sdk.h"
 #include "game/object_logger.h"
 #include "game/touch_context.h"
 #include "kernel/kernel.h"
@@ -1919,8 +1920,10 @@ void UpdateSpecialRechargeForDifficulty(uint8_t* base) {
         return;
     }
     const uint32_t diff = game::Opt().ai_difficulty;
-    const float delta_factor = game::difficulty::SpecialRechargeDeltaFactor(diff);
-    if (delta_factor != 0.0f && sstate != 3 && player_car == g_prev_special_car) {
+    const float mod_sp = game::mods::HasCarTweaks() ? game::mods::SpecialRechargeMult() : 1.0f;
+    const float eff_rate = (1.0f + game::difficulty::SpecialRechargeDeltaFactor(diff)) * mod_sp;
+    const float delta_factor = eff_rate - 1.0f;
+    if (std::fabs(delta_factor) > 1e-4f && sstate != 3 && player_car == g_prev_special_car) {
         const float delta = sfill - g_prev_special_fill;
         if (delta > 0.0f && delta < 0.25f) {
             sfill = std::clamp(sfill + delta * delta_factor, 0.0f, 1.0f);
@@ -2043,7 +2046,8 @@ X86_FUNC(sub_00332460) {
 X86_EXTERN_FUNC(__imp__sub_001E4200);
 X86_FUNC(sub_001E4200) {
     const uint32_t diff = game::Opt().ai_difficulty;
-    if (diff == game::difficulty::kNormal) {
+    const bool has_mod_tweaks = game::mods::HasCarTweaks();
+    if (diff == game::difficulty::kNormal && !has_mod_tweaks) {
         __imp__sub_001E4200(ctx, base);
         return;
     }
@@ -2052,7 +2056,9 @@ X86_FUNC(sub_001E4200) {
     const uint32_t ratio_va = ctx.esp + 4u;
     float ratio = 1.0f;
     if (ReadGuestFloat(base, ratio_va, ratio) && std::isfinite(ratio)) {
-        WriteGuestFloat(base, ratio_va, game::difficulty::ScaleRatio(diff, ratio));
+        float scaled = game::difficulty::ScaleRatio(diff, ratio);
+        if (has_mod_tweaks) scaled = std::clamp(scaled * game::mods::AiRatioMult(), 0.10f, 5.00f);
+        WriteGuestFloat(base, ratio_va, scaled);
     }
 
     float orig_inc = 0.0f;
@@ -2083,7 +2089,8 @@ X86_FUNC(sub_001E4200) {
 X86_EXTERN_FUNC(__imp__sub_001E3260);
 X86_FUNC(sub_001E3260) {
     const uint32_t diff = game::Opt().ai_difficulty;
-    if (diff == game::difficulty::kNormal) {
+    const bool has_mod_tweaks = game::mods::HasCarTweaks();
+    if (diff == game::difficulty::kNormal && !has_mod_tweaks) {
         __imp__sub_001E3260(ctx, base);
         return;
     }
@@ -2093,7 +2100,9 @@ X86_FUNC(sub_001E3260) {
     bool saved_rb = false;
     if (mgr_va != 0u && ReadGuestFloat(base, mgr_va + 0x3Cu, orig_rb) && std::isfinite(orig_rb)) {
         saved_rb = true;
-        WriteGuestFloat(base, mgr_va + 0x3Cu, game::difficulty::ScaleRubberband(diff, orig_rb));
+        float scaled_rb = game::difficulty::ScaleRubberband(diff, orig_rb);
+        if (has_mod_tweaks) scaled_rb = std::clamp(scaled_rb * game::mods::RubberbandMult(), 0.0f, 2.0f);
+        WriteGuestFloat(base, mgr_va + 0x3Cu, scaled_rb);
     }
 
     __imp__sub_001E3260(ctx, base);

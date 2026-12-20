@@ -1,0 +1,13 @@
+{
+  "mod_name": "Hello World",
+  "description": "Sample test mod that adds a Hello World button to the Main Menu.",
+  "author": "MC3DR Team",
+  "version": "1.0.0",
+  "main_menu_buttons": [
+    {
+      "label": "Hello World",
+      "title": "Hello World",
+      "message": "Hello from mc3dr/mods/hello world! The Modding SDK is working."
+    }
+  ]
+}
