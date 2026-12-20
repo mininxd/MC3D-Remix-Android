@@ -4,6 +4,7 @@
 
 #include "common/options.h"
 #include "game/object_logger.h"
+#include "sound/car_audio_fix.h"
 #include "sound/sound.h"
 
 namespace sound {
@@ -249,19 +250,24 @@ Gains Levels(const Voice& v, const Place& at) {
     uint32_t step = v.channels == 1 ? 1 : 2;
     bool speakers = false;
     bool has_speaker_bins = false;
+    bool has_xtalk_bins = false;
+    bool has_i3dl2_send = false;
     // Track both whether speaker bins exist at all and whether any directional speaker bin is unmuted.
     // A voice whose directional speaker bins (FL/FR/C/BL/BR or speaker-copy 19..24) are all muted
-    // to -10000 must stay muted rather than falling back and blasting LFE (bin 3) or I3DL2 (bin 10)
-    // straight onto FrontLeft/FrontRight.
+    // to -10000 must stay muted rather than falling back and blasting LFE (bin 3) straight onto FL/FR.
     for (uint32_t s = 0; s < n; s++) {
         uint32_t b = bin[s];
         bool speaker = (b < 10 && b != 3) || (SpeakerCopy(b) && b != kSpeakerCopy + 3);
         has_speaker_bins |= speaker || b == 3 || b == kSpeakerCopy + 3;
         speakers |= speaker && v.bin_mb[b] > -10000;
+        has_xtalk_bins |= (b >= kCrosstalkFrontLeft && b <= kCrosstalkBackRight);
+        has_i3dl2_send |= (b == kI3dl2Send && v.bin_mb[b] > -2400);
     }
     Gains g;
     if (v.volume <= 0.0f || v.headroom <= 0.0f) return g;
     const float base_gain = v.volume * v.headroom;
+    const sound_car_fix::I3dl2FallbackState i3dl2_fb = sound_car_fix::EvaluateI3dl2Fallback(
+        v, bin, n, per, step, speakers, has_xtalk_bins, has_i3dl2_send, g_reverb.on);
     for (uint32_t c = 0; c < v.channels && c < 2; c++) {
         for (uint32_t s = c; s < per && s < n; s += step) {
             uint32_t b = bin[s];
@@ -271,9 +277,14 @@ Gains Levels(const Voice& v, const Place& at) {
             uint32_t r = RowOf(at, v, c, b);
             if (kSends >> b & 1) {
                 g.send[r] += std::ldexp(x, -g_bin_headroom[b]);
+                if (b == kI3dl2Send && i3dl2_fb.enabled) {
+                    const float dry = x * i3dl2_fb.scale;
+                    g.out[r][audio::FrontLeft] = std::max(g.out[r][audio::FrontLeft], dry);
+                    g.out[r][audio::FrontRight] = std::max(g.out[r][audio::FrontRight], dry);
+                }
                 continue;
             }
-            if (b > 9 && !SpeakerCopy(b)) continue;  // I3DL2 / unimplemented DSP send bins never leak dry
+            if (b > 9 && !SpeakerCopy(b)) continue;  // unimplemented DSP send bins never leak dry
             float* row = g.out[r];
             if (speakers || has_speaker_bins) {
                 PlaceBin(b, x, row);
@@ -285,11 +296,16 @@ Gains Levels(const Voice& v, const Place& at) {
         }
     }
     // a sound placed at NaN goes silent alone; its NaN gain would silence the whole mix
+    bool any_audible = false;
     for (uint32_t r = 0; r < kRows; r++) {
-        for (uint32_t o = 0; o < kOuts; o++)
+        for (uint32_t o = 0; o < kOuts; o++) {
             if (!std::isfinite(g.out[r][o])) g.out[r][o] = 0;
+            else if (g.out[r][o] > 0.0f) any_audible = true;
+        }
         if (!std::isfinite(g.send[r])) g.send[r] = 0;
+        else if (g.send[r] > 0.0f) any_audible = true;
     }
+    if (!any_audible) sound_car_fix::ReportMutedVoiceRT(v, bin, n);
     return g;
 }
 

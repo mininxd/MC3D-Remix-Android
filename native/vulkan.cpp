@@ -49,6 +49,7 @@
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 #include "surface_sync.h"
+#include "vk_present_perf.h"
 #include "vk_shader.h"
 
 namespace gpu {
@@ -2969,6 +2970,7 @@ private:
 
     VkSwapchainKHR swap_ = VK_NULL_HANDLE;
     VkFormat swap_fmt_ = VK_FORMAT_B8G8R8A8_UNORM;
+    VkPresentModeKHR present_mode_ = VK_PRESENT_MODE_FIFO_KHR;
     VkExtent2D swap_extent_{};
     VkSurfaceTransformFlagBitsKHR swap_pre_transform_ = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     uint32_t swap_rot_mode_ = 0u;
@@ -3605,14 +3607,8 @@ bool VulkanBackend::CreateSwapchain() {
     vkGetPhysicalDeviceSurfacePresentModesKHR(pd_, surface_, &pn, nullptr);
     std::vector<VkPresentModeKHR> modes(pn);
     vkGetPhysicalDeviceSurfacePresentModesKHR(pd_, surface_, &pn, modes.data());
-    VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
-    if (!vsync_ && !is_panvk_) {
-        for (VkPresentModeKHR m : {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR})
-            if (std::find(modes.begin(), modes.end(), m) != modes.end()) {
-                mode = m;
-                break;
-            }
-    }
+    VkPresentModeKHR mode = vk_perf::PickPresentMode(modes, vsync_, is_panvk_);
+    present_mode_ = mode;
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     ci.surface = surface_;
     // on screen, queued, drawing and recording: GPU bound, Acquire never waits for a vblank flip
@@ -4264,6 +4260,7 @@ void VulkanBackend::WaitValue(uint64_t v) {
         }
         if (target_fence != VK_NULL_HANDLE) {
             game::objlog::BumpRenderStat(game::objlog::RenderStat::VkWaitValBlocked);
+            vk_perf::RecordWaitValueBlocked();
             vkWaitForFences(dev_, 1, &target_fence, VK_TRUE, UINT64_MAX);
             std::lock_guard lock(fence_lock_);
             for (Pending& p : pending_) {
@@ -4281,6 +4278,7 @@ void VulkanBackend::WaitValue(uint64_t v) {
     wi.pSemaphores = &timeline_;
     wi.pValues = &v;
     game::objlog::BumpRenderStat(game::objlog::RenderStat::VkWaitValBlocked);
+    vk_perf::RecordWaitValueBlocked();
     wait_semaphores_(dev_, &wi, UINT64_MAX);
 }
 
@@ -4293,6 +4291,7 @@ void VulkanBackend::ResetFrame(Frame& f) {
     f.buffers.clear();
     constexpr size_t kMaxCachedFrameSets = 16384;
     if (f.total_sets >= kMaxCachedFrameSets) {
+        vk_perf::RecordPoolReset();
         for (VkDescriptorPool p : f.pools) vkResetDescriptorPool(dev_, p, 0);
         f.pool_at = 0;
         f.sets.clear();
@@ -4349,6 +4348,7 @@ void VulkanBackend::Submit(bool wait, bool present) {
     }
     f.value = signal;
     if (wait) {
+        if (!present) vk_perf::RecordMidSubmit();
         ResetFrame(f);
         vkResetCommandPool(dev_, f.pool, 0);
         Begin();
@@ -7230,6 +7230,7 @@ void VulkanBackend::ApplyScenePostFx() {
 
     if (!EnsurePostFxTargets(scene_rt_->w, scene_rt_->h)) return;
     game::objlog::BumpRenderStat(game::objlog::RenderStat::VkPostFxPasses);
+    vk_perf::RecordPostFxPass();
 
     EndRender();
     Transition(scene_rt_->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -7727,7 +7728,8 @@ void VulkanBackend::FlushPendingPromotes() {
     // never suffer mid-frame render-pass splits when city/map geometry streams in.
     // Relaxed pacing: cap staging bytes per frame (512 KiB, or 128 KiB after a heavy frame) so
     // collecting city geometry never causes frame-time spikes while still filling VRAM smoothly.
-    const VkDeviceSize max_promote_bytes = (last_raw_frame_ms_ > 28.0f) ? (512ull << 10) : (1024ull << 10);
+    const bool in_city_map = game::Telemetry().in_city_map.load(std::memory_order_relaxed);
+    const VkDeviceSize max_promote_bytes = vk_perf::PromoteBudgetBytes(last_raw_frame_ms_, in_city_map);
     VkDeviceSize promoted_this_frame = 0;
     std::vector<VkBufferMemoryBarrier> barriers;
     barriers.reserve(pending_promotes_.size());
@@ -7773,6 +7775,7 @@ void VulkanBackend::FlushPendingPromotes() {
     if (!barriers.empty()) {
         vkCmdPipelineBarrier(Cb(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, nullptr,
                              uint32_t(barriers.size()), barriers.data(), 0, nullptr);
+        vk_perf::RecordPromote(uint64_t(promoted_this_frame));
     }
     pending_promotes_.clear();
 }
@@ -8089,9 +8092,9 @@ void VulkanBackend::Present(const Surface& front) {
         pi.pSwapchains = &swap_;
         pi.pImageIndices = &index;
         if (display_timing_ok_) {
-            pt.presentID = ++present_id_;
             const uint32_t cap = app::Get().fps_cap;
-            if (!vsync_ && cap > 0u) {
+            if (vk_perf::ShouldUseDesiredPresentTime(display_timing_ok_, vsync_, cap, present_mode_)) {
+                pt.presentID = ++present_id_;
                 uint32_t eff_cap = cap;
                 if (cap == app::kFpsCapRefresh) {
                     const uint32_t hz = uint32_t(std::lround(host::DisplayRefreshHz()));
@@ -8099,10 +8102,10 @@ void VulkanBackend::Present(const Surface& front) {
                 }
                 pt.desiredPresentTime = surface_sync::NextAlignedPresentNs(
                     surface_sync::MonoNowNs(), 1000000000ull / std::max(eff_cap, 30u), last_desired_present_ns_);
+                pti.swapchainCount = 1;
+                pti.pTimes = &pt;
+                pi.pNext = &pti;
             }
-            pti.swapchainCount = 1;
-            pti.pTimes = &pt;
-            pi.pNext = &pti;
         }
         VkResult r = vkQueuePresentKHR(queue_, &pi);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -8136,6 +8139,7 @@ void VulkanBackend::Present(const Surface& front) {
     ResetFrame(next);
     const auto wait_t1 = std::chrono::steady_clock::now();
     const float gpu_wait_ms = std::chrono::duration<float, std::milli>(wait_t1 - wait_t0).count();
+    vk_perf::RecordGpuWaitMs(gpu_wait_ms);
     vkResetCommandPool(dev_, next.pool, 0);
     Begin();
     FlushPendingPromotes();
@@ -8242,6 +8246,7 @@ void VulkanBackend::Present(const Surface& front) {
              (unsigned long long)perf_hiz_resets_, (unsigned long long)perf_hiz_occ_draws_,
              (unsigned long long)perf_hiz_tested_, (unsigned long long)perf_hiz_fail_ds_,
              (unsigned long long)perf_hiz_fail_vp_, (unsigned long long)perf_hiz_fail_st_);
+        vk_perf::LogIntervalSummary(presents_, present_mode_, vsync_);
     }
     dynres::Frame();
     ApplySettings();

@@ -163,8 +163,8 @@ inline std::atomic<float> g_last_reverb_peak{0.0f};
 inline bool g_started = false;
 inline uint32_t g_ds = 0;
 inline bool g_headphones = false;  // IDirectSound_EnableHeadphones
-// BkXboxFx.bin's reverb (effect 16) reads its input from mix bin 11 alone
-constexpr uint32_t kSends = 1u << 11;
+// BkXboxFx.bin's reverb (effect 16) reads its input from mix bin 11; bin 10 is the I3DL2 send.
+constexpr uint32_t kSends = (1u << 10) | (1u << 11);
 // IDirectSound_SetMixBinHeadroom, a step halves the bin
 inline uint8_t g_bin_headroom[32] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
                                      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0};

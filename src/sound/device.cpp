@@ -1,5 +1,6 @@
 // IDirectSound: listener, effects image, work pump
 #include "game/object_logger.h"
+#include "sound/car_audio_fix.h"
 #include "sound/sound.h"
 #include "xbe/xbe.h"
 #include "xdk/layout.h"
@@ -153,6 +154,7 @@ HLE_STDCALL(IDirectSound_SetOrientation, 8) {
 HLE_STDCALL(DirectSoundDoWork, 0) {
     g_pumped = NowMs();
     game::objlog::RecordAudioPumpEvent(false);
+    sound_car_fix::FlushMutedVoiceWarnings();
     std::vector<Done> done;
     {
         std::lock_guard<SoundMutex> lock(g_lock);

@@ -10,7 +10,9 @@
 #include "core/input.h"
 #include "core/log.h"
 #include "cpu/x86_ops.h"
+#include "game/city_map_guard.h"
 #include "game/guest_mem_safe.h"
+#include "game/mp_spawn_logger.h"
 #include "game/object_logger.h"
 #include "game/online_session_state.h"
 #include "game/online_vehicle_visuals.h"
@@ -4732,6 +4734,53 @@ void ApplyOnlineRaceStartingGridPosition(X86Context& ctx, uint8_t* base, bool fo
                    grid0_mat[9], grid0_mat[10], grid0_mat[11], force_from_reset ? 1 : 0);
 }
 
+void LogOnlineRaceSpawnSnapshot(mp_spawn_log::Stage stage, uint32_t race_state) {
+    const uint16_t rid = online::GetOnlineRaceSessionRaceId();
+    const uint32_t gen = online::GetOnlineRaceSessionGen();
+    if (rid == 0u || gen == 0u) return;
+    const uint32_t car_mgr = safe_mem::Read32(0x00558814u, 0u);
+    const uint32_t local_player = car_mgr ? safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
+    const uint32_t local_veh = local_player ? safe_mem::Read32(local_player + 0x14u, 0u) : 0u;
+    std::vector<online::RemoteVehicleState> remote_states;
+    online::CollectRemoteVehicles(remote_states);
+    mp_spawn_log::CarSnapshot snaps[32]{};
+    uint32_t snap_n = 0u;
+    const uint32_t roam_mgr = safe_mem::Read32(kRacerMgrGlobalPtr, 0u);
+    const uint32_t count = (roam_mgr && safe_mem::CanAccess(roam_mgr, 0x10u)) ? safe_mem::Read32(roam_mgr, 0u) : 0u;
+    const uint32_t entries = (roam_mgr && safe_mem::CanAccess(roam_mgr, 0x10u)) ? safe_mem::Read32(roam_mgr + 0x08u, 0u) : 0u;
+    const uint32_t start_slot = g_online_racer_patch.is_online_race_session ? g_online_racer_patch.online_slot_start : 0u;
+    if (entries && count <= 32u && start_slot < count) {
+        std::lock_guard<std::mutex> lock(g_remote_cars_mu);
+        for (uint32_t i = start_slot; i < count && snap_n < 32u; ++i) {
+            const uint32_t rva = entries + i * kRacerStride;
+            if (!safe_mem::CanAccess(rva, 0x24u)) continue;
+            const uint32_t veh_va = safe_mem::Read32(rva + 0x20u, 0u);
+            if (!veh_va || veh_va == local_veh) continue;
+            auto mit = g_racer_to_peer.find(rva);
+            mp_spawn_log::CarSnapshot& cs = snaps[snap_n++];
+            const uint32_t pid = (mit != g_racer_to_peer.end()) ? mit->second : 0u;
+            cs.role = (pid != 0u) ? "REMOTE" : "SLOT";
+            cs.player_id = pid;
+            cs.slot_idx = static_cast<int>(i);
+            cs.veh_va = veh_va;
+            cs.racer_va = rva;
+            cs.model = (i < 32u) ? g_online_racer_patch.slot_models[i].c_str() : "";
+            if (pid != 0u) {
+                for (const auto& rs : remote_states) {
+                    if (rs.player_id == pid) {
+                        cs.nickname = rs.nickname.c_str();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    const uint32_t rt = safe_mem::Read32(0x00557EECu, 0u);
+    const uint32_t cur_state = (race_state != 0u) ? race_state : (rt ? safe_mem::Read32(rt + 0x04u, 0u) : 0u);
+    mp_spawn_log::LogRaceStartCars(stage, rid, gen, online::GetLocalOnlineRaceGridSlot(), cur_state,
+                                   local_veh, g_online_racer_patch.local_player_model.c_str(), snaps, snap_n);
+}
+
 // Wait right on MC3's authentic native race loading screen (before sub_00061970 destroys the background
 // loading-screen render thread sub_00057A40) until every joined racer finishes loading into the race!
 void WaitOnNativeRaceLoadingScreen(X86Context& ctx, uint8_t* base) {
@@ -4799,6 +4848,7 @@ void WaitOnNativeRaceLoadingScreen(X86Context& ctx, uint8_t* base) {
                    static_cast<unsigned>(rid),
                    static_cast<unsigned long long>(SteadyNowMs() - wait_start_ms),
                    done_loaded, done_total);
+    LogOnlineRaceSpawnSnapshot(mp_spawn_log::Stage::LoadRelease, 0u);
 }
 
 void TickOnlineCruise() {
@@ -4866,6 +4916,9 @@ void TickOnlineCruise() {
             }
             // Silent RL_LOADED fallback pulse if someone bypassed WaitOnNativeRaceLoadingScreen;
             // countdown sync & native centered "Waiting for players (1/2)" are handled by sub_001C20E0 + HUD.
+            if (race_state == 0x04u) {
+                LogOnlineRaceSpawnSnapshot(mp_spawn_log::Stage::CountdownStart, race_state);
+            }
             if (race_state == 0x04u && std::isfinite(t_sec) && t_sec < -0.05f && t_sec >= -10.0f) {
                 online::NotifyOnlineRaceLoaded(rid);
             }
@@ -4877,6 +4930,7 @@ void TickOnlineCruise() {
             }
             s_prev_online_race_state = race_state;
         } else {
+            mp_spawn_log::ResetIfIdle(false, 0u);
             s_tracked_online_race_id = 0u;
             s_prev_online_race_state = 0u;
             s_last_online_race_elapsed_s = 0.0f;
@@ -7467,7 +7521,15 @@ X86_FUNC(sub_000B2F80) {
     // afterwards, and while the renderer latch stayed armed that fade kept the 3D world hidden -> blank screen.
     // Opening re-arms the latch; the renderer latch then handles open paths that skip this call.
     game::cheats::g_city_map_latch_enabled.store(open, std::memory_order_relaxed);
-    if (!open) game::cheats::g_city_map_render_ms.store(0u, std::memory_order_relaxed);
+    if (!open) {
+        game::cheats::g_city_map_render_ms.store(0u, std::memory_order_relaxed);
+        const uint64_t skipped = game::city_map_guard::SkippedPassCount();
+        if (skipped > 0u) {
+            LOGI("[INFO] CityMap guard: skipped %llu 3D world passes while map open",
+                 static_cast<unsigned long long>(skipped));
+            game::city_map_guard::ResetSkipCount();
+        }
+    }
     __imp__sub_000B2F80(ctx, base);
 }
 
