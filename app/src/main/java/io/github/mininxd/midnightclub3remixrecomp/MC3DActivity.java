@@ -114,6 +114,7 @@ public class MC3DActivity extends SDLActivity {
     public static native String nativeGetModsJson();
     public static native boolean nativeSetModEnabled(String folder, boolean enabled);
     public static native void nativeReloadMods();
+    public static native void nativeMarkModsPendingRestart();
 
     private static void recordJavaCrash(Thread thread, Throwable throwable) {
         StringBuilder sb = new StringBuilder();
@@ -294,6 +295,16 @@ public class MC3DActivity extends SDLActivity {
             importing = CustomDriverManager.pickDriverZip(this);
             if (!importing) {
                 advancedOptionsOverlay.onPickZipCanceled();
+            }
+        });
+    }
+
+    // Called from AdvancedOptionsOverlay ("Install Mod .zip" button)
+    public void pickModZip() {
+        runOnUiThread(() -> {
+            importing = ModInstaller.pickModZip(this, advancedOptionsOverlay::onModInstallFinished);
+            if (!importing) {
+                advancedOptionsOverlay.onModPickCanceled();
             }
         });
     }
@@ -1231,6 +1242,16 @@ public class MC3DActivity extends SDLActivity {
                 CustomDriverManager.importFromUri(this, uri, advancedOptionsOverlay::onDriverImportFinished);
             } else {
                 advancedOptionsOverlay.onPickZipCanceled();
+            }
+            return;
+        }
+        if (requestCode == ModInstaller.REQUEST_PICK_MOD_ZIP) {
+            importing = false;
+            Uri uri = resultCode == RESULT_OK && data != null ? data.getData() : null;
+            if (uri != null) {
+                ModInstaller.importFromUri(this, uri, advancedOptionsOverlay::onModInstallFinished);
+            } else {
+                advancedOptionsOverlay.onModPickCanceled();
             }
             return;
         }

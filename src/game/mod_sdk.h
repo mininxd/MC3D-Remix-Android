@@ -31,18 +31,19 @@ struct ModInfo {
     int load_order = 100;
     bool enabled = true;
     uint32_t override_count = 0;
+    std::string icon_path;
     std::vector<MainMenuButton> main_menu_buttons;
     CarTweaks car_tweaks{};
 };
 
-// Initializes mc3dr/mods/, seeds the sample "hello world" mod on first run (via .seeded marker),
-// and scans installed mods. Safe to call multiple times.
+// Initializes mc3dr/mods/ and scans installed mods. Safe to call multiple times.
 void Init();
 void Reload();
 
 std::string ModsDir();
 std::string GetModsJson();
 bool SetModEnabled(const std::string& folder, bool enabled);
+void MarkPendingRestart();
 bool PendingRestart();
 
 std::vector<MainMenuButton> GetMainMenuButtons();

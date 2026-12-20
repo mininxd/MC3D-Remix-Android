@@ -9,26 +9,31 @@ All mods live inside `mc3dr/mods/` on device storage (`/storage/emulated/0/mc3dr
 ```text
 mc3dr/
 └── mods/
-    ├── README.md                  # (Optional) This guide
-    ├── .seeded                    # Auto-created after first-run sample mod seeding
     └── hello world/               # One folder per mod (spaces are allowed)
         ├── mod_data.json          # Required manifest
+        ├── icon.png               # Optional mod icon shown in Advanced Options → Mods
         ├── .disabled              # Optional marker created when toggled off in UI
         └── override/              # Optional asset overrides mapped to D:\ (CD-ROM)
             └── ...                # Mirrors the relative paths inside the game disc
 ```
 
-> Folders starting with `.` are ignored. Each mod folder **must** contain a valid `mod_data.json` file (max 256 KiB).
+> Folders starting with `.` are ignored. Each mod folder **must** contain a valid `mod_data.json` file (max 256 KiB). No mods are pre-installed in the APK.
 
-## Quick Start: Managing Mods In-Game
+## Quick Start: Installing & Managing Mods In-Game
 
 1. Open **Advanced Options** from the **Main Menu**.
 2. The **Mods** tab opens by default and lists every detected folder in `mc3dr/mods/`.
-3. Toggle any mod on or off with the switch. Turning a mod off creates a `.disabled` marker inside that mod's folder so your files remain untouched.
-4. Tap **Rescan Mods Folder** after adding or editing files on storage.
-5. Tap **Apply & Restart** to reload Main Menu buttons, `car_tweaks`, and `override/` assets cleanly.
+3. Tap **Install Mod (.zip)** to pick a mod `.zip` archive from storage.
+   - Both flat archives (`mod_data.json` at the zip root) and single-folder archives (`<mod name>/mod_data.json`) are supported.
+   - Path traversal (`..`, absolute paths) and macOS metadata (`__MACOSX/`, `.DS_Store`) are safely skipped/blocked.
+   - You can also extract a mod folder manually to `mc3dr/mods/<mod name>/`.
+4. Toggle any mod on or off with the switch. Turning a mod off creates a `.disabled` marker inside that mod's folder so your files remain untouched.
+5. Tap **Rescan Mods Folder** after adding or editing files on storage.
+6. Tap **Apply & Restart** to reload Main Menu buttons, `car_tweaks`, and `override/` assets cleanly.
 
-On first launch, the SDK automatically seeds the sample mod at `mc3dr/mods/hello world/mod_data.json`, which adds a **Hello World** button to the Main Menu.
+### Optional Mod Icon (`icon.png`)
+
+Place an `icon.png` file directly beside `mod_data.json` inside `mc3dr/mods/<mod name>/icon.png`. When present, **Advanced Options → Mods** displays it automatically beside the mod title (scaled cleanly to avoid extra memory usage; square images such as `128×128` or `256×256` look best).
 
 ## `mod_data.json` Reference
 
@@ -146,4 +151,5 @@ The exact relative path under `override/` must match the path inside your extrac
 - **Mod does not appear in the Mods tab**: Verify the file is named exactly `mod_data.json`, is valid JSON (no trailing commas or comments), is smaller than 256 KiB, and sits directly inside `mc3dr/mods/<folder>/` (not nested an extra folder deep).
 - **Main Menu button did not appear after adding/toggling**: Tap **Apply & Restart** inside **Advanced Options → Mods**. Only the first 4 buttons per mod and 16 buttons total across all enabled mods are injected.
 - **Asset override not taking effect**: Double-check the relative path under `override/` matches the game disc path and that no higher `load_order` mod overrides the same file.
-- **Re-seeding the sample mod**: Delete `mc3dr/mods/.seeded` and restart the game (or open **Advanced Options → Mods → Rescan Mods Folder**).
+- **Icon not showing**: Make sure the file is named exactly `icon.png` (lowercase) directly inside `mc3dr/mods/<mod name>/`.
+- **Zip import rejected**: Ensure `mod_data.json` is valid JSON either at the root of the `.zip` or inside a single top-level folder (`<mod name>/mod_data.json`).

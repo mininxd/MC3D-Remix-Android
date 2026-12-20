@@ -24,23 +24,8 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr const char* kSeedMarker = ".seeded";
 constexpr const char* kDisabledMarker = ".disabled";
-constexpr const char* kHelloWorldFolder = "hello world";
-constexpr const char* kHelloWorldJson = R"({
-  "mod_name": "Hello World",
-  "description": "Sample test mod that adds a Hello World button to the Main Menu.",
-  "author": "MC3DR Team",
-  "version": "1.0.0",
-  "main_menu_buttons": [
-    {
-      "label": "Hello World",
-      "title": "Hello World",
-      "message": "Hello from mc3dr/mods/hello world! The Modding SDK is working."
-    }
-  ]
-}
-)";
+constexpr const char* kIconFile = "icon.png";
 
 // Minimal safe JSON value + parser (no external dependencies).
 struct JsonVal {
@@ -281,26 +266,6 @@ std::string ResolveModsDirLocked() {
     return exe_mods.string();
 }
 
-void SeedHelloWorldOnceLocked(const fs::path& mods_root) {
-    std::error_code ec;
-    const fs::path marker = mods_root / kSeedMarker;
-    if (fs::exists(marker, ec)) return;
-
-    const fs::path hw_dir = mods_root / kHelloWorldFolder;
-    fs::create_directories(hw_dir, ec);
-    if (!ec) {
-        const fs::path manifest = hw_dir / "mod_data.json";
-        if (!fs::exists(manifest, ec)) {
-            std::ofstream out(manifest, std::ios::binary | std::ios::trunc);
-            if (out) {
-                out << kHelloWorldJson;
-            }
-        }
-    }
-    std::ofstream m(marker, std::ios::binary | std::ios::trunc);
-    if (m) m << "seeded\n";
-}
-
 void ScanLocked() {
     g_mods.clear();
     g_active_buttons.clear();
@@ -312,7 +277,6 @@ void ScanLocked() {
     const fs::path mods_root(g_mods_dir);
     std::error_code root_ec;
     fs::create_directories(mods_root, root_ec);
-    SeedHelloWorldOnceLocked(mods_root);
 
     root_ec.clear();
     if (!fs::is_directory(mods_root, root_ec)) {
@@ -361,6 +325,13 @@ void ScanLocked() {
         {
             std::error_code dis_ec;
             info.enabled = fs::exists(dir / kDisabledMarker, dis_ec) ? false : true;
+        }
+        {
+            std::error_code icon_ec;
+            const fs::path icon = dir / kIconFile;
+            if (fs::is_regular_file(icon, icon_ec) && !icon_ec) {
+                info.icon_path = icon.string();
+            }
         }
 
         if (const JsonVal* btns = root.Get("main_menu_buttons"); btns && btns->type == JsonVal::Type::Array) {
@@ -478,6 +449,11 @@ std::string ModsDir() {
     return g_mods_dir;
 }
 
+void MarkPendingRestart() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_pending_restart = true;
+}
+
 bool PendingRestart() {
     std::lock_guard<std::mutex> lk(g_mu);
     return g_pending_restart;
@@ -525,6 +501,7 @@ std::string GetModsJson() {
         j += "\"loadOrder\":" + std::to_string(m.load_order) + ",";
         j += "\"enabled\":" + std::string(m.enabled ? "true" : "false") + ",";
         j += "\"overrideCount\":" + std::to_string(m.override_count) + ",";
+        j += "\"iconPath\":\"" + JsonEscape(m.icon_path) + "\",";
         j += "\"menuButtonCount\":" + std::to_string(m.main_menu_buttons.size()) + ",";
         j += "\"hasCarTweaks\":" + std::string(m.car_tweaks.active ? "true" : "false");
         j += "}";

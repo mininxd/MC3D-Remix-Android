@@ -50,9 +50,9 @@ The game's x86 code in `default.xbe` (Microsoft XDK 5849) is statically recompil
 
 ## Modding SDK
 
-Open **Advanced Options → Mods** from the Main Menu to manage installed mods, toggle them on/off, rescan storage, or switch to the **Vulkan Driver** tab.
+Open **Advanced Options → Mods** from the Main Menu to install mod `.zip` packages, toggle installed mods on/off, rescan storage, or switch to the **Vulkan Driver** tab.
 
-Mods are installed under `mc3dr/mods/<mod name>/` on device storage (for example, the auto-seeded sample mod at `mc3dr/mods/hello world/` which adds a **Hello World** button to the Main Menu):
+No mods are bundled inside the APK. Tap **Install Mod (.zip)** to import a mod package (or extract manually to `mc3dr/mods/<mod name>/`). Each mod folder contains `mod_data.json` (plus optional `icon.png` displayed in the Mods list and `override/` asset replacements):
 
 ```json
 {
@@ -70,7 +70,7 @@ Mods are installed under `mc3dr/mods/<mod name>/` on device storage (for example
 }
 ```
 
-Mods can add Main Menu buttons (`main_menu_buttons`), override disc assets such as cars, textures, tuning, UI, or audio (`override/`), and tune vehicle/race multipliers (`car_tweaks`). See [mods/README.md](mods/README.md) for the full Modding SDK specification, load ordering, and examples.
+Mods can add Main Menu buttons (`main_menu_buttons`), display a custom `icon.png`, override disc assets such as cars, textures, tuning, UI, or audio (`override/`), and tune vehicle/race multipliers (`car_tweaks`). See [mods/README.md](mods/README.md) for the full Modding SDK specification, packaging format, load ordering, and examples.
 
 ---
 

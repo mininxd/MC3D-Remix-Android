@@ -1,13 +1,16 @@
 package io.github.mininxd.midnightclub3remixrecomp
 
+import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.view.ViewGroup
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.OnBackPressedDispatcherOwner
 import androidx.activity.setViewTreeOnBackPressedDispatcherOwner
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -41,6 +45,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.font.FontFamily
@@ -91,6 +98,7 @@ private data class ModEntryUi(
     val loadOrder: Int,
     val enabled: Boolean,
     val overrideCount: Int,
+    val iconPath: String = "",
     val menuButtonCount: Int,
     val hasCarTweaks: Boolean,
 )
@@ -123,6 +131,7 @@ private fun loadModsStatus(): ModsStatusUi {
                     loadOrder = m.optInt("loadOrder", 100),
                     enabled = m.optBoolean("enabled", true),
                     overrideCount = m.optInt("overrideCount", 0),
+                    iconPath = m.optString("iconPath", ""),
                     menuButtonCount = m.optInt("menuButtonCount", 0),
                     hasCarTweaks = m.optBoolean("hasCarTweaks", false),
                 ),
@@ -260,6 +269,9 @@ class AdvancedOptionsOverlay(private val activity: MC3DActivity) :
     private val statusState: MutableState<DriverStatusUi> = mutableStateOf(DriverStatusUi())
     private val modsState: MutableState<ModsStatusUi> = mutableStateOf(ModsStatusUi())
     private val importingState: MutableState<Boolean> = mutableStateOf(false)
+    private val installingModState: MutableState<Boolean> = mutableStateOf(false)
+    private val modNoticeState: MutableState<String> = mutableStateOf("")
+    private val modNoticeOkState: MutableState<Boolean> = mutableStateOf(true)
     private var attached = false
 
     override val lifecycle: Lifecycle get() = lifecycleRegistry
@@ -322,6 +334,8 @@ class AdvancedOptionsOverlay(private val activity: MC3DActivity) :
         statusState.value = loadDriverStatus()
         modsState.value = loadModsStatus()
         importingState.value = false
+        installingModState.value = false
+        modNoticeState.value = ""
 
         val existing = composeView
         if (existing != null) {
@@ -344,10 +358,19 @@ class AdvancedOptionsOverlay(private val activity: MC3DActivity) :
                         status = statusState.value,
                         modsStatus = modsState.value,
                         importing = importingState.value,
+                        installingMod = installingModState.value,
+                        modNotice = modNoticeState.value,
+                        modNoticeOk = modNoticeOkState.value,
                         onRefresh = { statusState.value = loadDriverStatus() },
                         onRefreshMods = {
                             MC3DActivity.nativeReloadMods()
                             modsState.value = loadModsStatus()
+                            modNoticeState.value = ""
+                        },
+                        onPickModZip = {
+                            installingModState.value = true
+                            modNoticeState.value = ""
+                            activity.pickModZip()
                         },
                         onToggleMod = { folder, enabled ->
                             MC3DActivity.nativeSetModEnabled(folder, enabled)
@@ -401,6 +424,35 @@ class AdvancedOptionsOverlay(private val activity: MC3DActivity) :
         importingState.value = false
         statusState.value = loadDriverStatus()
     }
+
+    fun onModPickCanceled() {
+        installingModState.value = false
+    }
+
+    fun onModInstallFinished(ok: Boolean, message: String) {
+        installingModState.value = false
+        modNoticeOkState.value = ok
+        modNoticeState.value = message
+        modsState.value = loadModsStatus()
+    }
+}
+
+private fun loadModIconBitmap(path: String): ImageBitmap? {
+    if (path.isBlank()) return null
+    return try {
+        val f = File(path)
+        if (!f.isFile || !f.canRead() || f.length() <= 0L) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(f.absolutePath, bounds)
+        val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+        if (maxDim <= 0) return null
+        var sample = 1
+        while (maxDim / sample > 192) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        BitmapFactory.decodeFile(f.absolutePath, opts)?.asImageBitmap()
+    } catch (_: Throwable) {
+        null
+    }
 }
 
 @Composable
@@ -426,8 +478,12 @@ private fun AdvancedOptionsOverlayContent(
     status: DriverStatusUi,
     modsStatus: ModsStatusUi,
     importing: Boolean,
+    installingMod: Boolean,
+    modNotice: String,
+    modNoticeOk: Boolean,
     onRefresh: () -> Unit,
     onRefreshMods: () -> Unit,
+    onPickModZip: () -> Unit,
     onToggleMod: (String, Boolean) -> Unit,
     onPickZip: () -> Unit,
     onApplyAndRestart: () -> Unit,
@@ -609,10 +665,19 @@ private fun AdvancedOptionsOverlayContent(
                                         )
                                         Spacer(modifier = Modifier.height(6.dp))
                                         Text(
-                                            text = "Place a mod folder containing mod_data.json inside:\n${modsStatus.modsDir}/<mod name>/",
+                                            text = "Tap Install Mod (.zip) to import a mod package, or place a folder containing mod_data.json inside:\n${modsStatus.modsDir}/<mod name>/",
                                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                             fontSize = 14.sp,
                                             lineHeight = 20.sp,
+                                        )
+                                        Spacer(modifier = Modifier.height(14.dp))
+                                        TextButton(
+                                            text = if (installingMod) "Installing..." else "Install Mod (.zip)",
+                                            onClick = onPickModZip,
+                                            modifier = Modifier.fillMaxWidth(),
+                                            enabled = !installingMod,
+                                            minHeight = 46.dp,
+                                            colors = ButtonDefaults.textButtonColorsPrimary(),
                                         )
                                     }
                                 } else {
@@ -621,23 +686,48 @@ private fun AdvancedOptionsOverlayContent(
                                             if (idx > 0) {
                                                 HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                                             }
+                                            val iconBitmap = remember(mod.iconPath) { loadModIconBitmap(mod.iconPath) }
                                             Column(modifier = Modifier.fillMaxWidth()) {
-                                                SuperSwitch(
-                                                    checked = mod.enabled,
-                                                    onCheckedChange = { enabled ->
-                                                        onToggleMod(mod.folder, enabled)
-                                                    },
-                                                    title = "${mod.modName}  v${mod.version}",
-                                                    summary = buildString {
-                                                        append("by ").append(mod.author)
-                                                        if (mod.description.isNotBlank()) {
-                                                            append('\n').append(mod.description)
-                                                        }
-                                                    },
-                                                )
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    if (iconBitmap != null) {
+                                                        Image(
+                                                            bitmap = iconBitmap,
+                                                            contentDescription = "${mod.modName} icon",
+                                                            contentScale = ContentScale.Crop,
+                                                            modifier = Modifier
+                                                                .padding(start = 16.dp)
+                                                                .size(46.dp)
+                                                                .clip(RoundedCornerShape(10.dp))
+                                                                .border(
+                                                                    1.dp,
+                                                                    Color.White.copy(alpha = 0.12f),
+                                                                    RoundedCornerShape(10.dp),
+                                                                ),
+                                                        )
+                                                    }
+                                                    Box(modifier = Modifier.weight(1f)) {
+                                                        SuperSwitch(
+                                                            checked = mod.enabled,
+                                                            onCheckedChange = { enabled ->
+                                                                onToggleMod(mod.folder, enabled)
+                                                            },
+                                                            title = "${mod.modName}  v${mod.version}",
+                                                            summary = buildString {
+                                                                append("by ").append(mod.author)
+                                                                if (mod.description.isNotBlank()) {
+                                                                    append('\n').append(mod.description)
+                                                                }
+                                                            },
+                                                        )
+                                                    }
+                                                }
                                                 Row(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
+                                                        .horizontalScroll(rememberScrollState())
                                                         .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
                                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                                 ) {
@@ -684,14 +774,21 @@ private fun AdvancedOptionsOverlayContent(
                                     insideMargin = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                 )
                                 Card(modifier = Modifier.fillMaxWidth()) {
-                                    BasicComponent(
-                                        title = "Install Path",
-                                        summary = "${modsStatus.modsDir}/<mod name>/mod_data.json",
+                                    SuperArrow(
+                                        title = "Install Mod (.zip)",
+                                        summary = if (installingMod) {
+                                            "Extracting and validating mod package..."
+                                        } else {
+                                            "Import a mod .zip containing mod_data.json (optional icon.png and override/)"
+                                        },
+                                        rightText = if (installingMod) "Installing..." else "Browse",
+                                        enabled = !installingMod,
+                                        onClick = onPickModZip,
                                     )
                                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                                     BasicComponent(
-                                        title = "Asset Overrides & Tweaks",
-                                        summary = "Add an override/ folder to replace cars, textures, tuning, UI, or audio. See mods/README.md for the Modding SDK.",
+                                        title = "Install Path",
+                                        summary = "${modsStatus.modsDir}/<mod name>/mod_data.json",
                                     )
                                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                                     SuperArrow(
@@ -712,13 +809,29 @@ private fun AdvancedOptionsOverlayContent(
                                     modifier = Modifier.fillMaxWidth(),
                                     insideMargin = PaddingValues(16.dp),
                                 ) {
+                                    val statusText: String
+                                    val statusColor: Color
+                                    when {
+                                        modNotice.isNotBlank() && !modNoticeOk -> {
+                                            statusText = modNotice
+                                            statusColor = Color(0xFFFF8A80)
+                                        }
+                                        modNotice.isNotBlank() -> {
+                                            statusText = modNotice
+                                            statusColor = Color(0xFF5CE69A)
+                                        }
+                                        modsStatus.pendingRestart -> {
+                                            statusText = "Mod state changed — tap Apply & Restart to reload Main Menu buttons and asset overrides."
+                                            statusColor = Color(0xFFFFCA58)
+                                        }
+                                        else -> {
+                                            statusText = "Main Menu buttons and car overrides load cleanly on startup. Toggling a mod saves a .disabled marker inside its folder."
+                                            statusColor = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                        }
+                                    }
                                     Text(
-                                        text = if (modsStatus.pendingRestart) {
-                                            "Mod state changed — tap Apply & Restart to reload Main Menu buttons and asset overrides."
-                                        } else {
-                                            "Main Menu buttons and car overrides load cleanly on startup. Toggling a mod saves a .disabled marker inside its folder."
-                                        },
-                                        color = if (modsStatus.pendingRestart) Color(0xFFFFCA58) else MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                        text = statusText,
+                                        color = statusColor,
                                         fontSize = 14.sp,
                                         lineHeight = 20.sp,
                                     )
@@ -727,6 +840,7 @@ private fun AdvancedOptionsOverlayContent(
                                         text = if (modsStatus.pendingRestart) "Apply & Restart *" else "Apply & Restart",
                                         onClick = onApplyAndRestart,
                                         modifier = Modifier.fillMaxWidth(),
+                                        enabled = !installingMod,
                                         minHeight = 48.dp,
                                         colors = if (modsStatus.pendingRestart) {
                                             ButtonDefaults.textButtonColorsPrimary()

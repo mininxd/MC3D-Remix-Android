@@ -194,6 +194,11 @@ Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeReloadMods(JN
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeMarkModsPendingRestart(JNIEnv*, jclass) {
+    game::mods::MarkPendingRestart();
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeOnVerifyProgress(
     JNIEnv* env, jclass,
     jint state, jint checked_files, jint total_files,
