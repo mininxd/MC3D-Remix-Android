@@ -1,82 +1,80 @@
 # MC3D Remix Android — Modding SDK (`modsdk/`)
 
-A real, working toolkit for creating, validating, and packaging **Lua 5.4** mods for MC3D Remix Android.
+Create, validate, and package **Lua 5.4** or **TypeScript** mods for MC3D Remix Android.
 
-## What's Inside
+> **TypeScript performance**: TypeScript mods compile ahead-of-time to plain **Lua 5.4** (`main.lua`) via **TypeScriptToLua (`tstl`)**. There is **no JavaScript VM** inside the game — zero extra runtime overhead compared to hand-written Lua.
+
+## CLI (`mc3dr`)
+
+Just like `npm init`, run `mc3dr init` to scaffold a mod:
+
+```bash
+chmod +x modsdk/bin/mc3dr
+
+# Interactive init (generates metadata.json + main.lua or main.ts)
+./modsdk/bin/mc3dr init
+
+# Non-interactive Lua mod
+./modsdk/bin/mc3dr init "My Mod" --lua --author "Your Name" -y
+
+# Non-interactive TypeScript mod (compiles to main.lua on build)
+./modsdk/bin/mc3dr init "My TS Mod" --ts --author "Your Name" -y
+
+# Validate a mod folder
+./modsdk/bin/mc3dr validate "my mod"
+
+# Compile (if TypeScript), validate, and package into .zip
+./modsdk/bin/mc3dr build "my mod" -o dist/my-mod.zip
+```
+
+*(Optionally add `modsdk/bin` to your `PATH` so you can run `mc3dr init` from anywhere.)*
+
+## Folder Structure
 
 ```text
 modsdk/
-├── README.md                  # SDK quick start & API reference
-├── mc3_types.lua              # LuaLS / VS Code type definitions (autocomplete + docs)
+├── bin/mc3dr                  # CLI entrypoint (`mc3dr init|validate|build`)
+├── mc3.d.ts                   # TypeScript definitions for `mc3.*`
+├── mc3_types.lua              # LuaLS / VS Code definitions for `mc3.*`
 ├── tools/
-│   ├── new_mod.py             # Scaffold a new mod project
-│   ├── validate_mod.py        # Validate mod_data.json, Lua syntax, icon.png & paths
-│   └── build_mod.py           # Validate & package a mod folder into an installable .zip
+│   ├── mc3dr_cli.py           # CLI implementation
+│   ├── validate_mod.py        # Validates metadata.json, entry script, icon.png & paths
+│   ├── build_mod.py           # Compiles TS (if present), validates & builds .zip
+│   └── new_mod.py             # Direct scaffold helper
 └── examples/
     └── hello-world/           # Real working example mod (NOT bundled in the APK)
-        ├── mod_data.json      # Metadata only
-        ├── main.lua           # Lua 5.4 code adding a "Hello World" Main Menu button
-        └── icon.png           # Mod icon displayed in the Mods manager
+        ├── metadata.json      # Metadata only
+        ├── main.lua           # Real Lua 5.4 code adding a "Hello World" Main Menu button
+        └── icon.png           # Icon displayed in Modloader
 ```
 
-## Quick Start
-
-### 1. Create a New Mod
-```bash
-python3 modsdk/tools/new_mod.py "My Mod" --author "Your Name" --description "What it does"
-```
-This scaffolds `my mod/` with `mod_data.json`, `main.lua`, and an empty `override/` folder.
-
-### 2. Validate Your Mod
-```bash
-python3 modsdk/tools/validate_mod.py "my mod"
-```
-Checks:
-- `mod_data.json` is valid JSON with `mod_name`, `description`, `author`, `version`
-- `entry` script exists (default: `main.lua`), safe path, optional `luac -p` syntax check
-- `icon.png` has a valid PNG header (if present)
-- No path traversal (`..`, absolute paths) inside the mod folder
-
-### 3. Build an Installable `.zip`
-```bash
-python3 modsdk/tools/build_mod.py "my mod" -o dist/my-mod.zip
-```
-Or build the included **Hello World** example:
-```bash
-python3 modsdk/tools/build_mod.py modsdk/examples/hello-world -o dist/hello-world.zip --folder-name "hello world"
-```
-Then open the game → **Modloader** → **Import Mod (.zip)** → select the `.zip` → **Save & Restart**.
-
-## VS Code Autocomplete (`mc3_types.lua`)
-
-Install the **Lua (sumneko)** extension and point `.luarc.json` at `modsdk/mc3_types.lua`:
-
-```json
-{
-  "runtime.version": "Lua 5.4",
-  "workspace.library": ["./modsdk"]
-}
-```
-
-## `mod_data.json` Schema (Metadata Only)
+## `metadata.json` (Metadata Only)
 
 ```json
 {
   "mod_name": "Hello World",
   "description": "Example Lua 5.4 mod that adds a Hello World button to the Main Menu.",
   "author": "MC3DR Team",
-  "version": "1.0.0"
+  "version": "1.0.0",
+  "entry": "main.lua"
 }
 ```
 
-Optional metadata fields:
+Optional fields:
 - `entry` (string, default `"main.lua"`): entry Lua script relative to the mod folder.
 - `load_order` (number, default `100`): ascending scan order; higher values win `override/` file conflicts.
 
-## `mc3` Lua 5.4 Runtime API Summary
+## Build & Install the Hello World Example
+
+```bash
+./modsdk/bin/mc3dr build modsdk/examples/hello-world -o dist/hello-world.zip --folder-name "hello world"
+```
+Then open the game → **Modloader** → **Import Mod (.zip)** → select `hello-world.zip` → **Save & Restart**.
+
+## `mc3` Runtime API
 
 - **Logging**: `mc3.log(...)`, `mc3.warn(...)`, `mc3.error(...)`, `print(...)`, `mc3.version`
-- **Mod info**: `mc3.mod.name()`, `mc3.mod.folder()`, `mc3.mod.dir()`, `mc3.mod.version()`, `mc3.mod.author()`, `mc3.mod.read_file(rel_path)`
+- **Mod info & files**: `mc3.mod.name()`, `mc3.mod.folder()`, `mc3.mod.dir()`, `mc3.mod.version()`, `mc3.mod.author()`, `mc3.mod.read_file(rel_path)`, sandboxed `require("module")`
 - **Lifecycle**: `mc3.on("init" | "main_menu" | "tick" | "race_start", fn)`
 - **Main Menu**: `mc3.menu.add_button(label, fn)` (max 4 per mod, 16 total)
 - **UI**: `mc3.ui.dialog(title, message)`, `mc3.ui.toast(message)`
@@ -86,4 +84,4 @@ Optional metadata fields:
 
 ## Sandbox & Safety
 
-Each mod runs in an isolated Lua 5.4 environment with `math`, `string`, `table`, `utf8`, `pcall`, `xpcall`, `pairs`, `ipairs`, etc. Host shell/filesystem libraries (`os`, `io`, `package`, `debug`) are disabled, `mc3.mod.read_file` blocks `..` traversal, and every call is guarded by an instruction-count timeout so a buggy script cannot freeze the game.
+Each mod runs in an isolated Lua 5.4 environment with `math`, `string`, `table`, `utf8`, `pcall`, `xpcall`, `pairs`, `ipairs`, and a mod-scoped `require()`. Host shell/filesystem libraries (`os`, `io`, `package`, `debug`) are disabled, `mc3.mod.read_file` blocks `..` traversal, and every call is guarded by an instruction-count timeout so a buggy script cannot freeze the game.

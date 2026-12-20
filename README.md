@@ -52,14 +52,21 @@ The game's x86 code in `default.xbe` (Microsoft XDK 5849) is statically recompil
 
 Open **Modloader** from the Main Menu to install mod `.zip` packages, toggle installed mods on/off, or rescan storage.
 
-No mods are bundled inside the APK. Each mod contains metadata (`mod_data.json`), real **Lua 5.4** mod code (`main.lua`) using the `mc3` SDK API, an optional `icon.png`, and an optional `override/` folder for disc asset replacements (cars, textures, tuning, UI, audio).
+No mods are bundled inside the APK. Run `mc3dr init` to scaffold a **Lua 5.4** or **TypeScript** mod (TypeScript compiles ahead-of-time to `main.lua` with zero JS runtime overhead):
+
+```bash
+./modsdk/bin/mc3dr init "My Mod" --lua   # metadata.json + main.lua
+./modsdk/bin/mc3dr init "My Mod" --ts    # metadata.json + main.ts + tsconfig.json
+./modsdk/bin/mc3dr build "my mod"        # validates & builds installable .zip
+```
 
 ```json
 {
   "mod_name": "Hello World",
-  "description": "Sample Lua mod that adds a Hello World button to the Main Menu.",
+  "description": "Example Lua 5.4 mod that adds a Hello World button to the Main Menu.",
   "author": "MC3DR Team",
-  "version": "1.0.0"
+  "version": "1.0.0",
+  "entry": "main.lua"
 }
 ```
 
@@ -69,7 +76,7 @@ mc3.menu.add_button("Hello World", function()
 end)
 ```
 
-See [modsdk/README.md](modsdk/README.md) for the complete SDK toolkit (`new_mod.py`, `validate_mod.py`, `build_mod.py`, `mc3_types.lua` autocomplete definitions, and the [modsdk/examples/hello-world](modsdk/examples/hello-world) example mod).
+See [modsdk/README.md](modsdk/README.md) for the `mc3dr` CLI, `mc3.d.ts` / `mc3_types.lua` autocomplete definitions, and the [modsdk/examples/hello-world](modsdk/examples/hello-world) example mod.
 
 ---
 

@@ -31,34 +31,29 @@ def validate_mod_dir(mod_dir: pathlib.Path) -> tuple[list[str], list[str], dict]
     if not mod_dir.is_dir():
         return [f"Mod directory does not exist: {mod_dir}"], warnings, manifest_data
 
-    manifest_path = mod_dir / "mod_data.json"
+    manifest_path = mod_dir / "metadata.json"
     if not manifest_path.is_file():
         return [f"Missing required manifest: {manifest_path}"], warnings, manifest_data
 
     if manifest_path.stat().st_size == 0 or manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
-        errors.append(f"mod_data.json size must be between 1 and {MAX_MANIFEST_BYTES} bytes")
+        errors.append(f"metadata.json size must be between 1 and {MAX_MANIFEST_BYTES} bytes")
     else:
         try:
             loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
             if not isinstance(loaded, dict):
-                errors.append("mod_data.json root must be a JSON object")
+                errors.append("metadata.json root must be a JSON object")
             else:
                 manifest_data = loaded
         except Exception as exc:
-            errors.append(f"Invalid JSON in mod_data.json: {exc}")
+            errors.append(f"Invalid JSON in metadata.json: {exc}")
 
     for key in REQUIRED_KEYS:
         val = manifest_data.get(key)
         if not isinstance(val, str) or not val.strip():
-            errors.append(f"Missing or empty string field in mod_data.json: {key!r}")
+            errors.append(f"Missing or empty string field in metadata.json: {key!r}")
 
     if "load_order" in manifest_data and not isinstance(manifest_data["load_order"], (int, float)):
-        errors.append("mod_data.json 'load_order' must be a number")
-
-    # Reject deprecated legacy keys that belong in main.lua, not mod_data.json
-    for legacy_key in ("main_menu_buttons", "car_tweaks"):
-        if legacy_key in manifest_data:
-            warnings.append(f"mod_data.json contains ignored key {legacy_key!r}; implement behavior in main.lua using mc3.*")
+        errors.append("metadata.json 'load_order' must be a number")
 
     entry = manifest_data.get("entry", "main.lua")
     if not isinstance(entry, str) or not is_safe_rel(entry):
@@ -98,7 +93,7 @@ def validate_mod_dir(mod_dir: pathlib.Path) -> tuple[list[str], list[str], dict]
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate an MC3DR mod folder")
-    parser.add_argument("mod_dir", help="Path to the mod directory containing mod_data.json")
+    parser.add_argument("mod_dir", help="Path to the mod directory containing metadata.json")
     args = parser.parse_args()
 
     errors, warnings, data = validate_mod_dir(pathlib.Path(args.mod_dir).resolve())

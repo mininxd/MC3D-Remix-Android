@@ -300,7 +300,7 @@ void ScanLocked() {
         const std::string folder = dir.filename().string();
         if (folder.empty() || folder[0] == '.') continue;
 
-        const fs::path manifest = dir / "mod_data.json";
+        const fs::path manifest = dir / "metadata.json";
         entry_ec.clear();
         if (!fs::is_regular_file(manifest, entry_ec) || entry_ec) continue;
 
@@ -314,11 +314,11 @@ void ScanLocked() {
         JsonVal root;
         JsonParser parser(raw);
         if (!parser.Parse(root) || root.type != JsonVal::Type::Object) {
-            LOGW("[WARN] mods: invalid mod_data.json in %s", folder.c_str());
+            LOGW("[WARN] mods: invalid metadata.json in %s", folder.c_str());
             continue;
         }
 
-        // mod_data.json is metadata only (mod_name, description, author, version, optional entry/load_order).
+        // metadata.json is metadata only (mod_name, description, author, version, optional entry/load_order).
         ModInfo info{};
         info.folder = folder;
         info.path = dir.string();

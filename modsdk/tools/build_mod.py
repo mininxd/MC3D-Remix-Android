@@ -1,39 +1,79 @@
 #!/usr/bin/env python3
-"""Validate and package an MC3D Remix Android mod folder into an installable .zip."""
+"""Compile (if TypeScript), validate, and package an MC3D Remix Android mod into a .zip."""
 
 import argparse
 import hashlib
 import pathlib
+import shutil
+import subprocess
 import sys
 import zipfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from validate_mod import validate_mod_dir  # noqa: E402
 
-SKIP_NAMES = {".DS_Store", "Thumbs.db", ".disabled", ".seeded"}
-SKIP_DIRS = {"__MACOSX", ".git", "__pycache__"}
+SKIP_NAMES = {
+    ".DS_Store",
+    "Thumbs.db",
+    ".disabled",
+    ".seeded",
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    "mc3.d.ts",
+}
+SKIP_DIRS = {"__MACOSX", ".git", "__pycache__", "node_modules", "dist"}
 
 
 def should_skip(rel_parts: tuple[str, ...]) -> bool:
     if any(part in SKIP_DIRS for part in rel_parts):
         return True
-    if rel_parts[-1] in SKIP_NAMES:
-        return True
-    if rel_parts[-1].endswith(".tmp"):
+    name = rel_parts[-1]
+    if name in SKIP_NAMES or name.endswith((".tmp", ".ts", ".map")):
         return True
     return False
 
 
+def maybe_compile_typescript(mod_dir: pathlib.Path) -> None:
+    main_ts = mod_dir / "main.ts"
+    if not main_ts.is_file():
+        return
+    tstl = shutil.which("tstl")
+    local_tstl = mod_dir / "node_modules" / ".bin" / "tstl"
+    if local_tstl.is_file():
+        cmd = [str(local_tstl)]
+    elif tstl:
+        cmd = [tstl]
+    else:
+        npx = shutil.which("npx")
+        if not npx:
+            raise RuntimeError(
+                "TypeScript mod detected (main.ts), but TypeScriptToLua (tstl) is not installed.\n"
+                "Run: npm install -D typescript typescript-to-lua"
+            )
+        cmd = [npx, "--no-install", "tstl"]
+    print(f"Compiling TypeScript -> Lua 5.4 in {mod_dir} ...")
+    res = subprocess.run(cmd, cwd=str(mod_dir), capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"TypeScript compilation failed:\n{res.stdout}\n{res.stderr}".strip())
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Package an MC3DR mod folder into a .zip")
-    parser.add_argument("mod_dir", help="Path to the mod directory containing mod_data.json")
+    parser.add_argument("mod_dir", help="Path to the mod directory containing metadata.json")
     parser.add_argument("-o", "--output", default="", help="Output .zip file path")
     parser.add_argument("--folder-name", default="", help="Top-level folder name inside the zip (defaults to mod_dir name)")
-    parser.add_argument("--flat", action="store_true", help="Put mod_data.json directly at the zip root")
+    parser.add_argument("--flat", action="store_true", help="Put metadata.json directly at the zip root")
     parser.add_argument("--skip-validate", action="store_true", help="Skip validation checks")
     args = parser.parse_args()
 
     mod_dir = pathlib.Path(args.mod_dir).resolve()
+    try:
+        maybe_compile_typescript(mod_dir)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
     if not args.skip_validate:
         errors, warnings, manifest = validate_mod_dir(mod_dir)
         for w in warnings:

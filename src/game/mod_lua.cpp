@@ -216,6 +216,63 @@ int LuaModReadFile(lua_State* L) {
     return 1;
 }
 
+// Sandboxed require() scoped strictly inside the calling mod's folder (supports multi-file Lua & TypeScriptToLua output).
+int LuaRequire(lua_State* L) {
+    ModContext* ctx = GetUpvalueContext(L, 1);
+    const int env_idx = lua_upvalueindex(2);
+    const char* mod_c = luaL_checkstring(L, 1);
+    if (!ctx || !mod_c || mod_c[0] == '\0') {
+        return luaL_error(L, "require: invalid module name");
+    }
+    std::string rel = mod_c;
+    std::replace(rel.begin(), rel.end(), '.', '/');
+    if (rel.size() < 4 || rel.compare(rel.size() - 4, 4, ".lua") != 0) {
+        rel += ".lua";
+    }
+    if (!IsSafeRelativePath(rel)) {
+        return luaL_error(L, "require: unsafe module path '%s'", mod_c);
+    }
+
+    const std::string cache_key = "_mc3_mod:" + ctx->folder + "/" + rel;
+    lua_getfield(L, LUA_REGISTRYINDEX, cache_key.c_str());
+    if (!lua_isnil(L, -1)) {
+        return 1;
+    }
+    lua_pop(L, 1);
+
+    const fs::path full = fs::path(ctx->dir) / rel;
+    std::error_code ec;
+    if (!fs::is_regular_file(full, ec) || ec) {
+        return luaL_error(L, "require: module '%s' not found", mod_c);
+    }
+    const uintmax_t fsize = fs::file_size(full, ec);
+    if (ec || fsize == 0u || fsize > kMaxScriptBytes) {
+        return luaL_error(L, "require: module '%s' unreadable or too large", mod_c);
+    }
+    std::ifstream in(full, std::ios::binary);
+    if (!in) {
+        return luaL_error(L, "require: failed to open '%s'", mod_c);
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string code = ss.str();
+
+    const std::string chunk_name = "@" + ctx->folder + "/" + rel;
+    if (luaL_loadbufferx(L, code.data(), code.size(), chunk_name.c_str(), "t") != LUA_OK) {
+        return lua_error(L);
+    }
+    lua_pushvalue(L, env_idx);
+    lua_setupvalue(L, -2, 1);
+    lua_call(L, 0, 1);
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        lua_pushboolean(L, 1);
+    }
+    lua_pushvalue(L, -1);
+    lua_setfield(L, LUA_REGISTRYINDEX, cache_key.c_str());
+    return 1;
+}
+
 int LuaOn(lua_State* L) {
     ModContext* ctx = GetUpvalueContext(L, 1);
     const char* ev_c = luaL_checkstring(L, 1);
@@ -507,6 +564,12 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     // Route print() into game log tagged with mod folder
     PushCtxFn(L, LuaLog, ctx);
     lua_setfield(L, env, "print");
+
+    // Sandboxed require() scoped strictly to this mod's folder
+    lua_pushlightuserdata(L, ctx);
+    lua_pushvalue(L, env);
+    lua_pushcclosure(L, LuaRequire, 2);
+    lua_setfield(L, env, "require");
 
     // mc3 SDK namespace
     lua_newtable(L);

@@ -25,7 +25,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 // Installs user-selected mod .zip packages into mc3dr/mods/<mod name>/ safely.
-// Supports both flat zips (mod_data.json at root) and single-folder zips (<folder>/mod_data.json).
+// Supports both flat zips (metadata.json at root) and single-folder zips (<folder>/metadata.json).
 final class ModInstaller {
     static final int REQUEST_PICK_MOD_ZIP = 0x8A13;
     private static final String TAG = "MC3DR_Mods";
@@ -81,13 +81,13 @@ final class ModInstaller {
 
                 File modRoot = findModRoot(stagingDir);
                 if (modRoot == null) {
-                    throw new IOException("Invalid mod .zip: mod_data.json not found at root or inside a single top-level folder.");
+                    throw new IOException("Invalid mod .zip: metadata.json not found at root or inside a single top-level folder.");
                 }
 
-                File manifest = new File(modRoot, "mod_data.json");
+                File manifest = new File(modRoot, "metadata.json");
                 long manifestLen = manifest.length();
                 if (manifestLen <= 0 || manifestLen > MAX_MANIFEST_BYTES) {
-                    throw new IOException("Invalid mod_data.json size (" + manifestLen + " bytes).");
+                    throw new IOException("Invalid metadata.json size (" + manifestLen + " bytes).");
                 }
                 String manifestRaw = readUtf8(manifest);
                 JSONObject json = new JSONObject(manifestRaw);
@@ -250,7 +250,7 @@ final class ModInstaller {
     }
 
     private static File findModRoot(File stagingDir) {
-        File rootManifest = new File(stagingDir, "mod_data.json");
+        File rootManifest = new File(stagingDir, "metadata.json");
         if (rootManifest.isFile()) return stagingDir;
 
         File[] children = stagingDir.listFiles();
@@ -262,13 +262,13 @@ final class ModInstaller {
             }
         }
         if (dirs.size() == 1) {
-            File nestedManifest = new File(dirs.get(0), "mod_data.json");
+            File nestedManifest = new File(dirs.get(0), "metadata.json");
             if (nestedManifest.isFile()) return dirs.get(0);
         }
-        // Fallback: if multiple entries exist, pick the single directory that contains mod_data.json
+        // Fallback: if multiple entries exist, pick the single directory that contains metadata.json
         File found = null;
         for (File d : dirs) {
-            if (new File(d, "mod_data.json").isFile()) {
+            if (new File(d, "metadata.json").isFile()) {
                 if (found != null) return null; // ambiguous
                 found = d;
             }

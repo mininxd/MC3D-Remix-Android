@@ -33,8 +33,8 @@ android {
         minSdk 29
         targetSdk 34
         // -PversionCode=<n> -PversionName=<name>: the release workflow sets them from the tag
-        def appVersionName = project.hasProperty("versionName") ? project.versionName : "1.3.3"
-        versionCode project.hasProperty("versionCode") ? project.versionCode.toInteger() : 12
+        def appVersionName = project.hasProperty("versionName") ? project.versionName : "2.0"
+        versionCode project.hasProperty("versionCode") ? project.versionCode.toInteger() : 13
         versionName appVersionName
         def escapeJava = { String v -> (v ?: "").replace("\\", "\\\\").replace("\"", "\\\"") }
         def s3Endpoint = escapeJava(System.getenv("S3_ENDPOINT") ?: (project.findProperty("s3Endpoint")?.toString() ?: ""))

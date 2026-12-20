@@ -463,7 +463,7 @@ private fun ModloaderContent(
                                 )
                                 Spacer(modifier = Modifier.height(10.dp))
                                 Text(
-                                    text = "Import a mod .zip package containing mod_data.json and main.lua (optional icon.png and override/).",
+                                    text = "Import a mod .zip package containing metadata.json and main.lua (optional icon.png and override/).",
                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                     fontSize = 14.sp,
                                     lineHeight = 21.sp,

@@ -10,7 +10,7 @@
 ---@class mc3.mod
 mc3.mod = {}
 
---- Returns the display name (`mod_name`) from mod_data.json.
+--- Returns the display name (`mod_name`) from metadata.json.
 ---@return string
 function mc3.mod.name() end
 
@@ -22,11 +22,11 @@ function mc3.mod.folder() end
 ---@return string
 function mc3.mod.dir() end
 
---- Returns the version string from mod_data.json.
+--- Returns the version string from metadata.json.
 ---@return string
 function mc3.mod.version() end
 
---- Returns the author string from mod_data.json.
+--- Returns the author string from metadata.json.
 ---@return string
 function mc3.mod.author() end
 
