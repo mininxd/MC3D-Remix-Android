@@ -1,5 +1,6 @@
 // HLSL to SPIR-V for the Vulkan renderer, through glslang's HLSL front end, with a cache on disk
 #include "vk_shader.h"
+#include "vk_spirv_opt.h"
 
 #include <array>
 #include <atomic>
@@ -47,7 +48,7 @@ bool g_io_flush_req = false;
 std::atomic<bool> g_relaxed_precision{true};
 
 // bumped when the translation below changes, so older cached modules are not used
-constexpr uint32_t kCacheVersion = 4;
+constexpr uint32_t kCacheVersion = 5;
 constexpr uint32_t kPackMagic = 0x53505650u;  // 'SPVP'
 
 struct Param {
@@ -429,11 +430,14 @@ bool Compile(const std::string& hlsl, const char* entry, Stage stage, uint64_t h
         return false;
     }
     glslang::SpvOptions options;
+    options.generateDebugInfo = false;
+    options.stripDebugInfo = true;
     options.disableOptimizer = true;
     options.validate = false;
     spirv.clear();
     glslang::GlslangToSpv(*program.getIntermediate(lang), spirv, &options);
     if (spirv.empty()) return false;
+    opt::OptimizeSpirv(spirv);
     if (g_relaxed_precision.load(std::memory_order_relaxed) &&
         stage == Stage::Pixel &&
         hlsl.find("SV_Depth") == std::string::npos &&
