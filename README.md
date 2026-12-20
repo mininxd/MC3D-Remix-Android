@@ -69,7 +69,7 @@ mc3.menu.add_button("Hello World", function()
 end)
 ```
 
-See [mods/README.md](mods/README.md) for the full Lua 5.4 SDK API reference (`mc3.menu`, `mc3.ui`, `mc3.car`, `mc3.on`, `mc3.mem`, `mc3.mod`, `override/`, and packaging format).
+See [modsdk/README.md](modsdk/README.md) for the complete SDK toolkit (`new_mod.py`, `validate_mod.py`, `build_mod.py`, `mc3_types.lua` autocomplete definitions, and the [modsdk/examples/hello-world](modsdk/examples/hello-world) example mod).
 
 ---
 
