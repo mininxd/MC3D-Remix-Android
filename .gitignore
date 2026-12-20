@@ -48,3 +48,6 @@ extracted/
 discs/
 assets_game/
 roms/
+
+__pycache__/
+*.pyc
