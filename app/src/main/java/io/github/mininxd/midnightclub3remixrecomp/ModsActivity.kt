@@ -510,7 +510,14 @@ private fun ModsMiuixApp(
                                     SuperArrow(
                                         title = "Storage Access Required",
                                         summary = "Grant All Files Access to read and install mods in mc3dr/mods/",
-                                        rightText = "Grant",
+                                        rightActions = {
+                                            Text(
+                                                text = "Grant",
+                                                color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                                                fontSize = MiuixTheme.textStyles.body2.fontSize,
+                                                modifier = Modifier.padding(end = 8.dp),
+                                            )
+                                        },
                                         onClick = onGrantStorage,
                                     )
                                 }
@@ -528,7 +535,14 @@ private fun ModsMiuixApp(
                                         SuperArrow(
                                             title = if (noticeOk) "Done" else "Error",
                                             summary = notice,
-                                            rightText = "Dismiss",
+                                            rightActions = {
+                                                Text(
+                                                    text = "Dismiss",
+                                                    color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                                                    fontSize = MiuixTheme.textStyles.body2.fontSize,
+                                                    modifier = Modifier.padding(end = 8.dp),
+                                                )
+                                            },
                                             onClick = onClearNotice,
                                         )
                                     }
@@ -542,7 +556,14 @@ private fun ModsMiuixApp(
                                     SuperArrow(
                                         title = "Changes Saved",
                                         summary = "Launch MC3D Remix to load updated mods",
-                                        rightText = "Launch",
+                                        rightActions = {
+                                            Text(
+                                                text = "Launch",
+                                                color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                                                fontSize = MiuixTheme.textStyles.body2.fontSize,
+                                                modifier = Modifier.padding(end = 8.dp),
+                                            )
+                                        },
                                         onClick = onLaunchGame,
                                     )
                                 }
@@ -719,7 +740,14 @@ private fun ModsMiuixApp(
                             SuperArrow(
                                 title = "All Files Access",
                                 summary = if (hasStorage) "Granted" else "Required to manage mods",
-                                rightText = if (hasStorage) "OK" else "Grant",
+                                rightActions = {
+                                    Text(
+                                        text = if (hasStorage) "OK" else "Grant",
+                                        color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                                        fontSize = MiuixTheme.textStyles.body2.fontSize,
+                                        modifier = Modifier.padding(end = 8.dp),
+                                    )
+                                },
                                 onClick = onGrantStorage,
                             )
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
