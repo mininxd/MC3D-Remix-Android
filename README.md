@@ -52,7 +52,7 @@ The game's x86 code in `default.xbe` (Microsoft XDK 5849) is statically recompil
 
 Installing MC3D Remix creates **two launcher icons** on your device:
 - **MC3D Remix** — launches the game.
-- **mc3dr mods** — standalone Miuix mod manager to import `.zip` mods, toggle them on/off, delete mods, and launch the game (with no Main Menu clutter).
+- **MC3DR Mods** — standalone Miuix mod manager to import `.zip` mods, toggle them on/off, delete mods, and launch the game (with no Main Menu clutter).
 
 No mods are bundled inside the APK. Run `mc3dr init` to scaffold a **Lua 5.4** or **TypeScript** mod (TypeScript compiles ahead-of-time to `main.lua` with zero JS runtime overhead):
 
