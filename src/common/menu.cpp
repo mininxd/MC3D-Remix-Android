@@ -211,6 +211,11 @@ constexpr Row kGameOptionsRows[] = {
     {Kind::Value, kButtonStyle, "Button Style"},
 };
 
+// appended under MC3's stock HUD Options rows
+constexpr Row kHudOptionsRows[] = {
+    {Kind::Value, kRadarOnTop, "Modified HUD"},
+};
+
 // native Networking menu rows (Dynamic Player LOD & Ghost Mode are shown only when Beta Features cheat "betaver" is active)
 constexpr Row kNetworkingRows[] = {
     {Kind::Value, kOnlineMode, "Online Mode"},
@@ -266,7 +271,6 @@ constexpr Row kServerStatusRows[] = {
 constexpr Row kTouchRowsNoHints[] = {
     {Kind::Value, kTouchStick, "Steering Mode"},
     {Kind::Value, kTouchOpacity, "Controls Opacity"},
-    {Kind::Value, kRadarOnTop, "Modified HUD"},
     {Kind::Value, kAutoBurnout, "Auto Burnout"},
     {Kind::Value, kAutoWeightTransfer, "Auto Weight Transfer"},
     {Kind::Action, kTouchEdit, "Edit Control Layout"},
@@ -275,7 +279,6 @@ constexpr Row kTouchRowsNoHints[] = {
 constexpr Row kTouchRowsWithHints[] = {
     {Kind::Value, kTouchStick, "Steering Mode"},
     {Kind::Value, kTouchOpacity, "Controls Opacity"},
-    {Kind::Value, kRadarOnTop, "Modified HUD"},
     {Kind::Value, kAutoBurnout, "Auto Burnout"},
     {Kind::Value, kAutoWeightTransfer, "Auto Weight Transfer"},
     {Kind::Action, kResetHints, "Reset hint"},
@@ -801,6 +804,10 @@ const rows::Row* rows::Page(int page, size_t* count) {
     if (page == rows::kGameOptionsPage) {
         *count = std::size(kGameOptionsRows);
         return kGameOptionsRows;
+    }
+    if (page == rows::kHudOptionsPage) {
+        *count = std::size(kHudOptionsRows);
+        return kHudOptionsRows;
     }
     if (page == rows::kNetworkingPage) {
         if (game::cheats::BetaFeaturesActive()) {

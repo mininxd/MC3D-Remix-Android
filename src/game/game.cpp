@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "cpu/x86_ops.h"
 #include "game/cheats_hook.h"
+#include "game/guest_fmt.h"
 #include "game/guest_mem_safe.h"
 #include "game/object_logger.h"
 #include "game/touch_context.h"
@@ -595,16 +596,12 @@ X86_FUNC(sub_003C2933) {
 
 // sub_003C36E9 (IDirectSound::CreateSoundStream) is implemented in src/game/dsound_stream_bridge.cpp
 
-// Fatal error interceptor: logs original guest error message to logcat & crash log
+// Fatal error interceptor: safely formats guest printf args (translating %s guest pointers)
+// so crash_log.txt records the real guest message instead of SIGSEGVing inside host strlen().
 X86_FUNC(sub_00019070) {
-    uint32_t fmt_ptr = X86_MEM32(ctx.esp + 4);
-    const char* fmt = (fmt_ptr && base) ? reinterpret_cast<const char*>(base + fmt_ptr) : nullptr;
-    if (fmt) {
-        char buf[512];
-        uint32_t a1 = X86_MEM32(ctx.esp + 8);
-        uint32_t a2 = X86_MEM32(ctx.esp + 12);
-        uint32_t a3 = X86_MEM32(ctx.esp + 16);
-        std::snprintf(buf, sizeof(buf), fmt, a1, a2, a3);
+    const uint32_t fmt_ptr = game::safe_mem::Read32(ctx.esp + 4u, 0u);
+    char buf[512];
+    if (game::guest_fmt::FormatGuestPrintf(base, ctx.esp, fmt_ptr, 8u, buf, sizeof(buf))) {
         LOGE("FATAL ERROR from guest: %s", buf);
     } else {
         LOGE("FATAL ERROR from guest (no format string, fmt_ptr=0x%08X)", fmt_ptr);
