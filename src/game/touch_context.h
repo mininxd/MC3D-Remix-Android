@@ -78,6 +78,14 @@ struct TouchTelemetry {
     float garage_orbit_dfov = 0.0f;
     std::atomic<bool> garage_orbit_touching{false};
 
+    // Active race/driving orbit camera (orbit only — no zoom, no FOV; strict per-finger isolation)
+    std::atomic<float> race_orbit_dyaw{0.0f};
+    std::atomic<float> race_orbit_dpitch{0.0f};
+    std::atomic<bool> race_orbit_touching{false};
+    std::atomic<float> race_orbit_rs_x{0.0f};
+    std::atomic<float> race_orbit_rs_y{0.0f};
+    std::atomic<bool> race_orbit_rs_active{false};
+
     // Fullscreen City Map (navsys_x.xbck) vector prompt button capture -> HD Xbox/PlayStation icon replacement
     struct NavVectorIcon {
         int8_t btn_id = -1;     // XboxBtnId: A=0, B=1, X=2, Y=3, LT=6, RT=7, Back=10
@@ -144,6 +152,46 @@ inline bool ConsumeGarageTouchOrbit(float& dyaw, float& dpitch, float& dzoom, fl
     t.garage_orbit_dfov = 0.0f;
     if (out_dfov) *out_dfov = dfov;
     return (dyaw != 0.0f || dpitch != 0.0f || dzoom != 0.0f || (out_dfov != nullptr && dfov != 0.0f));
+}
+
+inline void AtomicAddFloat(std::atomic<float>& target, float delta) {
+    float cur = target.load(std::memory_order_relaxed);
+    while (!target.compare_exchange_weak(cur, cur + delta, std::memory_order_relaxed, std::memory_order_relaxed)) {
+    }
+}
+
+inline void AddRaceTouchOrbit(float dyaw, float dpitch) {
+    auto& t = Telemetry();
+    if (dyaw != 0.0f) AtomicAddFloat(t.race_orbit_dyaw, dyaw);
+    if (dpitch != 0.0f) AtomicAddFloat(t.race_orbit_dpitch, dpitch);
+}
+
+inline void SetRaceTouchOrbitActive(bool active) {
+    Telemetry().race_orbit_touching.store(active, std::memory_order_relaxed);
+}
+
+inline bool ConsumeRaceTouchOrbit(float& dyaw, float& dpitch) {
+    auto& t = Telemetry();
+    dyaw = t.race_orbit_dyaw.exchange(0.0f, std::memory_order_relaxed);
+    dpitch = t.race_orbit_dpitch.exchange(0.0f, std::memory_order_relaxed);
+    return (dyaw != 0.0f || dpitch != 0.0f);
+}
+
+inline void SetRaceOrbitStick(float rs_x, float rs_y, bool active) {
+    auto& t = Telemetry();
+    t.race_orbit_rs_x.store(active ? rs_x : 0.0f, std::memory_order_relaxed);
+    t.race_orbit_rs_y.store(active ? rs_y : 0.0f, std::memory_order_relaxed);
+    t.race_orbit_rs_active.store(active, std::memory_order_relaxed);
+}
+
+inline void ResetRaceTouchOrbit() {
+    auto& t = Telemetry();
+    t.race_orbit_dyaw.store(0.0f, std::memory_order_relaxed);
+    t.race_orbit_dpitch.store(0.0f, std::memory_order_relaxed);
+    t.race_orbit_touching.store(false, std::memory_order_relaxed);
+    t.race_orbit_rs_x.store(0.0f, std::memory_order_relaxed);
+    t.race_orbit_rs_y.store(0.0f, std::memory_order_relaxed);
+    t.race_orbit_rs_active.store(false, std::memory_order_relaxed);
 }
 
 void NotifyFmvOpen(const char* name);

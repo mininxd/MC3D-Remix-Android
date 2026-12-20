@@ -503,6 +503,7 @@ enum class Role : uint8_t {
     RadioSwipe,
     GarageOrbit,
     GaragePinch,
+    RaceOrbit,
     FmvHold,
     Drag,
     Pinch,
@@ -1905,8 +1906,23 @@ void FingerDown(SDL_FingerID id, float x, float y) {
         } else if (ctx == game::UiContext::Gameplay &&
                    x >= w * 0.30f && x <= w * 0.70f && y >= h * 0.80f) {
             f.role = Role::RadioSwipe;
+        } else if (ctx == game::UiContext::Gameplay) {
+            // Strict per-finger isolation during racing/driving: empty-space finger owns camera orbit
+            // exclusively (never presses/cancels buttons); extra empty fingers are ignored (no race zoom/FOV).
+            const bool already_orbiting = std::any_of(g_fingers.begin(), g_fingers.end(), [](const Finger& o) {
+                return o.role == Role::RaceOrbit;
+            });
+            if (!already_orbiting) {
+                f.role = Role::RaceOrbit;
+                f.last_x = x;
+                f.last_y = y;
+                f.last_move_ms = now;
+                game::SetRaceTouchOrbitActive(true);
+            } else {
+                f.role = Role::None;
+            }
         } else {
-            // NFSU2-style free slide-across: start on open screen and drag into any button without lifting!
+            // Non-gameplay free slide-across preserved
             f.role = Role::Button;
             f.button = kButtonCount;
         }
@@ -2155,6 +2171,20 @@ void FingerMove(SDL_FingerID id, float x, float y) {
                 }
             }
         }
+        if (f.role == Role::RaceOrbit) {
+            // 1-finger orbit only (no zoom, no FOV); never touches driving buttons or steering.
+            const float dx = x - f.last_x;
+            const float dy = y - f.last_y;
+            f.last_x = x;
+            f.last_y = y;
+            f.last_move_ms = now;
+            const float dyaw = -(dx / std::max(w, 1.0f)) * 4.2f;
+            const float dpitch = (dy / std::max(h, 1.0f)) * 2.0f;
+            if (std::fabs(dyaw) > 1e-5f || std::fabs(dpitch) > 1e-5f) {
+                game::AddRaceTouchOrbit(dyaw, dpitch);
+            }
+            continue;
+        }
     }
     Recount();
 }
@@ -2232,6 +2262,10 @@ void FingerUp(SDL_FingerID id) {
         game::SetGarageTouchActive(false);
         g_orbit_last_ms = now;
     }
+    if (std::none_of(g_fingers.begin(), g_fingers.end(),
+                     [](const Finger& rem) { return rem.role == Role::RaceOrbit; })) {
+        game::SetRaceTouchOrbitActive(false);
+    }
 
     if (open_editor) {
         g_fingers.clear();
@@ -2240,6 +2274,7 @@ void FingerUp(SDL_FingerID id) {
         g_garage_pinch_dist = 0.0f;
         g_garage_pinch_cx = 0.0f;
         game::ClearGarageTouchOrbit();
+        game::SetRaceTouchOrbitActive(false);
         Recount();
         OpenEditor();
         return;
@@ -2783,6 +2818,9 @@ SvgIcon ActiveIconForButton(size_t i) {
 }
 
 void StepGarageOrbitInertiaLocked(uint64_t now) {
+    if (g_editing || CurrentUiContext() != game::UiContext::Gameplay) {
+        game::SetRaceTouchOrbitActive(false);
+    }
     if (g_editing || !IsOrbitContext(CurrentUiContext())) {
         if (g_orbit_vel_yaw != 0.0f || g_orbit_vel_pitch != 0.0f) {
             g_orbit_vel_yaw = g_orbit_vel_pitch = 0.0f;

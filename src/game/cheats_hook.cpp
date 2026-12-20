@@ -16,6 +16,7 @@
 #include "game/object_logger.h"
 #include "game/online_session_state.h"
 #include "game/online_vehicle_visuals.h"
+#include "game/race_orbit_cam.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 
@@ -6429,6 +6430,7 @@ X86_FUNC(sub_002C1520) {
 // 2. In Online Cruise, suppress Jump / Look-Back Camera slow-motion triggers (+0x260 / +0x2A4) around camera update.
 X86_FUNC(sub_002C79E0) {
     if (game::cheats::IsOnlineLivePauseActive()) {
+        game::race_cam::Reset();
         const bool was_live = game::cheats::BeforePlayerStartInputOnlinePause();
         sub_002C8370(ctx, base);
         if (was_live) {
@@ -6437,7 +6439,9 @@ X86_FUNC(sub_002C79E0) {
         return;
     }
     game::cheats::SuppressOnlineJumpSlowMoAroundCamera();
+    game::race_cam::BeginPlayerCameraUpdate(ctx.ecx, base);
     __imp__sub_002C79E0(ctx, base);
+    game::race_cam::EndPlayerCameraUpdate();
     game::cheats::SuppressOnlineJumpSlowMoAroundCamera();
 }
 
@@ -8459,6 +8463,22 @@ uint32_t FindLiveHud2dFont() {
     }
     t_hud_2d_font_va = fallback;
     return fallback;
+}
+
+bool IsGamepadQuickChatOpen() {
+    return g_pad_qc_bank.load(std::memory_order_relaxed) != 0;
+}
+
+bool IsGamepadQuickChatEligible() {
+    const auto& tel = game::Telemetry();
+    const bool gameplay =
+        static_cast<game::UiContext>(tel.ui_context.load(std::memory_order_relaxed)) == game::UiContext::Gameplay;
+    return game::Opt().online_mode && online::IsConnected() && gameplay &&
+           (g_online_cruise_active.load(std::memory_order_relaxed) || online::IsInOnlineRaceSession()) &&
+           !tel.in_city_map.load(std::memory_order_relaxed) &&
+           !tel.in_game_pause.load(std::memory_order_relaxed) &&
+           !tel.in_save_screen.load(std::memory_order_relaxed) &&
+           !tel.hydraulics_active.load(std::memory_order_relaxed);
 }
 
 void ProcessGamepadQuickChat(input::Pad& pad) {

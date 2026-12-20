@@ -31,5 +31,7 @@ bool IsPublicRoomName(const std::string& raw);
 std::string EffectiveOnlineRoom();
 void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base);
 void ProcessGamepadQuickChat(input::Pad& pad);
+bool IsGamepadQuickChatOpen();
+bool IsGamepadQuickChatEligible();
 
 }  // namespace game::cheats

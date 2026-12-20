@@ -19,6 +19,7 @@
 #include "common/options.h"
 #include "core/log.h"
 #include "game/cheats_hook.h"
+#include "game/touch_context.h"
 #include "host.h"
 
 namespace input {
@@ -244,6 +245,37 @@ Pad Poll(int port) {
     bool analog = std::any_of(std::begin(p.analog), std::end(p.analog), [](uint8_t a) { return a > 0x40; });
     if (p.buttons || analog || pushed(p.lx) || pushed(p.ly) || pushed(p.rx) || pushed(p.ry)) touch::PadUsed();
     if (port == 0 && p.connected) game::cheats::ProcessGamepadQuickChat(p);
+    if (port == 0) {
+        const auto& tel = game::Telemetry();
+        const bool in_gameplay =
+            static_cast<game::UiContext>(tel.ui_context.load(std::memory_order_relaxed)) == game::UiContext::Gameplay;
+        const bool allow_rs_orbit =
+            p.connected && in_gameplay && !host::IsAdvancedOptionsOpen() &&
+            !tel.in_game_pause.load(std::memory_order_relaxed) &&
+            !tel.in_city_map.load(std::memory_order_relaxed) &&
+            !tel.in_save_screen.load(std::memory_order_relaxed) &&
+            !tel.hydraulics_active.load(std::memory_order_relaxed) &&
+            !game::cheats::IsGamepadQuickChatOpen();
+        if (allow_rs_orbit) {
+            float rs_x = float(p.rx) / 32767.0f;
+            float rs_y = float(p.ry) / 32767.0f;
+            // Avoid bumping pitch when flicking RS straight up/down to open MP Quick Chat.
+            if (game::cheats::IsGamepadQuickChatEligible() &&
+                std::abs(int(p.ry)) > 16000 && std::abs(int(p.ry)) * 10 > std::abs(int(p.rx)) * 14) {
+                rs_y = 0.0f;
+            }
+            const float mag = std::hypot(rs_x, rs_y);
+            constexpr float kRsDeadzone = 0.14f;
+            if (mag > kRsDeadzone) {
+                const float scale = std::min(1.0f, (mag - kRsDeadzone) / (1.0f - kRsDeadzone)) / mag;
+                game::SetRaceOrbitStick(rs_x * scale, rs_y * scale, true);
+            } else {
+                game::SetRaceOrbitStick(0.0f, 0.0f, false);
+            }
+        } else {
+            game::SetRaceOrbitStick(0.0f, 0.0f, false);
+        }
+    }
     touch::Apply(port, p);
     if (app::kGame.pad) app::kGame.pad(port, p);
     if (port == 0) {
