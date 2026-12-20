@@ -91,8 +91,9 @@ constexpr uint32_t kReflectionValues[] = {0, 1};
 const char* const kReflectionNames[] = {"Off", "On"};
 constexpr uint32_t kQualityLevelValues[] = {0, 1, 2};
 const char* const kQualityLevelNames[] = {"Off", "Low", "High"};
-constexpr uint32_t kDifficultyValues[] = {0, 1, 2};
-const char* const kDifficultyNames[] = {"Easy", "Normal", "Hard"};
+// IDs kept backward-compatible (0=Easy, 1=Normal, 2=Hard, 3=Hardcore, 4=Dumb AI); UI cycles easiest -> hardest.
+constexpr uint32_t kDifficultyValues[] = {4, 0, 1, 2, 3};
+const char* const kDifficultyNames[] = {"Dumb AI", "Easy", "Normal", "Hard", "Hardcore"};
 constexpr uint32_t kButtonStyleValues[] = {0, 1};
 const char* const kButtonStyleNames[] = {"Xbox", "PlayStation"};
 constexpr uint32_t kFmvScales[] = {0, 1};

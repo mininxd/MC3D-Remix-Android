@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "cpu/x86_ops.h"
 #include "game/cheats_hook.h"
+#include "game/difficulty_profile.h"
 #include "game/guest_fmt.h"
 #include "game/guest_mem_safe.h"
 #include "game/object_logger.h"
@@ -1902,9 +1903,7 @@ uint32_t g_prev_special_car = 0u;
 float g_prev_special_fill = 0.0f;
 
 // Scale Special Ability (Zone/Agro/Roar) recharge rate by Game Options -> Difficulty:
-//   Easy (0):   1.25x faster (+25% recharge delta)
-//   Normal (1): 1.00x stock
-//   Hard (2):   1.25x slower (0.80x = -20% recharge delta)
+//   Dumb AI (4) / Easy (0): 1.25x (+25%), Normal (1): 1.00x, Hard (2): 0.80x (-20%), Hardcore (3): 0.75x (-25%)
 void UpdateSpecialRechargeForDifficulty(uint8_t* base) {
     const uint32_t car_mgr = game::safe_mem::Read32(0x00558814u, 0u);
     const uint32_t player_car = car_mgr ? game::safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
@@ -1920,11 +1919,11 @@ void UpdateSpecialRechargeForDifficulty(uint8_t* base) {
         return;
     }
     const uint32_t diff = game::Opt().ai_difficulty;
-    if (diff != 1u && sstate != 3 && player_car == g_prev_special_car) {
+    const float delta_factor = game::difficulty::SpecialRechargeDeltaFactor(diff);
+    if (delta_factor != 0.0f && sstate != 3 && player_car == g_prev_special_car) {
         const float delta = sfill - g_prev_special_fill;
         if (delta > 0.0f && delta < 0.25f) {
-            const float adj = (diff == 0u) ? (delta * 0.25f) : (-delta * 0.20f);
-            sfill = std::clamp(sfill + adj, 0.0f, 1.0f);
+            sfill = std::clamp(sfill + delta * delta_factor, 0.0f, 1.0f);
             WriteGuestFloat(base, player_car + 0xD4u, sfill);
         }
     }
@@ -2038,15 +2037,13 @@ X86_FUNC(sub_00332460) {
 }
 
 // AI Dynamic Difficulty & Rubberbanding control (Game Options -> Difficulty):
-//   0 = Easy   (relaxed progression + softer rubberbanding)
-//   1 = Normal (stock base game, untouched)
-//   2 = Hard   (1.15x harder ratio, escalation mapping, and rubberbanding)
+//   4 = Dumb AI, 0 = Easy, 1 = Normal (stock), 2 = Hard, 3 = Hardcore (see difficulty_profile.h).
 // sub_001E4200: __thiscall float ApplyDifficultyRatio(float ratio) [ret 0x04]
 // sub_001E3260: __thiscall void ApplyRubberbandMultipliers(const void* in, void* out) [ret 0x08]
 X86_EXTERN_FUNC(__imp__sub_001E4200);
 X86_FUNC(sub_001E4200) {
     const uint32_t diff = game::Opt().ai_difficulty;
-    if (diff == 1u) {
+    if (diff == game::difficulty::kNormal) {
         __imp__sub_001E4200(ctx, base);
         return;
     }
@@ -2055,15 +2052,7 @@ X86_FUNC(sub_001E4200) {
     const uint32_t ratio_va = ctx.esp + 4u;
     float ratio = 1.0f;
     if (ReadGuestFloat(base, ratio_va, ratio) && std::isfinite(ratio)) {
-        if (diff == 0u) {
-            if (ratio > 1.0f) {
-                ratio = 1.0f + (ratio - 1.0f) * 0.40f;
-            }
-            ratio = std::max(0.50f, ratio * 0.90f);
-        } else {
-            ratio = std::clamp(ratio * 1.15f, 0.50f, 2.50f);
-        }
-        WriteGuestFloat(base, ratio_va, ratio);
+        WriteGuestFloat(base, ratio_va, game::difficulty::ScaleRatio(diff, ratio));
     }
 
     float orig_inc = 0.0f;
@@ -2073,12 +2062,11 @@ X86_FUNC(sub_001E4200) {
     if (mgr_va != 0u) {
         if (ReadGuestFloat(base, mgr_va + 0x14u, orig_inc) && std::isfinite(orig_inc)) {
             saved_inc = true;
-            WriteGuestFloat(base, mgr_va + 0x14u, orig_inc * (diff == 0u ? 0.55f : 1.15f));
+            WriteGuestFloat(base, mgr_va + 0x14u, game::difficulty::ScaleEscalationStep(diff, orig_inc));
         }
         if (ReadGuestFloat(base, mgr_va + 0x20u, orig_hi) && std::isfinite(orig_hi)) {
             saved_hi = true;
-            const float new_hi = (diff == 0u) ? std::min(orig_hi, 0.55f) : std::min(1.0f, orig_hi * 1.15f);
-            WriteGuestFloat(base, mgr_va + 0x20u, new_hi);
+            WriteGuestFloat(base, mgr_va + 0x20u, game::difficulty::ScaleEscalationCap(diff, orig_hi));
         }
     }
 
@@ -2095,7 +2083,7 @@ X86_FUNC(sub_001E4200) {
 X86_EXTERN_FUNC(__imp__sub_001E3260);
 X86_FUNC(sub_001E3260) {
     const uint32_t diff = game::Opt().ai_difficulty;
-    if (diff == 1u) {
+    if (diff == game::difficulty::kNormal) {
         __imp__sub_001E3260(ctx, base);
         return;
     }
@@ -2105,8 +2093,7 @@ X86_FUNC(sub_001E3260) {
     bool saved_rb = false;
     if (mgr_va != 0u && ReadGuestFloat(base, mgr_va + 0x3Cu, orig_rb) && std::isfinite(orig_rb)) {
         saved_rb = true;
-        const float scale = (diff == 0u) ? 0.85f : 1.15f;
-        WriteGuestFloat(base, mgr_va + 0x3Cu, std::clamp(orig_rb * scale, 0.0f, 1.0f));
+        WriteGuestFloat(base, mgr_va + 0x3Cu, game::difficulty::ScaleRubberband(diff, orig_rb));
     }
 
     __imp__sub_001E3260(ctx, base);
