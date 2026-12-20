@@ -69,7 +69,7 @@ Optional fields:
 ```bash
 ./modsdk/bin/mc3dr build modsdk/examples/hello-world -o dist/hello-world.zip --folder-name "hello world"
 ```
-Then open the game → **Modloader** → **Import Mod (.zip)** → select `hello-world.zip` → **Save & Restart**.
+Then open the **mc3dr mods** app icon → **Import Mod (.zip)** → select `hello-world.zip` → **Save & Launch**.
 
 ## `mc3` Runtime API
 

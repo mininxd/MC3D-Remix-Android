@@ -40,7 +40,7 @@ function mc3.mod.read_file(rel_path) end
 ---@class mc3.menu
 mc3.menu = {}
 
---- Dynamically adds a button to the Main Menu right after "Modloader".
+--- Dynamically adds a button to the Main Menu after Options.
 --- Limit: 4 buttons per mod, 16 buttons total across all enabled mods.
 ---@param label string Text displayed on the Main Menu button.
 ---@param callback fun() Lua function executed when the player presses the button.

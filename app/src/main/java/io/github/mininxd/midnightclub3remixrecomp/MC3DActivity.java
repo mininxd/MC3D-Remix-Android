@@ -77,7 +77,6 @@ public class MC3DActivity extends SDLActivity {
     private boolean importing;  // the file picker, extraction, or data download is up
     private boolean checking;   // a check asked from the menu is under way
     private View s3StartupOverlay;
-    private final AdvancedOptionsOverlay advancedOptionsOverlay = new AdvancedOptionsOverlay(this);
     private final OnlineClient onlineClient = new OnlineClient();
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
@@ -167,7 +166,6 @@ public class MC3DActivity extends SDLActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        advancedOptionsOverlay.onCreate(savedInstanceState);
         if (!mBrokenLibraries) {
             try {
                 String filesDir = getFilesDir() != null ? getFilesDir().getAbsolutePath() : "";
@@ -223,27 +221,22 @@ public class MC3DActivity extends SDLActivity {
         UpdateChecker.setStartupCheck(this, on);
     }
 
-    // Called via JNI from Main Menu "Advanced Options" to mount Miuix Compose overlay
+    // Opens the standalone "mc3dr mods" launcher activity if invoked via JNI
     public void openAdvancedOptions() {
         runOnUiThread(() -> {
             try {
                 if (!mBrokenLibraries) {
                     try {
                         nativeLooseRelease();
+                        nativeOnAdvancedOptionsClosed();
                     } catch (Throwable ignored) {
                     }
                 }
-                if (mLayout != null && !isFinishing()) {
-                    advancedOptionsOverlay.show(mLayout);
-                } else {
-                    nativeOnAdvancedOptionsClosed();
-                }
+                Intent intent = new Intent(this, ModsActivity.class);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
             } catch (Throwable t) {
-                Log.e("MC3DR_Driver", "Failed to show AdvancedOptionsOverlay", t);
-                try {
-                    nativeOnAdvancedOptionsClosed();
-                } catch (Throwable ignored) {
-                }
+                Log.w("MC3DR_Mods", "Failed to open ModsActivity: " + t);
             }
         });
     }
@@ -301,24 +294,14 @@ public class MC3DActivity extends SDLActivity {
         }
     }
 
-    // Called via JNI or AdvancedOptionsOverlay ("Import Driver .zip" button)
+    // Called by MC3DActivity if driver zip import is triggered via JNI
     public void pickCustomDriverZip() {
-        runOnUiThread(() -> {
-            importing = CustomDriverManager.pickDriverZip(this);
-            if (!importing) {
-                advancedOptionsOverlay.onPickZipCanceled();
-            }
-        });
+        runOnUiThread(() -> importing = CustomDriverManager.pickDriverZip(this));
     }
 
-    // Called from AdvancedOptionsOverlay ("Install Mod .zip" button)
+    // Called if mod zip import is triggered directly from MC3DActivity
     public void pickModZip() {
-        runOnUiThread(() -> {
-            importing = ModInstaller.pickModZip(this, advancedOptionsOverlay::onModInstallFinished);
-            if (!importing) {
-                advancedOptionsOverlay.onModPickCanceled();
-            }
-        });
+        runOnUiThread(() -> importing = ModInstaller.pickModZip(this, null));
     }
 
     public static void triggerAppRestart(android.app.Activity activity) {
@@ -364,7 +347,7 @@ public class MC3DActivity extends SDLActivity {
         // Critical: NEVER drop a controller button ACTION_UP when an overlay/dialog has stolen View focus
         // from mSurface (SDLSurface), otherwise SDL3 keeps the button permanently stuck DOWN (e.g. Confirm spam)!
         if (e.getAction() == KeyEvent.ACTION_UP) {
-            if (isSdlPad && (advancedOptionsOverlay.isOpen() || (mSurface != null && !mSurface.hasFocus()))) {
+            if (isSdlPad && (mSurface != null && !mSurface.hasFocus())) {
                 try {
                     SDLControllerManager.onNativePadUp(e.getDeviceId(), e.getKeyCode(), e.getScanCode());
                 } catch (Throwable ignored) {
@@ -373,21 +356,6 @@ public class MC3DActivity extends SDLActivity {
             if (isLoosePad) {
                 nativeLooseKey(e.getKeyCode(), false);
             }
-        }
-
-        if (advancedOptionsOverlay.isOpen()) {
-            if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
-                if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) {
-                    advancedOptionsOverlay.handleBackPressed();
-                }
-                return true;
-            }
-            // Swallow gamepad button presses while the touch Miuix overlay is open so neither SDL nor
-            // Compose focus steals/latches confirm buttons.
-            if (pad || isSdlPad || isLoosePad) {
-                return true;
-            }
-            return super.dispatchKeyEvent(e);
         }
         if (isLoosePad) {
             if (e.getRepeatCount() == 0) nativeLooseKey(e.getKeyCode(), e.getAction() == KeyEvent.ACTION_DOWN);
@@ -591,13 +559,11 @@ public class MC3DActivity extends SDLActivity {
     @Override
     protected void onStart() {
         super.onStart();
-        advancedOptionsOverlay.onStart();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        advancedOptionsOverlay.onResume();
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         resumed = true;
         requestGameAudioFocus();
@@ -691,7 +657,6 @@ public class MC3DActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
-        advancedOptionsOverlay.onDestroy();
         if (audioManager != null && audioDeviceCallback != null) {
             try {
                 audioManager.unregisterAudioDeviceCallback(audioDeviceCallback);
@@ -707,7 +672,6 @@ public class MC3DActivity extends SDLActivity {
 
     @Override
     protected void onPause() {
-        advancedOptionsOverlay.onPause();
         resumed = false;
         if (!mBrokenLibraries) {
             try {
@@ -721,7 +685,6 @@ public class MC3DActivity extends SDLActivity {
 
     @Override
     protected void onStop() {
-        advancedOptionsOverlay.onStop();
         if (!mBrokenLibraries) {
             try {
                 nativeSetAudioPaused(true);
@@ -1251,9 +1214,7 @@ public class MC3DActivity extends SDLActivity {
             importing = false;
             Uri uri = resultCode == RESULT_OK && data != null ? data.getData() : null;
             if (uri != null) {
-                CustomDriverManager.importFromUri(this, uri, advancedOptionsOverlay::onDriverImportFinished);
-            } else {
-                advancedOptionsOverlay.onPickZipCanceled();
+                CustomDriverManager.importFromUri(this, uri, null);
             }
             return;
         }
@@ -1261,9 +1222,7 @@ public class MC3DActivity extends SDLActivity {
             importing = false;
             Uri uri = resultCode == RESULT_OK && data != null ? data.getData() : null;
             if (uri != null) {
-                ModInstaller.importFromUri(this, uri, advancedOptionsOverlay::onModInstallFinished);
-            } else {
-                advancedOptionsOverlay.onModPickCanceled();
+                ModInstaller.importFromUri(this, uri, null);
             }
             return;
         }

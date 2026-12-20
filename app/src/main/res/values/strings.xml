@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">MC3D Remix</string>
+    <string name="mods_app_name">mc3dr mods</string>
 </resources>

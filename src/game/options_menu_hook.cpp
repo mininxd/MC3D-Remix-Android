@@ -1026,9 +1026,7 @@ extern "C" void sub_00348D70(X86Context& ctx, uint8_t* base) {
         g_mm_options_handle != 0u && handle == g_mm_options_handle) {
         g_mm_options_handle = 0u;
         if (g_mm_options_list_va && g_mm_options_owner_va) {
-            AppendRootOptionItem(ctx, base, g_mm_options_list_va, g_mm_options_owner_va,
-                                 kActionAdvancedOptions, "Modloader");
-            g_main_menu_shift += 1u;
+            // Modloader now launches via its own "mc3dr mods" app icon; keep real Lua mod buttons on Main Menu.
             const auto mod_buttons = game::mods::GetMainMenuButtonLabels();
             for (size_t i = 0; i < mod_buttons.size() && i < kMaxModButtons; ++i) {
                 AppendRootOptionItem(ctx, base, g_mm_options_list_va, g_mm_options_owner_va,
