@@ -45,7 +45,7 @@ Or build the included **Hello World** example:
 ```bash
 python3 modsdk/tools/build_mod.py modsdk/examples/hello-world -o dist/hello-world.zip --folder-name "hello world"
 ```
-Then open the game → **Advanced Options** → **Install Mod (.zip)** → select the `.zip` → **Apply & Restart**.
+Then open the game → **Modloader** → **Import Mod (.zip)** → select the `.zip` → **Save & Restart**.
 
 ## VS Code Autocomplete (`mc3_types.lua`)
 

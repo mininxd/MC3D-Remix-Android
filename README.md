@@ -50,7 +50,7 @@ The game's x86 code in `default.xbe` (Microsoft XDK 5849) is statically recompil
 
 ## Modding SDK
 
-Open **Advanced Options** from the Main Menu to install mod `.zip` packages, toggle installed mods on/off, or rescan storage.
+Open **Modloader** from the Main Menu to install mod `.zip` packages, toggle installed mods on/off, or rescan storage.
 
 No mods are bundled inside the APK. Each mod contains metadata (`mod_data.json`), real **Lua 5.4** mod code (`main.lua`) using the `mc3` SDK API, an optional `icon.png`, and an optional `override/` folder for disc asset replacements (cars, textures, tuning, UI, audio).
 

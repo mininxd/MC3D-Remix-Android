@@ -131,7 +131,7 @@ final class ModInstaller {
                 }
 
                 String label = modName.isEmpty() ? targetFolder : modName;
-                String msg = "Installed \"" + label + "\" v" + version + " into mods/" + targetFolder + ". Tap Apply & Restart to activate.";
+                String msg = "Installed \"" + label + "\" v" + version + " into mods/" + targetFolder + ". Tap Save & Restart to activate.";
                 Log.i(TAG, msg);
                 finishOnUi(activity, callback, true, msg);
             } catch (Throwable t) {
