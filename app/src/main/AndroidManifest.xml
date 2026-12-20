@@ -55,6 +55,7 @@
             android:roundIcon="@mipmap/ic_mods_launcher"
             android:taskAffinity="io.github.mininxd.midnightclub3remixrecomp.mods"
             android:exported="true"
+            android:screenOrientation="portrait"
             android:launchMode="singleTask"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density|fontScale">
