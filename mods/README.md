@@ -1,155 +1,126 @@
-# MC3D Remix Android — Modding SDK
+# MC3D Remix Android — Modding SDK (Lua 5.4)
 
-MC3D Remix Android ships with a built-in Modding SDK that lets you add Main Menu buttons, tweak gameplay/car parameters, and override game assets (cars, textures, tuning, UI, audio, and other `D:` disc files) without modifying the APK or original ISO.
+MC3D Remix Android ships with an embedded **Lua 5.4.7** Modding SDK (`mc3`). Every mod is a folder containing metadata (`mod_data.json`) and real mod code (`main.lua`) — plus optional `icon.png` and `override/` disc asset replacements.
+
+No mods are pre-installed in the APK. Players install mods using **Advanced Options → Install Mod (.zip)**.
 
 ## Folder Structure
 
-All mods live inside `mc3dr/mods/` on device storage (`/storage/emulated/0/mc3dr/mods/` or `/sdcard/mc3dr/mods/`):
+All mods live under `mc3dr/mods/` on device storage (`/storage/emulated/0/mc3dr/mods/` or `/sdcard/mc3dr/mods/`):
 
 ```text
 mc3dr/
 └── mods/
     └── hello world/               # One folder per mod (spaces are allowed)
-        ├── mod_data.json          # Required manifest
-        ├── icon.png               # Optional mod icon shown in Advanced Options → Mods
-        ├── .disabled              # Optional marker created when toggled off in UI
+        ├── mod_data.json          # Metadata only
+        ├── main.lua               # Mod entry script (real Lua 5.4 code)
+        ├── icon.png               # Optional icon shown in Advanced Options
+        ├── .disabled              # Optional marker created when toggled off
         └── override/              # Optional asset overrides mapped to D:\ (CD-ROM)
             └── ...                # Mirrors the relative paths inside the game disc
 ```
 
-> Folders starting with `.` are ignored. Each mod folder **must** contain a valid `mod_data.json` file (max 256 KiB). No mods are pre-installed in the APK.
-
-## Quick Start: Installing & Managing Mods In-Game
+## Installing Mods
 
 1. Open **Advanced Options** from the **Main Menu**.
-2. The **Mods** tab opens by default and lists every detected folder in `mc3dr/mods/`.
-3. Tap **Install Mod (.zip)** to pick a mod `.zip` archive from storage.
-   - Both flat archives (`mod_data.json` at the zip root) and single-folder archives (`<mod name>/mod_data.json`) are supported.
-   - Path traversal (`..`, absolute paths) and macOS metadata (`__MACOSX/`, `.DS_Store`) are safely skipped/blocked.
-   - You can also extract a mod folder manually to `mc3dr/mods/<mod name>/`.
-4. Toggle any mod on or off with the switch. Turning a mod off creates a `.disabled` marker inside that mod's folder so your files remain untouched.
-5. Tap **Rescan Mods Folder** after adding or editing files on storage.
-6. Tap **Apply & Restart** to reload Main Menu buttons, `car_tweaks`, and `override/` assets cleanly.
+2. Tap **Install Mod (.zip)** and select your mod `.zip`.
+   - Both flat zips (`mod_data.json` + `main.lua` at root) and single-folder zips (`<mod name>/mod_data.json` + `main.lua`) are supported.
+   - Zip Slip paths (`..`, absolute paths) and `__MACOSX/` / `.DS_Store` metadata are safely blocked/skipped.
+3. Toggle mods on or off with the switch (creates/removes `.disabled`).
+4. Tap **Apply & Restart** to reload scripts, Main Menu buttons, and asset overrides cleanly.
 
-### Optional Mod Icon (`icon.png`)
+## `mod_data.json` (Metadata Only)
 
-Place an `icon.png` file directly beside `mod_data.json` inside `mc3dr/mods/<mod name>/icon.png`. When present, **Advanced Options → Mods** displays it automatically beside the mod title (scaled cleanly to avoid extra memory usage; square images such as `128×128` or `256×256` look best).
-
-## `mod_data.json` Reference
-
-Every mod requires the four core metadata fields:
+`mod_data.json` only describes the mod:
 
 ```json
 {
   "mod_name": "Hello World",
-  "description": "Sample test mod that adds a Hello World button to the Main Menu.",
+  "description": "Sample Lua mod that adds a Hello World button to the Main Menu.",
   "author": "MC3DR Team",
   "version": "1.0.0"
 }
 ```
 
-### Field Reference
-
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
-| `mod_name` | string | Yes | Folder name | Display name shown in **Advanced Options → Mods**. |
-| `description` | string | Yes | `""` | Short summary displayed under the mod title. |
-| `author` | string | Yes | `"Unknown"` | Mod author name. |
-| `version` | string | Yes | `"1.0.0"` | Mod version string (e.g. `"1.0.0"`). |
-| `load_order` | number | No | `100` | Ascending scan order. **Higher numbers override lower numbers** when two mods replace the same file path. |
-| `main_menu_buttons` | array | No | `[]` | Adds up to **4 buttons per mod** (**16 total** across all enabled mods) right after **Advanced Options** on the Main Menu. |
-| `car_tweaks` | object | No | inactive | Multiplies global vehicle/race parameters (multipliers stack multiplicatively across enabled mods). |
+| `mod_name` | string | Yes | Folder name | Display name shown in **Advanced Options**. |
+| `description` | string | Yes | `""` | Short summary shown under the title. |
+| `author` | string | Yes | `"Unknown"` | Author name. |
+| `version` | string | Yes | `"1.0.0"` | Version string. |
+| `entry` | string | No | `"main.lua"` | Relative path to the Lua entry script inside the mod folder. |
+| `load_order` | number | No | `100` | Ascending load order. Higher values win `override/` file conflicts. |
 
-### `main_menu_buttons` Entries
+## Writing a Mod (`main.lua`)
 
-Each item in `main_menu_buttons` accepts:
+Each enabled mod runs inside its own sandboxed Lua 5.4 environment with the `mc3` SDK table. Safe standard libraries (`math`, `string`, `table`, `utf8`, `pcall`, `xpcall`, `pairs`, `ipairs`, etc.) are available; shell/host filesystem libraries (`os`, `io`, `package`, `debug`) are disabled, and each call has an instruction limit to prevent infinite loops from freezing the game.
 
-| Key | Type | Required | Default | Notes |
-| --- | --- | --- | --- | --- |
-| `label` | string | Yes | — | Text shown on the Main Menu button. |
-| `title` | string | No | `label` | Dialog title shown when the button is pressed. |
-| `message` | string | No | `description` or `mod_name` | Dialog body text shown when the button is pressed. |
+### Sample: Hello World (`hello-world.zip`)
 
-Example (`mods/hello world/mod_data.json`):
+```lua
+local clicks = 0
 
-```json
-{
-  "mod_name": "Hello World",
-  "description": "Sample test mod that adds a Hello World button to the Main Menu.",
-  "author": "MC3DR Team",
-  "version": "1.0.0",
-  "main_menu_buttons": [
-    {
-      "label": "Hello World",
-      "title": "Hello World",
-      "message": "Hello from mc3dr/mods/hello world! The Modding SDK is working."
-    }
-  ]
-}
+mc3.log("Loaded " .. mc3.mod.name() .. " v" .. mc3.mod.version())
+
+mc3.on("init", function()
+    mc3.log("SDK v" .. mc3.version .. " initialized")
+end)
+
+mc3.menu.add_button("Hello World", function()
+    clicks = clicks + 1
+    mc3.ui.dialog(
+        "Hello World",
+        "Hello from main.lua!\nButton pressed: " .. tostring(clicks) .. " time(s)"
+    )
+end)
 ```
 
-### `car_tweaks` Multipliers
+## `mc3` SDK API Reference
 
-Use `car_tweaks` to adjust vehicle special recharge rate and race AI scaling:
+### Logging
+- `mc3.log(...)` / `print(...)` — info log tagged `[MOD:<folder>]`
+- `mc3.warn(...)` — warning log
+- `mc3.error(...)` — error log
+- `mc3.version` — SDK version string (`"1.0"`)
 
-| Key | Type | Default | Clamped Range | Effect |
-| --- | --- | --- | --- | --- |
-| `special_recharge_mult` | number | `1.0` | `0.1` – `5.0` | Scales special meter recharge speed (higher = faster recharge). |
-| `ai_ratio_mult` | number | `1.0` | `0.1` – `4.0` | Scales AI difficulty speed ratio (lower = easier, higher = harder). |
-| `rubberband_mult` | number | `1.0` | `0.0` – `3.0` | Scales AI rubberbanding (`0.0` disables extra catch-up). |
+### Mod Metadata & Safe File Reads
+- `mc3.mod.name()` — `mod_name`
+- `mc3.mod.folder()` — folder name inside `mc3dr/mods/`
+- `mc3.mod.dir()` — full path to the mod folder
+- `mc3.mod.version()` — `version`
+- `mc3.mod.author()` — `author`
+- `mc3.mod.read_file(rel_path)` — safely reads a file inside the mod's own folder (up to 512 KiB; blocks `..`)
 
-Example:
+### Lifecycle Events
+- `mc3.on(event, fn)` — registers a callback for:
+  - `"init"` — once after all enabled mods load
+  - `"main_menu"` — when entering the Main Menu
+  - `"tick"` — per gameplay update tick (zero overhead when no mod registers `"tick"`)
+  - `"race_start"` — reserved hook for race starts
 
-```json
-{
-  "mod_name": "Arcade Drift Tweaks",
-  "description": "Faster special recharge and lighter AI catch-up.",
-  "author": "Your Name",
-  "version": "1.0.0",
-  "load_order": 150,
-  "car_tweaks": {
-    "special_recharge_mult": 1.35,
-    "ai_ratio_mult": 1.0,
-    "rubberband_mult": 0.65
-  }
-}
-```
+### Main Menu & UI
+- `mc3.menu.add_button(label, callback)` — adds a real Main Menu button right after **Advanced Options** whose Lua `callback()` runs when clicked (max 4 per mod, 16 total). Returns `true` if registered.
+- `mc3.ui.dialog(title, message)` — displays a native dialog.
+- `mc3.ui.toast(message)` — displays a short toast message.
 
-## Replacing Cars & Game Assets (`override/`)
+### Vehicles & Gameplay
+- `mc3.car.get_player_pos()` — returns `{ x, y, z }` or `nil` if not in a car
+- `mc3.car.get_special_fill()` — returns `0.0..1.0` or `nil`
+- `mc3.car.set_special_fill(value)` — sets special meter (`0.0..1.0`), returns `true` if applied
+- `mc3.car.refill_nos()` — refills player NOS to equipped capacity, returns `true` if applied
+- `mc3.car.set_special_recharge_mult(mult)` — scales special recharge rate (`0.1..5.0`)
+- `mc3.car.set_ai_ratio_mult(mult)` — scales AI speed ratio (`0.1..4.0`)
+- `mc3.car.set_rubberband_mult(mult)` — scales AI rubberbanding (`0.0..3.0`)
 
-Any regular file placed under `mc3dr/mods/<mod name>/override/` transparently overrides the matching path on the game disc (`D:\` / `\DEVICE\CDROM0`) without modifying your original ISO or extracted game files.
+### Safe Guest Memory Access (Power Modders)
+All `mc3.mem.*` helpers are bounds-checked via `game::safe_mem` so invalid addresses return `nil` / `false` instead of crashing:
+- `mc3.mem.read_u8(va)`, `mc3.mem.read_u32(va)`, `mc3.mem.read_f32(va)`
+- `mc3.mem.write_u8(va, val)`, `mc3.mem.write_u32(va, val)`, `mc3.mem.write_f32(va, val)`
 
-- Path matching is **case-insensitive** and normalizes `\` / `/`.
-- Save partitions (`E:`, `C:`, `X:`, `Y:`, `Z:`) are **never** overridden by mods, keeping save data safe.
-- When multiple enabled mods override the same relative path, the mod with the **higher `load_order`** wins (ties break alphabetically by `mod_name`, later wins).
+## Replacing Cars & Disc Assets (`override/`)
 
-### Example: Overriding a Game File
+Any regular file placed under `mc3dr/mods/<mod name>/override/` transparently overrides the matching path on the game disc (`D:\` / `\DEVICE\CDROM0`). Path matching is case-insensitive; save partitions (`E:`, `C:`, `X:`, `Y:`, `Z:`) are never overridden. Higher `load_order` mods win conflicts.
 
-```text
-mc3dr/mods/my custom car mod/
-├── mod_data.json
-└── override/
-    └── assets/
-        └── cars/
-            └── <target_file>
-```
+## Optional Icon (`icon.png`)
 
-The exact relative path under `override/` must match the path inside your extracted Midnight Club 3: DUB Edition Remix game files (note that packed archives such as `assets_x.dat` must match the archive path if replacing packed data).
-
-## Creating Your Own Mod
-
-1. Create a folder in `mc3dr/mods/<your mod name>/`.
-2. Add `mod_data.json` with `mod_name`, `description`, `author`, and `version`.
-3. Optionally add:
-   - `main_menu_buttons` to expose buttons on the Main Menu.
-   - `car_tweaks` to adjust vehicle special recharge / AI scaling.
-   - `override/` to replace disc files (cars, textures, tuning, UI, audio).
-4. Launch the game, open **Advanced Options → Mods**, confirm your mod is listed and enabled, then tap **Apply & Restart** if you changed active mods.
-
-## Troubleshooting
-
-- **Mod does not appear in the Mods tab**: Verify the file is named exactly `mod_data.json`, is valid JSON (no trailing commas or comments), is smaller than 256 KiB, and sits directly inside `mc3dr/mods/<folder>/` (not nested an extra folder deep).
-- **Main Menu button did not appear after adding/toggling**: Tap **Apply & Restart** inside **Advanced Options → Mods**. Only the first 4 buttons per mod and 16 buttons total across all enabled mods are injected.
-- **Asset override not taking effect**: Double-check the relative path under `override/` matches the game disc path and that no higher `load_order` mod overrides the same file.
-- **Icon not showing**: Make sure the file is named exactly `icon.png` (lowercase) directly inside `mc3dr/mods/<mod name>/`.
-- **Zip import rejected**: Ensure `mod_data.json` is valid JSON either at the root of the `.zip` or inside a single top-level folder (`<mod name>/mod_data.json`).
+Place `icon.png` directly beside `mod_data.json` inside `mc3dr/mods/<mod name>/icon.png`. **Advanced Options** displays it automatically beside the mod title.

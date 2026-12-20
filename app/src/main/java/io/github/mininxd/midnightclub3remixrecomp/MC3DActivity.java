@@ -270,6 +270,18 @@ public class MC3DActivity extends SDLActivity {
         });
     }
 
+    // Called via JNI from a Lua mod calling mc3.ui.toast(message)
+    public void showModToast(String message) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            try {
+                Toast.makeText(this, message != null ? message : "", Toast.LENGTH_SHORT).show();
+            } catch (Throwable t) {
+                Log.w("MC3DR_Mods", "showModToast failed: " + t);
+            }
+        });
+    }
+
     // Called by AdvancedOptionsOverlay when dismissed so SDL surface reclaims focus cleanly
     // and no controller/virtual button stays latched.
     public void onAdvancedOptionsOverlayDismissed() {

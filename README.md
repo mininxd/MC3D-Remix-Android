@@ -50,27 +50,26 @@ The game's x86 code in `default.xbe` (Microsoft XDK 5849) is statically recompil
 
 ## Modding SDK
 
-Open **Advanced Options → Mods** from the Main Menu to install mod `.zip` packages, toggle installed mods on/off, rescan storage, or switch to the **Vulkan Driver** tab.
+Open **Advanced Options** from the Main Menu to install mod `.zip` packages, toggle installed mods on/off, or rescan storage.
 
-No mods are bundled inside the APK. Tap **Install Mod (.zip)** to import a mod package (or extract manually to `mc3dr/mods/<mod name>/`). Each mod folder contains `mod_data.json` (plus optional `icon.png` displayed in the Mods list and `override/` asset replacements):
+No mods are bundled inside the APK. Each mod contains metadata (`mod_data.json`), real **Lua 5.4** mod code (`main.lua`) using the `mc3` SDK API, an optional `icon.png`, and an optional `override/` folder for disc asset replacements (cars, textures, tuning, UI, audio).
 
 ```json
 {
   "mod_name": "Hello World",
-  "description": "Sample test mod that adds a Hello World button to the Main Menu.",
+  "description": "Sample Lua mod that adds a Hello World button to the Main Menu.",
   "author": "MC3DR Team",
-  "version": "1.0.0",
-  "main_menu_buttons": [
-    {
-      "label": "Hello World",
-      "title": "Hello World",
-      "message": "Hello from mc3dr/mods/hello world! The Modding SDK is working."
-    }
-  ]
+  "version": "1.0.0"
 }
 ```
 
-Mods can add Main Menu buttons (`main_menu_buttons`), display a custom `icon.png`, override disc assets such as cars, textures, tuning, UI, or audio (`override/`), and tune vehicle/race multipliers (`car_tweaks`). See [mods/README.md](mods/README.md) for the full Modding SDK specification, packaging format, load ordering, and examples.
+```lua
+mc3.menu.add_button("Hello World", function()
+    mc3.ui.dialog("Hello World", "Hello from main.lua!")
+end)
+```
+
+See [mods/README.md](mods/README.md) for the full Lua 5.4 SDK API reference (`mc3.menu`, `mc3.ui`, `mc3.car`, `mc3.on`, `mc3.mem`, `mc3.mod`, `override/`, and packaging format).
 
 ---
 

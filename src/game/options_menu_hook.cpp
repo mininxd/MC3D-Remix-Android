@@ -780,6 +780,7 @@ extern "C" void sub_0018C770(X86Context& ctx, uint8_t* base) {
     g_last_mm_status_widget = 0u;
     g_last_mm_status_text.clear();
     ScopedMainMenuPopulate guard;
+    game::mods::FireEvent("main_menu");
     __imp__sub_0018C770(ctx, base);
 }
 
@@ -1028,11 +1029,11 @@ extern "C" void sub_00348D70(X86Context& ctx, uint8_t* base) {
             AppendRootOptionItem(ctx, base, g_mm_options_list_va, g_mm_options_owner_va,
                                  kActionAdvancedOptions, "Advanced Options");
             g_main_menu_shift += 1u;
-            const auto mod_buttons = game::mods::GetMainMenuButtons();
+            const auto mod_buttons = game::mods::GetMainMenuButtonLabels();
             for (size_t i = 0; i < mod_buttons.size() && i < kMaxModButtons; ++i) {
                 AppendRootOptionItem(ctx, base, g_mm_options_list_va, g_mm_options_owner_va,
                                      kActionModBase + static_cast<uint32_t>(i),
-                                     mod_buttons[i].label.c_str());
+                                     mod_buttons[i].c_str());
                 g_main_menu_shift += 1u;
             }
             g_inserted_advanced_options = true;

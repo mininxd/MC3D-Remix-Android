@@ -1932,6 +1932,9 @@ void UpdateSpecialRechargeForDifficulty(uint8_t* base) {
     }
     g_prev_special_car = player_car;
     g_prev_special_fill = sfill;
+    if (game::mods::HasEventListeners("tick")) {
+        game::mods::FireEvent("tick");
+    }
 }
 
 }  // namespace

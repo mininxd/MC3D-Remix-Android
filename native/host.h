@@ -101,6 +101,7 @@ void OpenAdvancedOptionsActivity();
 void PickCustomDriverZip();
 void RestartAppForDriver();
 void ShowModMessageDialog(const std::string& title, const std::string& message);
+void ShowModToast(const std::string& message);
 
 }  // namespace host
 

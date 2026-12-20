@@ -170,6 +170,15 @@ void ShowModMessageDialog(const std::string& title, const std::string& message) 
                  });
 }
 
+void ShowModToast(const std::string& message) {
+    WithActivity("showModToast", "(Ljava/lang/String;)V",
+                 [&](JNIEnv* env, jobject a, jmethodID m) {
+                     jstring jm = env->NewStringUTF(message.c_str());
+                     env->CallVoidMethod(a, m, jm);
+                     if (jm) env->DeleteLocalRef(jm);
+                 });
+}
+
 }  // namespace host
 
 extern "C" JNIEXPORT jstring JNICALL

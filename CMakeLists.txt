@@ -95,12 +95,24 @@ FetchContent_Declare(libadrenotools
     GIT_REPOSITORY https://github.com/bylaws/libadrenotools.git
     GIT_TAG 8fae8ce254dfc1344527e05301e43f37dea2df80
     GIT_SUBMODULES_RECURSE TRUE)
-FetchContent_MakeAvailable(glslang tomlplusplus lunasvg volk libadrenotools)
+FetchContent_Declare(lua
+    GIT_REPOSITORY https://github.com/lua/lua.git
+    GIT_TAG v5.4.7
+    GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(glslang tomlplusplus lunasvg volk libadrenotools lua)
 foreach(_hook_target hook_impl main_hook file_redirect_hook gsl_alloc_hook)
     if(TARGET ${_hook_target})
         target_link_options(${_hook_target} PRIVATE -Wl,-z,max-page-size=16384)
     endif()
 endforeach()
+
+# Embedded Lua 5.4.7 scripting engine for the Modding SDK (isolated from crt.h macros)
+file(GLOB LUA_CORE_SOURCES ${lua_SOURCE_DIR}/*.c)
+list(FILTER LUA_CORE_SOURCES EXCLUDE REGEX "/(lua|luac|onelua|ltests)\\.c$")
+add_library(lua_static STATIC ${LUA_CORE_SOURCES})
+target_include_directories(lua_static PUBLIC ${lua_SOURCE_DIR})
+target_compile_definitions(lua_static PUBLIC LUA_USE_POSIX)
+target_compile_options(lua_static PRIVATE -O2 -fPIC -w)
 
 # the SDK's runtime but its Windows parts, and those the game replaces (src/sound, src/d3d)
 file(GLOB RUNTIME_SOURCES ${SDK}/runtime/*/*.cpp)
@@ -122,6 +134,6 @@ set_source_files_properties(${GEN_SOURCES} PROPERTIES
     COMPILE_OPTIONS "-O3;-ffp-contract=fast;-fno-math-errno;-fno-trapping-math;-flto=thin;-w;-fno-strict-aliasing;-fsigned-char")
 set_source_files_properties(${NATIVE}/vk_shader.cpp PROPERTIES COMPILE_DEFINITIONS ENABLE_HLSL)
 target_link_libraries(main PRIVATE SDL3::SDL3 tomlplusplus::tomlplusplus glslang glslang-default-resource-limits
-                      lunasvg OpenSLES aaudio volk::volk adrenotools android log)
+                      lunasvg lua_static OpenSLES aaudio volk::volk adrenotools android log)
 # 16 KB pages, as Android 15 devices may have
 target_link_options(main PRIVATE -flto=thin -Wl,-z,max-page-size=16384)

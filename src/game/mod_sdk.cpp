@@ -17,7 +17,7 @@
 
 #include "app/app.h"
 #include "core/log.h"
-#include "host.h"
+#include "game/mod_lua.h"
 
 namespace game::mods {
 namespace {
@@ -26,6 +26,7 @@ namespace fs = std::filesystem;
 
 constexpr const char* kDisabledMarker = ".disabled";
 constexpr const char* kIconFile = "icon.png";
+constexpr const char* kDefaultEntry = "main.lua";
 
 // Minimal safe JSON value + parser (no external dependencies).
 struct JsonVal {
@@ -235,12 +236,19 @@ std::string ToLowerKey(const std::string& in) {
     return out;
 }
 
+bool IsSafeEntryName(const std::string& entry) {
+    if (entry.empty() || entry.find('\0') != std::string::npos) return false;
+    if (entry[0] == '/' || entry[0] == '\\') return false;
+    if (entry.find("..") != std::string::npos) return false;
+    if (entry.find(':') != std::string::npos) return false;
+    return true;
+}
+
 std::mutex g_mu;
 bool g_initialized = false;
 bool g_pending_restart = false;
 std::string g_mods_dir;
 std::vector<ModInfo> g_mods;
-std::vector<MainMenuButton> g_active_buttons;
 std::unordered_map<std::string, std::string> g_overrides;
 
 std::atomic<bool> g_has_overrides{false};
@@ -268,7 +276,6 @@ std::string ResolveModsDirLocked() {
 
 void ScanLocked() {
     g_mods.clear();
-    g_active_buttons.clear();
     g_overrides.clear();
 
     if (g_mods_dir.empty()) {
@@ -281,10 +288,7 @@ void ScanLocked() {
     root_ec.clear();
     if (!fs::is_directory(mods_root, root_ec)) {
         g_has_overrides.store(false, std::memory_order_release);
-        g_has_car_tweaks.store(false, std::memory_order_release);
-        g_special_mult.store(1.0f, std::memory_order_relaxed);
-        g_ai_ratio_mult.store(1.0f, std::memory_order_relaxed);
-        g_rubberband_mult.store(1.0f, std::memory_order_relaxed);
+        lua::Shutdown();
         return;
     }
 
@@ -314,6 +318,7 @@ void ScanLocked() {
             continue;
         }
 
+        // mod_data.json is metadata only (mod_name, description, author, version, optional entry/load_order).
         ModInfo info{};
         info.folder = folder;
         info.path = dir.string();
@@ -322,9 +327,13 @@ void ScanLocked() {
         info.author = root.Str("author", "Unknown");
         info.version = root.Str("version", "1.0.0");
         info.load_order = static_cast<int>(root.Num("load_order", 100.0));
+
+        const std::string entry = root.Str("entry", kDefaultEntry);
+        info.entry = IsSafeEntryName(entry) ? entry : kDefaultEntry;
+
         {
             std::error_code dis_ec;
-            info.enabled = fs::exists(dir / kDisabledMarker, dis_ec) ? false : true;
+            info.enabled = !fs::exists(dir / kDisabledMarker, dis_ec);
         }
         {
             std::error_code icon_ec;
@@ -333,30 +342,10 @@ void ScanLocked() {
                 info.icon_path = icon.string();
             }
         }
-
-        if (const JsonVal* btns = root.Get("main_menu_buttons"); btns && btns->type == JsonVal::Type::Array) {
-            for (const JsonVal& bv : btns->arr) {
-                if (bv.type != JsonVal::Type::Object) continue;
-                MainMenuButton mb{};
-                mb.mod_folder = info.folder;
-                mb.mod_name = info.mod_name;
-                mb.label = bv.Str("label");
-                if (mb.label.empty()) continue;
-                mb.title = bv.Str("title", mb.label);
-                mb.message = bv.Str("message", info.description.empty() ? info.mod_name : info.description);
-                info.main_menu_buttons.push_back(std::move(mb));
-                if (info.main_menu_buttons.size() >= 4u) break;
-            }
-        }
-
-        if (const JsonVal* ct = root.Get("car_tweaks"); ct && ct->type == JsonVal::Type::Object) {
-            info.car_tweaks.active = true;
-            info.car_tweaks.special_recharge_mult =
-                std::clamp(static_cast<float>(ct->Num("special_recharge_mult", 1.0)), 0.1f, 5.0f);
-            info.car_tweaks.ai_ratio_mult =
-                std::clamp(static_cast<float>(ct->Num("ai_ratio_mult", 1.0)), 0.1f, 4.0f);
-            info.car_tweaks.rubberband_mult =
-                std::clamp(static_cast<float>(ct->Num("rubberband_mult", 1.0)), 0.0f, 3.0f);
+        {
+            std::error_code scr_ec;
+            const fs::path script = dir / info.entry;
+            info.has_script = fs::is_regular_file(script, scr_ec) && !scr_ec;
         }
 
         const fs::path ov_dir = dir / "override";
@@ -379,24 +368,8 @@ void ScanLocked() {
         return ToLowerKey(a.mod_name) < ToLowerKey(b.mod_name);
     });
 
-    bool any_tweaks = false;
-    float sp_mult = 1.0f;
-    float ai_mult = 1.0f;
-    float rb_mult = 1.0f;
-
     for (const ModInfo& m : g_mods) {
         if (!m.enabled) continue;
-        for (const MainMenuButton& b : m.main_menu_buttons) {
-            if (g_active_buttons.size() < 16u) {
-                g_active_buttons.push_back(b);
-            }
-        }
-        if (m.car_tweaks.active) {
-            any_tweaks = true;
-            sp_mult *= m.car_tweaks.special_recharge_mult;
-            ai_mult *= m.car_tweaks.ai_ratio_mult;
-            rb_mult *= m.car_tweaks.rubberband_mult;
-        }
         const fs::path ov_dir = fs::path(m.path) / "override";
         std::error_code ov_check_ec;
         if (m.override_count > 0u && fs::is_directory(ov_dir, ov_check_ec) && !ov_check_ec) {
@@ -412,13 +385,12 @@ void ScanLocked() {
     }
 
     g_has_overrides.store(!g_overrides.empty(), std::memory_order_release);
-    g_has_car_tweaks.store(any_tweaks, std::memory_order_release);
-    g_special_mult.store(std::clamp(sp_mult, 0.1f, 5.0f), std::memory_order_relaxed);
-    g_ai_ratio_mult.store(std::clamp(ai_mult, 0.1f, 4.0f), std::memory_order_relaxed);
-    g_rubberband_mult.store(std::clamp(rb_mult, 0.0f, 3.0f), std::memory_order_relaxed);
 
-    LOGI("[OK] mods: scanned %zu mod(s) in %s (%zu menu btn, %zu file overrides)",
-         g_mods.size(), g_mods_dir.c_str(), g_active_buttons.size(), g_overrides.size());
+    // Load & run real Lua entry scripts (main.lua) for all enabled mods.
+    lua::LoadAll(g_mods);
+
+    LOGI("[OK] mods: scanned %zu mod(s) in %s (%zu file overrides)",
+         g_mods.size(), g_mods_dir.c_str(), g_overrides.size());
 }
 
 void EnsureInitLocked() {
@@ -498,34 +470,55 @@ std::string GetModsJson() {
         j += "\"description\":\"" + JsonEscape(m.description) + "\",";
         j += "\"author\":\"" + JsonEscape(m.author) + "\",";
         j += "\"version\":\"" + JsonEscape(m.version) + "\",";
+        j += "\"entry\":\"" + JsonEscape(m.entry) + "\",";
         j += "\"loadOrder\":" + std::to_string(m.load_order) + ",";
         j += "\"enabled\":" + std::string(m.enabled ? "true" : "false") + ",";
+        j += "\"hasScript\":" + std::string(m.has_script ? "true" : "false") + ",";
+        j += "\"scriptLoaded\":" + std::string(m.script_loaded ? "true" : "false") + ",";
         j += "\"overrideCount\":" + std::to_string(m.override_count) + ",";
         j += "\"iconPath\":\"" + JsonEscape(m.icon_path) + "\",";
-        j += "\"menuButtonCount\":" + std::to_string(m.main_menu_buttons.size()) + ",";
-        j += "\"hasCarTweaks\":" + std::string(m.car_tweaks.active ? "true" : "false");
+        j += "\"menuButtonCount\":" + std::to_string(m.menu_button_count) + ",";
+        j += "\"hasCarTweaks\":" + std::string(m.has_car_tweaks ? "true" : "false");
         j += "}";
     }
     j += "]}";
     return j;
 }
 
-std::vector<MainMenuButton> GetMainMenuButtons() {
-    std::lock_guard<std::mutex> lk(g_mu);
-    EnsureInitLocked();
-    return g_active_buttons;
-}
-
-void TriggerMainMenuButton(size_t index) {
-    MainMenuButton btn{};
+std::vector<std::string> GetMainMenuButtonLabels() {
     {
         std::lock_guard<std::mutex> lk(g_mu);
         EnsureInitLocked();
-        if (index >= g_active_buttons.size()) return;
-        btn = g_active_buttons[index];
     }
-    LOGI("[OK] mods: triggered main menu button \"%s\" (%s)", btn.label.c_str(), btn.mod_folder.c_str());
-    host::ShowModMessageDialog(btn.title, btn.message);
+    const auto metas = lua::GetButtons();
+    std::vector<std::string> out;
+    out.reserve(metas.size());
+    for (const auto& m : metas) out.push_back(m.label);
+    return out;
+}
+
+void TriggerMainMenuButton(size_t index) {
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        EnsureInitLocked();
+    }
+    lua::TriggerButton(index);
+}
+
+bool HasEventListeners(const char* event_name) {
+    return lua::HasListeners(event_name);
+}
+
+void FireEvent(const char* event_name) {
+    if (!lua::HasListeners(event_name)) return;
+    lua::FireEvent(event_name);
+}
+
+void ApplyScriptCarTweaks(float special_mult, float ai_ratio_mult, float rubberband_mult, bool active) {
+    g_has_car_tweaks.store(active, std::memory_order_relaxed);
+    g_special_mult.store(std::clamp(special_mult, 0.1f, 5.0f), std::memory_order_relaxed);
+    g_ai_ratio_mult.store(std::clamp(ai_ratio_mult, 0.1f, 4.0f), std::memory_order_relaxed);
+    g_rubberband_mult.store(std::clamp(rubberband_mult, 0.0f, 3.0f), std::memory_order_relaxed);
 }
 
 std::string ResolveAssetOverride(const std::vector<std::string>& parts) {
