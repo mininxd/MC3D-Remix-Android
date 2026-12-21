@@ -34,7 +34,6 @@ local mesh_id = nil
 local collected = {}
 local spawned = {}      -- [id] = { inst_id = ..., x = ..., y = ..., z = ... }
 local reward_active = false
-local announced_tokyo = false
 
 local function count_collected()
     local n = 0
@@ -79,7 +78,7 @@ local function sync_reward(notify_unlock)
             mc3.log("All 12 Tokyo collectibles found! Reward enabled: All bikes now has extra nitro.")
             if notify_unlock then
                 mc3.ui.banner(
-                    "12 / 12 COLLECTIBLES FOUND",
+                    "12 OF 12 COLLECTIBLES FOUND",
                     "All bikes now has extra nitro",
                     6.5,
                     0xFFFFD65A,
@@ -99,7 +98,7 @@ local function try_snap_spot(base_x, base_z)
     for _, off in ipairs(SPIRAL_OFFSETS) do
         local tx = base_x + off[1]
         local tz = base_z + off[2]
-        local gy = mc3.world.snap_ground(tx, tz, 24.0, -20.0)
+        local gy = mc3.world.snap_ground(tx, tz, 45.0, -25.0)
         if gy ~= nil then
             return tx, gy + HOVER_HEIGHT, tz
         end
@@ -177,7 +176,6 @@ mc3.on("tick", function()
 
     local cid = mc3.world.city_id()
     if cid ~= CITY_TOKYO then
-        announced_tokyo = false
         if next(spawned) ~= nil then
             clear_spawned()
         end
@@ -189,27 +187,6 @@ mc3.on("tick", function()
     end
 
     local cnt = count_collected()
-    if not announced_tokyo then
-        announced_tokyo = true
-        if cnt < TOTAL_TARGET then
-            mc3.ui.banner(
-                "TOKYO COLLECTIBLES",
-                tostring(cnt) .. " / " .. tostring(TOTAL_TARGET) .. " COLLECTED",
-                3.5,
-                0xFFF6C84C,
-                0xFFFFFFFF
-            )
-        else
-            mc3.ui.banner(
-                "12 / 12 COLLECTIBLES FOUND",
-                "All bikes now has extra nitro",
-                4.5,
-                0xFFFFD65A,
-                0xFF80FF98
-            )
-        end
-    end
-
     if cnt >= TOTAL_TARGET then
         return
     end
@@ -230,11 +207,11 @@ mc3.on("tick", function()
             save_progress()
 
             local now_cnt = count_collected()
-            mc3.log("Collected #" .. tostring(id) .. " (" .. entry.name .. ") -> " .. tostring(now_cnt) .. "/" .. tostring(TOTAL_TARGET))
+            mc3.log("Collected #" .. tostring(id) .. " -> " .. tostring(now_cnt) .. "/" .. tostring(TOTAL_TARGET))
             if now_cnt < TOTAL_TARGET then
                 mc3.ui.banner(
                     "COLLECTIBLE FOUND",
-                    tostring(now_cnt) .. " / " .. tostring(TOTAL_TARGET) .. "  (" .. entry.name .. ")",
+                    tostring(now_cnt) .. " OF " .. tostring(TOTAL_TARGET),
                     3.8,
                     0xFFF6C84C,
                     0xFFFFFFFF

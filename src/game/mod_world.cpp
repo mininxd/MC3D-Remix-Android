@@ -1034,6 +1034,7 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
 
     // Snapshot host & guest D3D render states so world/HUD after sub_0021E110 are untouched.
     gpu::State& s = d3d::State();
+    const auto saved_ps           = s.ps;
     const auto saved_material     = s.material;
     const auto saved_world        = s.transforms[256];
     const auto saved_light0       = s.lights[0];
@@ -1049,30 +1050,60 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
     const uint32_t saved_esrc     = d3d_sync::ReadRenderState(s, gpu::kRsEmissiveMaterialSource);
     const uint32_t saved_amb      = d3d_sync::ReadRenderState(s, gpu::kRsAmbient);
     const uint32_t saved_cvtx     = d3d_sync::ReadRenderState(s, gpu::kRsColorVertex);
+    const uint32_t saved_sten     = d3d_sync::ReadRenderState(s, gpu::kRsStencilEnable);
+    const uint32_t saved_fog      = d3d_sync::ReadRenderState(s, gpu::kRsFogEnable);
+    const uint32_t saved_fill     = d3d_sync::ReadRenderState(s, gpu::kRsFillMode);
+    const uint32_t saved_blend    = s.simple[gpu::kMBlendEnable >> 2];
+    const uint32_t saved_atest    = s.simple[gpu::kMAlphaTestEnable >> 2];
+    const uint32_t saved_zwrite   = s.simple[gpu::kMZWriteEnable >> 2];
+    const uint32_t saved_zfunc    = s.simple[gpu::kMZFunc >> 2];
+    const uint32_t saved_cwrite   = s.simple[gpu::kMColorWriteEnable >> 2];
+    const uint32_t saved_tss0_cop = s.tss[0][gpu::kTssColorOp];
+    const uint32_t saved_tss0_aop = s.tss[0][gpu::kTssAlphaOp];
+    const uint32_t saved_tss1_cop = s.tss[1][gpu::kTssColorOp];
+    const uint32_t saved_tss1_aop = s.tss[1][gpu::kTssAlphaOp];
+    const uint32_t saved_sh_bits  = safe_mem::Read32(0x00507BA4u, 0u);
 
+    if (saved_ps) d3d_sync::LoadPixelShaderIntoState(s, nullptr);
     d3d_sync::ApplyRenderState(s, gpu::kRsLighting, 1u);
     d3d_sync::ApplyRenderState(s, gpu::kRsSpecularEnable, 1u);
     d3d_sync::ApplyRenderState(s, gpu::kRsNormalizeNormals, 1u);
     d3d_sync::ApplyRenderState(s, gpu::kRsCullMode, 1u);  // D3DCULL_NONE
     d3d_sync::ApplyRenderState(s, gpu::kRsZEnable, 1u);
+    d3d_sync::ApplyRenderState(s, gpu::kRsStencilEnable, 0u);
+    d3d_sync::ApplyRenderState(s, gpu::kRsFogEnable, 0u);
+    d3d_sync::ApplyRenderState(s, gpu::kRsFillMode, 3u);  // D3DFILL_SOLID
     d3d_sync::ApplyRenderState(s, gpu::kRsColorVertex, 0u);
     d3d_sync::ApplyRenderState(s, gpu::kRsDiffuseMaterialSource, 0u);   // D3DMCS_MATERIAL
     d3d_sync::ApplyRenderState(s, gpu::kRsAmbientMaterialSource, 0u);
     d3d_sync::ApplyRenderState(s, gpu::kRsSpecularMaterialSource, 0u);
     d3d_sync::ApplyRenderState(s, gpu::kRsEmissiveMaterialSource, 0u);
-    d3d_sync::ApplyRenderState(s, gpu::kRsAmbient, 0xFF585E6Cu);
+    d3d_sync::ApplyRenderState(s, gpu::kRsAmbient, 0xFF707684u);
 
-    // Ensure at least one directional key light exists if current zone has none active.
-    if (s.light_enable == 0u) {
+    // Ensure opaque solid Z-buffered draw with RGBA channels enabled (undo sub_0021E110 alpha/overlay states).
+    s.simple[gpu::kMBlendEnable >> 2] = 0u;
+    s.simple[gpu::kMAlphaTestEnable >> 2] = 0u;
+    s.simple[gpu::kMZWriteEnable >> 2] = 1u;
+    s.simple[gpu::kMZFunc >> 2] = 0x203u;  // D3DCMP_LESSEQUAL
+    s.simple[gpu::kMColorWriteEnable >> 2] = 0x01010101u;
+    d3d_sync::ApplyTextureStageState(s, 0u, gpu::kTssColorOp, 1u);  // D3DTOP_DISABLE (use lit material color)
+    d3d_sync::ApplyTextureStageState(s, 0u, gpu::kTssAlphaOp, 1u);
+    d3d_sync::ApplyTextureStageState(s, 1u, gpu::kTssColorOp, 1u);
+    d3d_sync::ApplyTextureStageState(s, 1u, gpu::kTssAlphaOp, 1u);
+    if (safe_mem::CanAccess(0x00507BA4u, 4u)) kernel::W32(0x00507BA4u, 0u);
+    gpu::MarkStateDirty(gpu::kDirtySimple | gpu::kDirtyRsTss);
+
+    // Install a clean directional key light so untextured collectibles gleam day & night.
+    {
         std::array<uint32_t, 26> key{};
         key[0]  = 3u;  // D3DLIGHT_DIRECTIONAL
         key[1]  = FloatBits(1.00f); key[2]  = FloatBits(0.96f); key[3]  = FloatBits(0.90f); key[4]  = FloatBits(1.0f);  // Diffuse
         key[5]  = FloatBits(1.00f); key[6]  = FloatBits(0.96f); key[7]  = FloatBits(0.92f); key[8]  = FloatBits(1.0f);  // Specular
-        key[9]  = FloatBits(0.45f); key[10] = FloatBits(0.48f); key[11] = FloatBits(0.54f); key[12] = FloatBits(1.0f);  // Ambient
+        key[9]  = FloatBits(0.55f); key[10] = FloatBits(0.58f); key[11] = FloatBits(0.64f); key[12] = FloatBits(1.0f);  // Ambient
         key[16] = FloatBits(-0.42f); key[17] = FloatBits(-0.76f); key[18] = FloatBits(0.49f);  // Direction
         key[19] = FloatBits(1000.0f);
         s.lights[0] = key;
-        s.light_enable = 1u;
+        s.light_enable |= 1u;
         gpu::MarkStateDirty(gpu::kDirtyLighting);
     }
 
@@ -1080,11 +1111,18 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
         std::chrono::duration<float>(std::chrono::steady_clock::now().time_since_epoch()).count(),
         10000.0f);
 
+    static bool s_logged_first_draw = false;
     for (const auto& inst : active_insts) {
         auto rit = ready_meshes.find(inst.mesh_id);
         if (rit == ready_meshes.end()) continue;
         const uint32_t model_va = rit->second.model_va;
         const auto& mats = rit->second.mats;
+
+        if (!s_logged_first_draw) {
+            s_logged_first_draw = true;
+            LOGI("[OK] mod_world: first draw (%zu active) pos=(%.1f, %.1f, %.1f) scale=%.2f",
+                 active_insts.size(), inst.x, inst.y, inst.z, inst.scale);
+        }
 
         const float angle = inst.yaw + inst.spin_speed * time_sec;
         const float bob = (inst.bob_amp > 0.0f)
@@ -1092,11 +1130,13 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
                               : 0.0f;
         const float c = std::cos(angle) * inst.scale;
         const float sn = std::sin(angle) * inst.scale;
-        const float world[16] = {
-            c,           0.0f,         -sn,          0.0f,
-            0.0f,        inst.scale,    0.0f,        0.0f,
-            sn,          0.0f,          c,           0.0f,
-            inst.x,      inst.y + bob,  inst.z,      1.0f,
+        // sub_000E32A0 (gfxPipeline::SetWorldMatrix) reads a packed 12-float Matrix34 (48 bytes):
+        // row0 (Xx,Xy,Xz), row1 (Yx,Yy,Yz), row2 (Zx,Zy,Zz), row3 (Px,Py,Pz at +0x24..+0x2C).
+        const float world[12] = {
+            c,      0.0f,         -sn,
+            0.0f,   inst.scale,    0.0f,
+            sn,     0.0f,          c,
+            inst.x, inst.y + bob,  inst.z,
         };
         std::memcpy(kernel::HostPtr(g_guest.world_mtx_va), world, sizeof(world));
         ctx.esp -= 4u;
@@ -1114,9 +1154,9 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
             const MaterialDef& m = (b < mats.size()) ? mats[b] : MaterialDef{};
             s.material = {
                 m.kd[0] * pulse, m.kd[1] * pulse, m.kd[2] * pulse, 1.0f,  // Diffuse
-                m.ka[0] * 1.4f,  m.ka[1] * 1.4f,  m.ka[2] * 1.4f,  1.0f,  // Ambient
+                m.ka[0] * 1.5f,  m.ka[1] * 1.5f,  m.ka[2] * 1.5f,  1.0f,  // Ambient
                 m.ks[0],         m.ks[1],         m.ks[2],         1.0f,  // Specular
-                m.kd[0] * 0.22f, m.kd[1] * 0.22f, m.kd[2] * 0.22f, 1.0f,  // Emissive sheen
+                m.kd[0] * 0.35f, m.kd[1] * 0.35f, m.kd[2] * 0.35f, 1.0f,  // Emissive sheen
                 m.power,
             };
             gpu::MarkStateDirty(gpu::kDirtyLighting);
@@ -1134,16 +1174,30 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
     }
 
     // Restore prior D3D8 state cleanly.
+    if (safe_mem::CanAccess(0x00507BA4u, 4u)) kernel::W32(0x00507BA4u, saved_sh_bits);
+    if (saved_ps) d3d_sync::LoadPixelShaderIntoState(s, saved_ps);
     s.material = saved_material;
     s.transforms[256] = saved_world;
     s.lights[0] = saved_light0;
     s.light_enable = saved_l_en;
-    gpu::MarkStateDirty(gpu::kDirtyLighting | gpu::kDirtyTransformW);
+    s.simple[gpu::kMBlendEnable >> 2] = saved_blend;
+    s.simple[gpu::kMAlphaTestEnable >> 2] = saved_atest;
+    s.simple[gpu::kMZWriteEnable >> 2] = saved_zwrite;
+    s.simple[gpu::kMZFunc >> 2] = saved_zfunc;
+    s.simple[gpu::kMColorWriteEnable >> 2] = saved_cwrite;
+    d3d_sync::ApplyTextureStageState(s, 0u, gpu::kTssColorOp, saved_tss0_cop);
+    d3d_sync::ApplyTextureStageState(s, 0u, gpu::kTssAlphaOp, saved_tss0_aop);
+    d3d_sync::ApplyTextureStageState(s, 1u, gpu::kTssColorOp, saved_tss1_cop);
+    d3d_sync::ApplyTextureStageState(s, 1u, gpu::kTssAlphaOp, saved_tss1_aop);
+    gpu::MarkStateDirty(gpu::kDirtyLighting | gpu::kDirtyTransformW | gpu::kDirtySimple | gpu::kDirtyRsTss);
     d3d_sync::ApplyRenderState(s, gpu::kRsLighting, saved_lighting);
     d3d_sync::ApplyRenderState(s, gpu::kRsSpecularEnable, saved_spec);
     d3d_sync::ApplyRenderState(s, gpu::kRsNormalizeNormals, saved_norm);
     d3d_sync::ApplyRenderState(s, gpu::kRsCullMode, saved_cull);
     d3d_sync::ApplyRenderState(s, gpu::kRsZEnable, saved_zen);
+    d3d_sync::ApplyRenderState(s, gpu::kRsStencilEnable, saved_sten);
+    d3d_sync::ApplyRenderState(s, gpu::kRsFogEnable, saved_fog);
+    d3d_sync::ApplyRenderState(s, gpu::kRsFillMode, saved_fill);
     d3d_sync::ApplyRenderState(s, gpu::kRsColorVertex, saved_cvtx);
     d3d_sync::ApplyRenderState(s, gpu::kRsDiffuseMaterialSource, saved_dsrc);
     d3d_sync::ApplyRenderState(s, gpu::kRsAmbientMaterialSource, saved_asrc);

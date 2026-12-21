@@ -51,64 +51,77 @@ object WebData {
     const val GAME_DATA_PATH = "/storage/emulated/0/mc3dr/"
     const val REPO_URL = "https://github.com/mininxd/MC3D-Remix-Android"
     const val RELEASES_URL = "https://github.com/mininxd/MC3D-Remix-Android/releases"
-    const val MIUIX_URL = "https://github.com/compose-miuix-ui/miuix"
 
     val DOC_SECTIONS = listOf(
         DocSection(
-            id = "install",
-            shortTitle = "Install",
-            title = "Installation & Setup",
-            summary = "Device requirements, first-launch Download Data or Import .ISO setup, and Verify Files.",
-            keywords = listOf("apk", "sdcard", "mc3dr", "iso", "xiso", "xbe", "download data", "import iso", "verify files", "storage", "android 10", "arm64", "vulkan"),
+            id = "overview",
+            shortTitle = "Device & Setup",
+            title = "MC3D Remix Overview",
+            summary = "Device specifications, quick launch setup, game data path, and release links.",
+            keywords = listOf("overview", "home", "android 10", "arm64", "vulkan", "specs", "quick setup", "apk"),
         ),
         DocSection(
-            id = "controls",
-            shortTitle = "Controls",
-            title = "Touchscreen & Gamepad Controls",
-            summary = "Full driving, menu, camera, Quick Chat, and customization guide for touch and controllers.",
-            keywords = listOf("controls", "touch", "touchscreen", "gamepad", "controller", "xbox", "steer", "gas", "brake", "handbrake", "burnout", "nitro", "special", "weight transfer", "headlights", "quick chat", "right stick", "hydraulics", "deadzone", "layout"),
+            id = "install",
+            shortTitle = "Install",
+            title = "Installation & ISO Setup",
+            summary = "Requirements, first-launch Download Data or Import .ISO, and Verify Files.",
+            keywords = listOf("apk", "sdcard", "mc3dr", "iso", "xiso", "xbe", "download data", "import iso", "verify files", "storage", "android 10", "arm64", "vulkan"),
         ),
         DocSection(
             id = "multiplayer",
             shortTitle = "Online MP",
-            title = "Online Cruise & Race Rooms",
-            summary = "Connecting online, cruising cities, hosting green optional race rooms, and Server Status.",
+            title = "Online Career Cruise",
+            summary = "Green optional race rooms, flare hosting, starting grid sync, and Server Status.",
             keywords = listOf("multiplayer", "online", "room", "host", "green circle", "flare", "headlights", "countdown", "waiting for players", "server status", "user id"),
+        ),
+        DocSection(
+            id = "controls",
+            shortTitle = "Controls",
+            title = "Controls & Quick Chat",
+            summary = "Touchscreen driving HUD, Xbox/Bluetooth bindings, and Right Stick radial chat.",
+            keywords = listOf("controls", "touch", "touchscreen", "gamepad", "controller", "xbox", "steer", "gas", "brake", "handbrake", "burnout", "nitro", "special", "weight transfer", "headlights", "quick chat", "right stick", "hydraulics", "deadzone", "layout"),
+        ),
+        DocSection(
+            id = "audio-graphics",
+            shortTitle = "Display & Audio",
+            title = "Graphics, Audio & Performance",
+            summary = "Render Scale, Vulkan 1.1 visuals, OpenSL ES / AAudio selector, and Display Logs.",
+            keywords = listOf("audio", "opensl es", "aaudio", "stutter", "vulkan", "render scale", "reflections", "bumpers", "lod", "debug", "logs"),
         ),
         DocSection(
             id = "cheats",
             shortTitle = "Cheats",
             title = "Cheat Codes & Fair Play",
-            summary = "How to enter cheats, Cheat Collection, fair-play multiplayer rules, and all 20 codes.",
+            summary = "20 cheat codes, Arcade mode in multiplayer, and PublicCheat room locking.",
             keywords = listOf("cheats", "arcade", "zone", "roar", "agro", "specials", "custom room", "fair play", "zerocost", "ghosttown", "fullthrottle"),
-        ),
-        DocSection(
-            id = "audio-graphics",
-            shortTitle = "Audio & GPU",
-            title = "Graphics, Audio & Performance",
-            summary = "Render Scale, Vulkan 1.1 visuals, OpenSL ES / AAudio engine selector, and Display Logs.",
-            keywords = listOf("audio", "opensl es", "aaudio", "stutter", "vulkan", "render scale", "reflections", "bumpers", "lod", "debug", "logs"),
         ),
         DocSection(
             id = "modding-sdk",
             shortTitle = "Modding SDK",
-            title = "Developer Modding SDK & API Reference",
-            summary = "Build Lua 5.4 or TypeScript mods, convert .obj to native .mesh, override assets, and use mc3.* APIs.",
+            title = "Developer Modding SDK",
+            summary = "Lua 5.4 / TypeScript mods, .obj to .mesh converter, and full mc3.* API reference.",
             keywords = listOf("modsdk", "mod", "sdk", "lua", "typescript", "tstl", "mc3", "mc3dr", "metadata.json", "override", "mesh", "obj", "convert-obj", "load_mesh", "spawn_mesh", "snap_ground", "set_bike_nos_bonus", "add_button", "save_data", "load_data", "mem", "read_u32"),
         ),
         DocSection(
             id = "build",
             shortTitle = "Architecture",
-            title = "Project Layout & Building",
-            summary = "Static recompilation modules, native Android host architecture, and building from source.",
-            keywords = listOf("architecture", "gradle", "build", "cmake", "xdk 5849", "recomp", "sdl3", "server", "rust", "miuix", "wasm"),
+            title = "System & Build Architecture",
+            summary = "Static XDK 5849 recompilation partitions, repository tree, and Gradle APK build.",
+            keywords = listOf("architecture", "gradle", "build", "cmake", "xdk 5849", "recomp", "sdl3", "server", "rust"),
         ),
         DocSection(
             id = "troubleshooting",
             shortTitle = "Fixes",
-            title = "Troubleshooting",
-            summary = "Answers for setup errors, audio crackling, controller input, and online room issues.",
+            title = "Troubleshooting & FAQ",
+            summary = "Storage permissions, audio stuttering, controller mapping, and multiplayer room help.",
             keywords = listOf("troubleshoot", "fix", "error", "missing", "stuttering", "crash", "cannot join", "controller"),
+        ),
+        DocSection(
+            id = "about",
+            shortTitle = "About",
+            title = "About MC3D Remix Android",
+            summary = "Engine stack overview, engineering milestones, repository links, and legal notice.",
+            keywords = listOf("about", "legal", "engine", "stack", "milestones", "github", "releases", "license"),
         ),
     )
 
@@ -215,7 +228,7 @@ object WebData {
         SdkApiMethod("mc3.menu.add_button", "mc3.menu.add_button(label: string, callback: () -> void)", "boolean", "ui", "Inserts a custom button on the native Main Menu right after Options (limit: 4 per mod, 16 total)."),
         SdkApiMethod("mc3.ui.dialog", "mc3.ui.dialog(title: string, message?: string)", "void", "ui", "Displays a native Android alert dialog safely from any Lua hook or menu callback."),
         SdkApiMethod("mc3.ui.toast", "mc3.ui.toast(message: string)", "void", "ui", "Shows a lightweight Android toast message at the bottom of the screen."),
-        SdkApiMethod("mc3.ui.banner", "mc3.ui.banner(title, subtitle?, durationSec?, titleArgb?, subArgb?)", "void", "ui", "Draws a Rockstar-style centered native MC3 HUD banner directly inside gameplay HUD using MC3's bitmap font."),
+        SdkApiMethod("mc3.ui.banner", "mc3.ui.banner(title, subtitle?, durationSec?, titleArgb?, subArgb?)", "void", "ui", "Draws a centered native MC3 HUD banner directly inside gameplay HUD using MC3's bitmap font."),
         SdkApiMethod("mc3.car.get_player_pos", "mc3.car.get_player_pos()", "{x, y, z} | nil", "car", "Returns active player vehicle world coordinates in meters, or nil outside driving."),
         SdkApiMethod("mc3.car.get_special_fill / set_special_fill", "get_special_fill() | set_special_fill(value: 0..1)", "number? / boolean", "car", "Reads or writes Zone / Agro / Roar special bar fill ratio (clamped 0.0..1.0)."),
         SdkApiMethod("mc3.car.refill_nos", "mc3.car.refill_nos()", "boolean", "car", "Restores active vehicle Nitrous bottles back to equipped capacity."),
@@ -235,10 +248,10 @@ object WebData {
     )
 
     val SDK_CLI_COMMANDS = listOf(
-        SdkCliCommand("./modsdk/bin/mc3dr init \"My Mod\" --lua -y", "Scaffold metadata.json (default author \"-\"), main.lua (or --ts), and override/"),
-        SdkCliCommand("./modsdk/bin/mc3dr convert-obj model.obj -o model.mesh", "Convert Wavefront .obj + .mtl into native MC3 ASCII version: 1.10 .mesh"),
-        SdkCliCommand("./modsdk/bin/mc3dr validate \"my mod\"", "Verify metadata.json, script size/syntax, icon.png PNG header, .mesh headers & safe paths"),
-        SdkCliCommand("./modsdk/bin/mc3dr build \"my mod\" -o dist/my-mod.zip", "Compile TS (if present), auto-convert .obj -> .mesh, validate & bundle into .zip"),
+        SdkCliCommand("mc3dr init \"My Mod\" --lua -y", "Scaffold metadata.json (default author \"-\"), main.lua (or --ts), and override/"),
+        SdkCliCommand("mc3dr convert-obj model.obj -o model.mesh", "Convert Wavefront .obj + .mtl into native MC3 ASCII version: 1.10 .mesh"),
+        SdkCliCommand("mc3dr validate \"my mod\"", "Verify metadata.json, script size/syntax, icon.png PNG header, .mesh headers & safe paths"),
+        SdkCliCommand("mc3dr build \"my mod\" -o dist/my-mod.zip", "Compile TS (if present), auto-convert .obj -> .mesh, validate & bundle into .zip"),
     )
 
     val TROUBLESHOOTING_ITEMS = listOf(
@@ -274,7 +287,7 @@ object WebData {
         StackLayerRow("Graphics", "Direct3D 8 -> Vulkan 1.1", "Dedicated render-thread translation with native aspect handling and LOD bumper preservation."),
         StackLayerRow("Audio", "SPSC OpenSL ES / AAudio", "Software DirectSound mixer, ADPCM streams, and reverb with lock-free ring buffer."),
         StackLayerRow("Windowing & Input", "SDL3 + Android Touch", "Physical Xbox / Bluetooth controllers plus customizable touchscreen controls and Quick Chat."),
-        StackLayerRow("Modding SDK", "Lua 5.4 + Native modModel", "Sandboxed Lua/TS mods, Miuix Android Modloader, and .obj -> MC3 .mesh 3D pipeline."),
+        StackLayerRow("Modding SDK", "Lua 5.4 + Native modModel", "Sandboxed Lua/TS mods, Android Modloader, and .obj -> MC3 .mesh 3D pipeline."),
         StackLayerRow("Multiplayer", "Custom C++ Client + Rust Relay", "Live Career Cruise sync, green optional race rooms, preview countdown barrier, and Quick Chat."),
     )
 
@@ -282,7 +295,7 @@ object WebData {
         "Multi-car front and rear bumper preservation (prevents native LOD2 mask_0x24 skip and stale vehPartCull hiding).",
         "Native road-height probe (vehCarSim::PlaceOnRoad) for staggered online race starting grids.",
         "Synchronized pre-race preview barrier with native centered 'Waiting for players (1/2)' HUD indicator before 3-2-1-GO!",
-        "Modding SDK v1 with Miuix HyperOS Modloader UI, Lua 5.4 / TypeScript compiler support, and native .mesh 3D rendering via modModel/modShader.",
+        "Modding SDK v1 with Android Modloader, Lua 5.4 / TypeScript compiler support, and native .mesh 3D rendering via modModel/modShader.",
         "SPSC OpenSL ES / AAudio engine selector at top of Audio Options (replacing Oboe).",
         "Native MC3 red-bar Server Status screen matching Credits layout with tap-to-copy User ID.",
         "Native Verify Files screen inside Main Menu Settings (excluding user game options).",
@@ -340,14 +353,12 @@ mc3.menu.add_button("Boost NOS", () => {
 }"""
 
     const val REPO_TREE = """mc3dr/
-  app/             Android Gradle application & Miuix Modloader
+  app/             Android application, setup wizard & Modloader
   config/          Recompilation config (game.toml, XDK 5849 symbols)
   generated/game/  64 lifted C++ partitions (x86_recomp.*.cpp)
   native/          Android host, SDL3, Vulkan backend, online client
   src/d3d/         Direct3D 8 to Vulkan 1.1 translator
   src/sound/       DirectSound software mixer & SPSC audio
   src/game/        Gameplay, HUD, race rooms & native mod_world hooks
-  modsdk/          Lua 5.4 / TypeScript Modding SDK, CLI & .obj->.mesh tools
-  server/          Rust multiplayer cruise & race room relay
-  web/             Compose Multiplatform + Miuix (Wasm) documentation site"""
+  modsdk/          Lua 5.4 / TypeScript Modding SDK, CLI & .obj->.mesh tools"""
 }

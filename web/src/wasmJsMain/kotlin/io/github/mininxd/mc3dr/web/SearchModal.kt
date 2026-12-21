@@ -65,8 +65,8 @@ fun SearchDialogModal(
 
     SuperDialog(
         show = show,
-        title = "Search Documentation",
-        summary = "Search setup, controls, cheat codes, troubleshooting, or mc3.* SDK APIs",
+        title = "Search Settings & Docs",
+        summary = "Jump to setup steps, controls, cheats, troubleshooting, or mc3.* SDK APIs",
         onDismissRequest = { show.value = false },
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -84,7 +84,7 @@ fun SearchDialogModal(
 
             if (!hasResults) {
                 Text(
-                    text = "No matching topics or APIs found for \"$query\".",
+                    text = "No matching settings or topics found for \"$query\".",
                     fontSize = 13.sp,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                 )

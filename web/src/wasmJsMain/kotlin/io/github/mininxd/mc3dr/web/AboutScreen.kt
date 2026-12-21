@@ -5,7 +5,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -39,44 +38,59 @@ fun AboutScreen(
     onNavigateDocs: (String) -> Unit,
     onOpenUrl: (String) -> Unit,
 ) {
-    CenteredPageColumn(verticalGap = 14) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
         Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Mc3RedSectionHeader(
-                    title = "ABOUT MC3D REMIX ANDROID",
-                    subtitle = "Native static recompilation — no emulator JIT overhead",
-                )
-                BoxWithConstraints(
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(18.dp),
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF0E1014))
+                        .border(1.dp, MiuixTheme.colorScheme.dividerLine, RoundedCornerShape(14.dp))
+                        .padding(16.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    val wide = maxWidth >= 660.dp
-                    if (wide) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(20.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            AboutSummaryColumn(modifier = Modifier.weight(1.25f))
-                            AboutLogoBox(modifier = Modifier.weight(0.75f))
-                        }
-                    } else {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(14.dp),
-                        ) {
-                            AboutSummaryColumn(modifier = Modifier.fillMaxWidth())
-                            AboutLogoBox(modifier = Modifier.fillMaxWidth())
-                        }
-                    }
+                    Image(
+                        painter = painterResource(Res.drawable.logo),
+                        contentDescription = "Midnight Club 3: DUB Edition Remix emblem",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(92.dp),
+                    )
                 }
+                Text(
+                    text = "Native Static Recompilation, Not Emulation",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "MC3D Remix Android is an unofficial ARM64-v8a port of the original Xbox version of Midnight Club 3: DUB Edition Remix. Using the XboxXBERecomp SDK, default.xbe (XDK 5849) is statically lifted ahead of time into 64 C++ partitions compiled natively into libmain.so.",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                Text(
+                    text = "Because game logic runs natively on ARM64 over Vulkan 1.1, SDL3, and SPSC OpenSL ES audio, it supports live online Career Cruise, green optional race rooms, Lua/TypeScript mods, and native .mesh objects.",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
             }
         }
 
         SmallTitle(
             text = "ENGINE & RUNTIME STACK",
-            insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+            insideMargin = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
         )
 
         Card(modifier = Modifier.fillMaxWidth()) {
@@ -97,7 +111,7 @@ fun AboutScreen(
                                 text = row.layer.uppercase(),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = Mc3Red,
+                                color = MiuixTheme.colorScheme.primary,
                             )
                             Text(
                                 text = row.tech,
@@ -114,14 +128,14 @@ fun AboutScreen(
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         )
                     }
-                    if (idx < WebData.SYSTEM_STACK.lastIndex) HorizontalDivider()
+                    if (idx < WebData.SYSTEM_STACK.lastIndex) HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                 }
             }
         }
 
         SmallTitle(
-            text = "RECENT PORT ENGINEERING & LINKS",
-            insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+            text = "PORT ENGINEERING MILESTONES",
+            insideMargin = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
         )
 
         Card(modifier = Modifier.fillMaxWidth()) {
@@ -141,7 +155,7 @@ fun AboutScreen(
                             modifier = Modifier
                                 .padding(top = 7.dp)
                                 .size(6.dp)
-                                .background(Mc3Red),
+                                .background(MiuixTheme.colorScheme.primary),
                         )
                         Text(
                             text = item,
@@ -155,6 +169,11 @@ fun AboutScreen(
             }
         }
 
+        SmallTitle(
+            text = "LEGAL NOTICE & PROJECT LINKS",
+            insideMargin = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+        )
+
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier
@@ -164,7 +183,7 @@ fun AboutScreen(
             ) {
                 Text(
                     text = "Legal & Asset Notice",
-                    fontSize = 16.sp,
+                    fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
                     color = MiuixTheme.colorScheme.onSurface,
                 )
@@ -178,79 +197,25 @@ fun AboutScreen(
         }
 
         Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+            Column(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
                 SuperArrow(
                     title = "GitHub Repository",
                     summary = WebData.REPO_URL,
                     onClick = { onOpenUrl(WebData.REPO_URL) },
                 )
-                HorizontalDivider()
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                 SuperArrow(
-                    title = "Releases & Downloads",
+                    title = "Releases & APK Downloads",
                     summary = WebData.RELEASES_URL,
                     onClick = { onOpenUrl(WebData.RELEASES_URL) },
                 )
-                HorizontalDivider()
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                 SuperArrow(
-                    title = "Built with compose-miuix-ui/miuix (Wasm)",
-                    summary = WebData.MIUIX_URL,
-                    onClick = { onOpenUrl(WebData.MIUIX_URL) },
-                )
-                HorizontalDivider()
-                SuperArrow(
-                    title = "Go to Installation Guide",
-                    summary = "Open Setup & Verify Files documentation",
+                    title = "Installation & Setup",
+                    summary = "Open Setup, Import .ISO & Verify Files guide",
                     onClick = { onNavigateDocs("install") },
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun AboutSummaryColumn(modifier: Modifier) {
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Text(
-            text = "Native Static Recompilation, Not Emulation",
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold,
-            color = MiuixTheme.colorScheme.onSurface,
-        )
-        Text(
-            text = "MC3D Remix Android is an unofficial ARM64-v8a port of the original Xbox version of Midnight Club 3: DUB Edition Remix. Using the XboxXBERecomp SDK, default.xbe (XDK 5849) is statically lifted ahead of time into 64 C++ partitions compiled natively into libmain.so.",
-            fontSize = 13.sp,
-            lineHeight = 19.sp,
-            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-        )
-        Text(
-            text = "Because game logic runs natively on ARM64 over Vulkan 1.1, SDL3, and SPSC OpenSL ES audio, it supports live online Career Cruise, green optional race rooms, Lua/TS mods, and native .mesh objects.",
-            fontSize = 13.sp,
-            lineHeight = 19.sp,
-            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-        )
-    }
-}
-
-@Composable
-private fun AboutLogoBox(modifier: Modifier) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xFF0E0E11))
-            .border(1.dp, MiuixTheme.colorScheme.dividerLine, RoundedCornerShape(14.dp))
-            .padding(16.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Image(
-            painter = painterResource(Res.drawable.logo),
-            contentDescription = "Midnight Club 3: DUB Edition Remix emblem",
-            contentScale = ContentScale.Fit,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(110.dp),
-        )
     }
 }
