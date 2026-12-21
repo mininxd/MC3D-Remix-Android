@@ -534,6 +534,16 @@ std::string ResolveAssetOverride(const std::vector<std::string>& parts) {
     return (it != g_overrides.end()) ? it->second : std::string{};
 }
 
+void RegisterRuntimeOverride(const std::string& rel_path, const std::string& host_path) {
+    if (rel_path.empty() || host_path.empty()) return;
+    const std::string key = ToLowerKey(rel_path);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_overrides[key] = host_path;
+    }
+    g_has_overrides.store(true, std::memory_order_release);
+}
+
 bool HasCarTweaks() {
     return g_has_car_tweaks.load(std::memory_order_relaxed);
 }

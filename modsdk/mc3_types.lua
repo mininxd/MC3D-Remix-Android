@@ -128,7 +128,12 @@ function mc3.world.city_name() end
 ---@return boolean
 function mc3.world.in_gameplay() end
 
---- Loads a Wavefront .obj mesh (+ .mtl) from inside this mod's folder.
+--- Loads a native MC3 .mesh file (or auto-converts Wavefront .obj + .mtl to .mesh) from inside this mod's folder.
+---@param rel_path string
+---@return integer|nil mesh_id
+function mc3.world.load_mesh(rel_path) end
+
+--- Compatibility alias for mc3.world.load_mesh(); auto-converts .obj + .mtl to native .mesh.
 ---@param rel_path string
 ---@return integer|nil mesh_id
 function mc3.world.load_obj(rel_path) end

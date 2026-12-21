@@ -10,6 +10,7 @@ import sys
 import zipfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from obj_to_mesh import convert_obj_to_mesh  # noqa: E402
 from validate_mod import validate_mod_dir  # noqa: E402
 
 SKIP_NAMES = {
@@ -65,6 +66,7 @@ def main() -> int:
     parser.add_argument("--folder-name", default="", help="Top-level folder name inside the zip (defaults to mod_dir name)")
     parser.add_argument("--flat", action="store_true", help="Put metadata.json directly at the zip root")
     parser.add_argument("--skip-validate", action="store_true", help="Skip validation checks")
+    parser.add_argument("--no-convert-obj", action="store_true", help="Skip automatic .obj -> .mesh conversion")
     args = parser.parse_args()
 
     mod_dir = pathlib.Path(args.mod_dir).resolve()
@@ -73,6 +75,19 @@ def main() -> int:
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+
+    if not args.no_convert_obj:
+        for obj_file in sorted(mod_dir.rglob("*.obj")):
+            mesh_file = obj_file.with_suffix(".mesh")
+            if not mesh_file.is_file() or obj_file.stat().st_mtime > mesh_file.stat().st_mtime:
+                try:
+                    info = convert_obj_to_mesh(obj_file, mesh_file)
+                    print(
+                        f"Converted OBJ -> MC3 mesh: {mesh_file.relative_to(mod_dir)} "
+                        f"({info['verts']} verts, {info['triangles']} tris, {info['materials']} mtls)"
+                    )
+                except Exception as exc:
+                    print(f"WARN:  could not convert {obj_file.name}: {exc}")
 
     if not args.skip_validate:
         errors, warnings, manifest = validate_mod_dir(mod_dir)

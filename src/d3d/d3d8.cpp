@@ -14,7 +14,6 @@
 #include "core/diag.h"
 #include "d3d/gpu_frame.h"
 #include "game/aspect_fix.h"
-#include "game/mod_world.h"
 #include "game/object_logger.h"
 #include "game/rt_tracker.h"
 #include "game/touch_context.h"
@@ -890,7 +889,6 @@ HLE_STDCALL(D3DDevice_SetTransform, 2) {
         const float* p = g_state.transforms[3].data();
         if (std::fabs(p[15]) < 0.01f && std::fabs(p[11]) > 0.5f &&
             std::fabs(p[0]) > 0.1f && std::fabs(p[5]) > 0.1f) {
-            game::mods::world::SetCameraMatrices(g_state.transforms[2].data(), p);
             if (game::Opt().online_mode) {
                 online::SetCameraMatrices(g_state.transforms[2].data(), p);
             }

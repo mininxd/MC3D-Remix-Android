@@ -55,6 +55,8 @@ void ApplyScriptCarTweaks(float special_mult, float ai_ratio_mult, float rubberb
 
 // Fast asset override lookup for src/kernel/files.cpp Resolve().
 std::string ResolveAssetOverride(const std::vector<std::string>& parts);
+// Registers or updates a virtual override path (e.g. "__mc3dr_mesh/foo.mesh" -> "/data/.../foo.mesh").
+void RegisterRuntimeOverride(const std::string& rel_path, const std::string& host_path);
 
 // Global car/difficulty multipliers aggregated across active Lua mods (1.0 when none active).
 bool HasCarTweaks();

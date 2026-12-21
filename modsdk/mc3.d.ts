@@ -67,6 +67,9 @@ declare namespace mc3 {
     function city_id(): number | undefined;
     function city_name(): string;
     function in_gameplay(): boolean;
+    /** Loads a native MC3 .mesh (or auto-converts Wavefront .obj + .mtl to .mesh). */
+    function load_mesh(relPath: string): number | undefined;
+    /** Alias for load_mesh(); auto-converts .obj + .mtl to native MC3 .mesh. */
     function load_obj(relPath: string): number | undefined;
     function spawn_mesh(
       meshId: number,

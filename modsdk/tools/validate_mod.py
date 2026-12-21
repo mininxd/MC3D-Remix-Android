@@ -87,6 +87,12 @@ def validate_mod_dir(mod_dir: pathlib.Path) -> tuple[list[str], list[str], dict]
         rel = p.relative_to(mod_dir).as_posix()
         if not is_safe_rel(rel):
             errors.append(f"Unsafe path in mod folder: {rel}")
+        elif p.is_file() and p.suffix.lower() == ".mesh":
+            head = p.read_bytes()[:32].decode("ascii", errors="ignore")
+            if not head.startswith("version:"):
+                errors.append(f"Invalid MC3 .mesh header in {rel} (expected 'version: 1.10' or '2.00')")
+        elif p.is_file() and p.suffix.lower() == ".obj" and not p.with_suffix(".mesh").is_file():
+            warnings.append(f"{rel} has no pre-converted .mesh (run 'mc3dr convert-obj' or build without --no-convert-obj)")
 
     return errors, warnings, manifest_data
 

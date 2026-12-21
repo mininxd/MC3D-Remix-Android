@@ -40,7 +40,6 @@
 #include "core/log.h"
 #include "d3d/gpu_frame.h"
 #include "game/guest_mem_safe.h"
-#include "game/mod_world.h"
 #include "game/object_logger.h"
 #include "game/touch_context.h"
 #include "gpu/backend.h"
@@ -363,62 +362,6 @@ float4 psmain(O i) : SV_Target {
         outCol = float4(outRgb, outA);
     }
     return float4(outCol.rgb * outCol.a, outCol.a);
-}
-)";
-
-// 3. Modding SDK 3D OBJ/MTL collectible mesh shader (metallic Blinn-Phong + rim shimmer)
-const char* kModObjHlsl = R"(
-cbuffer V : register(b0) {
-    float4 m0;
-    float4 m1;
-    float4 m2;
-    float4 m3;
-    float4 w0;
-    float4 w1;
-    float4 w2;
-    float4 w3;
-    float4 camPos;
-};
-struct I {
-    float3 pos : ATTR0;
-    float3 nrm : ATTR1;
-    float4 col : ATTR2;
-    float4 spec : ATTR3;
-};
-struct O {
-    float4 p : SV_Position;
-    float3 wpos : TEXCOORD0;
-    float3 wnrm : TEXCOORD1;
-    float4 col : TEXCOORD2;
-    float4 spec : TEXCOORD3;
-};
-O vs(I i) {
-    O o;
-    o.p = m0 * i.pos.x + m1 * i.pos.y + m2 * i.pos.z + m3;
-    o.wpos = (w0 * i.pos.x + w1 * i.pos.y + w2 * i.pos.z + w3).xyz;
-    o.wnrm = normalize((w0 * i.nrm.x + w1 * i.nrm.y + w2 * i.nrm.z).xyz);
-    o.col = i.col;
-    o.spec = i.spec;
-    return o;
-}
-float4 psmain(O i) : SV_Target {
-    float3 N = normalize(i.wnrm);
-    float3 V = normalize(camPos.xyz - i.wpos);
-    if (dot(N, V) < 0.0) N = -N;
-    float3 L1 = normalize(float3(0.45, 0.85, 0.35));
-    float3 L2 = normalize(float3(-0.60, 0.35, -0.70));
-    float ndl1 = max(dot(N, L1), 0.0);
-    float ndl2 = max(dot(N, L2), 0.0);
-    float3 H1 = normalize(L1 + V);
-    float specPow = clamp(i.spec.w, 8.0, 256.0);
-    float sp1 = pow(max(dot(N, H1), 0.0), specPow);
-    float fresnel = pow(1.0 - saturate(dot(N, V)), 3.0);
-    float3 ambient = i.col.rgb * (0.42 + 0.18 * N.y);
-    float3 diffuse = i.col.rgb * (ndl1 * 0.72 + ndl2 * 0.28);
-    float3 specCol = i.spec.rgb * (sp1 * 0.95 + fresnel * 0.38);
-    float pulse = 0.92 + 0.08 * sin(camPos.w * 3.5);
-    float3 rgb = saturate((ambient + diffuse + specCol + i.col.rgb * 0.10) * pulse);
-    return float4(rgb, i.col.a);
 }
 )";
 
@@ -2953,9 +2896,6 @@ private:
     void SavePsoKeys(bool sync = false);
     bool EnsurePostFxTargets(uint32_t w, uint32_t h);
     void ApplyScenePostFx();
-    VkPipeline ModObjPipeline(VkFormat color, VkFormat depth, uint32_t zfunc,
-                              VkSampleCountFlagBits samples, bool has_resolve);
-    void RenderModMeshes();
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
@@ -3217,18 +3157,7 @@ private:
     Target* scene_ds_ = nullptr;
     uint32_t scene_3d_draws_ = 0;
     bool scene_postfx_done_ = false;
-    bool mod_scene_rendered_ = false;
     uint32_t scene_zfunc_ = 0x203u;
-    float scene_view_[16]{};
-    float scene_proj_[16]{};
-    Viewport scene_vp_{};
-    bool scene_cam_valid_ = false;
-    struct ModGpuMesh {
-        std::shared_ptr<const game::mods::world::ObjMeshData> src;
-        Buffer vb;
-        uint32_t vert_count = 0;
-    };
-    std::unordered_map<uint32_t, ModGpuMesh> mod_gpu_meshes_;
     Image fx_half_a_;
     Image fx_vol_;
     uint32_t guest_w_ = 640, guest_h_ = 480;
@@ -6430,12 +6359,6 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     DrawTextures stages;
     if (!BindStageTextures(s, stages) || (!draw_rt_ && !draw_ds_)) return;
     if (!game::Opt().bloom && GlowComposite(s, stages)) return;
-    if (!mod_scene_rendered_ && scene_rt_ && scene_ds_ && rt == scene_rt_ && scene_3d_draws_ >= 8u) {
-        const bool has_rt_stage = stages.rt[0] || stages.rt[1] || stages.rt[2] || stages.rt[3];
-        if (!has_rt_stage && (ds == nullptr || a.pretransformed)) {
-            RenderModMeshes();
-        }
-    }
     if (game::Opt().volumetric > 0u && !scene_postfx_done_ && scene_rt_ &&
         rt == scene_rt_ && scene_3d_draws_ >= 8u) {
         const bool has_rt_stage = stages.rt[0] || stages.rt[1] || stages.rt[2] || stages.rt[3];
@@ -6648,18 +6571,6 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             scene_rt_ = draw_rt_;
             scene_ds_ = draw_ds_;
             ++scene_3d_draws_;
-            if (!mod_scene_rendered_) {
-                const uint32_t zf = SimpleState(s, kMZFunc);
-                if (zf >= 0x200u && zf <= 0x207u) scene_zfunc_ = zf;
-                const float* p = s.transforms[kTsProjection].data();
-                if (std::fabs(p[15]) < 0.01f && std::fabs(p[11]) > 0.5f &&
-                    std::fabs(p[0]) > 0.1f && std::fabs(p[5]) > 0.1f) {
-                    std::memcpy(scene_view_, s.transforms[kTsView].data(), sizeof(scene_view_));
-                    std::memcpy(scene_proj_, p, sizeof(scene_proj_));
-                    scene_vp_ = s.viewport;
-                    scene_cam_valid_ = true;
-                }
-            }
         }
         const size_t old_bytes = size_t(batch_verts_) * stride;
         const size_t add_bytes = size_t(emit_verts) * stride;
@@ -6725,18 +6636,6 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         scene_rt_ = draw_rt_;
         scene_ds_ = draw_ds_;
         ++scene_3d_draws_;
-        if (!mod_scene_rendered_) {
-            const uint32_t zf = SimpleState(s, kMZFunc);
-            if (zf >= 0x200u && zf <= 0x207u) scene_zfunc_ = zf;
-            const float* p = s.transforms[kTsProjection].data();
-            if (std::fabs(p[15]) < 0.01f && std::fabs(p[11]) > 0.5f &&
-                std::fabs(p[0]) > 0.1f && std::fabs(p[5]) > 0.1f) {
-                std::memcpy(scene_view_, s.transforms[kTsView].data(), sizeof(scene_view_));
-                std::memcpy(scene_proj_, p, sizeof(scene_proj_));
-                scene_vp_ = s.viewport;
-                scene_cam_valid_ = true;
-            }
-        }
     }
     BindPipeline(pipe);
     BindSet(set, vc.off, dc.off);
@@ -6884,9 +6783,6 @@ void VulkanBackend::ClearTarget(Target& t, const State& s, uint32_t count, const
                             ? rend_depth_
                             : nullptr;
         if (wmask != 0xF) {
-            if (&t == scene_rt_ && !mod_scene_rendered_ && scene_ds_ && scene_3d_draws_ >= 8u) {
-                RenderModMeshes();
-            }
             if (&t == scene_rt_ && !scene_postfx_done_ && scene_3d_draws_ >= 8u &&
                 game::Opt().volumetric > 0u) {
                 ApplyScenePostFx();
@@ -7314,244 +7210,6 @@ bool VulkanBackend::EnsurePostFxTargets(uint32_t w, uint32_t h) {
         if (!CreateImage(fx_vol_, color_fmt_, qw, qh, 1, 1, 1, fx_usage, VK_IMAGE_VIEW_TYPE_2D)) return false;
     }
     return true;
-}
-
-VkPipeline VulkanBackend::ModObjPipeline(VkFormat color, VkFormat depth, uint32_t zfunc,
-                                         VkSampleCountFlagBits samples, bool has_resolve) {
-    const uint64_t mflags = (uint64_t(zfunc) & 0xFFFu) | (has_resolve ? (1ull << 12) : 0ull) |
-                            (uint64_t(samples) << 13) | (uint64_t(depth) << 20) | (uint64_t(color) << 36);
-    uint64_t key = Hash(kModObjHlsl, std::strlen(kModObjHlsl), mflags);
-    if (auto it = pipelines_.find(key); it != pipelines_.end()) return it->second;
-
-    uint64_t hv, hp;
-    VkShaderModule vs = Module(kModObjHlsl, "vs", vkshader::Stage::Vertex, hv);
-    VkShaderModule ps = Module(kModObjHlsl, "psmain", vkshader::Stage::Pixel, hp);
-    VkPipeline pipe = VK_NULL_HANDLE;
-    if (vs && ps) {
-        VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
-                                                 {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
-        st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-        st[0].module = vs;
-        st[0].pName = "main";
-        st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-        st[1].module = ps;
-        st[1].pName = "main";
-
-        VkVertexInputBindingDescription vb{};
-        vb.binding = 0;
-        vb.stride = sizeof(game::mods::world::ObjVertex);
-        vb.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-
-        VkVertexInputAttributeDescription va[4]{};
-        va[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(game::mods::world::ObjVertex, px)};
-        va[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(game::mods::world::ObjVertex, nx)};
-        va[2] = {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(game::mods::world::ObjVertex, r)};
-        va[3] = {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(game::mods::world::ObjVertex, sr)};
-
-        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        vi.vertexBindingDescriptionCount = 1;
-        vi.pVertexBindingDescriptions = &vb;
-        vi.vertexAttributeDescriptionCount = 4;
-        vi.pVertexAttributeDescriptions = va;
-
-        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-        vp.viewportCount = vp.scissorCount = 1;
-        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-        rs.polygonMode = VK_POLYGON_MODE_FILL;
-        rs.cullMode = VK_CULL_MODE_NONE;
-        rs.lineWidth = 1;
-        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-        ms.rasterizationSamples = samples;
-        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-        ds.depthTestEnable = VK_TRUE;
-        ds.depthWriteEnable = VK_TRUE;
-        ds.depthCompareOp = Cmp(zfunc);
-        VkPipelineColorBlendAttachmentState ba{};
-        ba.colorWriteMask = 0xFu;
-        ba.blendEnable = VK_FALSE;
-        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        cb.attachmentCount = 1;
-        cb.pAttachments = &ba;
-        VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-        VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-        dy.dynamicStateCount = 2;
-        dy.pDynamicStates = dyn;
-        VkPipelineRenderingCreateInfoKHR rinfo{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR};
-        rinfo.colorAttachmentCount = 1;
-        rinfo.pColorAttachmentFormats = &color;
-        rinfo.depthAttachmentFormat = depth;
-        rinfo.stencilAttachmentFormat = HasStencil(depth) ? depth : VK_FORMAT_UNDEFINED;
-        VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, dynamic_ ? &rinfo : nullptr};
-        if (!dynamic_) pi.renderPass = Pass(color, depth, false, false, samples, has_resolve);
-        pi.stageCount = 2;
-        pi.pStages = st;
-        pi.pVertexInputState = &vi;
-        pi.pInputAssemblyState = &ia;
-        pi.pViewportState = &vp;
-        pi.pRasterizationState = &rs;
-        pi.pMultisampleState = &ms;
-        pi.pDepthStencilState = &ds;
-        pi.pColorBlendState = &cb;
-        pi.pDynamicState = &dy;
-        pi.layout = layout_;
-        {
-            std::lock_guard<std::mutex> lk(pso_cache_lock_);
-            if (vkCreateGraphicsPipelines(dev_, cache_, 1, &pi, nullptr, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
-            else if (pipe != VK_NULL_HANDLE) {
-                ++pipelines_created_;
-                last_pipe_frame_ = presents_;
-            }
-        }
-    }
-    pipelines_[key] = pipe;
-    return pipe;
-}
-
-void VulkanBackend::RenderModMeshes() {
-    if (mod_scene_rendered_ || !scene_rt_ || !scene_ds_ || scene_3d_draws_ < 8u) return;
-    if (!game::mods::world::HasVisibleInstances()) return;
-
-    const auto ctx = static_cast<game::UiContext>(game::Telemetry().ui_context.load(std::memory_order_relaxed));
-    if (ctx != game::UiContext::Gameplay ||
-        game::Telemetry().in_city_map.load(std::memory_order_relaxed)) {
-        return;
-    }
-
-    float view[16]{}, proj[16]{};
-    bool has_vp_rect = false;
-    if (scene_cam_valid_) {
-        std::memcpy(view, scene_view_, sizeof(view));
-        std::memcpy(proj, scene_proj_, sizeof(proj));
-        has_vp_rect = (scene_vp_.w > 0u && scene_vp_.h > 0u);
-    } else if (!game::mods::world::GetCameraMatrices(view, proj)) {
-        return;
-    }
-
-    std::vector<game::mods::world::MeshInstance> instances;
-    std::vector<std::shared_ptr<const game::mods::world::ObjMeshData>> meshes;
-    game::mods::world::SnapshotRenderData(instances, meshes);
-    if (instances.empty() || meshes.empty()) return;
-
-    const uint32_t rs_ptr = game::safe_mem::Read32(0x0053F2E0u, 0u);
-    const int32_t cur_city = (rs_ptr && game::safe_mem::CanAccess(rs_ptr, 4u))
-                                 ? static_cast<int32_t>(game::safe_mem::Read32(rs_ptr, 0u))
-                                 : -1;
-
-    std::vector<game::mods::world::MeshInstance> active_insts;
-    active_insts.reserve(instances.size());
-    for (const auto& inst : instances) {
-        if (inst.city_id >= 0 && cur_city >= 0 && inst.city_id != cur_city) continue;
-        active_insts.push_back(inst);
-    }
-    if (active_insts.empty()) return;
-
-    const bool use_msaa = (msaa_samples_ > VK_SAMPLE_COUNT_1_BIT) && bool(scene_rt_->msaa);
-    Image* rt_att = use_msaa ? &scene_rt_->msaa : &scene_rt_->img;
-    Image* rt_res = use_msaa ? &scene_rt_->img : nullptr;
-    Image* ds_att = (use_msaa && scene_ds_->msaa) ? &scene_ds_->msaa : &scene_ds_->img;
-    if (!rt_att->view || !ds_att->view || rt_att->w != ds_att->w || rt_att->h != ds_att->h) return;
-    const VkSampleCountFlagBits samples = use_msaa ? scene_rt_->msaa.samples : VK_SAMPLE_COUNT_1_BIT;
-
-    VkPipeline pipe = ModObjPipeline(scene_rt_->img.fmt, ds_att->fmt, scene_zfunc_, samples, use_msaa);
-    if (!pipe) return;
-
-    if (batch_active_) FlushBatch();
-
-    for (const auto& m : meshes) {
-        auto it = mod_gpu_meshes_.find(m->id);
-        if (it == mod_gpu_meshes_.end() || it->second.src.get() != m.get()) {
-            if (it != mod_gpu_meshes_.end()) {
-                Retire(it->second.vb);
-                mod_gpu_meshes_.erase(it);
-            }
-            const VkDeviceSize vbytes = VkDeviceSize(m->vertices.size()) * sizeof(game::mods::world::ObjVertex);
-            Buffer vb;
-            if (CreateBuffer(vb, vbytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true) && vb.mem.map) {
-                std::memcpy(vb.mem.map, m->vertices.data(), size_t(vbytes));
-                mod_gpu_meshes_[m->id] = ModGpuMesh{m, vb, static_cast<uint32_t>(m->vertices.size())};
-            }
-        }
-    }
-
-    mod_scene_rendered_ = true;
-
-    const float time_sec = std::fmod(
-        std::chrono::duration<float>(std::chrono::steady_clock::now().time_since_epoch()).count(), 10000.0f);
-    const float tx = view[12], ty = view[13], tz = view[14];
-    const float eye[3] = {
-        -(tx * view[0] + ty * view[1] + tz * view[2]),
-        -(tx * view[4] + ty * view[5] + tz * view[6]),
-        -(tx * view[8] + ty * view[9] + tz * view[10]),
-    };
-
-    float vpm[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    if (has_vp_rect && scene_rt_->gw > 0u && scene_rt_->gh > 0u) {
-        const float sw = float(scene_rt_->gw);
-        const float sh = float(scene_rt_->gh);
-        const float sx = float(scene_vp_.w) / sw;
-        const float sy = float(scene_vp_.h) / sh;
-        const float ox = (2.0f * scene_vp_.x + scene_vp_.w) / sw - 1.0f;
-        const float oy = 1.0f - (2.0f * scene_vp_.y + scene_vp_.h) / sh;
-        vpm[0] = sx;
-        vpm[5] = sy;
-        vpm[10] = scene_vp_.max_z - scene_vp_.min_z;
-        vpm[12] = ox;
-        vpm[13] = oy;
-        vpm[14] = scene_vp_.min_z;
-    }
-    float vp_mat[16];
-    MatMul(view, proj, vp_mat);
-    float vp_screen[16];
-    MatMul(vp_mat, vpm, vp_screen);
-
-    const VkImageView views[4] = {dummy_[0].view, dummy_[0].view, VK_NULL_HANDLE, VK_NULL_HANDLE};
-    const VkSampler samplers[4] = {point_, point_, point_, point_};
-    VkDescriptorSet set = Set(views, samplers);
-
-    BeginRender(rt_att, ds_att, rt_res);
-    BindPipeline(pipe);
-    SetViewport(0, 0, float(rt_att->w), float(rt_att->h));
-    SetScissor(0, 0, int32_t(rt_att->w), int32_t(rt_att->h));
-
-    for (const auto& inst : active_insts) {
-        auto git = mod_gpu_meshes_.find(inst.mesh_id);
-        if (git == mod_gpu_meshes_.end() || !git->second.vb.buf || git->second.vert_count == 0u) continue;
-
-        const float angle = inst.yaw + inst.spin_speed * time_sec;
-        const float bob = (inst.bob_amp > 0.0f) ? (std::sin(time_sec * 2.6f + inst.x * 0.13f + inst.z * 0.17f) * inst.bob_amp) : 0.0f;
-        const float c = std::cos(angle) * inst.scale;
-        const float s = std::sin(angle) * inst.scale;
-        const float world[16] = {
-            c,           0.0f,       -s,          0.0f,
-            0.0f,        inst.scale,  0.0f,       0.0f,
-            s,           0.0f,        c,          0.0f,
-            inst.x,      inst.y + bob, inst.z,    1.0f,
-        };
-        float mvp[16];
-        MatMul(world, vp_screen, mvp);
-
-        struct {
-            float m[16];
-            float w[16];
-            float cam[4];
-        } cb_data{};
-        std::memcpy(cb_data.m, mvp, sizeof(mvp));
-        std::memcpy(cb_data.w, world, sizeof(world));
-        cb_data.cam[0] = eye[0];
-        cb_data.cam[1] = eye[1];
-        cb_data.cam[2] = eye[2];
-        cb_data.cam[3] = time_sec;
-
-        Alloc cb = Constants(&cb_data, sizeof(cb_data));
-        if (!cb.cpu) continue;
-        BindSet(set, cb.off, cb.off);
-        const VkDeviceSize off = 0;
-        vkCmdBindVertexBuffers(Cb(), 0, 1, &git->second.vb.buf, &off);
-        cmd_vb_count_ = 0;
-        vkCmdDraw(Cb(), git->second.vert_count, 1, 0, 0);
-    }
 }
 
 void VulkanBackend::ApplyScenePostFx() {
@@ -8261,15 +7919,9 @@ void VulkanBackend::ApplySettings() {
     targets_.clear();
     Retire(fx_half_a_);
     Retire(fx_vol_);
-    for (auto& [id, gm] : mod_gpu_meshes_) {
-        Retire(gm.vb);
-    }
-    mod_gpu_meshes_.clear();
     draw_rt_ = draw_ds_ = scene_rt_ = scene_ds_ = nullptr;
     scene_3d_draws_ = 0;
     scene_postfx_done_ = false;
-    mod_scene_rendered_ = false;
-    scene_cam_valid_ = false;
     scene_zfunc_ = 0x203u;
     hiz_.Invalidate();
     hiz_ds_data_ = 0;
@@ -8388,9 +8040,6 @@ void VulkanBackend::Present(const Surface& front) {
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();
     if (!skin_tried_) UploadSkin();
-    if (t && t == scene_rt_ && !mod_scene_rendered_ && scene_ds_ && scene_3d_draws_ >= 8u) {
-        RenderModMeshes();
-    }
     if (t && t == scene_rt_ && !scene_postfx_done_ && scene_3d_draws_ >= 8u &&
         game::Opt().volumetric > 0u) {
         ApplyScenePostFx();
@@ -8407,8 +8056,6 @@ void VulkanBackend::Present(const Surface& front) {
     scene_rt_ = scene_ds_ = nullptr;
     scene_3d_draws_ = 0;
     scene_postfx_done_ = false;
-    mod_scene_rendered_ = false;
-    scene_cam_valid_ = false;
     scene_zfunc_ = 0x203u;
     hiz_.Invalidate();
     hiz_ds_data_ = 0;

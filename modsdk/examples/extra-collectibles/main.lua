@@ -1,5 +1,5 @@
 -- Extra Collectibles (Tokyo) for MC3D Remix Android
--- Places 12 spinning 3D collectibles (collectibles.obj + collectibles.mtl) in Tokyo.
+-- Places 12 spinning native MC3 3D collectibles (collectibles.mesh) in Tokyo.
 -- Reward for collecting 12/12: Bikes permanently gain +1 Nitro!
 
 local CITY_TOKYO = 3
@@ -106,9 +106,12 @@ end
 
 local function ensure_mesh_loaded()
     if mesh_id ~= nil then return true end
-    mesh_id = mc3.world.load_obj("collectibles.obj")
+    mesh_id = mc3.world.load_mesh("collectibles.mesh")
     if mesh_id == nil then
-        mc3.warn("Could not load collectibles.obj")
+        mesh_id = mc3.world.load_mesh("collectibles.obj")
+    end
+    if mesh_id == nil then
+        mc3.warn("Could not load collectibles.mesh")
         return false
     end
     return true

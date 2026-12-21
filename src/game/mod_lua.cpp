@@ -594,7 +594,7 @@ int LuaWorldInGameplay(lua_State* L) {
     return 1;
 }
 
-int LuaWorldLoadObj(lua_State* L) {
+int LuaWorldLoadMesh(lua_State* L) {
     ModContext* ctx = GetUpvalueContext(L, 1);
     const char* rel_c = luaL_checkstring(L, 1);
     const std::string rel(rel_c ? rel_c : "");
@@ -605,7 +605,7 @@ int LuaWorldLoadObj(lua_State* L) {
     }
     const fs::path full = fs::path(ctx->dir) / rel;
     uint32_t mesh_id = 0u;
-    if (game::mods::world::LoadObj(full.string(), mesh_id)) {
+    if (game::mods::world::LoadMesh(full.string(), mesh_id)) {
         lua_pushinteger(L, static_cast<lua_Integer>(mesh_id));
         return 1;
     }
@@ -911,7 +911,8 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     lua_pushcfunction(L, LuaWorldCityId);            lua_setfield(L, -2, "city_id");
     lua_pushcfunction(L, LuaWorldCityName);          lua_setfield(L, -2, "city_name");
     lua_pushcfunction(L, LuaWorldInGameplay);        lua_setfield(L, -2, "in_gameplay");
-    PushCtxFn(L, LuaWorldLoadObj, ctx);              lua_setfield(L, -2, "load_obj");
+    PushCtxFn(L, LuaWorldLoadMesh, ctx);             lua_setfield(L, -2, "load_mesh");
+    PushCtxFn(L, LuaWorldLoadMesh, ctx);             lua_setfield(L, -2, "load_obj");
     lua_pushcfunction(L, LuaWorldSpawnMesh);         lua_setfield(L, -2, "spawn_mesh");
     lua_pushcfunction(L, LuaWorldSetMeshPos);        lua_setfield(L, -2, "set_mesh_pos");
     lua_pushcfunction(L, LuaWorldSetMeshVisible);    lua_setfield(L, -2, "set_mesh_visible");

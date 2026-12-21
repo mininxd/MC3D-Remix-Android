@@ -188,8 +188,22 @@ def cmd_build(args: argparse.Namespace) -> int:
         argv += ["--flat"]
     if args.skip_validate:
         argv += ["--skip-validate"]
+    if args.no_convert_obj:
+        argv += ["--no-convert-obj"]
     sys.argv = argv
     return build_main()
+
+
+def cmd_convert_obj(args: argparse.Namespace) -> int:
+    from obj_to_mesh import main as convert_main
+    argv = [args.input]
+    if args.output:
+        argv += ["-o", args.output]
+    if args.scale != 1.0:
+        argv += ["--scale", str(args.scale)]
+    if args.center:
+        argv += ["--center"]
+    return convert_main(argv)
 
 
 def main() -> int:
@@ -224,7 +238,15 @@ def main() -> int:
     p_build.add_argument("--folder-name", default="", help="Top-level folder name inside zip")
     p_build.add_argument("--flat", action="store_true", help="Put metadata.json at zip root")
     p_build.add_argument("--skip-validate", action="store_true", help="Skip validation")
+    p_build.add_argument("--no-convert-obj", action="store_true", help="Do not auto-convert .obj files to .mesh")
     p_build.set_defaults(func=cmd_build)
+
+    p_conv = sub.add_parser("convert-obj", help="Convert Wavefront .obj (+ .mtl) into native MC3 .mesh")
+    p_conv.add_argument("input", help="Input .obj file path")
+    p_conv.add_argument("-o", "--output", default="", help="Output .mesh file path")
+    p_conv.add_argument("--scale", type=float, default=1.0, help="Uniform coordinate scale factor")
+    p_conv.add_argument("--center", action="store_true", help="Center mesh vertices around bounding box origin")
+    p_conv.set_defaults(func=cmd_convert_obj)
 
     args = parser.parse_args()
     return args.func(args)
