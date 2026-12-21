@@ -46,9 +46,12 @@ export function HomePage({ onNavigateDocs, onNavigateAbout }: HomePageProps) {
               Android 10+ with Vulkan 1.1 rendering, SPSC OpenSL ES audio, and online Career Cruise
               multiplayer rooms.
             </p>
-            <div className="flex flex-col gap-2.5 pt-1 sm:flex-row sm:items-center">
+            <div className="flex flex-wrap gap-2.5 pt-1 sm:items-center">
               <Button size="lg" onClick={() => onNavigateDocs("install")}>
                 Read Documentation
+              </Button>
+              <Button size="lg" variant="secondary" onClick={() => onNavigateDocs("modding-sdk")}>
+                Developer Modding SDK
               </Button>
               <Button size="lg" variant="outline" onClick={onNavigateAbout}>
                 About the Port

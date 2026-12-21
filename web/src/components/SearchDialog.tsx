@@ -1,5 +1,5 @@
 import * as React from "react";
-import { CHEAT_LIST, DOC_SECTIONS, TROUBLESHOOTING_ITEMS } from "@/data/docsData";
+import { CHEAT_LIST, DOC_SECTIONS, SDK_API_METHODS, TROUBLESHOOTING_ITEMS } from "@/data/docsData";
 import { IconClose, IconSearch } from "@/components/icons";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -55,7 +55,20 @@ export function SearchDialog({ open, onClose, onSelectSection }: SearchDialogPro
       ).slice(0, 6)
     : [];
 
-  const hasResults = matchedSections.length > 0 || matchedFixes.length > 0 || matchedCheats.length > 0;
+  const matchedSdkApis = q
+    ? SDK_API_METHODS.filter(
+        (m) =>
+          m.name.toLowerCase().includes(q) ||
+          m.signature.toLowerCase().includes(q) ||
+          m.description.toLowerCase().includes(q)
+      ).slice(0, 6)
+    : [];
+
+  const hasResults =
+    matchedSections.length > 0 ||
+    matchedFixes.length > 0 ||
+    matchedCheats.length > 0 ||
+    matchedSdkApis.length > 0;
 
   return (
     <div
@@ -145,6 +158,22 @@ export function SearchDialog({ open, onClose, onSelectSection }: SearchDialogPro
                       Cheat: {cheat.code}
                     </span>
                     <span className="text-xs text-muted-foreground">{cheat.effect}</span>
+                  </button>
+                ))}
+                {matchedSdkApis.map((api) => (
+                  <button
+                    key={api.name}
+                    type="button"
+                    onClick={() => {
+                      onSelectSection("modding-sdk");
+                      onClose();
+                    }}
+                    className="flex min-h-12 w-full flex-col items-start rounded-md border border-transparent px-3 py-2.5 text-left hover:border-border hover:bg-secondary transition-colors"
+                  >
+                    <span className="font-mono text-xs font-semibold text-primary">
+                      SDK API: {api.name}
+                    </span>
+                    <span className="text-xs text-muted-foreground">{api.description}</span>
                   </button>
                 ))}
                 {matchedFixes.map((fix) => (

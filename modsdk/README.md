@@ -1,8 +1,10 @@
 # MC3D Remix Android — Modding SDK (`modsdk/`)
 
-Create, validate, and package **Lua 5.4** or **TypeScript** mods for MC3D Remix Android.
+Create, convert 3D assets, validate, and package **Lua 5.4** or **TypeScript** mods for MC3D Remix Android.
 
 > **TypeScript performance**: TypeScript mods compile ahead-of-time to plain **Lua 5.4** (`main.lua`) via **TypeScriptToLua (`tstl`)**. There is **no JavaScript VM** inside the game — zero extra runtime overhead compared to hand-written Lua.
+
+---
 
 ## CLI (`mc3dr`)
 
@@ -20,44 +22,62 @@ chmod +x modsdk/bin/mc3dr
 # Non-interactive TypeScript mod (compiles to main.lua on build)
 ./modsdk/bin/mc3dr init "My TS Mod" --ts --author "Your Name" -y
 
-# Validate a mod folder
-./modsdk/bin/mc3dr validate "my mod"
-
-# Convert Wavefront .obj (+ .mtl) into native MC3 .mesh (version: 1.10)
+# Convert Wavefront .obj (+ .mtl) into native MC3 ASCII .mesh (version: 1.10)
 ./modsdk/bin/mc3dr convert-obj collectibles.obj -o collectibles.mesh
 
-# Compile (if TypeScript), auto-convert .obj -> .mesh, validate, and package into .zip
+# Validate metadata.json, entry script, icon.png, .mesh headers, and relative paths
+./modsdk/bin/mc3dr validate "my mod"
+
+# Compile TypeScript (if main.ts present), auto-convert .obj -> .mesh, validate, and package .zip
 ./modsdk/bin/mc3dr build "my mod" -o dist/my-mod.zip
 ```
 
-*(Optionally add `modsdk/bin` to your `PATH` so you can run `mc3dr init` from anywhere.)*
+`mc3dr build` options:
+- `-o, --output <path>`: Output `.zip` path (defaults to `dist/<slug>.zip`).
+- `--folder-name <name>`: Custom top-level folder name inside the archive.
+- `--flat`: Package `metadata.json` directly at archive root instead of a subfolder.
+- `--skip-validate`: Skip `validate_mod` checks.
+- `--no-convert-obj`: Skip automatic `.obj` -> `.mesh` conversion during build.
+
+`mc3dr convert-obj` options:
+- `-o, --output <path>`: Output `.mesh` path (defaults to `<input>.mesh`).
+- `--scale <factor>`: Uniform vertex coordinate scale factor (default `1.0`).
+- `--center`: Center vertices around the bounding-box origin.
+
+*(Optionally add `modsdk/bin` to your `PATH` so you can run `mc3dr` from anywhere.)*
+
+---
 
 ## Folder Structure
 
 ```text
 modsdk/
-├── bin/mc3dr                  # CLI entrypoint (`mc3dr init|validate|build|convert-obj`)
-├── mc3.d.ts                   # TypeScript definitions for `mc3.*`
-├── mc3_types.lua              # LuaLS / VS Code definitions for `mc3.*`
+├── bin/mc3dr                        # CLI entrypoint (`mc3dr init|validate|build|convert-obj`)
+├── mc3.d.ts                         # TypeScript definitions for `mc3.*`
+├── mc3_types.lua                    # LuaLS / VS Code definitions for `mc3.*`
 ├── tools/
-│   ├── mc3dr_cli.py           # CLI implementation
-│   ├── validate_mod.py        # Validates metadata.json, entry script, icon.png, .mesh & paths
-│   ├── build_mod.py           # Compiles TS, converts .obj -> .mesh, validates & builds .zip
-│   ├── obj_to_mesh.py         # Wavefront .obj/.mtl -> native MC3 ASCII .mesh converter
-│   └── new_mod.py             # Direct scaffold helper
+│   ├── mc3dr_cli.py                 # CLI dispatcher
+│   ├── obj_to_mesh.py               # Wavefront .obj/.mtl -> native MC3 ASCII .mesh (v1.10) converter
+│   ├── validate_mod.py              # Validates metadata.json, scripts, icon.png, .mesh headers & paths
+│   ├── build_mod.py                 # Compiles TS, converts .obj -> .mesh, validates & builds .zip
+│   └── new_mod.py                   # Direct scaffold helper
 └── examples/
-    ├── hello-world/           # Real working example mod (NOT bundled in the APK)
-    │   ├── metadata.json      # Metadata only
-    │   ├── main.lua           # Real Lua 5.4 code adding a "Hello World" Main Menu button
-    │   └── icon.png           # Icon displayed in Modloader
-    └── extra-collectibles/    # Native MC3 3D collectibles example mod in Tokyo (+1 Nitro reward)
+    ├── hello-world/                 # Minimal Main Menu button + dialog example (NOT bundled in APK)
+    │   ├── metadata.json
+    │   ├── main.lua
+    │   └── icon.png
+    └── extra-collectibles/          # 12 native MC3 .mesh collectibles in Tokyo -> +1 Bike Nitro
         ├── metadata.json
         ├── main.lua
-        ├── collectibles.mesh  # Native MC3 3D model converted from collectibles.obj/.mtl
+        ├── collectibles.mesh
+        ├── collectibles.obj
+        ├── collectibles.mtl
         └── icon.png
 ```
 
-## `metadata.json` (Metadata Only)
+---
+
+## `metadata.json` Schema
 
 ```json
 {
@@ -65,33 +85,201 @@ modsdk/
   "description": "Example Lua 5.4 mod that adds a Hello World button to the Main Menu.",
   "author": "Mininxd",
   "version": "1.0.0",
-  "entry": "main.lua"
+  "entry": "main.lua",
+  "load_order": 100
 }
 ```
 
+Required fields:
+- `mod_name` (string): Display name shown in the Modloader.
+- `description` (string): Short summary shown in Modloader details.
+- `author` (string): Creator attribution.
+- `version` (string): Semantic version string.
+
 Optional fields:
-- `entry` (string, default `"main.lua"`): entry Lua script relative to the mod folder.
-- `load_order` (number, default `100`): ascending scan order; higher values win `override/` file conflicts.
+- `entry` (string, default `"main.lua"`): Entry Lua script relative to the mod folder (max `512 KiB`).
+- `load_order` (number, default `100`): Ascending scan order; higher `load_order` wins `override/` file conflicts.
 
-## Build & Install the Hello World Example
+---
 
-```bash
-./modsdk/bin/mc3dr build modsdk/examples/hello-world -o dist/hello-world.zip --folder-name "hello world"
+## Native 3D Objects (`.mesh` & `.obj`)
+
+MC3D Remix renders 3D world mods directly through MC3's native `mshFile` -> `modModel` + `modShader` engine pass inside `sub_0021E110`:
+- **Pre-convert locally**: `./modsdk/bin/mc3dr convert-obj model.obj -o model.mesh` converts `.obj` + `mtllib .mtl` (`Ka`, `Kd`, `Ks`, `Ns`) into MC3 native ASCII `version: 1.10` `.mesh` packets split per material.
+- **Auto-conversion on build & runtime**: `mc3dr build` automatically generates missing/stale `.mesh` files beside `.obj` assets. Even if you pass a `.obj` to `mc3.world.load_mesh("model.obj")`, the Android engine converts and caches it to native `.mesh` on first load.
+- **Multi-material packets**: Each `mtl #<idx>` block (`Chrome_Silver`, `Dark_Gunmetal_Core`, etc.) is mapped to a dedicated `modShader` bucket and receives per-material `Diffuse`, `Ambient`, `Specular`, and `Power` during draw.
+
+---
+
+## Install & Test on Android
+
+1. Build a `.zip` package:
+   ```bash
+   ./modsdk/bin/mc3dr build modsdk/examples/extra-collectibles -o collectible.zip
+   ```
+2. Open **MC3D Remix** on Android and tap the **MC3DR Mods** card on the title screen.
+3. Tap **Import Mod (.zip)**, pick `collectible.zip`, ensure the toggle is enabled, and tap **Save & Launch**.
+
+---
+
+## Complete `mc3` Runtime API Reference
+
+All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeScript, `mc3_types.lua` for LuaLS).
+
+### Core & Lifecycle
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `mc3.version` | `string` | SDK runtime version string (`"1.0"`). |
+| `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
+| `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
+| `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
+| `print` | `print(...args)` | Redirected safely to `mc3.log(...)`. |
+| `mc3.on` | `mc3.on(event, callback)` | Registers a listener for `"init"`, `"main_menu"`, `"tick"`, or `"race_start"`. |
+| `require` | `require(modulePath)` | Sandboxed module loader scoped strictly inside the mod folder. |
+
+Events:
+- `"init"`: Fired once after all enabled mods finish loading.
+- `"main_menu"`: Fired when entering the Main Menu.
+- `"tick"`: Fired per rendered frame during the active update tick (guard gameplay logic with `mc3.world.in_gameplay()`).
+- `"race_start"`: Fired when an event/race session starts.
+
+---
+
+### Mod Identity, Files & Persistent Save Data (`mc3.mod`)
+
+| Method | Return Type | Description |
+| :--- | :--- | :--- |
+| `mc3.mod.name()` | `string` | `mod_name` from `metadata.json`. |
+| `mc3.mod.folder()` | `string` | Folder name inside `mc3dr/mods/`. |
+| `mc3.mod.dir()` | `string` | Absolute device path to this mod directory. |
+| `mc3.mod.version()` | `string` | `version` from `metadata.json`. |
+| `mc3.mod.author()` | `string` | `author` from `metadata.json`. |
+| `mc3.mod.read_file(rel_path)` | `string \| nil, string \| nil` | Reads a file inside this mod folder (max `512 KiB`; blocks `..` and absolute paths). |
+| `mc3.mod.save_data(data)` | `boolean` | Persists string data to `save.dat` inside this mod's folder (max `64 KiB`). |
+| `mc3.mod.load_data()` | `string \| nil` | Loads previously saved string from `save.dat`, or `nil` if none exists. |
+
+---
+
+### Main Menu & Native Android UI (`mc3.menu`, `mc3.ui`)
+
+| Method | Return Type | Description |
+| :--- | :--- | :--- |
+| `mc3.menu.add_button(label, callback)` | `boolean` | Appends a button on the native Main Menu right after **Options** (max `4` per mod, `16` total across all enabled mods). |
+| `mc3.ui.dialog(title, message?)` | `void` | Displays a native Android alert dialog with `title` and optional `message`. |
+| `mc3.ui.toast(message)` | `void` | Shows a short Android toast banner at screen bottom. |
+
+---
+
+### Vehicles, Bikes & Gameplay Multipliers (`mc3.car`)
+
+| Method | Return Type | Description |
+| :--- | :--- | :--- |
+| `mc3.car.get_player_pos()` | `Vec3 \| nil` (`{x, y, z}`) | Current player vehicle world position, or `nil` when not driving. |
+| `mc3.car.get_special_fill()` | `number \| nil` | Active Zone/Agro/Roar fill ratio (`0.0..1.0`), or `nil` when unavailable. |
+| `mc3.car.set_special_fill(value)` | `boolean` | Sets special meter fill (`0.0..1.0`). Returns `true` if written. |
+| `mc3.car.refill_nos()` | `boolean` | Refills player vehicle Nitrous bottles back to equipped max capacity. |
+| `mc3.car.is_bike()` | `boolean` | Returns `true` if the active player vehicle is a Chopper or Sport Bike. |
+| `mc3.car.get_nos()` | `integer \| nil, integer \| nil` | Returns `(current_bottles, max_bottles)`, or `nil, nil` when unavailable. |
+| `mc3.car.set_bike_nos_bonus(bonus)` | `void` | Grants permanent extra Nitro bottles (`0..10`) to all player motorcycles while enabled. |
+| `mc3.car.set_special_recharge_mult(mult)` | `void` | Scales special ability recharge rate (clamped `0.1..5.0`). |
+| `mc3.car.set_ai_ratio_mult(mult)` | `void` | Scales AI opponent pace multiplier (clamped `0.1..4.0`). |
+| `mc3.car.set_rubberband_mult(mult)` | `void` | Scales AI rubberbanding strength (clamped `0.0..3.0`). |
+
+---
+
+### Native 3D World Objects & Probes (`mc3.world`)
+
+City ID constants: `0 = "San Diego"`, `1 = "Atlanta"`, `2 = "Detroit"`, `3 = "Tokyo"`, `-1 = all cities`.
+
+| Method | Return Type | Description |
+| :--- | :--- | :--- |
+| `mc3.world.city_id()` | `integer \| nil` | Active loaded city ID (`0..3`), or `nil`. |
+| `mc3.world.city_name()` | `string` | Active city name (`"San Diego"`, `"Atlanta"`, `"Detroit"`, `"Tokyo"`, or `""`). |
+| `mc3.world.in_gameplay()` | `boolean` | `true` when actively driving (excludes pause menu, City Map, save screen, FMV). |
+| `mc3.world.load_mesh(rel_path)` | `integer \| nil` | Loads a native MC3 `.mesh` (ASCII `1.10` or binary `2.00`/`2.1x`) or auto-converts `.obj` + `.mtl` -> `.mesh` and returns `mesh_id`. |
+| `mc3.world.load_obj(rel_path)` | `integer \| nil` | Compatibility alias for `mc3.world.load_mesh(rel_path)`. |
+| `mc3.world.spawn_mesh(mesh_id, x, y, z, scale?, spin_speed?, bob_amp?, city_id?)` | `integer \| nil` | Spawns an animated 3D `modModel` instance at `(x, y, z)`. `spin_speed` is rad/s around Y, `bob_amp` is vertical sine amplitude in meters, `city_id` filters visibility (`-1` for all). Returns `instance_id`. |
+| `mc3.world.set_mesh_pos(instance_id, x, y, z)` | `boolean` | Moves an active spawned instance. |
+| `mc3.world.set_mesh_visible(instance_id, visible)` | `boolean` | Shows or hides a spawned instance without removing it. |
+| `mc3.world.remove_mesh(instance_id)` | `boolean` | Destroys a spawned instance. |
+| `mc3.world.clear_meshes()` | `void` | Removes all spawned instances and releases queued GPU models. |
+| `mc3.world.snap_ground(x, z, top_y?, bot_y?)` | `number \| nil` | Raycasts/probes static road collision height between `top_y` (default `50.0`) and `bot_y` (default `-20.0`). Call inside `tick` during gameplay. |
+| `mc3.world.get_flare_positions()` | `Vec3[]` | Returns array of `{x, y, z}` positions for active race flares in the current city. |
+
+---
+
+### Bounds-Checked Guest Xbox Memory (`mc3.mem`)
+
+Every read/write verifies committed Xbox virtual address bounds (`canAccess`) and rejects unmapped pages safely.
+
+| Method | Return Type | Description |
+| :--- | :--- | :--- |
+| `mc3.mem.read_u8(va)` | `integer \| nil` | Reads an unsigned 8-bit integer at Xbox virtual address `va`. |
+| `mc3.mem.read_u32(va)` | `integer \| nil` | Reads an unsigned 32-bit integer at Xbox virtual address `va`. |
+| `mc3.mem.read_f32(va)` | `number \| nil` | Reads a 32-bit IEEE float at Xbox virtual address `va`. |
+| `mc3.mem.write_u8(va, val)` | `boolean` | Writes a `0..255` byte to `va`. |
+| `mc3.mem.write_u32(va, val)` | `boolean` | Writes a 32-bit unsigned integer to `va`. |
+| `mc3.mem.write_f32(va, val)` | `boolean` | Writes a finite 32-bit float to `va`. |
+
+---
+
+## Asset Overrides (`override/`)
+
+Any file placed inside `<mod>/override/` replaces matching `D:\` Xbox disc reads case-insensitively at runtime:
+
+```text
+my-mod/
+├── metadata.json
+└── override/
+    └── tune/
+        └── city/
+            └── tokyo.dat
 ```
-Then open the **MC3DR Mods** app icon → **Import Mod (.zip)** → select `hello-world.zip` → **Save & Launch**.
 
-## `mc3` Runtime API
+Save partitions (`U:\`, `T:\`, `Z:\`) and core system binaries are never overridden.
 
-- **Logging**: `mc3.log(...)`, `mc3.warn(...)`, `mc3.error(...)`, `print(...)`, `mc3.version`
-- **Mod info & files**: `mc3.mod.name()`, `mc3.mod.folder()`, `mc3.mod.dir()`, `mc3.mod.version()`, `mc3.mod.author()`, `mc3.mod.read_file(rel_path)`, sandboxed `require("module")`
-- **Lifecycle**: `mc3.on("init" | "main_menu" | "tick" | "race_start", fn)`
-- **Main Menu**: `mc3.menu.add_button(label, fn)` (max 4 per mod, 16 total)
-- **UI**: `mc3.ui.dialog(title, message)`, `mc3.ui.toast(message)`
-- **Cars & gameplay**: `mc3.car.get_player_pos()`, `mc3.car.get_special_fill()`, `mc3.car.set_special_fill(v)`, `mc3.car.refill_nos()`, `mc3.car.set_special_recharge_mult(m)`, `mc3.car.set_ai_ratio_mult(m)`, `mc3.car.set_rubberband_mult(m)`, `mc3.car.set_bike_nos_bonus(bonus)`
-- **Native 3D World Objects (`.mesh` / `.obj`)**: `mc3.world.city_id()`, `mc3.world.city_name()`, `mc3.world.in_gameplay()`, `mc3.world.load_mesh(rel_path)` (native MC3 `.mesh`, or auto-converts `.obj`+`.mtl`), `mc3.world.load_obj(rel_path)`, `mc3.world.spawn_mesh(...)`, `mc3.world.set_mesh_pos(...)`, `mc3.world.set_mesh_visible(...)`, `mc3.world.remove_mesh(...)`, `mc3.world.clear_meshes()`, `mc3.world.snap_ground(x, z, top_y, bot_y)`, `mc3.world.get_flare_positions()`
-- **Safe guest memory**: `mc3.mem.read_u8/u32/f32(va)`, `mc3.mem.write_u8/u32/f32(va, val)`
-- **Asset overrides**: place files under `override/` mirroring `D:\` disc paths (case-insensitive; save partitions are never overridden).
+---
+
+## Minimal Lua Examples
+
+### 1. Main Menu Greeting + Action
+
+```lua
+mc3.on("init", function()
+    mc3.log("Initialized " .. mc3.mod.name() .. " v" .. mc3.mod.version())
+end)
+
+mc3.menu.add_button("Quick Nitro Fill", function()
+    if mc3.car.refill_nos() then
+        mc3.ui.toast("NOS refilled!")
+    else
+        mc3.ui.dialog(mc3.mod.name(), "Enter free roam or a race first.")
+    end
+end)
+```
+
+### 2. Native `.mesh` Collectible Spawner (`extra-collectibles`)
+
+```lua
+local CITY_TOKYO = 3
+local mesh_id = mc3.world.load_mesh("collectibles.mesh")
+local spawned = false
+
+mc3.on("tick", function()
+    if not mc3.world.in_gameplay() or mc3.world.city_id() ~= CITY_TOKYO then
+        return
+    end
+    if not spawned and mesh_id then
+        local gy = mc3.world.snap_ground(-185.0, 120.0, 24.0, -20.0) or 1.0
+        mc3.world.spawn_mesh(mesh_id, -185.0, gy + 1.15, 120.0, 1.15, 2.0, 0.14, CITY_TOKYO)
+        spawned = true
+    end
+end)
+```
+
+---
 
 ## Sandbox & Safety
 
-Each mod runs in an isolated Lua 5.4 environment with `math`, `string`, `table`, `utf8`, `pcall`, `xpcall`, `pairs`, `ipairs`, and a mod-scoped `require()`. Host shell/filesystem libraries (`os`, `io`, `package`, `debug`) are disabled, `mc3.mod.read_file` blocks `..` traversal, and every call is guarded by an instruction-count timeout so a buggy script cannot freeze the game.
+Each mod executes inside an isolated Lua 5.4 environment with `math`, `string`, `table`, `utf8`, `pcall`, `xpcall`, `pairs`, `ipairs`, `tonumber`, `tostring`, and mod-scoped `require()`. Operating-system/FFI libraries (`os`, `io`, `package`, `debug`) are stripped, path traversal (`..`, Windows/Unix drive roots) is rejected across `mc3.mod.read_file` and `mc3.world.load_mesh`, and every script hook is guarded by an instruction-count budget so a faulty script cannot freeze the game.

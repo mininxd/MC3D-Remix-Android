@@ -5,9 +5,13 @@ import {
   GAMEPAD_CONTROLS,
   QUICK_CHAT_BANK_1,
   QUICK_CHAT_BANK_2,
+  SDK_API_CATEGORIES,
+  SDK_API_METHODS,
+  SDK_CLI_COMMANDS,
   TOUCH_CONTEXT_CONTROLS,
   TOUCH_DRIVING_CONTROLS,
   TROUBLESHOOTING_ITEMS,
+  type SdkApiCategory,
 } from "@/data/docsData";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -27,6 +31,8 @@ export function DocsPage({ activeSection, onSelectSection }: DocsPageProps) {
   const [filterText, setFilterText] = React.useState("");
   const [cheatFilter, setCheatFilter] = React.useState<"all" | "port" | "native">("all");
   const [cheatQuery, setCheatQuery] = React.useState("");
+  const [sdkFilter, setSdkFilter] = React.useState<"all" | SdkApiCategory>("all");
+  const [sdkQuery, setSdkQuery] = React.useState("");
   const [arcadeTipOpen, setArcadeTipOpen] = React.useState(false);
   const q = filterText.trim().toLowerCase();
 
@@ -48,6 +54,17 @@ export function DocsPage({ activeSection, onSelectSection }: DocsPageProps) {
       c.code.toLowerCase().includes(cq) ||
       c.effect.toLowerCase().includes(cq) ||
       (c.aliases?.some((a) => a.toLowerCase().includes(cq)) ?? false)
+    );
+  });
+
+  const filteredSdkApis = SDK_API_METHODS.filter((m) => {
+    if (sdkFilter !== "all" && m.category !== sdkFilter) return false;
+    const sq = sdkQuery.trim().toLowerCase();
+    if (!sq) return true;
+    return (
+      m.name.toLowerCase().includes(sq) ||
+      m.signature.toLowerCase().includes(sq) ||
+      m.description.toLowerCase().includes(sq)
     );
   });
 
@@ -76,7 +93,7 @@ export function DocsPage({ activeSection, onSelectSection }: DocsPageProps) {
         </div>
         <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:px-6">
           <p className="text-sm text-muted-foreground">
-            Setup, online multiplayer rooms, controls, fair-play cheat rules, and audio/GPU tuning.
+            Setup, online multiplayer rooms, controls, cheat rules, developer Modding SDK, and audio/GPU tuning.
           </p>
           <div className="relative w-full sm:w-64">
             <label htmlFor="docs-filter-input" className="sr-only">
@@ -124,7 +141,7 @@ export function DocsPage({ activeSection, onSelectSection }: DocsPageProps) {
         <Card className="p-6 text-center">
           <p className="text-sm font-semibold text-foreground">No chapters match &quot;{filterText}&quot;</p>
           <p className="mt-1 text-xs text-muted-foreground">
-            Clear the filter to browse all seven documentation sections.
+            Clear the filter to browse all documentation chapters.
           </p>
           <Button variant="outline" size="sm" className="mt-4" onClick={() => setFilterText("")}>
             Show all chapters
@@ -690,6 +707,230 @@ export function DocsPage({ activeSection, onSelectSection }: DocsPageProps) {
               </div>
             )}
 
+            {currentSectionId === "modding-sdk" && (
+              <div className="flex flex-col gap-4">
+                <Card>
+                  <CardHeader>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge variant="default">Lua 5.4 Sandbox</Badge>
+                      <Badge variant="secondary">TypeScript via tstl</Badge>
+                      <Badge variant="secondary">Native .mesh Engine</Badge>
+                    </div>
+                    <CardTitle>Getting Started with modsdk/</CardTitle>
+                    <CardDescription>
+                      Create standalone Lua 5.4 or compiled TypeScript mods, convert 3D models to native MC3{" "}
+                      <code className="font-mono text-xs text-foreground">.mesh</code> assets, and import as{" "}
+                      <code className="font-mono text-xs text-foreground">.zip</code> in the Android Modloader.
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="flex flex-col gap-3">
+                    <div className="flex flex-col gap-2.5">
+                      {SDK_CLI_COMMANDS.map((item) => (
+                        <div
+                          key={item.cmd}
+                          className="rounded-sm border border-border bg-secondary/70 p-3"
+                        >
+                          <code className="block overflow-x-auto font-mono text-xs font-semibold text-foreground select-all">
+                            {item.cmd}
+                          </code>
+                          <p className="mt-1 text-xs text-muted-foreground">{item.note}</p>
+                        </div>
+                      ))}
+                    </div>
+                    <p className="text-xs leading-relaxed text-muted-foreground sm:text-sm">
+                      Place static Xbox file replacements (mirroring{" "}
+                      <code className="font-mono text-xs text-foreground">D:\</code> paths) inside{" "}
+                      <code className="font-mono text-xs text-foreground">override/</code>, add a{" "}
+                      <code className="font-mono text-xs text-foreground">metadata.json</code> manifest,
+                      and optional <code className="font-mono text-xs text-foreground">icon.png</code>.
+                    </p>
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader>
+                    <CardTitle>Starter Manifest &amp; Code Patterns</CardTitle>
+                    <CardDescription>
+                      Switch tabs to compare Lua 5.4, TypeScript (zero JS VM overhead), and native 3D{" "}
+                      <code className="font-mono text-xs text-foreground">.mesh</code> spawning.
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    <Tabs defaultValue="lua-3d">
+                      <TabsList className="w-full justify-start overflow-x-auto">
+                        <TabsTrigger value="lua-3d">Lua 5.4 (3D .mesh)</TabsTrigger>
+                        <TabsTrigger value="ts-mod">TypeScript (main.ts)</TabsTrigger>
+                        <TabsTrigger value="manifest">metadata.json &amp; .mesh</TabsTrigger>
+                      </TabsList>
+
+                      <TabsContent value="lua-3d" className="mt-3">
+                        <pre className="overflow-x-auto rounded-sm border border-border bg-secondary p-3.5 font-mono text-xs leading-relaxed text-foreground">
+{`-- Place collectibles.mesh (or collectibles.obj + .mtl) beside main.lua
+local CITY_TOKYO = 3
+local mesh_id = mc3.world.load_mesh("collectibles.mesh")
+local inst_id = nil
+
+mc3.on("tick", function()
+    if not mc3.world.in_gameplay() or mc3.world.city_id() ~= CITY_TOKYO then
+        return
+    end
+    if not inst_id and mesh_id then
+        local gy = mc3.world.snap_ground(-185.0, 120.0, 24.0, -20.0) or 1.0
+        inst_id = mc3.world.spawn_mesh(mesh_id, -185.0, gy + 1.15, 120.0, 1.15, 2.0, 0.14, CITY_TOKYO)
+    end
+    local pos = mc3.car.get_player_pos()
+    if pos and inst_id then
+        local dx, dz = pos.x - (-185.0), pos.z - 120.0
+        if (dx * dx + dz * dz) < 12.25 then
+            mc3.world.remove_mesh(inst_id)
+            inst_id = nil
+            mc3.car.set_bike_nos_bonus(1)
+            mc3.car.refill_nos()
+            mc3.ui.toast("Collected! Bikes gained +1 Nitro!")
+        end
+    end
+end)`}
+                        </pre>
+                      </TabsContent>
+
+                      <TabsContent value="ts-mod" className="mt-3">
+                        <pre className="overflow-x-auto rounded-sm border border-border bg-secondary p-3.5 font-mono text-xs leading-relaxed text-foreground">
+{`// Compiled ahead-of-time to Lua 5.4 (main.lua) via \`mc3dr build\`
+let presses = 0;
+
+mc3.on("init", () => {
+  mc3.log(\`Loaded \${mc3.mod.name()} v\${mc3.mod.version()}\`);
+});
+
+mc3.menu.add_button("Boost NOS", () => {
+  presses += 1;
+  if (mc3.car.refill_nos()) {
+    mc3.ui.toast(\`NOS refilled (\${presses})\`);
+  } else {
+    mc3.ui.dialog(mc3.mod.name(), "Jump into Free Roam or a race first.");
+  }
+});`}
+                        </pre>
+                      </TabsContent>
+
+                      <TabsContent value="manifest" className="mt-3 flex flex-col gap-3">
+                        <pre className="overflow-x-auto rounded-sm border border-border bg-secondary p-3.5 font-mono text-xs leading-relaxed text-foreground">
+{`{
+  "mod_name": "Extra Collectibles",
+  "description": "Adds 12 hidden collectibles across Tokyo for +1 Bike Nitro.",
+  "author": "Mininxd",
+  "version": "1.0.0",
+  "entry": "main.lua",
+  "load_order": 100
+}`}
+                        </pre>
+                        <p className="text-xs leading-relaxed text-muted-foreground">
+                          <strong className="text-foreground">Native .mesh Converter:</strong> Wavefront{" "}
+                          <code className="font-mono text-xs text-foreground">.obj</code> +{" "}
+                          <code className="font-mono text-xs text-foreground">.mtl</code> files are converted into
+                          MC3 ASCII <code className="font-mono text-xs text-foreground">version: 1.10</code>{" "}
+                          <code className="font-mono text-xs text-foreground">.mesh</code> materials and drawn natively
+                          by <code className="font-mono text-xs text-foreground">modModel::Draw</code> &amp;{" "}
+                          <code className="font-mono text-xs text-foreground">modShader</code> during{" "}
+                          <code className="font-mono text-xs text-foreground">sub_0021E110</code>.
+                        </p>
+                      </TabsContent>
+                    </Tabs>
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader>
+                    <CardTitle>Complete mc3.* Runtime API Reference</CardTitle>
+                    <CardDescription>
+                      Filter by subsystem or search any function name below (strictly sandboxed Lua 5.4).
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="flex flex-col gap-4">
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter SDK API namespace">
+                        {SDK_API_CATEGORIES.map((cat) => {
+                          const active = sdkFilter === cat.id;
+                          return (
+                            <button
+                              key={cat.id}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => setSdkFilter(cat.id)}
+                              className={cn(
+                                "min-h-10 rounded-sm border px-3 py-1.5 text-xs font-semibold transition-colors",
+                                active
+                                  ? "border-primary bg-primary text-primary-foreground"
+                                  : "border-border bg-secondary text-foreground hover:bg-zinc-200/80"
+                              )}
+                            >
+                              {cat.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="relative w-full sm:w-56">
+                        <label htmlFor="sdk-api-search-input" className="sr-only">
+                          Search SDK APIs
+                        </label>
+                        <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                        <Input
+                          id="sdk-api-search-input"
+                          type="search"
+                          value={sdkQuery}
+                          onChange={(e) => setSdkQuery(e.target.value)}
+                          placeholder="Filter API symbol..."
+                          className="pl-9"
+                        />
+                      </div>
+                    </div>
+
+                    {filteredSdkApis.length === 0 ? (
+                      <div className="rounded-md border border-border bg-secondary/50 p-5 text-center">
+                        <p className="text-sm font-semibold text-foreground">No matching SDK API symbols</p>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="mt-3"
+                          onClick={() => {
+                            setSdkFilter("all");
+                            setSdkQuery("");
+                          }}
+                        >
+                          Reset API filter
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="grid gap-3 md:grid-cols-2">
+                        {filteredSdkApis.map((api) => (
+                          <div
+                            key={api.name}
+                            className="flex flex-col justify-between gap-2.5 rounded-md border border-border bg-background p-4"
+                          >
+                            <div className="flex flex-col gap-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <code className="font-mono text-sm font-bold text-foreground">
+                                  {api.name}
+                                </code>
+                                <Badge variant="secondary">{api.returns}</Badge>
+                              </div>
+                              <code className="block break-all rounded-xs bg-secondary px-2 py-1 font-mono text-[11px] text-foreground">
+                                {api.signature}
+                              </code>
+                              <p className="text-xs leading-relaxed text-muted-foreground">
+                                {api.description}
+                              </p>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              </div>
+            )}
+
             {currentSectionId === "build" && (
               <div className="flex flex-col gap-4">
                 <Card>
@@ -707,6 +948,7 @@ export function DocsPage({ activeSection, onSelectSection }: DocsPageProps) {
   src/sound/       DirectSound software mixer & SPSC audio
   src/common/      Options, settings, online client interfaces
   src/game/        Gameplay, HUD, race rooms & multiplayer hooks
+  modsdk/          Lua 5.4 / TypeScript Modding SDK, CLI & .obj->.mesh tools
   server/          Rust multiplayer cruise & race room relay
   web/             Vite + shadcn/ui Light documentation site`}
                     </pre>

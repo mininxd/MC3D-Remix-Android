@@ -45,6 +45,17 @@ export const DOC_SECTIONS: DocSection[] = [
     keywords: ["audio", "opensl es", "aaudio", "stutter", "vulkan", "render scale", "reflections", "bumpers", "lod", "debug", "logs"],
   },
   {
+    id: "modding-sdk",
+    shortTitle: "Modding SDK",
+    title: "Developer Modding SDK & API Reference",
+    summary: "Build Lua 5.4 or TypeScript mods, convert .obj to native .mesh, override assets, and use mc3.* APIs.",
+    keywords: [
+      "modsdk", "mod", "sdk", "lua", "typescript", "tstl", "mc3", "mc3dr", "metadata.json",
+      "override", "mesh", "obj", "convert-obj", "load_mesh", "spawn_mesh", "snap_ground",
+      "set_bike_nos_bonus", "add_button", "save_data", "load_data", "mem", "read_u32",
+    ],
+  },
+  {
     id: "build",
     shortTitle: "Architecture",
     title: "Project Layout & Building",
@@ -291,4 +302,239 @@ export const RECENT_MILESTONES = [
   "SPSC OpenSL ES / AAudio engine selector at top of Audio Options (replacing Oboe).",
   "Native MC3 red-bar Server Status screen matching Credits layout with tap-to-copy User ID.",
   "Native Verify Files screen inside Main Menu Settings (excluding user game options).",
+];
+
+export type SdkApiCategory = "core" | "mod" | "ui" | "car" | "world" | "mem";
+
+export interface SdkApiMethod {
+  name: string;
+  signature: string;
+  returns: string;
+  category: SdkApiCategory;
+  description: string;
+}
+
+export const SDK_API_CATEGORIES: { id: "all" | SdkApiCategory; label: string }[] = [
+  { id: "all", label: "All APIs" },
+  { id: "core", label: "Core & Events" },
+  { id: "mod", label: "Mod & Save" },
+  { id: "ui", label: "Menu & UI" },
+  { id: "car", label: "Vehicles & NOS" },
+  { id: "world", label: "World & .mesh" },
+  { id: "mem", label: "Guest Memory" },
+];
+
+export const SDK_API_METHODS: SdkApiMethod[] = [
+  // Core & Lifecycle
+  {
+    name: "mc3.version",
+    signature: "mc3.version: string",
+    returns: "string",
+    category: "core",
+    description: "SDK runtime version string (currently \"1.0\").",
+  },
+  {
+    name: "mc3.log / warn / error",
+    signature: "mc3.log(...args) | mc3.warn(...args) | mc3.error(...args)",
+    returns: "void",
+    category: "core",
+    description: "Writes tagged diagnostics to logcat/Display Logs under the mod folder prefix. Global print() aliases mc3.log().",
+  },
+  {
+    name: "mc3.on",
+    signature: "mc3.on(\"init\" | \"main_menu\" | \"tick\" | \"race_start\", callback)",
+    returns: "void",
+    category: "core",
+    description: "Registers a sandboxed lifecycle hook. Guard tick callbacks with mc3.world.in_gameplay() before probing world geometry.",
+  },
+  {
+    name: "require",
+    signature: "require(modulePath: string)",
+    returns: "any",
+    category: "core",
+    description: "Loads helper .lua modules strictly from inside the current mod folder.",
+  },
+
+  // Mod Metadata, Files & Persistent Data
+  {
+    name: "mc3.mod.name / folder / version / author / dir",
+    signature: "mc3.mod.name() | folder() | version() | author() | dir()",
+    returns: "string",
+    category: "mod",
+    description: "Reads metadata.json fields and the resolved Android storage path of the mod folder.",
+  },
+  {
+    name: "mc3.mod.read_file",
+    signature: "mc3.mod.read_file(relPath: string)",
+    returns: "string | nil, string | nil",
+    category: "mod",
+    description: "Reads up to 512 KiB from inside the mod folder. Path traversal (..) and absolute paths are blocked.",
+  },
+  {
+    name: "mc3.mod.save_data / load_data",
+    signature: "mc3.mod.save_data(data: string) | mc3.mod.load_data()",
+    returns: "boolean / string | nil",
+    category: "mod",
+    description: "Persists up to 64 KiB to save.dat inside the mod folder across app restarts.",
+  },
+
+  // Main Menu & Android UI
+  {
+    name: "mc3.menu.add_button",
+    signature: "mc3.menu.add_button(label: string, callback: () => void)",
+    returns: "boolean",
+    category: "ui",
+    description: "Inserts a custom button on the native Main Menu right after Options (limit: 4 per mod, 16 total).",
+  },
+  {
+    name: "mc3.ui.dialog",
+    signature: "mc3.ui.dialog(title: string, message?: string)",
+    returns: "void",
+    category: "ui",
+    description: "Displays a native Android alert dialog safely from any Lua hook or menu callback.",
+  },
+  {
+    name: "mc3.ui.toast",
+    signature: "mc3.ui.toast(message: string)",
+    returns: "void",
+    category: "ui",
+    description: "Shows a lightweight Android toast message at the bottom of the screen.",
+  },
+
+  // Vehicles, Bikes & Gameplay
+  {
+    name: "mc3.car.get_player_pos",
+    signature: "mc3.car.get_player_pos()",
+    returns: "{x, y, z} | nil",
+    category: "car",
+    description: "Returns the active player vehicle world coordinates in meters, or nil outside driving.",
+  },
+  {
+    name: "mc3.car.get_special_fill / set_special_fill",
+    signature: "mc3.car.get_special_fill() | mc3.car.set_special_fill(value: 0..1)",
+    returns: "number | nil / boolean",
+    category: "car",
+    description: "Reads or writes the Zone / Agro / Roar special bar fill ratio (clamped 0.0..1.0).",
+  },
+  {
+    name: "mc3.car.refill_nos",
+    signature: "mc3.car.refill_nos()",
+    returns: "boolean",
+    category: "car",
+    description: "Restores active vehicle Nitrous bottles back to equipped capacity.",
+  },
+  {
+    name: "mc3.car.is_bike / get_nos",
+    signature: "mc3.car.is_bike() | mc3.car.get_nos()",
+    returns: "boolean / (cur, max)",
+    category: "car",
+    description: "Detects Chopper/Sport Bike class and returns current & maximum Nitro bottle counts.",
+  },
+  {
+    name: "mc3.car.set_bike_nos_bonus",
+    signature: "mc3.car.set_bike_nos_bonus(bonus: 0..10)",
+    returns: "void",
+    category: "car",
+    description: "Adds permanent extra Nitro capacity to all player motorcycles while active.",
+  },
+  {
+    name: "mc3.car.set_special_recharge_mult",
+    signature: "mc3.car.set_special_recharge_mult(mult: 0.1..5.0)",
+    returns: "void",
+    category: "car",
+    description: "Scales special bar fill speed across active mods.",
+  },
+  {
+    name: "mc3.car.set_ai_ratio_mult / set_rubberband_mult",
+    signature: "mc3.car.set_ai_ratio_mult(0.1..4.0) | mc3.car.set_rubberband_mult(0.0..3.0)",
+    returns: "void",
+    category: "car",
+    description: "Adjusts AI pace multiplier and rubberbanding aggression.",
+  },
+
+  // Native 3D World Objects (.mesh / .obj)
+  {
+    name: "mc3.world.city_id / city_name / in_gameplay",
+    signature: "city_id() | city_name() | in_gameplay()",
+    returns: "integer | nil / string / boolean",
+    category: "world",
+    description: "City IDs: 0 San Diego, 1 Atlanta, 2 Detroit, 3 Tokyo. in_gameplay() excludes pause, City Map, save, and FMV.",
+  },
+  {
+    name: "mc3.world.load_mesh / load_obj",
+    signature: "mc3.world.load_mesh(relPath: string)",
+    returns: "integer | nil (mesh_id)",
+    category: "world",
+    description: "Loads native MC3 .mesh (v1.10 ASCII or v2.00/2.1x binary) via mshFile -> modModel/modShader. Passing .obj + .mtl auto-converts to .mesh.",
+  },
+  {
+    name: "mc3.world.spawn_mesh",
+    signature: "spawn_mesh(meshId, x, y, z, scale?, spinRadPerSec?, bobAmp?, cityId?)",
+    returns: "integer | nil (instance_id)",
+    category: "world",
+    description: "Spawns an animated native MC3 modModel instance in 3D space. Use cityId = -1 to render in all cities.",
+  },
+  {
+    name: "mc3.world.set_mesh_pos / set_mesh_visible",
+    signature: "set_mesh_pos(id, x, y, z) | set_mesh_visible(id, visible)",
+    returns: "boolean",
+    category: "world",
+    description: "Moves or toggles visibility on a spawned 3D instance.",
+  },
+  {
+    name: "mc3.world.remove_mesh / clear_meshes",
+    signature: "remove_mesh(id) | clear_meshes()",
+    returns: "boolean / void",
+    category: "world",
+    description: "Removes one spawned instance or clears all active instances and schedules native modModel cleanup.",
+  },
+  {
+    name: "mc3.world.snap_ground",
+    signature: "mc3.world.snap_ground(x, z, topY?, botY?)",
+    returns: "number | nil",
+    category: "world",
+    description: "Probes static city road/terrain height between topY (50.0) and botY (-20.0) for placing pickups flush on pavement.",
+  },
+  {
+    name: "mc3.world.get_flare_positions",
+    signature: "mc3.world.get_flare_positions()",
+    returns: "{x, y, z}[]",
+    category: "world",
+    description: "Returns active race flare anchors in the currently loaded city.",
+  },
+
+  // Guest Memory
+  {
+    name: "mc3.mem.read_u8 / read_u32 / read_f32",
+    signature: "read_u8(va) | read_u32(va) | read_f32(va)",
+    returns: "number | nil",
+    category: "mem",
+    description: "Bounds-checked read from committed Xbox virtual address space. Returns nil if unmapped.",
+  },
+  {
+    name: "mc3.mem.write_u8 / write_u32 / write_f32",
+    signature: "write_u8(va, val) | write_u32(va, val) | write_f32(va, val)",
+    returns: "boolean",
+    category: "mem",
+    description: "Bounds-checked write to committed Xbox virtual address space (rejects non-finite floats and invalid pages).",
+  },
+];
+
+export const SDK_CLI_COMMANDS = [
+  {
+    cmd: "./modsdk/bin/mc3dr init \"My Mod\" --lua --author \"Your Name\" -y",
+    note: "Scaffold metadata.json, main.lua (or --ts for TypeScript), and override/",
+  },
+  {
+    cmd: "./modsdk/bin/mc3dr convert-obj model.obj -o model.mesh",
+    note: "Convert Wavefront .obj + .mtl into native MC3 ASCII version: 1.10 .mesh",
+  },
+  {
+    cmd: "./modsdk/bin/mc3dr validate \"my mod\"",
+    note: "Verify metadata.json, script size/syntax, icon.png PNG header, .mesh headers & safe paths",
+  },
+  {
+    cmd: "./modsdk/bin/mc3dr build \"my mod\" -o dist/my-mod.zip",
+    note: "Compile TS (if present), auto-convert .obj -> .mesh, validate & bundle into .zip",
+  },
 ];
