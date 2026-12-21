@@ -6649,7 +6649,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             scene_ds_ = draw_ds_;
             ++scene_3d_draws_;
             if (!mod_scene_rendered_) {
-                if (s.rs[kRsZFunc] >= 0x200u && s.rs[kRsZFunc] <= 0x207u) scene_zfunc_ = s.rs[kRsZFunc];
+                const uint32_t zf = SimpleState(s, kMZFunc);
+                if (zf >= 0x200u && zf <= 0x207u) scene_zfunc_ = zf;
                 const float* p = s.transforms[kTsProjection].data();
                 if (std::fabs(p[15]) < 0.01f && std::fabs(p[11]) > 0.5f &&
                     std::fabs(p[0]) > 0.1f && std::fabs(p[5]) > 0.1f) {
@@ -6725,7 +6726,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         scene_ds_ = draw_ds_;
         ++scene_3d_draws_;
         if (!mod_scene_rendered_) {
-            if (s.rs[kRsZFunc] >= 0x200u && s.rs[kRsZFunc] <= 0x207u) scene_zfunc_ = s.rs[kRsZFunc];
+            const uint32_t zf = SimpleState(s, kMZFunc);
+            if (zf >= 0x200u && zf <= 0x207u) scene_zfunc_ = zf;
             const float* p = s.transforms[kTsProjection].data();
             if (std::fabs(p[15]) < 0.01f && std::fabs(p[11]) > 0.5f &&
                 std::fabs(p[0]) > 0.1f && std::fabs(p[5]) > 0.1f) {
