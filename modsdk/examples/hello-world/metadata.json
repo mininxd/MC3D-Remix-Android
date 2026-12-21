@@ -1,7 +1,7 @@
 {
   "mod_name": "Hello World",
   "description": "Example Lua 5.4 mod that adds a Hello World button to the Main Menu.",
-  "author": "MC3DR Team",
+  "author": "Mininxd",
   "version": "1.0.0",
   "entry": "main.lua"
 }

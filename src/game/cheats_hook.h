@@ -34,4 +34,8 @@ void ProcessGamepadQuickChat(input::Pad& pad);
 bool IsGamepadQuickChatOpen();
 bool IsGamepadQuickChatEligible();
 
+bool ProbeWorldGroundY(X86Context& ctx, uint8_t* base, float x, float z,
+                       float top_y, float bot_y, float& out_y);
+void ApplyBikeNosBonusToCurrentPlayer();
+
 }  // namespace game::cheats

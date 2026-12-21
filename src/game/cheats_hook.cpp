@@ -12,6 +12,7 @@
 #include "cpu/x86_ops.h"
 #include "game/city_map_guard.h"
 #include "game/guest_mem_safe.h"
+#include "game/mod_world.h"
 #include "game/mp_spawn_logger.h"
 #include "game/object_logger.h"
 #include "game/online_session_state.h"
@@ -166,6 +167,8 @@ X86_EXTERN_FUNC(__imp__sub_002774B0);
 X86_EXTERN_FUNC(__imp__sub_00277530);
 X86_EXTERN_FUNC(__imp__sub_00277AE0);
 X86_EXTERN_FUNC(__imp__sub_0027F030);
+X86_EXTERN_FUNC(__imp__sub_00128BE0);
+X86_EXTERN_FUNC(__imp__sub_00128C20);
 X86_EXTERN_FUNC(sub_001CA410);
 X86_EXTERN_FUNC(sub_002D3FD0);
 
@@ -10047,3 +10050,86 @@ X86_FUNC(sub_00325AB8) {
     }
     ctx.esp += 8u;  // return address + 1 arg (__stdcall ret 0x04)
 }
+
+namespace {
+
+bool IsLocalPlayerBikeAndGetNitro(uint32_t& out_nitro_va) {
+    out_nitro_va = 0u;
+    const uint32_t car_mgr = game::safe_mem::Read32(0x00558814u, 0u);
+    const uint32_t player_car = car_mgr ? game::safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
+    if (!player_car) return false;
+    const uint32_t veh_p14 = game::safe_mem::Read32(player_car + 0x14u, 0u);
+    const uint32_t veh_p4c = veh_p14 ? game::safe_mem::Read32(veh_p14 + 0x4Cu, 0u) : 0u;
+    const uint32_t veh_p08 = veh_p4c ? game::safe_mem::Read32(veh_p4c + 0x08u, 0u) : 0u;
+    const bool is_bike = (veh_p08 != 0u) && (game::safe_mem::Read32(veh_p08 + 0x3808u, 0u) == 2u);
+    if (!is_bike) return false;
+    const uint32_t veh_phys = veh_p14 ? game::safe_mem::Read32(veh_p14 + 0x08u, 0u) : 0u;
+    const uint32_t nitro = veh_phys ? game::safe_mem::Read32(veh_phys + 0x180u, 0u) : 0u;
+    if (!nitro || !game::safe_mem::CanAccess(nitro + 0x04u, 0x14u)) return false;
+    out_nitro_va = nitro;
+    return true;
+}
+
+void ApplyBikeNitroBonusToStruct(uint32_t nitro, int32_t bonus, bool reset_max) {
+    if (bonus <= 0 || !nitro || !game::safe_mem::CanAccess(nitro + 0x04u, 0x14u)) return;
+    const uint32_t stock_ptr = game::safe_mem::Read32(nitro + 0x04u, 0u);
+    if (!stock_ptr || !game::safe_mem::CanAccess(stock_ptr, 2u)) return;
+    const int32_t stock_nos = static_cast<int16_t>(kernel::R16(stock_ptr));
+    const int32_t cap_nos = static_cast<int16_t>(kernel::R16(nitro + 0x10u));
+    const int32_t desired = std::min(stock_nos + bonus, std::max<int32_t>(cap_nos, 1));
+    if (desired <= 0) return;
+    const int16_t cur_max = static_cast<int16_t>(kernel::R16(nitro + 0x0Eu));
+    if (reset_max || cur_max < desired) {
+        kernel::W16(nitro + 0x0Eu, static_cast<uint16_t>(desired));
+    }
+    const int16_t cur_nos = static_cast<int16_t>(kernel::R16(nitro + 0x12u));
+    if (reset_max || cur_nos < desired) {
+        kernel::W16(nitro + 0x12u, static_cast<uint16_t>(desired));
+    }
+}
+
+}  // namespace
+
+// Modding SDK Bike +N Nitro hooks: vehNitro::Reset (sub_00128BE0) & vehNitro::Refill (sub_00128C20).
+X86_FUNC(sub_00128BE0) {
+    const uint32_t nitro = ctx.ecx;
+    __imp__sub_00128BE0(ctx, base);
+    const int32_t bonus = game::mods::world::BikeNosBonus();
+    uint32_t player_nitro = 0u;
+    if (bonus > 0 && IsLocalPlayerBikeAndGetNitro(player_nitro) && player_nitro == nitro) {
+        ApplyBikeNitroBonusToStruct(nitro, bonus, true);
+    }
+}
+
+X86_FUNC(sub_00128C20) {
+    const uint32_t nitro = ctx.ecx;
+    __imp__sub_00128C20(ctx, base);
+    const int32_t bonus = game::mods::world::BikeNosBonus();
+    uint32_t player_nitro = 0u;
+    if (bonus > 0 && IsLocalPlayerBikeAndGetNitro(player_nitro) && player_nitro == nitro) {
+        ApplyBikeNitroBonusToStruct(nitro, bonus, false);
+    }
+}
+
+namespace game::cheats {
+
+bool ProbeWorldGroundY(X86Context& ctx, uint8_t* base, float x, float z,
+                       float top_y, float bot_y, float& out_y) {
+    float pos[3]{}, nrm[3]{};
+    if (CastStaticWorldRay(ctx, base, x, top_y, z, x, bot_y, z, pos, nrm) &&
+        std::isfinite(pos[1]) && nrm[1] >= 0.72f) {
+        out_y = pos[1];
+        return true;
+    }
+    return false;
+}
+
+void ApplyBikeNosBonusToCurrentPlayer() {
+    const int32_t bonus = game::mods::world::BikeNosBonus();
+    uint32_t nitro = 0u;
+    if (bonus > 0 && IsLocalPlayerBikeAndGetNitro(nitro)) {
+        ApplyBikeNitroBonusToStruct(nitro, bonus, false);
+    }
+}
+
+}  // namespace game::cheats

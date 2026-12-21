@@ -192,8 +192,18 @@ internal fun ModsMiuixScreen(
                     }
                 }
 
-                // Intentionally blank when no mods are installed
-                if (snapshot.mods.isNotEmpty()) {
+                if (snapshot.mods.isEmpty()) {
+                    if (hasStorage && !isImporting) {
+                        item(key = "empty_state") {
+                            Box(
+                                modifier = Modifier.fillParentMaxSize(),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                EmptyModsState()
+                            }
+                        }
+                    }
+                } else {
                     if (snapshot.mods.size >= 2) {
                         item(key = "filter") {
                             TabRowWithContour(
@@ -393,6 +403,56 @@ private fun ImportingStatusCard() {
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun EmptyModsState() {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(64.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(MiuixTheme.colorScheme.surfaceContainerHigh),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = ModsIcons.Modules,
+                contentDescription = null,
+                tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                modifier = Modifier.size(28.dp),
+            )
+        }
+        Spacer(modifier = Modifier.height(16.dp))
+        Text(
+            text = "No Mods Installed",
+            color = MiuixTheme.colorScheme.onSurface,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "Tap + to import a mod .zip package",
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            fontSize = 13.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = "or place folders in mc3dr/mods/",
+            color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

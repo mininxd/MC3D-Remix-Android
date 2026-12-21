@@ -37,6 +37,15 @@ function mc3.mod.author() end
 ---@return string|nil err Error message when nil is returned.
 function mc3.mod.read_file(rel_path) end
 
+--- Persists string data to save.dat inside this mod's folder (max 64 KiB).
+---@param data string
+---@return boolean ok
+function mc3.mod.save_data(data) end
+
+--- Loads previously saved string data from save.dat inside this mod's folder.
+---@return string|nil
+function mc3.mod.load_data() end
+
 ---@class mc3.menu
 mc3.menu = {}
 
@@ -90,6 +99,81 @@ function mc3.car.set_ai_ratio_mult(mult) end
 --- Multiplies AI rubberbanding strength (clamped 0.0..3.0).
 ---@param mult number
 function mc3.car.set_rubberband_mult(mult) end
+
+--- Returns true if the player is driving a motorcycle (Chopper or Sport Bike).
+---@return boolean
+function mc3.car.is_bike() end
+
+--- Returns current and max nitro bottles (cur, max), or nil if unavailable.
+---@return integer|nil cur
+---@return integer|nil max
+function mc3.car.get_nos() end
+
+--- Grants extra nitro bottle capacity to all player motorcycles (0..5).
+---@param bonus integer
+function mc3.car.set_bike_nos_bonus(bonus) end
+
+---@class mc3.world
+mc3.world = {}
+
+--- Returns the active city ID (0=San Diego, 1=Atlanta, 2=Detroit, 3=Tokyo), or nil.
+---@return integer|nil
+function mc3.world.city_id() end
+
+--- Returns the active city name ("San Diego", "Atlanta", "Detroit", "Tokyo", or "").
+---@return string
+function mc3.world.city_name() end
+
+--- Returns true when actively driving in gameplay (not paused, map, save, or FMV).
+---@return boolean
+function mc3.world.in_gameplay() end
+
+--- Loads a Wavefront .obj mesh (+ .mtl) from inside this mod's folder.
+---@param rel_path string
+---@return integer|nil mesh_id
+function mc3.world.load_obj(rel_path) end
+
+--- Spawns a loaded 3D mesh in world space.
+---@param mesh_id integer
+---@param x number
+---@param y number
+---@param z number
+---@param scale? number
+---@param spin_speed? number
+---@param bob_amp? number
+---@param city_id? integer
+---@return integer|nil instance_id
+function mc3.world.spawn_mesh(mesh_id, x, y, z, scale, spin_speed, bob_amp, city_id) end
+
+---@param instance_id integer
+---@param x number
+---@param y number
+---@param z number
+---@return boolean
+function mc3.world.set_mesh_pos(instance_id, x, y, z) end
+
+---@param instance_id integer
+---@param visible boolean
+---@return boolean
+function mc3.world.set_mesh_visible(instance_id, visible) end
+
+---@param instance_id integer
+---@return boolean
+function mc3.world.remove_mesh(instance_id) end
+
+function mc3.world.clear_meshes() end
+
+--- Probes static road/ground height at (x, z) inside tick handlers.
+---@param x number
+---@param z number
+---@param top_y? number
+---@param bot_y? number
+---@return number|nil y
+function mc3.world.snap_ground(x, z, top_y, bot_y) end
+
+--- Returns active race flare positions {x, y, z} in the loaded city.
+---@return mc3.Vec3[]
+function mc3.world.get_flare_positions() end
 
 ---@class mc3.mem
 mc3.mem = {}

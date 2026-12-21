@@ -1,12 +1,26 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
 #include "game/mod_sdk.h"
 
+struct X86Context;
+
 namespace game::mods::lua {
+
+class ScopedGuestTickCtx {
+public:
+    ScopedGuestTickCtx(X86Context* ctx, uint8_t* base);
+    ~ScopedGuestTickCtx();
+    ScopedGuestTickCtx(const ScopedGuestTickCtx&) = delete;
+    ScopedGuestTickCtx& operator=(const ScopedGuestTickCtx&) = delete;
+private:
+    X86Context* prev_ctx_ = nullptr;
+    uint8_t* prev_base_ = nullptr;
+};
 
 struct ScriptButtonMeta {
     std::string mod_folder;

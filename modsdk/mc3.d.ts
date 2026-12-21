@@ -36,6 +36,8 @@ declare namespace mc3 {
     function version(): string;
     function author(): string;
     function read_file(relPath: string): LuaMultiReturn<[string | undefined, string | undefined]>;
+    function save_data(data: string): boolean;
+    function load_data(): string | undefined;
   }
 
   namespace menu {
@@ -56,6 +58,32 @@ declare namespace mc3 {
     function set_special_recharge_mult(mult: number): void;
     function set_ai_ratio_mult(mult: number): void;
     function set_rubberband_mult(mult: number): void;
+    function is_bike(): boolean;
+    function get_nos(): LuaMultiReturn<[number | undefined, number | undefined]>;
+    function set_bike_nos_bonus(bonus: number): void;
+  }
+
+  namespace world {
+    function city_id(): number | undefined;
+    function city_name(): string;
+    function in_gameplay(): boolean;
+    function load_obj(relPath: string): number | undefined;
+    function spawn_mesh(
+      meshId: number,
+      x: number,
+      y: number,
+      z: number,
+      scale?: number,
+      spinSpeed?: number,
+      bobAmp?: number,
+      cityId?: number,
+    ): number | undefined;
+    function set_mesh_pos(instanceId: number, x: number, y: number, z: number): boolean;
+    function set_mesh_visible(instanceId: number, visible: boolean): boolean;
+    function remove_mesh(instanceId: number): boolean;
+    function clear_meshes(): void;
+    function snap_ground(x: number, z: number, topY?: number, botY?: number): number | undefined;
+    function get_flare_positions(): Vec3[];
   }
 
   namespace mem {

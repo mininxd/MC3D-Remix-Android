@@ -1,0 +1,21 @@
+# Material definitions for 3D Logo M + Bulan Sabit
+
+newmtl Chrome_Silver
+Ka 0.2000 0.2100 0.2300
+Kd 0.9100 0.9300 0.9700
+Ks 0.9800 0.9800 1.0000
+Ns 420.0
+Pm 0.95
+Pr 0.18
+d 1.0
+illum 2
+
+newmtl Dark_Gunmetal_Core
+Ka 0.0400 0.0450 0.0500
+Kd 0.1100 0.1200 0.1400
+Ks 0.5500 0.5800 0.6200
+Ns 140.0
+Pm 0.78
+Pr 0.36
+d 1.0
+illum 2

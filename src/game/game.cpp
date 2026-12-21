@@ -6,6 +6,7 @@
 #include "game/difficulty_profile.h"
 #include "game/guest_fmt.h"
 #include "game/guest_mem_safe.h"
+#include "game/mod_lua.h"
 #include "game/mod_sdk.h"
 #include "game/object_logger.h"
 #include "game/touch_context.h"
@@ -1932,9 +1933,6 @@ void UpdateSpecialRechargeForDifficulty(uint8_t* base) {
     }
     g_prev_special_car = player_car;
     g_prev_special_fill = sfill;
-    if (game::mods::HasEventListeners("tick")) {
-        game::mods::FireEvent("tick");
-    }
 }
 
 }  // namespace
@@ -1978,6 +1976,10 @@ X86_FUNC(sub_0020B6F0) {
         X86_MEM32(0x004B2D6Cu) = saved_ts_bits;
     }
     UpdateSpecialRechargeForDifficulty(base);
+    if (game::mods::HasEventListeners("tick")) {
+        game::mods::lua::ScopedGuestTickCtx tick_ctx(&ctx, base);
+        game::mods::FireEvent("tick");
+    }
     game::cheats::OnFrameTick();
     game::cheats::SyncPromptVisibility(ctx, base);
 }
