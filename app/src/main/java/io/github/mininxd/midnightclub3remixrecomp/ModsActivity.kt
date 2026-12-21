@@ -309,7 +309,7 @@ private fun ModsMiuixScreen(
         topBar = {
             TopAppBar(
                 title = "Mods",
-                largeTitle = "MC3DR Mods",
+                largeTitle = "ModLoader",
                 color = Color.Transparent,
                 scrollBehavior = scrollBehavior,
                 modifier = Modifier.hazeEffect(state = hazeState, style = hazeStyle),
