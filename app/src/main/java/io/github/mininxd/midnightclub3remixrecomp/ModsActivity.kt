@@ -421,14 +421,6 @@ private fun ModsMiuixApp(
                 scrollBehavior = currentScrollBehavior,
                 modifier = Modifier.hazeEffect(state = hazeState, style = hazeStyle),
                 actions = {
-                    IconButton(onClick = onRefresh) {
-                        Icon(
-                            imageVector = ModsIcons.Refresh,
-                            contentDescription = "Refresh",
-                            tint = MiuixTheme.colorScheme.onSurface,
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(4.dp))
                     IconButton(onClick = onLaunchGame) {
                         Icon(
                             imageVector = ModsIcons.Play,
@@ -568,13 +560,6 @@ private fun ModsMiuixApp(
                                     insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                                 )
                                 Card(modifier = Modifier.fillMaxWidth()) {
-                                    SuperArrow(
-                                        title = if (importing) "Importing Mod..." else "Import Mod (.zip)",
-                                        summary = "Install a mod package into mc3dr/mods/",
-                                        enabled = !importing,
-                                        onClick = { if (hasStorage) onImportZip() else onGrantStorage() },
-                                    )
-                                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                                     BasicComponent(
                                         title = "Installed",
                                         summary = "0 mods installed in ${snapshot.modsDir}",
