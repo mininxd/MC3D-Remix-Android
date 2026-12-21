@@ -553,25 +553,7 @@ private fun ModsMiuixApp(
                             }
                         }
 
-                        if (snapshot.mods.isEmpty()) {
-                            item(key = "empty_overview") {
-                                SmallTitle(
-                                    text = "MODS",
-                                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                )
-                                Card(modifier = Modifier.fillMaxWidth()) {
-                                    BasicComponent(
-                                        title = "Installed",
-                                        summary = "0 mods installed in ${snapshot.modsDir}",
-                                    )
-                                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                                    BasicComponent(
-                                        title = "Package Format",
-                                        summary = "metadata.json + main.lua (optional icon.png & override/)",
-                                    )
-                                }
-                            }
-                        } else {
+                        if (snapshot.mods.isNotEmpty()) {
                             if (snapshot.mods.size >= 2) {
                                 item(key = "filter") {
                                     TabRowWithContour(
