@@ -33,6 +33,20 @@ bool HasVisibleInstances();
 void SetBikeNosBonus(int32_t bonus);
 int32_t BikeNosBonus();
 
+struct NativeBannerState {
+    std::string title;
+    std::string subtitle;
+    uint32_t title_argb = 0xFFF6C84Cu;
+    uint32_t sub_argb = 0xFFFFFFFFu;
+    uint64_t start_ms = 0;
+    uint64_t duration_ms = 0;
+};
+
+// Queues a Rockstar-style native MC3 HUD banner rendered via gfxFont inside gameplay HUD.
+void ShowNativeBanner(const std::string& title, const std::string& subtitle,
+                      float duration_sec, uint32_t title_argb, uint32_t sub_argb);
+bool GetActiveNativeBanner(uint64_t now_ms, NativeBannerState& out_banner);
+
 // Renders all visible mod instances using MC3's native modModel / modShader pipeline.
 // Called on the guest render thread inside sub_0021E110.
 void RenderNativeModMeshes(X86Context& ctx, uint8_t* base);

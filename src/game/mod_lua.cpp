@@ -377,6 +377,21 @@ int LuaUiToast(lua_State* L) {
     return 0;
 }
 
+int LuaUiBanner(lua_State* L) {
+    const char* title = luaL_checkstring(L, 1);
+    const char* subtitle = luaL_optstring(L, 2, "");
+    const float duration = std::clamp(static_cast<float>(luaL_optnumber(L, 3, 4.0)), 0.5f, 15.0f);
+    const uint32_t title_col = static_cast<uint32_t>(luaL_optinteger(L, 4, 0xFFF6C84CL));
+    const uint32_t sub_col = static_cast<uint32_t>(luaL_optinteger(L, 5, 0xFFFFFFFFL));
+#ifndef MC3DR_MOD_HOST_TEST
+    game::mods::world::ShowNativeBanner(title ? title : "", subtitle ? subtitle : "",
+                                        duration, title_col, sub_col);
+#else
+    (void)title; (void)subtitle; (void)duration; (void)title_col; (void)sub_col;
+#endif
+    return 0;
+}
+
 int LuaCarSetSpecialMult(lua_State* L) {
     ModContext* ctx = GetUpvalueContext(L, 1);
     const float v = std::clamp(static_cast<float>(luaL_checknumber(L, 1)), 0.1f, 5.0f);
@@ -890,6 +905,7 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     lua_newtable(L);
     lua_pushcfunction(L, LuaUiDialog); lua_setfield(L, -2, "dialog");
     lua_pushcfunction(L, LuaUiToast);  lua_setfield(L, -2, "toast");
+    lua_pushcfunction(L, LuaUiBanner); lua_setfield(L, -2, "banner");
     lua_setfield(L, -2, "ui");
 
     // mc3.car

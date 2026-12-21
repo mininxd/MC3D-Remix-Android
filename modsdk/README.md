@@ -11,25 +11,29 @@ Create, convert 3D assets, validate, and package **Lua 5.4** or **TypeScript** m
 Just like `npm init`, run `mc3dr init` to scaffold a mod:
 
 ```bash
+# Install `mc3dr` globally from repository root
+./install_sdk.sh
+
+# Or invoke directly:
 chmod +x modsdk/bin/mc3dr
 
 # Interactive init (generates metadata.json + main.lua or main.ts)
-./modsdk/bin/mc3dr init
+mc3dr init
 
 # Non-interactive Lua mod
-./modsdk/bin/mc3dr init "My Mod" --lua --author "Your Name" -y
+mc3dr init "My Mod" --lua --author "Your Name" -y
 
 # Non-interactive TypeScript mod (compiles to main.lua on build)
-./modsdk/bin/mc3dr init "My TS Mod" --ts --author "Your Name" -y
+mc3dr init "My TS Mod" --ts --author "Your Name" -y
 
 # Convert Wavefront .obj (+ .mtl) into native MC3 ASCII .mesh (version: 1.10)
-./modsdk/bin/mc3dr convert-obj collectibles.obj -o collectibles.mesh
+mc3dr convert-obj collectibles.obj -o collectibles.mesh
 
 # Validate metadata.json, entry script, icon.png, .mesh headers, and relative paths
-./modsdk/bin/mc3dr validate "my mod"
+mc3dr validate "my mod"
 
 # Compile TypeScript (if main.ts present), auto-convert .obj -> .mesh, validate, and package .zip
-./modsdk/bin/mc3dr build "my mod" -o dist/my-mod.zip
+mc3dr build "my mod" -o dist/my-mod.zip
 ```
 
 `mc3dr build` options:
@@ -167,6 +171,7 @@ Events:
 | `mc3.menu.add_button(label, callback)` | `boolean` | Appends a button on the native Main Menu right after **Options** (max `4` per mod, `16` total across all enabled mods). |
 | `mc3.ui.dialog(title, message?)` | `void` | Displays a native Android alert dialog with `title` and optional `message`. |
 | `mc3.ui.toast(message)` | `void` | Shows a short Android toast banner at screen bottom. |
+| `mc3.ui.banner(title, sub?, sec?, tCol?, sCol?)` | `void` | Displays a Rockstar-style centered native MC3 HUD banner during gameplay. |
 
 ---
 

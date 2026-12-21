@@ -107,6 +107,7 @@ uint32_t g_next_mesh_id = 1;
 uint32_t g_next_inst_id = 1;
 std::atomic<uint32_t> g_visible_count{0};
 std::atomic<int32_t> g_bike_nos_bonus{0};
+NativeBannerState g_banner;
 
 // Guest scratch objects initialized once on render thread.
 struct GuestRenderCtx {
@@ -889,6 +890,7 @@ void ClearAll() {
     g_path_to_id.clear();
     g_visible_count.store(0, std::memory_order_relaxed);
     g_bike_nos_bonus.store(0, std::memory_order_relaxed);
+    g_banner = NativeBannerState{};
 }
 
 bool HasVisibleInstances() {
@@ -901,6 +903,32 @@ void SetBikeNosBonus(int32_t bonus) {
 
 int32_t BikeNosBonus() {
     return g_bike_nos_bonus.load(std::memory_order_relaxed);
+}
+
+void ShowNativeBanner(const std::string& title, const std::string& subtitle,
+                      float duration_sec, uint32_t title_argb, uint32_t sub_argb) {
+    const uint64_t now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    const uint64_t dur_ms = static_cast<uint64_t>(std::clamp(duration_sec, 0.5f, 15.0f) * 1000.0f);
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_banner.title = title;
+    g_banner.subtitle = subtitle;
+    g_banner.title_argb = title_argb;
+    g_banner.sub_argb = sub_argb;
+    g_banner.start_ms = now_ms;
+    g_banner.duration_ms = dur_ms;
+}
+
+bool GetActiveNativeBanner(uint64_t now_ms, NativeBannerState& out_banner) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_banner.duration_ms == 0 || g_banner.title.empty()) return false;
+    if (now_ms < g_banner.start_ms || now_ms >= g_banner.start_ms + g_banner.duration_ms) {
+        return false;
+    }
+    out_banner = g_banner;
+    return true;
 }
 
 void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {

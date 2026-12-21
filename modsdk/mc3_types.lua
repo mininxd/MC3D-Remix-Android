@@ -68,6 +68,14 @@ function mc3.ui.dialog(title, message) end
 ---@param message string Toast text.
 function mc3.ui.toast(message) end
 
+--- Shows a Rockstar-style centered native MC3 HUD banner rendered with the game's bitmap HUD font.
+---@param title string Headline text.
+---@param subtitle? string Secondary line below headline.
+---@param duration_sec? number Duration in seconds (0.5..15.0, default 4.0).
+---@param title_argb? integer ARGB hex color for title (default 0xFFF6C84C).
+---@param sub_argb? integer ARGB hex color for subtitle (default 0xFFFFFFFF).
+function mc3.ui.banner(title, subtitle, duration_sec, title_argb, sub_argb) end
+
 ---@class mc3.car
 mc3.car = {}
 
@@ -109,7 +117,7 @@ function mc3.car.is_bike() end
 ---@return integer|nil max
 function mc3.car.get_nos() end
 
---- Grants extra nitro bottle capacity to all player motorcycles (0..5).
+--- Grants extra nitro bottle capacity to all player motorcycles & choppers (0..10), even without upgrades.
 ---@param bonus integer
 function mc3.car.set_bike_nos_bonus(bonus) end
 

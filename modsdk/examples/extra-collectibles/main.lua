@@ -76,11 +76,14 @@ local function sync_reward(notify_unlock)
             if mc3.car.is_bike() then
                 mc3.car.refill_nos()
             end
-            mc3.log("All 12 Tokyo collectibles found! Reward enabled: Bike has +1 Nitro.")
+            mc3.log("All 12 Tokyo collectibles found! Reward enabled: All bikes now has extra nitro.")
             if notify_unlock then
-                mc3.ui.dialog(
-                    "Extra Collectibles (12/12)",
-                    "You collected all 12 collectibles in Tokyo!\n\nReward Unlocked:\nBike has +1 Nitro!"
+                mc3.ui.banner(
+                    "12 / 12 COLLECTIBLES FOUND",
+                    "All bikes now has extra nitro",
+                    6.5,
+                    0xFFFFD65A,
+                    0xFF80FF98
                 )
             end
         end
@@ -189,9 +192,21 @@ mc3.on("tick", function()
     if not announced_tokyo then
         announced_tokyo = true
         if cnt < TOTAL_TARGET then
-            mc3.ui.toast("Tokyo Collectibles: " .. tostring(cnt) .. "/" .. tostring(TOTAL_TARGET) .. " found")
+            mc3.ui.banner(
+                "TOKYO COLLECTIBLES",
+                tostring(cnt) .. " / " .. tostring(TOTAL_TARGET) .. " COLLECTED",
+                3.5,
+                0xFFF6C84C,
+                0xFFFFFFFF
+            )
         else
-            mc3.ui.toast("Tokyo Collectibles 12/12: Bike +1 Nitro active!")
+            mc3.ui.banner(
+                "12 / 12 COLLECTIBLES FOUND",
+                "All bikes now has extra nitro",
+                4.5,
+                0xFFFFD65A,
+                0xFF80FF98
+            )
         end
     end
 
@@ -217,26 +232,16 @@ mc3.on("tick", function()
             local now_cnt = count_collected()
             mc3.log("Collected #" .. tostring(id) .. " (" .. entry.name .. ") -> " .. tostring(now_cnt) .. "/" .. tostring(TOTAL_TARGET))
             if now_cnt < TOTAL_TARGET then
-                mc3.ui.toast("Collectible " .. tostring(now_cnt) .. "/12: " .. entry.name)
+                mc3.ui.banner(
+                    "COLLECTIBLE FOUND",
+                    tostring(now_cnt) .. " / " .. tostring(TOTAL_TARGET) .. "  (" .. entry.name .. ")",
+                    3.8,
+                    0xFFF6C84C,
+                    0xFFFFFFFF
+                )
             else
                 sync_reward(true)
             end
         end
     end
-end)
-
-mc3.menu.add_button("Extra Collectibles", function()
-    local cnt = count_collected()
-    local status = reward_active and "UNLOCKED (Bike has +1 Nitro)" or ("In Progress (" .. tostring(TOTAL_TARGET - cnt) .. " left in Tokyo)")
-    local lines = {
-        "Tokyo Collectibles: " .. tostring(cnt) .. " / " .. tostring(TOTAL_TARGET),
-        "Reward: " .. status,
-        "",
-        "Tokyo Districts:",
-    }
-    for _, spot in ipairs(TOKYO_SPOTS) do
-        local mark = collected[spot.id] and "[Collected] " or "[Missing] "
-        lines[#lines + 1] = string.format("%s#%d %s", mark, spot.id, spot.name)
-    end
-    mc3.ui.dialog("Extra Collectibles", table.concat(lines, "\n"))
 end)

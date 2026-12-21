@@ -48,6 +48,14 @@ declare namespace mc3 {
   namespace ui {
     function dialog(title: string, message?: string): void;
     function toast(message: string): void;
+    /** Displays a Rockstar-style centered native MC3 HUD banner using in-game bitmap typography. */
+    function banner(
+      title: string,
+      subtitle?: string,
+      durationSec?: number,
+      titleColorArgb?: number,
+      subColorArgb?: number,
+    ): void;
   }
 
   namespace car {

@@ -6312,6 +6312,7 @@ void OnFrameTick() {
     ApplyTrafficSettings();
     ApplyArcadeSettings();
     ApplyFullThrottleNos();
+    ApplyBikeNosBonusToCurrentPlayer();
     TickOnlineCruise();
 }
 
@@ -8604,7 +8605,6 @@ void ProcessGamepadQuickChat(input::Pad& pad) {
 
 void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
     if (t_in_native_chat_draw) return;
-    if (!game::Opt().online_mode || !online::IsConnected()) return;
     const auto& tel = game::Telemetry();
     if (static_cast<game::UiContext>(tel.ui_context.load(std::memory_order_relaxed)) != game::UiContext::Gameplay) {
         return;
@@ -8615,17 +8615,24 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
         return;
     }
 
-    const int pad_bank = g_pad_qc_bank.load(std::memory_order_acquire);
-    const int pad_sel = g_pad_qc_sel.load(std::memory_order_acquire);
+    const uint64_t now_ms = SteadyNowMs();
+    game::mods::world::NativeBannerState mod_banner;
+    const bool has_mod_banner = game::mods::world::GetActiveNativeBanner(now_ms, mod_banner);
+    const bool online_ok = game::Opt().online_mode && online::IsConnected();
+
+    const int pad_bank = online_ok ? g_pad_qc_bank.load(std::memory_order_acquire) : 0;
+    const int pad_sel = online_ok ? g_pad_qc_sel.load(std::memory_order_acquire) : -1;
 
     const uint32_t race_timer = game::safe_mem::Read32(0x00557EECu, 0u);
     const uint32_t race_state = race_timer ? game::safe_mem::Read32(race_timer + 0x04u, 0u) : 0u;
-    const bool preview_wait = (race_state == 0x04u) && online::IsInOnlineRaceSession() &&
+    const bool preview_wait = online_ok && (race_state == 0x04u) && online::IsInOnlineRaceSession() &&
                               online::IsOnlineRacePreviewBarrierWaiting();
 
     std::vector<online::ChatMessage> msgs;
-    online::CollectRecentChatMessages(msgs, 9000ull);
-    if (msgs.empty() && pad_bank == 0 && !preview_wait) return;
+    if (online_ok) {
+        online::CollectRecentChatMessages(msgs, 9000ull);
+    }
+    if (msgs.empty() && pad_bank == 0 && !preview_wait && !has_mod_banner) return;
 
     const uint32_t font_va = FindLiveHud2dFont();
     if (!font_va) return;
@@ -8644,7 +8651,6 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
     X86_PUSH32(0u);
     sub_002D3FD0(ctx, base);
 
-    const uint64_t now_ms = SteadyNowMs();
     const size_t start_i = (msgs.size() > 5u) ? (msgs.size() - 5u) : 0u;
 
     const uint32_t style_va = scratch + kNativeChatStyleOff;
@@ -8708,6 +8714,30 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
     float cur_y = in_race_hud ? 64.0f : 26.0f;
 
     t_in_native_chat_draw = true;
+    if (has_mod_banner) {
+        const uint64_t elapsed = (now_ms >= mod_banner.start_ms) ? (now_ms - mod_banner.start_ms) : 0ull;
+        const uint64_t rem = (mod_banner.duration_ms > elapsed) ? (mod_banner.duration_ms - elapsed) : 0ull;
+        float alpha = 1.0f;
+        if (elapsed < 160ull) {
+            alpha = static_cast<float>(elapsed) / 160.0f;
+        } else if (rem < 750ull) {
+            alpha = static_cast<float>(rem) / 750.0f;
+        }
+        const uint32_t ta = static_cast<uint32_t>(std::clamp(static_cast<int>(alpha * ((mod_banner.title_argb >> 24) & 0xFFu)), 0, 255));
+        const uint32_t sa = static_cast<uint32_t>(std::clamp(static_cast<int>(alpha * ((mod_banner.sub_argb >> 24) & 0xFFu)), 0, 255));
+        if (ta >= 8u) {
+            init_style(style_va, 0x02u, 520u);
+            init_style(shadow_va, 0x02u, 520u);
+            draw_hud_line(60.0f, 84.0f, 0.88f, (ta << 24) | (mod_banner.title_argb & 0x00FFFFFFu),
+                          mod_banner.title.size() > 64u ? mod_banner.title.substr(0u, 64u) : mod_banner.title);
+            if (!mod_banner.subtitle.empty() && sa >= 8u) {
+                draw_hud_line(60.0f, 110.0f, 0.56f, (sa << 24) | (mod_banner.sub_argb & 0x00FFFFFFu),
+                              mod_banner.subtitle.size() > 72u ? mod_banner.subtitle.substr(0u, 72u) : mod_banner.subtitle);
+            }
+            init_style(style_va, 0x04u, 300u);
+            init_style(shadow_va, 0x04u, 300u);
+        }
+    }
     if (preview_wait) {
         size_t ready_cnt = 1u;
         size_t total_cnt = 2u;
@@ -10070,21 +10100,30 @@ bool IsLocalPlayerBikeAndGetNitro(uint32_t& out_nitro_va) {
     return true;
 }
 
-void ApplyBikeNitroBonusToStruct(uint32_t nitro, int32_t bonus, bool reset_max) {
-    if (bonus <= 0 || !nitro || !game::safe_mem::CanAccess(nitro + 0x04u, 0x14u)) return;
+void ApplyBikeNitroBonusToStruct(uint32_t nitro, int32_t bonus, bool reset_max, bool refill_cur) {
+    if (bonus <= 0 || !nitro || !game::safe_mem::CanAccess(nitro + 0x04u, 0x18u)) return;
     const uint32_t stock_ptr = game::safe_mem::Read32(nitro + 0x04u, 0u);
-    if (!stock_ptr || !game::safe_mem::CanAccess(stock_ptr, 2u)) return;
-    const int32_t stock_nos = static_cast<int16_t>(kernel::R16(stock_ptr));
-    const int32_t cap_nos = static_cast<int16_t>(kernel::R16(nitro + 0x10u));
-    const int32_t desired = std::min(stock_nos + bonus, std::max<int32_t>(cap_nos, 1));
-    if (desired <= 0) return;
+    const int32_t stock_nos = (stock_ptr && game::safe_mem::CanAccess(stock_ptr, 2u))
+                                  ? std::max<int32_t>(0, static_cast<int16_t>(kernel::R16(stock_ptr)))
+                                  : 0;
+    const int32_t cap_nos = std::max<int32_t>(0, static_cast<int16_t>(kernel::R16(nitro + 0x10u)));
+    const int32_t base_nos = (cap_nos > 0) ? std::min(stock_nos, cap_nos) : stock_nos;
+    const int32_t desired = std::clamp(base_nos + bonus, 1, 10);
+    if (cap_nos < desired) {
+        kernel::W16(nitro + 0x10u, static_cast<uint16_t>(desired));
+    }
     const int16_t cur_max = static_cast<int16_t>(kernel::R16(nitro + 0x0Eu));
-    if (reset_max || cur_max < desired) {
+    const int16_t cur_nos = static_cast<int16_t>(kernel::R16(nitro + 0x12u));
+    const bool max_increased = (cur_max < desired);
+    if (reset_max || max_increased) {
         kernel::W16(nitro + 0x0Eu, static_cast<uint16_t>(desired));
     }
-    const int16_t cur_nos = static_cast<int16_t>(kernel::R16(nitro + 0x12u));
-    if (reset_max || cur_nos < desired) {
-        kernel::W16(nitro + 0x12u, static_cast<uint16_t>(desired));
+    if (reset_max || refill_cur) {
+        if (cur_nos < desired) kernel::W16(nitro + 0x12u, static_cast<uint16_t>(desired));
+    } else if (max_increased) {
+        const int32_t added = std::max<int32_t>(1, desired - std::max<int32_t>(0, cur_max));
+        const int32_t next_nos = std::min<int32_t>(desired, std::max<int32_t>(0, cur_nos) + added);
+        kernel::W16(nitro + 0x12u, static_cast<uint16_t>(next_nos));
     }
 }
 
@@ -10097,7 +10136,7 @@ X86_FUNC(sub_00128BE0) {
     const int32_t bonus = game::mods::world::BikeNosBonus();
     uint32_t player_nitro = 0u;
     if (bonus > 0 && IsLocalPlayerBikeAndGetNitro(player_nitro) && player_nitro == nitro) {
-        ApplyBikeNitroBonusToStruct(nitro, bonus, true);
+        ApplyBikeNitroBonusToStruct(nitro, bonus, true, true);
     }
 }
 
@@ -10107,7 +10146,7 @@ X86_FUNC(sub_00128C20) {
     const int32_t bonus = game::mods::world::BikeNosBonus();
     uint32_t player_nitro = 0u;
     if (bonus > 0 && IsLocalPlayerBikeAndGetNitro(player_nitro) && player_nitro == nitro) {
-        ApplyBikeNitroBonusToStruct(nitro, bonus, false);
+        ApplyBikeNitroBonusToStruct(nitro, bonus, false, true);
     }
 }
 
@@ -10128,7 +10167,7 @@ void ApplyBikeNosBonusToCurrentPlayer() {
     const int32_t bonus = game::mods::world::BikeNosBonus();
     uint32_t nitro = 0u;
     if (bonus > 0 && IsLocalPlayerBikeAndGetNitro(nitro)) {
-        ApplyBikeNitroBonusToStruct(nitro, bonus, false);
+        ApplyBikeNitroBonusToStruct(nitro, bonus, false, false);
     }
 }
 
