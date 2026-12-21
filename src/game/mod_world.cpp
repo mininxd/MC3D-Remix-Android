@@ -49,6 +49,11 @@ void sub_000DE6A0(X86Context& ctx, uint8_t* base);  // modModel::ScalarDtor(flag
 void sub_000E8900(X86Context& ctx, uint8_t* base);  // modShader::modShader() (__thiscall, ret)
 void sub_000E32A0(X86Context& ctx, uint8_t* base);  // gfxPipeline::SetWorldMatrix(mat*) (cdecl, 1 arg)
 void sub_000DD550(X86Context& ctx, uint8_t* base);  // modModel::Draw(sc*, unk, bucket, arg4, lod) (__thiscall, ret 0x14)
+void sub_002BD910(X86Context& ctx, uint8_t* base);  // playerMgr::GetPlayer(idx) (__thiscall, ret 4)
+void sub_000EA750(X86Context& ctx, uint8_t* base);  // strStringTable::Find(key) (__thiscall, ret 4)
+void sub_000B4B10(X86Context& ctx, uint8_t* base);  // hudSplashManager::SetText(id, wchar_t16*) (__thiscall, ret 8)
+void sub_000B6330(X86Context& ctx, uint8_t* base);  // hudSplashManager::Show(id, unk0, unk1) (__thiscall, ret 0xC)
+void sub_00036F60(X86Context& ctx, uint8_t* base);  // fxParticles::Emit(count, pos*, baseVel*, velSpread*, col1*, col2*, life, groundY, scale) (cdecl)
 }
 
 namespace game {
@@ -116,6 +121,7 @@ struct GuestRenderCtx {
     uint32_t world_mtx_va = 0;     // 64 bytes
     uint32_t shader_ctn_va = 0;    // 8 bytes: { count_or_0, ptr_array_va }
     uint32_t shader_ptrs_va = 0;   // kMaxBuckets * 4 bytes
+    uint32_t fx_scratch_va = 0;    // 768 bytes for particle arrays + UTF-16 splash string
     std::array<uint32_t, kMaxBuckets> shader_va{};
     uint32_t last_none_tex = 0;
 };
@@ -324,6 +330,8 @@ bool ConvertObjToMc3Mesh(const std::filesystem::path& obj_path,
     };
     std::vector<MtlOut> blocks;
     constexpr size_t kMaxAdjPerPacket = 30000u;
+    uint32_t total_adjs = 0;
+    uint32_t total_tris = 0;
 
     for (const auto& mname : mat_order) {
         const auto& src_tris = mat_tris[mname];
@@ -337,6 +345,7 @@ bool ConvertObjToMc3Mesh(const std::filesystem::path& obj_path,
 
         for (const auto& tri : src_tris) {
             if (pkt.adjs.size() + 3 > kMaxAdjPerPacket && !pkt.tris.empty()) {
+                total_adjs += static_cast<uint32_t>(pkt.adjs.size());
                 block.packets.push_back(std::move(pkt));
                 pkt = PacketData{};
                 adj_dedup.clear();
@@ -374,8 +383,12 @@ bool ConvertObjToMc3Mesh(const std::filesystem::path& obj_path,
             }
             pkt.tris.push_back(fidx);
             block.total_tris++;
+            total_tris++;
         }
-        if (!pkt.tris.empty()) block.packets.push_back(std::move(pkt));
+        if (!pkt.tris.empty()) {
+            total_adjs += static_cast<uint32_t>(pkt.adjs.size());
+            block.packets.push_back(std::move(pkt));
+        }
         if (!block.packets.empty()) blocks.push_back(std::move(block));
     }
 
@@ -386,19 +399,21 @@ bool ConvertObjToMc3Mesh(const std::filesystem::path& obj_path,
     FILE* fp = std::fopen(mesh_out_path.c_str(), "wb");
     if (!fp) return false;
 
-    std::fprintf(fp, "version: 1.10\nverts: %zu\n", out_verts.size());
+    std::fprintf(fp,
+                 "version: 1.10\nverts: %zu\nnormals: %zu\ncolors: 0\n"
+                 "tex1s: %zu\ntex2s: 0\ntangents: 0\nmaterials: %zu\n"
+                 "adjuncts: %u\nprimitives: %u\nmatrices: 0\nreskins: 0\n",
+                 out_verts.size(), out_norms.size(), out_uvs.size(), blocks.size(),
+                 total_adjs, total_tris);
     for (const auto& v : out_verts) {
         std::fprintf(fp, "v %.6f %.6f %.6f\n", v.x, v.y, v.z);
     }
-    std::fprintf(fp, "normals: %zu\n", out_norms.size());
     for (const auto& n : out_norms) {
         std::fprintf(fp, "n %.6f %.6f %.6f\n", n.x, n.y, n.z);
     }
-    std::fprintf(fp, "colors: 0\ntex1s: %zu\n", out_uvs.size());
     for (const auto& uv : out_uvs) {
         std::fprintf(fp, "t1 %.6f %.6f\n", uv.u, uv.v);
     }
-    std::fprintf(fp, "tex2s: 0\ntangents: 0\nreskins: 0\nmaterials: %zu\n", blocks.size());
 
     for (size_t i = 0; i < blocks.size(); ++i) {
         const auto& b = blocks[i];
@@ -742,6 +757,39 @@ uint32_t FloatBits(float f) {
     return u;
 }
 
+uint32_t EnsureFxScratch(X86Context& ctx, uint8_t* base) {
+    if (!g_guest.fx_scratch_va) {
+        g_guest.fx_scratch_va = GuestAlloc(ctx, base, 768u);
+        if (g_guest.fx_scratch_va) {
+            std::memset(kernel::HostPtr(g_guest.fx_scratch_va), 0, 768u);
+        }
+    }
+    return g_guest.fx_scratch_va;
+}
+
+std::u16string Utf8AsciiToUtf16(const std::string& s, size_t max_chars) {
+    std::u16string out;
+    out.reserve(std::min(s.size(), max_chars));
+    for (size_t i = 0; i < s.size() && out.size() < max_chars; ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        out.push_back(static_cast<char16_t>(c < 0x80u ? c : '?'));
+    }
+    return out;
+}
+
+struct ScopedGuestCallRegs {
+    X86Context& ctx;
+    uint32_t eax, ebx, ecx, edx, esi, edi, ebp, esp;
+    explicit ScopedGuestCallRegs(X86Context& c)
+        : ctx(c),
+          eax(c.eax), ebx(c.ebx), ecx(c.ecx), edx(c.edx),
+          esi(c.esi), edi(c.edi), ebp(c.ebp), esp(c.esp) {}
+    ~ScopedGuestCallRegs() {
+        ctx.eax = eax; ctx.ebx = ebx; ctx.ecx = ecx; ctx.edx = edx;
+        ctx.esi = esi; ctx.edi = edi; ctx.ebp = ebp; ctx.esp = esp;
+    }
+};
+
 }  // namespace
 
 bool LoadMesh(const std::string& path, uint32_t& out_mesh_id) {
@@ -928,6 +976,165 @@ bool GetActiveNativeBanner(uint64_t now_ms, NativeBannerState& out_banner) {
         return false;
     }
     out_banner = g_banner;
+    return true;
+}
+
+bool TriggerCollectibleSplash(X86Context& ctx, uint8_t* base,
+                              int32_t count, int32_t total,
+                              const std::string& custom_text) {
+    const uint32_t car_mgr = safe_mem::Read32(0x00558814u, 0u);
+    if (!car_mgr || !base) return false;
+
+    const ScopedGuestCallRegs saved(ctx);
+    const uint32_t call_esp = (saved.esp - 128u) & ~0xFu;
+    if (call_esp < 0x10000u || !safe_mem::CanAccess(call_esp - 0x400u, 0x480u)) {
+        return false;
+    }
+
+    const uint32_t scratch = EnsureFxScratch(ctx, base);
+    if (!scratch) return false;
+
+    // Resolve live hudSplashManager via sub_001A1760's exact pointer chain:
+    // [[0x00558814] -> sub_002BD910(0) + 0x58] -> [+0x50]
+    ctx.esp = call_esp;
+    ctx.ecx = car_mgr;
+    ctx.esp -= 4u; kernel::W32(ctx.esp, 0u);
+    ctx.esp -= 4u; kernel::W32(ctx.esp, kFakeRetAddr);
+    sub_002BD910(ctx, base);  // __thiscall ret 4
+    const uint32_t ply_obj = ctx.eax;
+    if (!ply_obj || !safe_mem::CanAccess(ply_obj + 0x58u, 4u)) return false;
+
+    const uint32_t hud_obj = safe_mem::Read32(ply_obj + 0x58u, 0u);
+    if (!hud_obj || !safe_mem::CanAccess(hud_obj + 0x50u, 4u)) return false;
+
+    const uint32_t splash_mgr = safe_mem::Read32(hud_obj + 0x50u, 0u);
+    constexpr uint32_t kSplashCollectableId = 0x1Du;
+    if (!splash_mgr ||
+        !safe_mem::CanAccess(splash_mgr + 0x84u, 4u) ||
+        safe_mem::Read8(splash_mgr + 0x84u, 0u) == 0u ||
+        !safe_mem::CanAccess(splash_mgr + kSplashCollectableId * 4u + 0x0Cu, 4u)) {
+        return false;
+    }
+    const uint32_t slot_obj = safe_mem::Read32(splash_mgr + kSplashCollectableId * 4u + 0x0Cu, 0u);
+    if (!slot_obj || !safe_mem::CanAccess(slot_obj + 0x84u, 4u) ||
+        safe_mem::Read32(slot_obj + 0x84u, 0u) == 0u) {
+        return false;
+    }
+
+    std::u16string wmsg;
+    if (custom_text.empty() && total > 0) {
+        // Query MC3's localized "splash_collected %d of %d" template at 0x00466034.
+        ctx.esp = call_esp;
+        ctx.ecx = 0x00507E08u;
+        ctx.esp -= 4u; kernel::W32(ctx.esp, 0x00466034u);
+        ctx.esp -= 4u; kernel::W32(ctx.esp, kFakeRetAddr);
+        sub_000EA750(ctx, base);  // __thiscall ret 4
+        const uint32_t loc_entry = ctx.eax;
+        const uint32_t fmt_va = (loc_entry && safe_mem::CanAccess(loc_entry + 0x08u, 4u))
+                                    ? safe_mem::Read32(loc_entry + 0x08u, 0u)
+                                    : 0u;
+        std::u16string wfmt;
+        if (fmt_va && safe_mem::CanAccess(fmt_va, 4u)) {
+            for (size_t i = 0; i < 120u; ++i) {
+                if (!safe_mem::CanAccess(fmt_va + static_cast<uint32_t>(i * 2u), 2u)) break;
+                const char16_t ch = static_cast<char16_t>(kernel::R16(fmt_va + static_cast<uint32_t>(i * 2u)));
+                if (ch == u'\0') break;
+                wfmt.push_back(ch);
+            }
+        }
+        if (wfmt.empty()) {
+            wfmt = u"COLLECTED %d OF %d";
+        }
+        const std::u16string c_str = Utf8AsciiToUtf16(std::to_string(count), 16u);
+        const std::u16string t_str = Utf8AsciiToUtf16(std::to_string(total), 16u);
+        int arg_idx = 0;
+        for (size_t i = 0; i < wfmt.size(); ++i) {
+            if (wfmt[i] == u'%' && i + 1u < wfmt.size() && wfmt[i + 1u] == u'd') {
+                wmsg += (arg_idx == 0) ? c_str : t_str;
+                ++arg_idx;
+                ++i;
+            } else {
+                wmsg.push_back(wfmt[i]);
+            }
+        }
+    } else {
+        wmsg = Utf8AsciiToUtf16(custom_text, 120u);
+    }
+
+    if (wmsg.empty()) return false;
+    if (wmsg.size() > 120u) wmsg.resize(120u);
+
+    const uint32_t utf16_va = scratch + 256u;
+    for (size_t i = 0; i < wmsg.size(); ++i) {
+        kernel::W16(utf16_va + static_cast<uint32_t>(i * 2u), static_cast<uint16_t>(wmsg[i]));
+    }
+    kernel::W16(utf16_va + static_cast<uint32_t>(wmsg.size() * 2u), 0u);
+
+    // hudSplashManager::SetText(0x1D, utf16_va) (__thiscall ret 8)
+    ctx.esp = call_esp;
+    ctx.ecx = splash_mgr;
+    ctx.esp -= 4u; kernel::W32(ctx.esp, utf16_va);
+    ctx.esp -= 4u; kernel::W32(ctx.esp, kSplashCollectableId);
+    ctx.esp -= 4u; kernel::W32(ctx.esp, kFakeRetAddr);
+    sub_000B4B10(ctx, base);
+
+    // hudSplashManager::Show(0x1D, 0, 0) (__thiscall ret 0xC)
+    ctx.esp = call_esp;
+    ctx.ecx = splash_mgr;
+    ctx.esp -= 4u; kernel::W32(ctx.esp, 0u);
+    ctx.esp -= 4u; kernel::W32(ctx.esp, 0u);
+    ctx.esp -= 4u; kernel::W32(ctx.esp, kSplashCollectableId);
+    ctx.esp -= 4u; kernel::W32(ctx.esp, kFakeRetAddr);
+    sub_000B6330(ctx, base);
+    return true;
+}
+
+bool SpawnCollectibleParticles(X86Context& ctx, uint8_t* base,
+                               float x, float y, float z, float ground_y) {
+    if (!base || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
+    if (!std::isfinite(ground_y)) ground_y = y - 1.15f;
+    if (safe_mem::Read8(0x004D8324u, 1u) != 0u) return false;
+
+    const ScopedGuestCallRegs saved(ctx);
+    const uint32_t call_esp = (saved.esp - 128u) & ~0xFu;
+    if (call_esp < 0x10000u || !safe_mem::CanAccess(call_esp - 0x400u, 0x480u)) {
+        return false;
+    }
+
+    const uint32_t scratch = EnsureFxScratch(ctx, base);
+    if (!scratch) return false;
+
+    // Layout inside scratch[0..255] mirroring sub_001A1640 collectible burst parameters:
+    const uint32_t pos_va    = scratch + 0x00u;  // float[3]
+    const uint32_t bvel_va   = scratch + 0x10u;  // float[3] = {0, 5.0, 0}
+    const uint32_t spread_va = scratch + 0x20u;  // float[3] = {15.0, 2.0, 15.0}
+    const uint32_t col1_va   = scratch + 0x30u;  // float[4] = {0.8, 0.8, 1.0, 1.0}
+    const uint32_t col2_va   = scratch + 0x40u;  // float[4] = {0.8, 0.5, 0.5, 0.0}
+
+    const float pos_v[3]    = {x, y, z};
+    const float bvel_v[3]   = {0.0f, 5.0f, 0.0f};
+    const float spread_v[3] = {15.0f, 2.0f, 15.0f};
+    const float col1_v[4]   = {0.8f, 0.8f, 1.0f, 1.0f};
+    const float col2_v[4]   = {0.8f, 0.5f, 0.5f, 0.0f};
+    std::memcpy(kernel::HostPtr(pos_va), pos_v, sizeof(pos_v));
+    std::memcpy(kernel::HostPtr(bvel_va), bvel_v, sizeof(bvel_v));
+    std::memcpy(kernel::HostPtr(spread_va), spread_v, sizeof(spread_v));
+    std::memcpy(kernel::HostPtr(col1_va), col1_v, sizeof(col1_v));
+    std::memcpy(kernel::HostPtr(col2_va), col2_v, sizeof(col2_v));
+
+    ctx.esp = call_esp;
+    ctx.esp -= 4u; kernel::W32(ctx.esp, FloatBits(0.25f));     // drag / scale
+    ctx.esp -= 4u; kernel::W32(ctx.esp, FloatBits(ground_y));  // floor bounce Y
+    ctx.esp -= 4u; kernel::W32(ctx.esp, FloatBits(2.0f));      // lifetime (sec)
+    ctx.esp -= 4u; kernel::W32(ctx.esp, col2_va);              // end color RGBA
+    ctx.esp -= 4u; kernel::W32(ctx.esp, col1_va);              // start color RGBA
+    ctx.esp -= 4u; kernel::W32(ctx.esp, spread_va);            // velocity spread
+    ctx.esp -= 4u; kernel::W32(ctx.esp, bvel_va);              // base velocity
+    ctx.esp -= 4u; kernel::W32(ctx.esp, pos_va);               // world XYZ
+    ctx.esp -= 4u; kernel::W32(ctx.esp, 0x1F4u);               // 500 particles
+    ctx.esp -= 4u; kernel::W32(ctx.esp, kFakeRetAddr);
+    sub_00036F60(ctx, base);
+    ctx.esp += 0x24u;  // cdecl 9 args
     return true;
 }
 

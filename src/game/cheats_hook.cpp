@@ -8726,12 +8726,12 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
         const uint32_t ta = static_cast<uint32_t>(std::clamp(static_cast<int>(alpha * ((mod_banner.title_argb >> 24) & 0xFFu)), 0, 255));
         const uint32_t sa = static_cast<uint32_t>(std::clamp(static_cast<int>(alpha * ((mod_banner.sub_argb >> 24) & 0xFFu)), 0, 255));
         if (ta >= 8u) {
-            init_style(style_va, 0x02u, 520u);
-            init_style(shadow_va, 0x02u, 520u);
-            draw_hud_line(60.0f, 84.0f, 0.88f, (ta << 24) | (mod_banner.title_argb & 0x00FFFFFFu),
+            init_style(style_va, 0x02u, 440u);
+            init_style(shadow_va, 0x02u, 440u);
+            draw_hud_line(100.0f, 152.0f, 0.88f, (ta << 24) | (mod_banner.title_argb & 0x00FFFFFFu),
                           mod_banner.title.size() > 64u ? mod_banner.title.substr(0u, 64u) : mod_banner.title);
             if (!mod_banner.subtitle.empty() && sa >= 8u) {
-                draw_hud_line(60.0f, 110.0f, 0.56f, (sa << 24) | (mod_banner.sub_argb & 0x00FFFFFFu),
+                draw_hud_line(100.0f, 182.0f, 0.56f, (sa << 24) | (mod_banner.sub_argb & 0x00FFFFFFu),
                               mod_banner.subtitle.size() > 72u ? mod_banner.subtitle.substr(0u, 72u) : mod_banner.subtitle);
             }
             init_style(style_va, 0x04u, 300u);

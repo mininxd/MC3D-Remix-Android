@@ -172,6 +172,7 @@ Events:
 | `mc3.ui.dialog(title, message?)` | `void` | Displays a native Android alert dialog with `title` and optional `message`. |
 | `mc3.ui.toast(message)` | `void` | Shows a short Android toast banner at screen bottom. |
 | `mc3.ui.banner(title, sub?, sec?, tCol?, sCol?)` | `void` | Displays a Rockstar-style centered native MC3 HUD banner during gameplay. |
+| `mc3.ui.collectible_splash(count_or_text, total?)` | `boolean` | Triggers MC3's native `hudSplashManager` collectible splash (pass `(count, total)` for localized format, or a custom message). |
 
 ---
 
@@ -210,6 +211,7 @@ City ID constants: `0 = "San Diego"`, `1 = "Atlanta"`, `2 = "Detroit"`, `3 = "To
 | `mc3.world.clear_meshes()` | `void` | Removes all spawned instances and releases queued GPU models. |
 | `mc3.world.snap_ground(x, z, top_y?, bot_y?)` | `number \| nil` | Raycasts/probes static road collision height between `top_y` (default `50.0`) and `bot_y` (default `-20.0`). Call inside `tick` during gameplay. |
 | `mc3.world.get_flare_positions()` | `Vec3[]` | Returns array of `{x, y, z}` positions for active race flares in the current city. |
+| `mc3.world.spawn_pickup_fx(x, y, z, ground_y?)` | `boolean` | Spawns MC3's native 500-particle collectible pickup burst at `(x, y, z)`. |
 
 ---
 

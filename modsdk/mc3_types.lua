@@ -76,6 +76,13 @@ function mc3.ui.toast(message) end
 ---@param sub_argb? integer ARGB hex color for subtitle (default 0xFFFFFFFF).
 function mc3.ui.banner(title, subtitle, duration_sec, title_argb, sub_argb) end
 
+--- Triggers MC3's authentic hudSplashManager collectible splash (`splash_collectable`, slot 0x1D).
+--- Pass `(count, total)` to use the game's localized string, or pass a custom text string.
+---@param count_or_text integer|string
+---@param total? integer
+---@return boolean shown
+function mc3.ui.collectible_splash(count_or_text, total) end
+
 ---@class mc3.car
 mc3.car = {}
 
@@ -187,6 +194,14 @@ function mc3.world.snap_ground(x, z, top_y, bot_y) end
 --- Returns active race flare positions {x, y, z} in the loaded city.
 ---@return mc3.Vec3[]
 function mc3.world.get_flare_positions() end
+
+--- Spawns MC3's native 500-particle collectible pickup burst at `(x, y, z)`.
+---@param x number
+---@param y number
+---@param z number
+---@param ground_y? number
+---@return boolean spawned
+function mc3.world.spawn_pickup_fx(x, y, z, ground_y) end
 
 ---@class mc3.mem
 mc3.mem = {}

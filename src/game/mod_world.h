@@ -47,6 +47,16 @@ void ShowNativeBanner(const std::string& title, const std::string& subtitle,
                       float duration_sec, uint32_t title_argb, uint32_t sub_argb);
 bool GetActiveNativeBanner(uint64_t now_ms, NativeBannerState& out_banner);
 
+// Triggers MC3's authentic hudSplashManager Slot 0x1D (splash_collectable).
+// If custom_text is empty and total > 0, formats via MC3's localized "splash_collected %d of %d".
+bool TriggerCollectibleSplash(X86Context& ctx, uint8_t* base,
+                              int32_t count, int32_t total,
+                              const std::string& custom_text);
+
+// Spawns MC3's native collectible pickup particle burst (sub_00036F60, 500 particles) at (x, y, z).
+bool SpawnCollectibleParticles(X86Context& ctx, uint8_t* base,
+                               float x, float y, float z, float ground_y);
+
 // Renders all visible mod instances using MC3's native modModel / modShader pipeline.
 // Called on the guest render thread inside sub_0021E110.
 void RenderNativeModMeshes(X86Context& ctx, uint8_t* base);

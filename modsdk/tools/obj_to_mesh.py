@@ -199,6 +199,7 @@ def convert_obj_to_mesh(
     # Build deduplicated material packets (chunk at 30,000 adjuncts so 16-bit IBs never overflow)
     max_packet_adj = 30000
     material_blocks: List[dict] = []
+    total_adjs = 0
     total_tris = 0
     total_packets = 0
 
@@ -224,6 +225,7 @@ def convert_obj_to_mesh(
 
             if len(cur_adjs) + 3 > max_packet_adj and cur_tris:
                 packets.append((cur_adjs, cur_tris))
+                total_adjs += len(cur_adjs)
                 cur_adjs = []
                 cur_adj_map = {}
                 cur_tris = []
@@ -246,6 +248,7 @@ def convert_obj_to_mesh(
 
         if cur_tris:
             packets.append((cur_adjs, cur_tris))
+            total_adjs += len(cur_adjs)
         total_packets += len(packets)
         material_blocks.append(
             {
@@ -264,22 +267,25 @@ def convert_obj_to_mesh(
     lines: List[str] = [
         "version: 1.10",
         f"verts: {len(pool_verts)}",
+        f"normals: {len(pool_norms)}",
+        "colors: 0",
+        f"tex1s: {len(pool_uvs)}",
+        "tex2s: 0",
+        "tangents: 0",
+        f"materials: {len(material_blocks)}",
+        f"adjuncts: {total_adjs}",
+        f"primitives: {total_tris}",
+        "matrices: 0",
+        "reskins: 0",
     ]
     for x, y, z in pool_verts:
         lines.append(f"v {x:.6f} {y:.6f} {z:.6f}")
 
-    lines.append(f"normals: {len(pool_norms)}")
     for nx, ny, nz in pool_norms:
         lines.append(f"n {nx:.6f} {ny:.6f} {nz:.6f}")
 
-    lines.append("colors: 0")
-    lines.append(f"tex1s: {len(pool_uvs)}")
     for u, v in pool_uvs:
         lines.append(f"t1 {u:.6f} {v:.6f}")
-    lines.append("tex2s: 0")
-    lines.append("tangents: 0")
-    lines.append("reskins: 0")
-    lines.append(f"materials: {len(material_blocks)}")
 
     for idx, mb in enumerate(material_blocks):
         ar, ag, ab = mb["ka"]

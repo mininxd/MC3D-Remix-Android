@@ -392,6 +392,37 @@ int LuaUiBanner(lua_State* L) {
     return 0;
 }
 
+int LuaUiCollectibleSplash(lua_State* L) {
+    bool ok = false;
+#ifndef MC3DR_MOD_HOST_TEST
+    int32_t count = 0;
+    int32_t total = 0;
+    std::string custom_text;
+    if (lua_type(L, 1) == LUA_TNUMBER && lua_type(L, 2) == LUA_TNUMBER) {
+        count = static_cast<int32_t>(lua_tointeger(L, 1));
+        total = static_cast<int32_t>(lua_tointeger(L, 2));
+    } else {
+        const char* txt = luaL_checkstring(L, 1);
+        if (txt) custom_text = txt;
+    }
+    if (tl_guest_ctx && tl_guest_base) {
+        ok = game::mods::world::TriggerCollectibleSplash(*tl_guest_ctx, tl_guest_base,
+                                                         count, total, custom_text);
+    }
+    if (!ok) {
+        const std::string fallback =
+            !custom_text.empty()
+                ? custom_text
+                : ("COLLECTED " + std::to_string(count) + " OF " + std::to_string(total));
+        game::mods::world::ShowNativeBanner(fallback, "", 3.8f, 0xFFF6C84Cu, 0xFFFFFFFFu);
+    }
+#else
+    (void)L;
+#endif
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
 int LuaCarSetSpecialMult(lua_State* L) {
     ModContext* ctx = GetUpvalueContext(L, 1);
     const float v = std::clamp(static_cast<float>(luaL_checknumber(L, 1)), 0.1f, 5.0f);
@@ -718,6 +749,24 @@ int LuaWorldSnapGround(lua_State* L) {
     return 1;
 }
 
+int LuaWorldSpawnPickupFx(lua_State* L) {
+    const float x = static_cast<float>(luaL_checknumber(L, 1));
+    const float y = static_cast<float>(luaL_checknumber(L, 2));
+    const float z = static_cast<float>(luaL_checknumber(L, 3));
+    const float ground_y = static_cast<float>(luaL_optnumber(L, 4, static_cast<double>(y) - 1.15));
+    bool ok = false;
+#ifndef MC3DR_MOD_HOST_TEST
+    if (tl_guest_ctx && tl_guest_base) {
+        ok = game::mods::world::SpawnCollectibleParticles(*tl_guest_ctx, tl_guest_base,
+                                                          x, y, z, ground_y);
+    }
+#else
+    (void)x; (void)y; (void)z; (void)ground_y;
+#endif
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
 int LuaWorldGetFlarePositions(lua_State* L) {
     lua_newtable(L);
 #ifndef MC3DR_MOD_HOST_TEST
@@ -903,9 +952,10 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
 
     // mc3.ui
     lua_newtable(L);
-    lua_pushcfunction(L, LuaUiDialog); lua_setfield(L, -2, "dialog");
-    lua_pushcfunction(L, LuaUiToast);  lua_setfield(L, -2, "toast");
-    lua_pushcfunction(L, LuaUiBanner); lua_setfield(L, -2, "banner");
+    lua_pushcfunction(L, LuaUiDialog);            lua_setfield(L, -2, "dialog");
+    lua_pushcfunction(L, LuaUiToast);             lua_setfield(L, -2, "toast");
+    lua_pushcfunction(L, LuaUiBanner);            lua_setfield(L, -2, "banner");
+    lua_pushcfunction(L, LuaUiCollectibleSplash); lua_setfield(L, -2, "collectible_splash");
     lua_setfield(L, -2, "ui");
 
     // mc3.car
@@ -936,6 +986,7 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     lua_pushcfunction(L, LuaWorldClearMeshes);       lua_setfield(L, -2, "clear_meshes");
     lua_pushcfunction(L, LuaWorldSnapGround);        lua_setfield(L, -2, "snap_ground");
     lua_pushcfunction(L, LuaWorldGetFlarePositions); lua_setfield(L, -2, "get_flare_positions");
+    lua_pushcfunction(L, LuaWorldSpawnPickupFx);     lua_setfield(L, -2, "spawn_pickup_fx");
     lua_setfield(L, -2, "world");
 
     // mc3.mem (bounds-checked guest memory access)

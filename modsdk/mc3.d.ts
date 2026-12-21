@@ -56,6 +56,8 @@ declare namespace mc3 {
       titleColorArgb?: number,
       subColorArgb?: number,
     ): void;
+    /** Triggers MC3's authentic hudSplashManager collectible splash (localized count/total or custom text). */
+    function collectible_splash(countOrText: number | string, total?: number): boolean;
   }
 
   namespace car {
@@ -95,6 +97,8 @@ declare namespace mc3 {
     function clear_meshes(): void;
     function snap_ground(x: number, z: number, topY?: number, botY?: number): number | undefined;
     function get_flare_positions(): Vec3[];
+    /** Spawns MC3's native 500-particle collectible pickup burst at (x, y, z). */
+    function spawn_pickup_fx(x: number, y: number, z: number, groundY?: number): boolean;
   }
 
   namespace mem {

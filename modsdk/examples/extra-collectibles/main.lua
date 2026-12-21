@@ -77,13 +77,7 @@ local function sync_reward(notify_unlock)
             end
             mc3.log("All 12 Tokyo collectibles found! Reward enabled: All bikes now has extra nitro.")
             if notify_unlock then
-                mc3.ui.banner(
-                    "12 OF 12 COLLECTIBLES FOUND",
-                    "All bikes now has extra nitro",
-                    6.5,
-                    0xFFFFD65A,
-                    0xFF80FF98
-                )
+                mc3.ui.collectible_splash("All bikes now has extra nitro")
             end
         end
     else
@@ -202,6 +196,7 @@ mc3.on("tick", function()
         local dy = math.abs(pos.y - (entry.y - HOVER_HEIGHT))
         if (dx * dx + dz * dz) <= (PICKUP_RADIUS_XZ * PICKUP_RADIUS_XZ) and dy <= PICKUP_MAX_DY then
             collected[id] = true
+            mc3.world.spawn_pickup_fx(entry.x, entry.y, entry.z, entry.y - HOVER_HEIGHT)
             mc3.world.remove_mesh(entry.inst_id)
             spawned[id] = nil
             save_progress()
@@ -209,13 +204,7 @@ mc3.on("tick", function()
             local now_cnt = count_collected()
             mc3.log("Collected #" .. tostring(id) .. " -> " .. tostring(now_cnt) .. "/" .. tostring(TOTAL_TARGET))
             if now_cnt < TOTAL_TARGET then
-                mc3.ui.banner(
-                    "COLLECTIBLE FOUND",
-                    tostring(now_cnt) .. " OF " .. tostring(TOTAL_TARGET),
-                    3.8,
-                    0xFFF6C84C,
-                    0xFFFFFFFF
-                )
+                mc3.ui.collectible_splash(now_cnt, TOTAL_TARGET)
             else
                 sync_reward(true)
             end
