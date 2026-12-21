@@ -279,8 +279,14 @@ void BeginPlayerCameraUpdate(uint32_t cam_mgr_va, const uint8_t* /*base*/) {
     const float rs_x = tel.race_orbit_rs_x.load(std::memory_order_relaxed);
     const float rs_y = tel.race_orbit_rs_y.load(std::memory_order_relaxed);
     const bool lookback = g_lookback_held.load(std::memory_order_relaxed);
+    if (lookback) {
+        // Native LookBack (action 0x0A) takes priority: suspend orbit override cleanly so Back Camera looks straight behind.
+        g_state = {};
+        ResetRaceTouchOrbit();
+        return;
+    }
 
-    StepOrbitState(g_state, dt, touch_active, dyaw, dpitch, rs_active, rs_x, rs_y, lookback);
+    StepOrbitState(g_state, dt, touch_active, dyaw, dpitch, rs_active, rs_x, rs_y, false);
 
     if (std::fabs(g_state.yaw) >= kEpsilonAngle || std::fabs(g_state.pitch) >= kEpsilonAngle) {
         const uint32_t cam_view = safe_mem::Read32(cam_mgr_va + 0x0Cu, 0u);
@@ -300,19 +306,15 @@ void EndPlayerCameraUpdate() {
 
 }  // namespace game::race_cam
 
-// Intercept ioMapper::GetAction(uint32_t action) (__thiscall float ret 0x04) for LOOKBACK (0x0A)
-// during active driving so MC3 does not hard-snap 180 deg; race_orbit_cam glides smoothly instead.
+// Observe ioMapper::GetAction(uint32_t action) (__thiscall float ret 0x04) for LOOKBACK (0x0A)
+// without overriding X87_ST(0), keeping native Back Camera button/trigger 100% functional.
 extern "C" void sub_002CA890(X86Context& ctx, uint8_t* base) {
     const uint32_t action = game::safe_mem::Read32(ctx.esp + 4u, 0u);
     __imp__sub_002CA890(ctx, base);
-    if (action != 0x0Au) return;
-
-    const bool intercept = !game::race_cam::g_in_player_cam_update && game::race_cam::IsActiveRaceDriving();
-    if (!intercept) return;
-
-    const double val = X87_ST(0);
-    game::race_cam::g_lookback_held.store(val > 0.25, std::memory_order_relaxed);
-    X87_ST(0) = 0.0;
+    if (action == 0x0Au) {
+        const double val = X87_ST(0);
+        game::race_cam::g_lookback_held.store(val > 0.25, std::memory_order_relaxed);
+    }
 }
 
 // Apply temporary orbit transform to the player camera's Matrix34 right before gfxCamera::Update()
