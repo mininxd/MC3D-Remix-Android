@@ -59,8 +59,7 @@ modsdk/
 │   ├── mc3dr_cli.py                 # CLI dispatcher
 │   ├── obj_to_mesh.py               # Wavefront .obj/.mtl -> native MC3 ASCII .mesh (v1.10) converter
 │   ├── validate_mod.py              # Validates metadata.json, scripts, icon.png, .mesh headers & paths
-│   ├── build_mod.py                 # Compiles TS, converts .obj -> .mesh, validates & builds .zip
-│   └── new_mod.py                   # Direct scaffold helper
+│   └── build_mod.py                 # Compiles TS, converts .obj -> .mesh, validates & builds .zip
 └── examples/
     ├── hello-world/                 # Minimal Main Menu button + dialog example (NOT bundled in APK)
     │   ├── metadata.json
@@ -83,7 +82,7 @@ modsdk/
 {
   "mod_name": "Hello World",
   "description": "Example Lua 5.4 mod that adds a Hello World button to the Main Menu.",
-  "author": "Mininxd",
+  "author": "Your Name",
   "version": "1.0.0",
   "entry": "main.lua",
   "load_order": 100

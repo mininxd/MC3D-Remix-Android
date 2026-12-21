@@ -215,7 +215,7 @@ def main() -> int:
 
     p_init = sub.add_parser("init", help="Initialize a new mod project (metadata.json + main.lua or main.ts)")
     p_init.add_argument("name", nargs="?", default="", help="Mod display name")
-    p_init.add_argument("--author", default="Mod Author", help="Author name")
+    p_init.add_argument("--author", default="-", help="Author name")
     p_init.add_argument("--version", default="1.0.0", help="Mod version")
     p_init.add_argument("--description", default="A custom mod for MC3D Remix Android.", help="Short description")
     p_init.add_argument("--lang", choices=["lua", "ts"], default="", help="Language: lua or ts")

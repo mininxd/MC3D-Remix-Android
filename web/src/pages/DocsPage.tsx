@@ -816,9 +816,9 @@ mc3.menu.add_button("Boost NOS", () => {
                       <TabsContent value="manifest" className="mt-3 flex flex-col gap-3">
                         <pre className="overflow-x-auto rounded-sm border border-border bg-secondary p-3.5 font-mono text-xs leading-relaxed text-foreground">
 {`{
-  "mod_name": "Extra Collectibles",
-  "description": "Adds 12 hidden collectibles across Tokyo for +1 Bike Nitro.",
-  "author": "Mininxd",
+  "mod_name": "My Awesome Mod",
+  "description": "Custom collectibles and gameplay tweaks.",
+  "author": "Your Name",
   "version": "1.0.0",
   "entry": "main.lua",
   "load_order": 100
