@@ -288,14 +288,6 @@ class ModsActivity : ComponentActivity() {
                         }
                         refresh()
                     },
-                    onSetAll = { on ->
-                        if (ModLibrary.setAllEnabled(library.value, on)) {
-                            pendingChanges.value = true
-                            statusOk.value = true
-                            statusNotice.value = if (on) "Enabled all mods." else "Disabled all mods."
-                        }
-                        refresh()
-                    },
                     onDeleteMod = { mod ->
                         val ok = ModLibrary.delete(library.value.modsDir, mod.folder)
                         statusOk.value = ok
@@ -374,7 +366,6 @@ private fun ModsMiuixApp(
     onImportZip: () -> Unit,
     onRefresh: () -> Unit,
     onToggleMod: (String, Boolean) -> Unit,
-    onSetAll: (Boolean) -> Unit,
     onDeleteMod: (InstalledMod) -> Unit,
     onLaunchGame: () -> Unit,
 ) {
@@ -696,41 +687,6 @@ private fun ModsMiuixApp(
                     ),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    item(key = "actions_group") {
-                        SmallTitle(
-                            text = "ACTIONS",
-                            insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        )
-                        Card(modifier = Modifier.fillMaxWidth()) {
-                            SuperArrow(
-                                title = if (importing) "Importing Mod..." else "Import Mod (.zip)",
-                                summary = "Install from device storage",
-                                enabled = !importing,
-                                onClick = { if (hasStorage) onImportZip() else onGrantStorage() },
-                            )
-                            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                            SuperArrow(
-                                title = "Launch MC3D Remix",
-                                summary = if (pendingChanges) "Applies pending mod changes" else "Start the game",
-                                onClick = onLaunchGame,
-                            )
-                            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                            SuperArrow(
-                                title = "Enable All Mods",
-                                summary = "$activeCount of ${snapshot.mods.size} enabled",
-                                enabled = snapshot.mods.isNotEmpty(),
-                                onClick = { onSetAll(true) },
-                            )
-                            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                            SuperArrow(
-                                title = "Disable All Mods",
-                                summary = "Marks installed mods with .disabled",
-                                enabled = snapshot.mods.isNotEmpty(),
-                                onClick = { onSetAll(false) },
-                            )
-                        }
-                    }
-
                     item(key = "storage_group") {
                         SmallTitle(
                             text = "STORAGE & RUNTIME",
