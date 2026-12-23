@@ -48,18 +48,24 @@ The game's x86 code in `default.xbe` (Microsoft XDK 5849) is statically recompil
 
 ---
 
-## Modding SDK
+## MCDK modding SDK
 
 Installing MC3D Remix creates **two launcher icons** on your device:
 - **MC3D Remix** — launches the game.
 - **MC3DR Mods** — standalone Miuix mod manager to import `.zip` mods, toggle them on/off, delete mods, and launch the game (with no Main Menu clutter).
 
-No mods are bundled inside the APK. Run `mc3dr init` to scaffold a **Lua 5.4** or **TypeScript** mod (TypeScript compiles ahead-of-time to `main.lua` with zero JS runtime overhead):
+No mods are bundled inside the APK. Install the SDK without cloning this repository or running Python commands yourself:
 
 ```bash
-./modsdk/bin/mc3dr init "My Mod" --lua   # metadata.json + main.lua
-./modsdk/bin/mc3dr init "My Mod" --ts    # metadata.json + main.ts + tsconfig.json
-./modsdk/bin/mc3dr build "my mod"        # validates & builds installable .zip
+curl -fsSL https://raw.githubusercontent.com/mininxd/MC3D-Remix-Android/main/install_sdk.sh | bash
+```
+
+The installer provides **`mcdk`** and its executable alias **`mc3dk`**, keeps the SDK files in their own directory, and arranges a compatible Python runtime on supported systems. Then run `mcdk init` to scaffold a **Lua 5.4** or **TypeScript** mod (TypeScript compiles ahead-of-time to `main.lua`; TypeScript authoring additionally requires Node.js and npm):
+
+```bash
+mcdk init "My Mod" --lua   # metadata.json + main.lua
+mcdk init "My Mod" --ts    # metadata.json + main.ts + tsconfig.json
+mcdk build "my mod"       # validates & builds installable .zip
 ```
 
 ```json
@@ -78,7 +84,7 @@ mc3.menu.add_button("Hello World", function()
 end)
 ```
 
-See [modsdk/README.md](modsdk/README.md) for the `mc3dr` CLI, `mc3.d.ts` / `mc3_types.lua` autocomplete definitions, and the [modsdk/examples/hello-world](modsdk/examples/hello-world) example mod.
+See [modsdk/README.md](modsdk/README.md) for the `mcdk` CLI, `mc3.d.ts` / `mc3_types.lua` autocomplete definitions, and the [Hello World](modsdk/examples/hello-world) example. `mcdk sdk-path` locates those files in an installed SDK. Use `mc3dk` anywhere you would use `mcdk`.
 
 ---
 

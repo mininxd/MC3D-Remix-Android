@@ -92,7 +92,7 @@ def validate_mod_dir(mod_dir: pathlib.Path) -> tuple[list[str], list[str], dict]
             if not head.startswith("version:"):
                 errors.append(f"Invalid MC3 .mesh header in {rel} (expected 'version: 1.10' or '2.00')")
         elif p.is_file() and p.suffix.lower() == ".obj" and not p.with_suffix(".mesh").is_file():
-            warnings.append(f"{rel} has no pre-converted .mesh (run 'mc3dr convert-obj' or build without --no-convert-obj)")
+            warnings.append(f"{rel} has no pre-converted .mesh (run 'mcdk convert-obj' or build without --no-convert-obj)")
 
     return errors, warnings, manifest_data
 

@@ -1,4 +1,4 @@
-# MC3D Remix Android — Modding SDK (`modsdk/`)
+# MCDK: MC3D Remix Android modding SDK (`modsdk/`)
 
 Create, convert 3D assets, validate, and package **Lua 5.4** or **TypeScript** mods for MC3D Remix Android.
 
@@ -6,49 +6,63 @@ Create, convert 3D assets, validate, and package **Lua 5.4** or **TypeScript** m
 
 ---
 
-## CLI (`mc3dr`)
+## CLI (`mcdk`, alias `mc3dk`)
 
-Just like `npm init`, run `mc3dr init` to scaffold a mod:
+Install the SDK with one command, without cloning the repository:
 
 ```bash
-# Install `mc3dr` globally from repository root
-./install_sdk.sh
-
-# Or invoke directly:
-chmod +x modsdk/bin/mc3dr
-
-# Interactive init (generates metadata.json + main.lua or main.ts)
-mc3dr init
-
-# Non-interactive Lua mod
-mc3dr init "My Mod" --lua --author "Your Name" -y
-
-# Non-interactive TypeScript mod (compiles to main.lua on build)
-mc3dr init "My TS Mod" --ts --author "Your Name" -y
-
-# Convert Wavefront .obj (+ .mtl) into native MC3 ASCII .mesh (version: 1.10)
-mc3dr convert-obj collectibles.obj -o collectibles.mesh
-
-# Validate metadata.json, entry script, icon.png, .mesh headers, and relative paths
-mc3dr validate "my mod"
-
-# Compile TypeScript (if main.ts present), auto-convert .obj -> .mesh, validate, and package .zip
-mc3dr build "my mod" -o dist/my-mod.zip
+curl -fsSL https://raw.githubusercontent.com/mininxd/MC3D-Remix-Android/main/install_sdk.sh | bash
 ```
 
-`mc3dr build` options:
+The installer copies or downloads the tools, definitions, and examples into an independent SDK directory. It reuses a compatible Python runtime or installs a private one on supported x86_64/ARM64 Linux and macOS systems. Termux can install its Python package through `pkg`. Windows users can run the installer in WSL.
+
+The one-line command executes the downloaded installer. To inspect it first, [read it on GitHub](https://github.com/mininxd/MC3D-Remix-Android/blob/main/install_sdk.sh), or download with `curl -fL https://raw.githubusercontent.com/mininxd/MC3D-Remix-Android/main/install_sdk.sh -o install_sdk.sh` before running `bash install_sdk.sh`.
+
+Python is an internal runtime, not something you need to invoke yourself. The default install does not require Git, pip, a compiler, or administrator access. It needs a Bash shell and curl or wget; installing a private runtime also needs tar and sha256sum or shasum. TypeScript authors still need Node.js and npm for TypeScriptToLua.
+
+The installer places both `mcdk` and `mc3dk` in the command directory. These are equivalent executable commands, not shell-specific aliases. Run `mcdk init` to scaffold a mod:
+
+```bash
+# Interactive init (generates metadata.json + main.lua or main.ts)
+mcdk init
+
+# Non-interactive Lua mod
+mcdk init "My Mod" --lua --author "Your Name" -y
+
+# Non-interactive TypeScript mod (compiles to main.lua on build)
+mcdk init "My TS Mod" --ts --author "Your Name" -y
+
+# Convert Wavefront .obj (+ .mtl) into native MC3 ASCII .mesh (version: 1.10)
+mcdk convert-obj collectibles.obj -o collectibles.mesh
+
+# Validate metadata.json, entry script, icon.png, .mesh headers, and relative paths
+mcdk validate "my mod"
+
+# Compile TypeScript (if main.ts present), auto-convert .obj -> .mesh, validate, and package .zip
+mcdk build "my mod" -o dist/my-mod.zip
+```
+
+For example, `mc3dk build "my mod"` runs the same packaging command.
+
+`mcdk build` options:
 - `-o, --output <path>`: Output `.zip` path (defaults to `dist/<slug>.zip`).
 - `--folder-name <name>`: Custom top-level folder name inside the archive.
 - `--flat`: Package `metadata.json` directly at archive root instead of a subfolder.
 - `--skip-validate`: Skip `validate_mod` checks.
 - `--no-convert-obj`: Skip automatic `.obj` -> `.mesh` conversion during build.
 
-`mc3dr convert-obj` options:
+`mcdk convert-obj` options:
 - `-o, --output <path>`: Output `.mesh` path (defaults to `<input>.mesh`).
 - `--scale <factor>`: Uniform vertex coordinate scale factor (default `1.0`).
 - `--center`: Center vertices around the bounding-box origin.
 
-*(Optionally add `modsdk/bin` to your `PATH` so you can run `mc3dr` from anywhere.)*
+The command is installed in `~/.local/bin` by default, or `$PREFIX/bin` in Termux. Follow the installer’s PATH instruction if your shell does not already search that directory.
+
+`mcdk sdk-path` prints the installed SDK directory. New installations use `~/.local/share/mcdk` (or `$XDG_DATA_HOME/mcdk`); `MCDK_HOME` overrides it. The directory contains the type definitions and `examples/`; the original checkout is not needed afterward. Existing managed `mc3dr` installations can keep their old directory to preserve private Python paths while upgrading the command names.
+
+To use a local checkout as the installation source, run `bash install_sdk.sh` from its root. To update from GitHub, rerun the one-line installer. You can append options with `| bash -s -- --ref main`; the installer resolves the requested revision to one commit before downloading its SDK files.
+
+Use `--dir <bin_dir>` and `--sdk-dir <sdk_dir>` for custom locations. Remove the managed installation and both launchers with `bash "$(mcdk sdk-path)/install_sdk.sh" --uninstall`, supplying the same custom options if used. Keep your mod projects outside the SDK directory, because uninstall removes its installed contents. For contributor-only source execution, `modsdk/bin/mcdk` and `modsdk/bin/mc3dk` are available from a checkout and require a compatible Python installation.
 
 ---
 
@@ -56,11 +70,12 @@ mc3dr build "my mod" -o dist/my-mod.zip
 
 ```text
 modsdk/
-├── bin/mc3dr                        # CLI entrypoint (`mc3dr init|validate|build|convert-obj`)
+├── bin/mcdk                         # Primary CLI entrypoint
+├── bin/mc3dk                        # Alias for mcdk
 ├── mc3.d.ts                         # TypeScript definitions for `mc3.*`
 ├── mc3_types.lua                    # LuaLS / VS Code definitions for `mc3.*`
 ├── tools/
-│   ├── mc3dr_cli.py                 # CLI dispatcher
+│   ├── mcdk_cli.py                  # CLI dispatcher
 │   ├── obj_to_mesh.py               # Wavefront .obj/.mtl -> native MC3 ASCII .mesh (v1.10) converter
 │   ├── validate_mod.py              # Validates metadata.json, scripts, icon.png, .mesh headers & paths
 │   └── build_mod.py                 # Compiles TS, converts .obj -> .mesh, validates & builds .zip
@@ -108,8 +123,8 @@ Optional fields:
 ## Native 3D Objects (`.mesh` & `.obj`)
 
 MC3D Remix renders 3D world mods directly through MC3's native `mshFile` -> `modModel` + `modShader` engine pass inside `sub_0021E110`:
-- **Pre-convert locally**: `./modsdk/bin/mc3dr convert-obj model.obj -o model.mesh` converts `.obj` + `mtllib .mtl` (`Ka`, `Kd`, `Ks`, `Ns`) into MC3 native ASCII `version: 1.10` `.mesh` packets split per material.
-- **Auto-conversion on build & runtime**: `mc3dr build` automatically generates missing/stale `.mesh` files beside `.obj` assets. Even if you pass a `.obj` to `mc3.world.load_mesh("model.obj")`, the Android engine converts and caches it to native `.mesh` on first load.
+- **Pre-convert locally**: `mcdk convert-obj model.obj -o model.mesh` converts `.obj` + `mtllib .mtl` (`Ka`, `Kd`, `Ks`, `Ns`) into MC3 native ASCII `version: 1.10` `.mesh` packets split per material.
+- **Auto-conversion on build & runtime**: `mcdk build` automatically generates missing/stale `.mesh` files beside `.obj` assets. Even if you pass a `.obj` to `mc3.world.load_mesh("model.obj")`, the Android engine converts and caches it to native `.mesh` on first load.
 - **Multi-material packets**: Each `mtl #<idx>` block (`Chrome_Silver`, `Dark_Gunmetal_Core`, etc.) is mapped to a dedicated `modShader` bucket and receives per-material `Diffuse`, `Ambient`, `Specular`, and `Power` during draw.
 
 ---
@@ -118,7 +133,7 @@ MC3D Remix renders 3D world mods directly through MC3's native `mshFile` -> `mod
 
 1. Build a `.zip` package:
    ```bash
-   ./modsdk/bin/mc3dr build modsdk/examples/extra-collectibles -o collectible.zip
+    mcdk build "$(mcdk sdk-path)/examples/extra-collectibles" -o collectible.zip
    ```
 2. Open **MC3D Remix** on Android and tap the **MC3DR Mods** card on the title screen.
 3. Tap **Import Mod (.zip)**, pick `collectible.zip`, ensure the toggle is enabled, and tap **Save & Launch**.
