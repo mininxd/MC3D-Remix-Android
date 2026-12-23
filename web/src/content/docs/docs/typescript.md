@@ -7,8 +7,12 @@ section: sdk
 ## Create a TypeScript mod
 
 ```bash
-mcdk init "My TS Mod" --ts --folder my-ts-mod --author "Your Name" -y
-cd my-ts-mod
+mcdk init --ts
+```
+
+Answer the setup prompts, then open the project folder you chose and install its compiler dependencies:
+
+```bash
 npm install
 ```
 
@@ -53,7 +57,7 @@ mc3.on("tick", () => {
 From inside the mod folder:
 
 ```bash
-mcdk build . -o ../dist/my-ts-mod.zip
+mcdk build .
 ```
 
 The packager detects `main.ts`, invokes TypeScriptToLua, then validates and packages the generated Lua. It prefers the mod’s local `node_modules/.bin/tstl`, then a global `tstl`, then `npx --no-install tstl`.

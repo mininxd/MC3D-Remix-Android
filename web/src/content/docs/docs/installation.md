@@ -1,18 +1,20 @@
 ---
 title: Install MCDK
-description: Install mcdk and its mc3dk alias without cloning the game repository or running Python commands yourself.
+description: Install MCDK, open the command help, and create your first mod.
 section: sdk
 ---
 
 ## Install from GitHub
 
-Install both commands with one line. No Git clone is required:
+Run the installer:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mininxd/MC3D-Remix-Android/main/install_sdk.sh | bash
 ```
 
-This downloads the project’s installer from GitHub and runs it with Bash. It installs **`mcdk`** and **`mc3dk`**, equivalent commands for the same SDK. You can [read the installer](https://github.com/mininxd/MC3D-Remix-Android/blob/main/install_sdk.sh) first.
+Installation finishes by showing the command help. Type `mcdk init` for interactive setup.
+
+`mc3dk` is an alias for `mcdk` and accepts the same commands. You can [read the installer](https://github.com/mininxd/MC3D-Remix-Android/blob/main/install_sdk.sh) before running it.
 
 ### Download before running (optional)
 
@@ -23,36 +25,31 @@ curl -fL https://raw.githubusercontent.com/mininxd/MC3D-Remix-Android/main/insta
 bash install_sdk.sh
 ```
 
-## What the installer handles
-
-The installer downloads the SDK tools, editor definitions, and examples into their own directory. It reuses a compatible Python runtime or downloads a private one on supported Linux and macOS systems. In Termux, it can install Python through `pkg` when needed.
-
-You do not need to manage Python scripts, run `pip`, or keep a Git checkout. The SDK still uses Python internally; the installed `mcdk` command handles it for you.
-
-Use a Bash-compatible terminal on Linux, macOS, or Termux. On Windows, use WSL. Network access is needed for the initial downloads. Automatic private-runtime installation supports 64-bit Intel/AMD and ARM64 Linux/macOS; other systems need a compatible Python runtime already available.
-
-The download needs `curl` or `wget`. A private-runtime install also uses the system’s `tar` and `sha256sum` or `shasum` to unpack and verify its download. There is no manual Python or pip setup on supported systems.
-
-## Use mcdk or mc3dk
-
-After installation, use the command from any directory:
+## Create a mod
 
 ```bash
-mcdk --help
-mcdk init "My Mod" --lua --folder my-mod --author "Your Name" -y
-mcdk build my-mod -o dist/my-mod.zip
+mcdk init
 ```
 
-The alias accepts the same options and subcommands. It is installed as an executable command, not a shell-specific alias:
+The setup asks for your mod’s name, version, description, author, language, and project folder. Choose Lua or TypeScript when prompted.
+
+Open the command help at any time:
 
 ```bash
-mc3dk --help
-mc3dk build my-mod -o dist/my-mod.zip
+mcdk
 ```
 
-If your shell cannot find either command, follow the PATH instruction printed by the installer. The default command directory is `~/.local/bin`, or `$PREFIX/bin` on Termux. No administrator access is required for the default installation.
+For a specific command, use `mcdk init -h`, `mcdk build -h`, or another subcommand followed by `-h`.
 
-Transfer the ZIP to Android and [import it through MC3DR Mods](/mods/install). The SDK does not build the Android game itself.
+If your shell cannot find `mcdk`, follow the PATH instruction printed by the installer. The default command directory is `~/.local/bin`, or `$PREFIX/bin` on Termux.
+
+Follow [your first mod](/docs/first-mod) to write a script, package it, and import it into the Android app.
+
+## Supported systems
+
+Use Bash on Linux, macOS, or Termux. On Windows, use WSL. Downloads require a network connection and `curl` or `wget`.
+
+MCDK uses Python 3.10 or newer. The installer reuses an available runtime or downloads a private one on x86_64/ARM64 Linux and macOS. On Termux, it uses `pkg` when Python is missing. Private-runtime downloads also require `tar` and `sha256sum` or `shasum`.
 
 ## Where the SDK is installed
 
@@ -77,8 +74,12 @@ When updating an existing managed `mc3dr` SDK, the installer can reuse its old d
 Lua mods work with the installed SDK alone. TypeScript authors additionally need Node.js and npm for TypeScriptToLua:
 
 ```bash
-mcdk init "My TS Mod" --ts --folder my-ts-mod --author "Your Name" -y
-cd my-ts-mod
+mcdk init --ts
+```
+
+Open the project folder you chose during setup, then run:
+
+```bash
 npm install
 mcdk build .
 ```

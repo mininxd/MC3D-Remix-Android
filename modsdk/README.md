@@ -8,41 +8,32 @@ Create, convert 3D assets, validate, and package **Lua 5.4** or **TypeScript** m
 
 ## CLI (`mcdk`, alias `mc3dk`)
 
-Install the SDK with one command, without cloning the repository:
+Install MCDK:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mininxd/MC3D-Remix-Android/main/install_sdk.sh | bash
 ```
 
-The installer copies or downloads the tools, definitions, and examples into an independent SDK directory. It reuses a compatible Python runtime or installs a private one on supported x86_64/ARM64 Linux and macOS systems. Termux can install its Python package through `pkg`. Windows users can run the installer in WSL.
+Installation finishes by showing the command help. Type `mcdk init` for interactive setup. Run `mcdk` or `mcdk -h` to show help again, and use `mcdk <command> -h` for a specific command.
 
 The one-line command executes the downloaded installer. To inspect it first, [read it on GitHub](https://github.com/mininxd/MC3D-Remix-Android/blob/main/install_sdk.sh), or download with `curl -fL https://raw.githubusercontent.com/mininxd/MC3D-Remix-Android/main/install_sdk.sh -o install_sdk.sh` before running `bash install_sdk.sh`.
 
-Python is an internal runtime, not something you need to invoke yourself. The default install does not require Git, pip, a compiler, or administrator access. It needs a Bash shell and curl or wget; installing a private runtime also needs tar and sha256sum or shasum. TypeScript authors still need Node.js and npm for TypeScriptToLua.
+Supported terminals are Bash on Linux, macOS, and Termux, or WSL on Windows. Downloads need curl or wget. The installer uses an existing Python 3.10+ runtime or installs one on supported x86_64/ARM64 Linux/macOS and Termux systems. Private-runtime installation also needs tar and sha256sum or shasum. TypeScript authoring requires Node.js and npm for TypeScriptToLua.
 
-The installer places both `mcdk` and `mc3dk` in the command directory. These are equivalent executable commands, not shell-specific aliases. Run `mcdk init` to scaffold a mod:
+The alias `mc3dk` accepts the same commands. Start a project with:
 
 ```bash
-# Interactive init (generates metadata.json + main.lua or main.ts)
 mcdk init
-
-# Non-interactive Lua mod
-mcdk init "My Mod" --lua --author "Your Name" -y
-
-# Non-interactive TypeScript mod (compiles to main.lua on build)
-mcdk init "My TS Mod" --ts --author "Your Name" -y
-
-# Convert Wavefront .obj (+ .mtl) into native MC3 ASCII .mesh (version: 1.10)
-mcdk convert-obj collectibles.obj -o collectibles.mesh
-
-# Validate metadata.json, entry script, icon.png, .mesh headers, and relative paths
-mcdk validate "my mod"
-
-# Compile TypeScript (if main.ts present), auto-convert .obj -> .mesh, validate, and package .zip
-mcdk build "my mod" -o dist/my-mod.zip
 ```
 
-For example, `mc3dk build "my mod"` runs the same packaging command.
+Setup asks for the mod name, version, description, author, language, and project folder. Inside the resulting project folder:
+
+```bash
+mcdk validate .
+mcdk build .
+```
+
+TypeScript projects need `npm install` in the project folder before packaging. To convert a mesh separately, use `mcdk convert-obj model.obj -o model.mesh`.
 
 `mcdk build` options:
 - `-o, --output <path>`: Output `.zip` path (defaults to `dist/<slug>.zip`).

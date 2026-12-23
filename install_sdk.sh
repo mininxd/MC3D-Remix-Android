@@ -21,10 +21,7 @@ usage() {
   cat <<'HELP'
 Usage: bash install_sdk.sh [options]
 
-Installs MCDK as mcdk, with mc3dk as an equivalent command alias.
-No Git clone is required.
-A compatible Python is reused, or a private runtime is downloaded on
-supported Linux/macOS systems. Termux can install Python through pkg.
+Install MCDK (commands: mcdk, mc3dk).
 
 Options:
   --dir, --prefix <directory>  Launcher directory (default: ~/.local/bin,
@@ -75,7 +72,6 @@ remove_owned_launcher() {
   [[ "$launcher" == /* && -f "$launcher" && ! -L "$launcher" ]] || return 0
   if grep -Fxq "SDK_HOME=$(printf '%q' "$SDK_HOME")" "$launcher" && grep -Eq '^# (MCDK|MC3DR) SDK launcher$' "$launcher"; then
     rm -f -- "$launcher"
-    printf 'Removed launcher: %s\n' "$launcher"
   fi
 }
 
@@ -95,7 +91,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
     fi
   done
   rm -rf -- "$SDK_HOME"
-  printf 'Removed managed SDK: %s\n' "$SDK_HOME"
+  printf 'MCDK uninstalled.\n'
   exit 0
 fi
 
@@ -132,6 +128,12 @@ download() {
   fi
 }
 
+install_runtime() {
+  if "$@" </dev/null >"$WORK_DIR/runtime-install.log" 2>&1; then return 0; fi
+  cat "$WORK_DIR/runtime-install.log" >&2
+  die "Could not install the required runtime"
+}
+
 usable_python() {
   "$1" -I -c 'import sys, zlib; raise SystemExit(sys.version_info < (3, 10))' >/dev/null 2>&1
 }
@@ -155,8 +157,7 @@ find_python() {
 install_python() {
   if [[ "${PREFIX:-}" == *com.termux* ]]; then
     command -v pkg >/dev/null 2>&1 || die "Termux needs its Python package to run the SDK"
-    printf 'Installing the Termux Python runtime…\n'
-    pkg install -y python
+    install_runtime pkg install -y python
     find_python
     [[ -n "$PYTHON_BIN" ]] || die "Termux Python 3.10 or newer could not be installed"
     return
@@ -192,7 +193,6 @@ install_python() {
     aarch64-apple-darwin) expected=9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1 ;;
   esac
   command -v tar >/dev/null 2>&1 || die "tar is needed to install a private Python runtime"
-  printf 'Downloading a private Python runtime for the SDK…\n'
   download "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-$target.tar.gz" "$WORK_DIR/uv.tar.gz"
   if command -v sha256sum >/dev/null 2>&1; then
     actual="$(sha256sum "$WORK_DIR/uv.tar.gz")"
@@ -207,7 +207,7 @@ install_python() {
   [[ -x "$uv" ]] || die "The downloaded runtime helper is missing"
   export UV_PYTHON_INSTALL_DIR="$SDK_HOME/runtime/python"
   export UV_CACHE_DIR="$SDK_HOME/runtime/cache"
-  "$uv" python install --no-config --no-bin 3.12
+  install_runtime "$uv" python install --no-config --no-bin 3.12
   PYTHON_BIN="$("$uv" python find --no-config --managed-python --no-python-downloads 3.12)"
   usable_python "$PYTHON_BIN" || die "The private Python runtime could not start"
 }
@@ -235,9 +235,6 @@ if [[ -z "$SOURCE_SDK" ]]; then
   [[ "$SDK_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || die "Invalid GitHub revision"
   download "https://api.github.com/repos/mininxd/MC3D-Remix-Android/commits/$SDK_REF" "$WORK_DIR/revision.json"
   SDK_REF="$("$PYTHON_BIN" -I -c 'import json, re, sys; value = json.load(open(sys.argv[1]))["sha"]; assert re.fullmatch(r"[0-9a-f]{40}", value); print(value)' "$WORK_DIR/revision.json")"
-  printf 'Downloading SDK files from revision %s…\n' "$SDK_REF"
-else
-  printf 'Copying the SDK into its own installation directory…\n'
 fi
 
 for file in "${FILES[@]}"; do
@@ -280,9 +277,8 @@ if [[ -f "$SDK_HOME/.mc3dr-sdk-launcher" ]]; then
   if [[ "$(basename "$previous_launcher")" == mc3dr ]]; then remove_owned_launcher "$previous_launcher"; fi
 fi
 
-printf '\nInstalled mcdk: %s\nAlias mc3dk: %s\nSDK files: %s\n' "$BIN_DIR/mcdk" "$BIN_DIR/mc3dk" "$SDK_HOME"
-printf 'No Git checkout or Python commands are needed to use the installed SDK.\n'
+"$BIN_DIR/mcdk" -h
 case ":$PATH:" in
-  *":$BIN_DIR:"*) printf 'Ready: mcdk init "My Mod" --lua\n' ;;
-  *) printf 'Add the command directory to your shell profile:\n  export PATH=%q:"$PATH"\n' "$BIN_DIR" ;;
+  *":$BIN_DIR:"*) ;;
+  *) printf '\nAdd mcdk to your PATH:\n  export PATH=%q:"$PATH"\n' "$BIN_DIR" ;;
 esac

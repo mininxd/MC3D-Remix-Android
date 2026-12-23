@@ -16,22 +16,23 @@ Run this one-line installer from GitHub:
 curl -fsSL https://raw.githubusercontent.com/mininxd/MC3D-Remix-Android/main/install_sdk.sh | bash
 ```
 
-This downloads and executes the project’s installer. No Git clone is required. Read the [installation guide](/docs/installation) for supported systems, PATH setup, updates, and the optional download-before-running method.
+This downloads and executes the project’s installer. Read the [installation guide](/docs/installation) for supported systems, PATH setup, updates, and the optional download-before-running method.
 
 ## Start with a working mod
 
-1. [Install the SDK](/docs/installation), with no Git clone or manual Python setup on supported systems.
+1. [Install the SDK](/docs/installation).
 2. [Create your first mod](/docs/first-mod), then package and import it.
 3. Learn the [lifecycle and sandbox](/docs/lifecycle) before adding gameplay logic.
 
-Once the CLI is installed, the shortest Lua workflow is:
+Type `mcdk init` for interactive setup:
 
 ```bash
-mcdk init "My Mod" --lua --folder my-mod --author "Your Name" -y
-mcdk build my-mod -o dist/my-mod.zip
+mcdk init
 ```
 
-Import the resulting ZIP through **MC3DR Mods** on your Android device. No example mods are bundled inside the APK.
+Choose your mod’s name, language, and project folder when prompted. Use `mcdk` to show the available commands, or `mcdk build -h` for packaging options.
+
+After packaging your mod, import the ZIP through **MC3DR Mods** on your Android device. No example mods are bundled inside the APK.
 
 ## What a mod contains
 

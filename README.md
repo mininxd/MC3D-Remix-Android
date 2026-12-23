@@ -54,19 +54,19 @@ Installing MC3D Remix creates **two launcher icons** on your device:
 - **MC3D Remix** — launches the game.
 - **MC3DR Mods** — standalone Miuix mod manager to import `.zip` mods, toggle them on/off, delete mods, and launch the game (with no Main Menu clutter).
 
-No mods are bundled inside the APK. Install the SDK without cloning this repository or running Python commands yourself:
+No mods are bundled inside the APK. Install MCDK:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mininxd/MC3D-Remix-Android/main/install_sdk.sh | bash
 ```
 
-The installer provides **`mcdk`** and its executable alias **`mc3dk`**, keeps the SDK files in their own directory, and arranges a compatible Python runtime on supported systems. Then run `mcdk init` to scaffold a **Lua 5.4** or **TypeScript** mod (TypeScript compiles ahead-of-time to `main.lua`; TypeScript authoring additionally requires Node.js and npm):
+Type `mcdk init` for interactive setup:
 
 ```bash
-mcdk init "My Mod" --lua   # metadata.json + main.lua
-mcdk init "My Mod" --ts    # metadata.json + main.ts + tsconfig.json
-mcdk build "my mod"       # validates & builds installable .zip
+mcdk init
 ```
+
+The setup asks for your mod’s name, language, and project folder. Run `mcdk` to see help, or `mcdk build -h` for packaging options. `mc3dk` is an alias for the same command. TypeScript authoring additionally requires Node.js and npm.
 
 ```json
 {

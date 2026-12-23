@@ -11,13 +11,13 @@ This walkthrough creates a small menu greeting. It does not change game data or 
 After [installing the CLI](/docs/installation), run:
 
 ```bash
-mcdk init "My First Mod" --lua --folder my-first-mod --author "Your Name" -y
+mcdk init
 ```
 
-`--folder` makes the output directory explicit. Without it, the CLI derives a lowercase folder name from the display name and preserves spaces.
+Follow the interactive prompts. For this walkthrough, choose **Hello World** as the name, **Lua** as the language, and **hello-world** as the project folder. Enter your own author name and description.
 
 ```text
-my-first-mod/
+hello-world/
   metadata.json
   main.lua
   override/
@@ -25,12 +25,12 @@ my-first-mod/
 
 ## Check the manifest
 
-Open `my-first-mod/metadata.json`. The scaffold writes the required fields and points the runtime at `main.lua`:
+Open `hello-world/metadata.json`. The scaffold writes the values you entered and points the runtime at `main.lua`. For example:
 
 ```json
 {
-  "mod_name": "My First Mod",
-  "description": "A custom mod for MC3D Remix Android.",
+  "mod_name": "Hello World",
+  "description": "Adds a greeting button to the Main Menu.",
   "author": "Your Name",
   "version": "1.0.0",
   "entry": "main.lua"
@@ -67,15 +67,15 @@ Register the button once while the script loads. Registering it on every tick wo
 From the parent directory:
 
 ```bash
-mcdk validate my-first-mod
-mcdk build my-first-mod -o dist/my-first-mod.zip
+mcdk validate hello-world
+mcdk build hello-world -o dist/hello-world.zip
 ```
 
 Read warnings as well as errors. If `luac` is unavailable, validation skips its optional Lua syntax check; a valid manifest alone does not prove that a script will run successfully in the game.
 
 ## Import on Android
 
-1. Transfer `dist/my-first-mod.zip` to your Android device.
+1. Transfer `dist/hello-world.zip` to your Android device.
 2. Open **MC3DR Mods**. Depending on the installed release, the entry is provided through a launcher icon or the game’s title-screen card.
 3. Choose **Import Mod (.zip)** and select the ZIP.
 4. Enable the imported mod and choose **Save & Launch**.

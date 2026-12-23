@@ -4,7 +4,7 @@ description: Scaffold projects, convert OBJ assets, validate mod folders, and bu
 section: sdk
 ---
 
-The installed `mcdk` command runs the SDK tools for you. `mc3dk` is an equivalent executable alias: use either name with the same subcommands. No repository checkout or manual Python command is required. Run `mcdk --help` or append `--help` to a subcommand for its options.
+Run `mcdk` to show help. `mcdk -h` and `mcdk --help` show the same help; append `-h` to a subcommand for its options, such as `mcdk build -h`. The alias `mc3dk` accepts the same commands.
 
 ## sdk-path
 
@@ -17,20 +17,21 @@ Prints the installed SDK directory, containing its editor definitions and exampl
 ## init
 
 ```bash
-mcdk init "My Mod" --lua --folder my-mod --author "Your Name" -y
-mcdk init "My TS Mod" --ts --folder my-ts-mod --author "Your Name" -y
+mcdk init
 ```
+
+Starts interactive setup for the mod name, version, description, author, language, and project folder. Use the options below when you want to supply those values directly or automate setup.
 
 | Option | Behavior |
 | --- | --- |
-| Positional name | Mod display name; otherwise derived from the output directory. |
+| Positional name | Mod display name; otherwise prompted during interactive setup. Non-interactive setup derives it from the output directory. |
 | `--lua` / `--ts` | Select a Lua or TypeScript scaffold. |
 | `--lang lua` / `--lang ts` | Alternative language selection. |
 | `--author` | Author attribution; defaults to `-`. |
 | `--version` | Manifest version; defaults to `1.0.0`. |
 | `--description` | Short manifest description. |
 | `--out` | Output parent directory; defaults to the current directory. |
-| `--folder` | Explicit output folder name. |
+| `--folder` | Project folder name; otherwise prompted during interactive setup, with the lowercase mod name as the default. |
 | `--in-place` | Write directly inside `--out` instead of a new child folder. |
 | `-y`, `--yes` | Accept defaults without interactive prompts. |
 | `--force` | Allow overwriting an existing scaffold. Use with care. |

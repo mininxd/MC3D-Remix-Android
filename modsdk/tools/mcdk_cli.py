@@ -25,18 +25,21 @@ def sanitize_folder(name: str) -> str:
 def prompt_value(label: str, default: str, non_interactive: bool) -> str:
     if non_interactive or not sys.stdin.isatty():
         return default
-    raw = input(f"{label} ({default}): ").strip()
+    hint = f" [{default}]" if default else ""
+    raw = input(f"{label}{hint}: ").strip()
     return raw if raw else default
 
 
 def cmd_init(args: argparse.Namespace) -> int:
     cwd_name = pathlib.Path(args.out).resolve().name
-    default_name = args.name or ("My Mod" if cwd_name in {"", "/"} else cwd_name.replace("-", " ").title())
-
-    name = prompt_value("mod_name", default_name, args.yes) if not args.name else args.name
-    version = prompt_value("version", args.version, args.yes) if not args.yes else args.version
-    description = prompt_value("description", args.description, args.yes) if not args.yes else args.description
-    author = prompt_value("author", args.author, args.yes) if not args.yes else args.author
+    default_name = "mod" if cwd_name in {"", "/"} else cwd_name.replace("-", " ").title()
+    interactive = not args.yes and sys.stdin.isatty()
+    name = args.name or ("" if interactive else default_name)
+    while not name:
+        name = prompt_value("Mod name", "", False)
+    version = prompt_value("Version", args.version, args.yes)
+    description = prompt_value("Description", args.description, args.yes)
+    author = prompt_value("Author", args.author, args.yes)
 
     lang = args.lang
     if args.ts:
@@ -44,13 +47,13 @@ def cmd_init(args: argparse.Namespace) -> int:
     elif args.lua:
         lang = "lua"
     elif not lang:
-        ans = prompt_value("language [lua/ts]", "lua", args.yes).lower()
+        ans = prompt_value("Language (lua/ts)", "lua", args.yes).lower()
         lang = "ts" if ans in {"ts", "typescript"} else "lua"
 
     if args.in_place:
         target = pathlib.Path(args.out).resolve()
     else:
-        folder = sanitize_folder(args.folder or name.lower())
+        folder = sanitize_folder(args.folder or prompt_value("Project folder", name.lower(), args.yes))
         target = pathlib.Path(args.out).resolve() / folder
 
     if (target / "metadata.json").exists() and not args.force:
@@ -214,14 +217,12 @@ def cmd_sdk_path(_args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="mcdk",
-        description="MCDK: MC3D Remix Android Modding SDK (alias: mc3dk)",
+        description="Create and package mods for MC3D Remix.",
+        epilog='Type "mcdk init" for interactive setup. Use "mcdk <command> -h" for command help.',
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", title="commands")
 
-    p_path = sub.add_parser("sdk-path", help="Print the installed SDK directory (definitions and examples)")
-    p_path.set_defaults(func=cmd_sdk_path)
-
-    p_init = sub.add_parser("init", help="Initialize a new mod project (metadata.json + main.lua or main.ts)")
+    p_init = sub.add_parser("init", help="Create a mod with interactive setup")
     p_init.add_argument("name", nargs="?", default="", help="Mod display name")
     p_init.add_argument("--author", default="-", help="Author name")
     p_init.add_argument("--version", default="1.0.0", help="Mod version")
@@ -256,7 +257,13 @@ def main() -> int:
     p_conv.add_argument("--center", action="store_true", help="Center mesh vertices around bounding box origin")
     p_conv.set_defaults(func=cmd_convert_obj)
 
+    p_path = sub.add_parser("sdk-path", help="Show the SDK directory")
+    p_path.set_defaults(func=cmd_sdk_path)
+
     args = parser.parse_args()
+    if args.command is None:
+        parser.print_help()
+        return 0
     return args.func(args)
 
 
