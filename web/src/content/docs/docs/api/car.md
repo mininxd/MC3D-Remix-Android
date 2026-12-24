@@ -33,7 +33,33 @@ if mc3.world.in_gameplay() then
 end
 ```
 
+## Airborne controls (SDK 1.1)
+
+Call these functions from a `tick` handler. `mc3.car.weight_transfer_held()` reads the latest mapped input after touch, keyboard, controller and overlay processing. Automatic Weight Transfer on bikes counts as a press.
+
+`mc3.car.get_air_state()` returns `nil` outside active offline driving, during replays and race staging, or when physics data is unavailable. Otherwise it returns:
+
+- `vehicle_id`: an identifier for this vehicle instance. Clear pending rewards when it changes or the state becomes unavailable.
+- `airborne`: `true` when no wheel has contact. A wheelie still counts as grounded.
+- `dt`: elapsed simulation time in seconds.
+- `up_y`: the vertical component of the vehicle’s up vector, from −1 (inverted) to 1 (upright).
+
+`mc3.car.spin_airborne(degrees_per_second)` turns the vehicle around the world’s vertical axis for one airborne tick. The rate is clamped to ±1440°/s. It returns `true` on success. Stop calling it to stop adding rotation.
+
+```lua
+mc3.on("tick", function()
+    local state = mc3.car.get_air_state()
+    if state and state.airborne and mc3.car.weight_transfer_held() then
+        mc3.car.spin_airborne(720)
+    end
+end)
+```
+
 ## Nitrous
+
+### mc3.car.add_nos
+
+`mc3.car.add_nos(count)` accepts an integer and returns the number of bottles granted. Call it once on landing to award a jump. It increases the current vehicle’s live maximum and capacity only as needed, up to 10 bottles in total, and leaves saved upgrades unchanged. It returns `0` for nonpositive requests, full inventory, missing nitro data, or calls outside active offline driving ticks.
 
 ### mc3.car.refill_nos
 

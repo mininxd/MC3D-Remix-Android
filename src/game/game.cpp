@@ -1976,6 +1976,7 @@ X86_FUNC(sub_0020B6F0) {
         X86_MEM32(0x004B2D6Cu) = saved_ts_bits;
     }
     UpdateSpecialRechargeForDifficulty(base);
+    game::UpdateTouchTelemetry();
     if (game::mods::HasEventListeners("tick")) {
         game::mods::lua::ScopedGuestTickCtx tick_ctx(&ctx, base);
         game::mods::FireEvent("tick");

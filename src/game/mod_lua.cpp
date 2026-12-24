@@ -522,6 +522,57 @@ int LuaCarSetSpecialFill(lua_State* L) {
     return 1;
 }
 
+int LuaCarWeightTransferHeld(lua_State* L) {
+    bool held = false;
+#ifndef MC3DR_MOD_HOST_TEST
+    held = tl_guest_ctx && !host::IsAdvancedOptionsOpen() &&
+           game::Telemetry().weight_transfer_held.load(std::memory_order_relaxed);
+#endif
+    lua_pushboolean(L, held);
+    return 1;
+}
+
+int LuaCarGetAirState(lua_State* L) {
+#ifndef MC3DR_MOD_HOST_TEST
+    game::cheats::AirState state;
+    if (tl_guest_ctx && !host::IsAdvancedOptionsOpen() && game::cheats::GetPlayerAirState(state)) {
+        lua_createtable(L, 0, 4);
+        lua_pushinteger(L, state.vehicle_id); lua_setfield(L, -2, "vehicle_id");
+        lua_pushboolean(L, state.airborne);   lua_setfield(L, -2, "airborne");
+        lua_pushnumber(L, state.dt);          lua_setfield(L, -2, "dt");
+        lua_pushnumber(L, state.up_y);        lua_setfield(L, -2, "up_y");
+        return 1;
+    }
+#endif
+    lua_pushnil(L);
+    return 1;
+}
+
+int LuaCarSpinAirborne(lua_State* L) {
+    const float rate = static_cast<float>(luaL_checknumber(L, 1));
+    bool applied = false;
+#ifndef MC3DR_MOD_HOST_TEST
+    applied = tl_guest_ctx && !host::IsAdvancedOptionsOpen() &&
+              game::cheats::SpinAirborne(*tl_guest_ctx, tl_guest_base, rate);
+#else
+    (void)rate;
+#endif
+    lua_pushboolean(L, applied);
+    return 1;
+}
+
+int LuaCarAddNos(lua_State* L) {
+    const auto count = std::clamp<lua_Integer>(luaL_checkinteger(L, 1), 0, 10);
+    int added = 0;
+#ifndef MC3DR_MOD_HOST_TEST
+    if (tl_guest_ctx && !host::IsAdvancedOptionsOpen()) added = game::cheats::AddPlayerNos(static_cast<int>(count));
+#else
+    (void)count;
+#endif
+    lua_pushinteger(L, added);
+    return 1;
+}
+
 int LuaCarRefillNos(lua_State* L) {
 #ifndef MC3DR_MOD_HOST_TEST
     const uint32_t player = GetPlayerCarVa();
@@ -926,7 +977,7 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
 
     // mc3 SDK namespace
     lua_newtable(L);
-    lua_pushliteral(L, "1.0");
+    lua_pushliteral(L, "1.1");
     lua_setfield(L, -2, "version");
     PushCtxFn(L, LuaLog, ctx);   lua_setfield(L, -2, "log");
     PushCtxFn(L, LuaWarn, ctx);  lua_setfield(L, -2, "warn");
@@ -960,6 +1011,10 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
 
     // mc3.car
     lua_newtable(L);
+    lua_pushcfunction(L, LuaCarWeightTransferHeld); lua_setfield(L, -2, "weight_transfer_held");
+    lua_pushcfunction(L, LuaCarGetAirState);        lua_setfield(L, -2, "get_air_state");
+    lua_pushcfunction(L, LuaCarSpinAirborne);       lua_setfield(L, -2, "spin_airborne");
+    lua_pushcfunction(L, LuaCarAddNos);             lua_setfield(L, -2, "add_nos");
     PushCtxFn(L, LuaCarSetSpecialMult, ctx);     lua_setfield(L, -2, "set_special_recharge_mult");
     PushCtxFn(L, LuaCarSetAiRatioMult, ctx);     lua_setfield(L, -2, "set_ai_ratio_mult");
     PushCtxFn(L, LuaCarSetRubberbandMult, ctx);  lua_setfield(L, -2, "set_rubberband_mult");

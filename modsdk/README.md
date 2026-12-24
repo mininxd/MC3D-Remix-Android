@@ -139,7 +139,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"1.0"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"1.1"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -189,6 +189,10 @@ Events:
 | `mc3.car.get_player_pos()` | `Vec3 \| nil` (`{x, y, z}`) | Current player vehicle world position, or `nil` when not driving. |
 | `mc3.car.get_special_fill()` | `number \| nil` | Active Zone/Agro/Roar fill ratio (`0.0..1.0`), or `nil` when unavailable. |
 | `mc3.car.set_special_fill(value)` | `boolean` | Sets special meter fill (`0.0..1.0`). Returns `true` if written. |
+| `mc3.car.weight_transfer_held()` | `boolean` | Latest mapped Weight Transfer input during `tick`, including touch and automatic bike input. |
+| `mc3.car.get_air_state()` | `table \| nil` | Offline driving ticks: `{vehicle_id, airborne, dt, up_y}`. `dt` is in seconds; `up_y` is 1 when upright. Reset jump tracking on `nil` or vehicle change. |
+| `mc3.car.spin_airborne(degrees_per_second)` | `boolean` | Applies one offline airborne tick of yaw, clamped to ±1440°/s. |
+| `mc3.car.add_nos(count)` | `integer` | Offline driving ticks: returns bottles actually granted, raising live capacity as needed up to 10 total. Leaves saved upgrades alone. |
 | `mc3.car.refill_nos()` | `boolean` | Refills player vehicle Nitrous bottles back to equipped max capacity. |
 | `mc3.car.is_bike()` | `boolean` | Returns `true` if the active player vehicle is a Chopper or Sport Bike. |
 | `mc3.car.get_nos()` | `integer \| nil, integer \| nil` | Returns `(current_bottles, max_bottles)`, or `nil, nil` when unavailable. |

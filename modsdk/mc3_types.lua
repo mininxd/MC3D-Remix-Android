@@ -83,8 +83,32 @@ function mc3.ui.banner(title, subtitle, duration_sec, title_argb, sub_argb) end
 ---@return boolean shown
 function mc3.ui.collectible_splash(count_or_text, total) end
 
+---@class mc3.AirState
+---@field vehicle_id integer Opaque ID for the current vehicle instance.
+---@field airborne boolean True while all wheels are out of contact.
+---@field dt number Simulation seconds this tick.
+---@field up_y number Vertical component of the vehicle up vector (1 = upright).
+
 ---@class mc3.car
 mc3.car = {}
+
+--- Reads the latest mapped Weight Transfer input during tick.
+---@return boolean
+function mc3.car.weight_transfer_held() end
+
+--- Available during offline driving ticks.
+---@return mc3.AirState|nil
+function mc3.car.get_air_state() end
+
+--- Adds yaw for this airborne tick only. Clamped to ±1440 degrees per second.
+---@param degrees_per_second number
+---@return boolean applied
+function mc3.car.spin_airborne(degrees_per_second) end
+
+--- Adds bottles during offline driving, raising live capacity as needed up to 10 total.
+---@param count integer
+---@return integer added
+function mc3.car.add_nos(count) end
 
 --- Returns the player car world position {x, y, z}, or nil if not driving.
 ---@return mc3.Vec3|nil
@@ -246,7 +270,7 @@ function mc3.mem.write_f32(va, val) end
 ---| '"race_start"'
 
 ---@class mc3
----@field version string SDK version string (e.g. "1.0").
+---@field version string SDK version string (e.g. "1.1").
 mc3 = {}
 
 --- Logs an informational message tagged with the mod's folder name.

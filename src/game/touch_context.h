@@ -46,6 +46,7 @@ struct RemapSlot {
 };
 
 struct TouchTelemetry {
+    std::atomic<bool> weight_transfer_held{false};
     std::atomic<uint8_t> ui_context{static_cast<uint8_t>(UiContext::Loading)};
     std::atomic<bool> has_nos{false};        // player car has NOS purchased (max_nos > 0)
     std::atomic<bool> has_hydraulics{false}; // player car has hydraulics installed ([vehHydraulics + 0x0C] != 0)

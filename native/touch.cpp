@@ -3225,6 +3225,24 @@ void ApplyRemappedAction(input::Pad& pad, game::GameAction act, int dir_sign, in
     ApplyFallbackPress(pad, fallback_press);
 }
 
+bool WeightTransferHeld(const input::Pad& pad) {
+    // Build the same button/chord or stick direction that a touch press would send.
+    input::Pad binding{};
+    ApplyRemappedAction(binding, game::GameAction::WeightTransfer, 0, kAnalogB);
+    if ((pad.buttons & binding.buttons) != binding.buttons) return false;
+    bool matched = binding.buttons != 0;
+    for (int i = 0; i < 8; ++i) {
+        if (!binding.analog[i]) continue;
+        if (pad.analog[i] <= 0x40) return false;
+        matched = true;
+    }
+    auto held = [](int16_t value, int16_t direction) {
+        return direction > 0 ? value > 16000 : direction < 0 && value < -16000;
+    };
+    return matched || held(pad.lx, binding.lx) || held(pad.ly, binding.ly) ||
+           held(pad.rx, binding.rx) || held(pad.ry, binding.ry);
+}
+
 void ApplyRemappedSteer(input::Pad& pad, float steer_f) {
     if (std::fabs(steer_f) < 0.02f) return;
     const float clamped = std::clamp(steer_f, -1.0f, 1.0f);

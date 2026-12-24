@@ -309,6 +309,7 @@ Pad Poll(int port) {
                 p.analog[1] = 0;  // Suppress stray Back (B) immediately after closing overlay
             }
         }
+        game::Telemetry().weight_transfer_held.store(touch::WeightTransferHeld(p), std::memory_order_relaxed);
     }
     return p;
 }

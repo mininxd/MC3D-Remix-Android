@@ -38,4 +38,14 @@ bool ProbeWorldGroundY(X86Context& ctx, uint8_t* base, float x, float z,
                        float top_y, float bot_y, float& out_y);
 void ApplyBikeNosBonusToCurrentPlayer();
 
+struct AirState {
+    uint32_t vehicle_id = 0;
+    bool airborne = false;
+    float dt = 0.0f;
+    float up_y = 0.0f;
+};
+bool GetPlayerAirState(AirState& state);
+bool SpinAirborne(X86Context& ctx, uint8_t* base, float degrees_per_second);
+int AddPlayerNos(int count);
+
 }  // namespace game::cheats

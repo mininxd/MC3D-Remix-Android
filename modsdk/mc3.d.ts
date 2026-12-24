@@ -60,7 +60,23 @@ declare namespace mc3 {
     function collectible_splash(countOrText: number | string, total?: number): boolean;
   }
 
+  interface AirState {
+    vehicle_id: number;
+    airborne: boolean;
+    /** Simulation time in seconds since the previous tick. */
+    dt: number;
+    /** Vertical component of the vehicle up vector (1 = upright). */
+    up_y: number;
+  }
+
   namespace car {
+    function weight_transfer_held(): boolean;
+    /** Available during offline driving ticks. */
+    function get_air_state(): AirState | undefined;
+    /** Yaw for this tick only, clamped to ±1440 degrees per second. */
+    function spin_airborne(degreesPerSecond: number): boolean;
+    /** Returns bottles actually added to this vehicle, up to 10 total. */
+    function add_nos(count: number): number;
     function get_player_pos(): Vec3 | undefined;
     function get_special_fill(): number | undefined;
     function set_special_fill(value: number): boolean;
