@@ -95,6 +95,11 @@ uint32_t KernelThunkAddress(uint32_t ordinal) { return kKernelThunkBase + ordina
 
 void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target) {
     ctx.last_icall = target;
+    // A live MC3 vtable contains 0x001C0404, four bytes into the generated
+    // function at 0x001C0400. That interior address skips its stack-frame
+    // setup and is not a valid host dispatch entry. Run the mapped function
+    // from its prologue while preserving the original target for diagnostics.
+    if (target == 0x001C0404u) target = 0x001C0400u;
     ICallSlot& slot = tl_icall_cache[(target ^ (target >> 10)) & (kICallCacheSize - 1u)];
     if (__builtin_expect(slot.target == target, 1)) {
         slot.fn(ctx, base);
