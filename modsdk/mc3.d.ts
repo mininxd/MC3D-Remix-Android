@@ -67,10 +67,19 @@ declare namespace mc3 {
     dt: number;
     /** Vertical component of the vehicle up vector (1 = upright). */
     up_y: number;
+    /** Integrated world-space rotation in radians since the last tracked tick. */
+    rotation_x: number;
+    rotation_y: number;
+    rotation_z: number;
+    nitro_active: boolean;
   }
 
   namespace car {
     function weight_transfer_held(): boolean;
+    /** Track this airborne tick and multiply native rotation while Weight Transfer is held (1..3). */
+    function scale_air_rotation(scale: number): boolean;
+    /** Attempt one free native nitro burst. Returns false if busy or denied. */
+    function try_reward_boost(): boolean;
     /** Available during offline driving ticks. */
     function get_air_state(): AirState | undefined;
     /** Yaw for this tick only, clamped to ±1440 degrees per second. */

@@ -55,6 +55,14 @@ mc3.on("tick", function()
 end)
 ```
 
+### Native rotation and boost rewards (SDK 1.2)
+
+Call `mc3.car.scale_air_rotation(1.75)` each airborne tick to speed up the existing rotation by 75% while Weight Transfer is held. A centered stick adds no commanded turn. The multiplier applies to the full physics rotation, including any existing tumble. It resets each tick and is clamped to `1..3`. The function returns `true` when tracking starts.
+
+On the following tick, `get_air_state()` includes `rotation_x`, `rotation_y` and `rotation_z`: signed world-axis increments in radians summed over tracked physics steps, or zero without tracking. Include the sample on touchdown. Use `2 * math.pi` radians per revolution.
+
+`mc3.car.try_reward_boost()` attempts one free native nitro burst. It returns `true` only when a burst starts. For consecutive boosts, wait while `get_air_state().nitro_active` is true and retry on a later tick. The player keeps their bottles, capacity and upgrades. Both calls require active offline driving.
+
 ## Nitrous
 
 ### mc3.car.add_nos

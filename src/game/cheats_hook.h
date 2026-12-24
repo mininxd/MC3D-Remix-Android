@@ -43,9 +43,14 @@ struct AirState {
     bool airborne = false;
     float dt = 0.0f;
     float up_y = 0.0f;
+    float rotation[3]{};
+    bool nitro_active = false;
 };
 bool GetPlayerAirState(AirState& state);
 bool SpinAirborne(X86Context& ctx, uint8_t* base, float degrees_per_second);
 int AddPlayerNos(int count);
+void BeginAirRotationTick();
+bool SetAirRotationScale(float scale);
+bool TryRewardBoost(X86Context& ctx, uint8_t* base);
 
 }  // namespace game::cheats

@@ -10,7 +10,7 @@ section: sdk
 mc3.version -- string
 ```
 
-The SDK runtime version string. The repository’s documented runtime value is `"1.1"`; read the installed value rather than hardcoding it into diagnostics. This is a property, not a function.
+The SDK runtime version string. The repository’s documented runtime value is `"1.2"`; read the installed value rather than hardcoding it into diagnostics. This is a property, not a function.
 
 ```lua
 mc3.log("SDK version", mc3.version)

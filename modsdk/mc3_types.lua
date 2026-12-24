@@ -88,6 +88,10 @@ function mc3.ui.collectible_splash(count_or_text, total) end
 ---@field airborne boolean True while all wheels are out of contact.
 ---@field dt number Simulation seconds this tick.
 ---@field up_y number Vertical component of the vehicle up vector (1 = upright).
+---@field rotation_x number Tracked world X rotation since last tick (radians).
+---@field rotation_y number Tracked world Y rotation since last tick (radians).
+---@field rotation_z number Tracked world Z rotation since last tick (radians).
+---@field nitro_active boolean Whether a nitro burst is in progress.
 
 ---@class mc3.car
 mc3.car = {}
@@ -95,6 +99,15 @@ mc3.car = {}
 --- Reads the latest mapped Weight Transfer input during tick.
 ---@return boolean
 function mc3.car.weight_transfer_held() end
+
+--- Track this airborne tick and scale native rotation while Weight Transfer is held.
+---@param scale number Clamped to 1..3.
+---@return boolean tracking
+function mc3.car.scale_air_rotation(scale) end
+
+--- Attempt one free native nitro burst without changing inventory.
+---@return boolean started
+function mc3.car.try_reward_boost() end
 
 --- Available during offline driving ticks.
 ---@return mc3.AirState|nil
@@ -270,7 +283,7 @@ function mc3.mem.write_f32(va, val) end
 ---| '"race_start"'
 
 ---@class mc3
----@field version string SDK version string (e.g. "1.1").
+---@field version string SDK version string (e.g. "1.2").
 mc3 = {}
 
 --- Logs an informational message tagged with the mod's folder name.

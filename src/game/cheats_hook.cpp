@@ -108,6 +108,8 @@ X86_EXTERN_FUNC(__imp__sub_002C1520);
 X86_EXTERN_FUNC(__imp__sub_002C79E0);
 X86_EXTERN_FUNC(__imp__sub_00344720);
 X86_EXTERN_FUNC(sub_00344350);
+X86_EXTERN_FUNC(__imp__sub_00344350);
+X86_EXTERN_FUNC(sub_00128E50);
 X86_EXTERN_FUNC(sub_002A37B0);
 X86_EXTERN_FUNC(__imp__sub_001923B0);
 X86_EXTERN_FUNC(__imp__sub_00292CD0);
@@ -6307,6 +6309,20 @@ void RestoreOnlineExtraRacersAfterMapDraw(uint32_t roam_mgr, uint32_t orig_count
     }
 }
 
+// Both rigid-body integrators pass a world-space axis-angle vector to 0x344350.
+// Keep input scaling out of stored angular velocity and momentum.
+struct AirRotationStep {
+    uint32_t ics = 0;
+    float scale = 1.0f;
+    float delta[3]{};
+};
+static thread_local AirRotationStep air_step, previous_air_step;
+
+void BeginAirRotationTick() {
+    previous_air_step = air_step;
+    air_step = {};
+}
+
 void OnFrameTick() {
     ResetCheatsOnSaveSwitch();
     ApplyUnlockFlags();
@@ -6556,6 +6572,34 @@ X86_FUNC(sub_00344720) {
     }
     game::cheats::ScopedLocalZoneTimescale scoped(game::cheats::IsLocalPlayerIcs(ctx.ecx));
     __imp__sub_00344720(ctx, base);
+}
+
+X86_FUNC(sub_00344350) {
+    auto& step = game::cheats::air_step;
+    if (!step.ics || ctx.ecx != step.ics) {
+        __imp__sub_00344350(ctx, base);
+        return;
+    }
+    const uint32_t axis = game::safe_mem::Read32(ctx.esp + 4u);
+    if (!game::safe_mem::CanAccess(axis, 12u)) {
+        __imp__sub_00344350(ctx, base);
+        return;
+    }
+    float original[3];
+    std::memcpy(original, base + axis, sizeof(original));
+    const float scale = game::Telemetry().weight_transfer_held.load(std::memory_order_relaxed) ? step.scale : 1.0f;
+    float delta[3];
+    for (int i = 0; i < 3; ++i) {
+        delta[i] = original[i] * scale;
+        if (!std::isfinite(delta[i])) {
+            __imp__sub_00344350(ctx, base);
+            return;
+        }
+    }
+    if (scale != 1.0f) std::memcpy(base + axis, delta, sizeof(delta));
+    __imp__sub_00344350(ctx, base);
+    if (scale != 1.0f) std::memcpy(base + axis, original, sizeof(original));
+    for (int i = 0; i < 3; ++i) step.delta[i] += delta[i];
 }
 
 // phCollider::ApplyForce (__thiscall void sub_002A4410(vec3* force, vec3* pos, float) [ret 0x0C]):
@@ -10205,6 +10249,11 @@ bool GetPlayerAirState(AirState& state) {
     const float dt = safe_mem::ReadF32(0x004B2D48u);
     if (!std::isfinite(up_y) || std::abs(up_y) > 1.01f || !(dt > 0.0f && dt <= 0.25f)) return false;
     state = {sim, airborne, dt, up_y};
+    if (previous_air_step.ics == ics) {
+        std::copy_n(previous_air_step.delta, 3, state.rotation);
+    }
+    const uint32_t nitro = safe_mem::Read32(sim + 0x180u);
+    state.nitro_active = nitro && safe_mem::Read8(nitro + 0x20u) != 0u;
     return true;
 }
 
@@ -10239,6 +10288,37 @@ bool SpinAirborne(X86Context& caller, uint8_t* base, float degrees_per_second) {
     X86_PUSH32(0u);
     sub_002A37B0(ctx, base);
     return true;
+}
+
+bool SetAirRotationScale(float scale) {
+    AirState state;
+    if (!std::isfinite(scale) || !GetPlayerAirState(state) || !state.airborne) return false;
+    const uint32_t collider = safe_mem::Read32(state.vehicle_id + 0x68u);
+    air_step.ics = safe_mem::Read32(collider + 0x10u);
+    air_step.scale = std::clamp(scale, 1.0f, 3.0f);
+    return air_step.ics != 0u;
+}
+
+bool TryRewardBoost(X86Context& caller, uint8_t* base) {
+    if (!base || caller.esp < 4224u) return false;
+    const uint32_t sim = LocalDrivingSim();
+    const uint32_t nitro = sim ? safe_mem::Read32(sim + 0x180u) : 0u;
+    if (!safe_mem::CanAccess(nitro, 0x28u) || safe_mem::Read8(nitro + 0x20u) ||
+        safe_mem::Read32(nitro + 8u) != safe_mem::Read32(sim + 4u) ||
+        !safe_mem::CanAccess(safe_mem::Read32(nitro + 4u), 2u)) return false;
+    const uint16_t current = kernel::R16(nitro + 0x12u);
+    if (current >= 0x7FFFu) return false;
+    X86Context ctx = caller;
+    ctx.esp = (ctx.esp - 128u) & ~0xFu;
+    if (!safe_mem::CanAccess(ctx.esp - 4096u, 4096u)) return false;
+    // The normal activation checks eligibility and consumes one bottle on success.
+    // Supply that bottle only for this call, including when activation is denied.
+    ctx.ecx = nitro;
+    X86_PUSH32(0u);
+    kernel::W16(nitro + 0x12u, current + 1u);
+    sub_00128E50(ctx, base);
+    kernel::W16(nitro + 0x12u, current);
+    return safe_mem::Read8(nitro + 0x20u) != 0u;
 }
 
 int AddPlayerNos(int count) {
