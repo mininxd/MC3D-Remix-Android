@@ -57,22 +57,18 @@ static float Dot(const float a[3], const float b[3]) {
 // A Lua tick adds rotation immediately, before the next physics step. Torque
 // and damping can then change the rate. Reconcile only the commanded component
 // for the two native integrators, leaving direct calls and other bodies alone.
-static bool AdjustIntegratedTurn(uint32_t esp, float delta[3]) {
+static bool AdjustIntegratedTurn(const X86Context& ctx, float delta[3]) {
     if (pose.control == AirControl::None || pose.ics != air_step.ics) return false;
-    const uint32_t ret = safe_mem::Read32(esp);
-    float dt;
-    if (ret == 0x003447B0u) {
-        dt = safe_mem::ReadF32(0x004B2D48u);
-    } else if (ret == 0x00344C08u) {
-        // 0x34496C reads [esp+0x50] before pushing the vector and return address.
-        dt = safe_mem::ReadF32(esp + 0x58u);
-    } else {
-        return false;
-    }
+    const auto ret = safe_mem::Read32(ctx.esp);
+    const float dt = RotationStepSeconds(ret, ctx, safe_mem::ReadF32(0x004B2D48u));
     if (!(dt > 0.0f && dt <= 0.25f)) return false;
     const float* axis = pose.control == AirControl::Spin ? kVertical : pose.right;
-    const float angle = Dot(axis, delta);
-    const float change = (pose.command.Target(angle / dt) - pose.added_rate) * dt - angle;
+    // The alternate step also includes a contact correction from ICS +0xC8.
+    // Leave it intact and adjust just the angular velocity term.
+    float omega[3];
+    std::memcpy(omega, kernel::HostPtr(pose.ics + 0x50u), sizeof(omega));
+    const float native = Dot(axis, omega);
+    const float change = (pose.command.Target(native) - native - pose.added_rate) * dt;
     if (!std::isfinite(change) || std::abs(change) < 1e-7f) return false;
     for (int i = 0; i < 3; ++i) delta[i] += axis[i] * change;
     return true;
@@ -109,7 +105,7 @@ X86_FUNC(sub_00344350) {
             return;
         }
     }
-    const bool changed = scale != 1.0f || game::mods::vehicle::AdjustIntegratedTurn(ctx.esp, delta);
+    const bool changed = scale != 1.0f || game::mods::vehicle::AdjustIntegratedTurn(ctx, delta);
     if (changed) std::memcpy(base + axis, delta, sizeof(delta));
     __imp__sub_00344350(ctx, base);
     if (changed) std::memcpy(base + axis, original, sizeof(original));
@@ -327,12 +323,14 @@ AirControl ControlAirRotation(X86Context& caller, uint8_t* base, float scale, fl
     const auto command = AirRate::FromInput(input, scale, minimum_dps, state.dt);
     const float added_rate = command.Target(rate) - rate;
     const float correction = added_rate * state.dt;
-    if (air_step.ics == pose.ics) air_step.scale = 1.0f;
+    // Include the immediate turn in the reported per-tick rotation as well.
+    const auto saved = air_step;
+    if (air_step.ics != pose.ics) air_step = {pose.ics};
+    air_step.scale = 1.0f;
     if (std::abs(correction) > 1e-6f && !Turn(caller, base, state.vehicle_id, axis, correction)) {
+        air_step = saved;
         return AirControl::None;
     }
-    air_step.ics = pose.ics;
-    air_step.scale = 1.0f;
     pose.command = command;
     pose.added_rate = added_rate;
     pose.control = spin ? AirControl::Spin : AirControl::Flip;

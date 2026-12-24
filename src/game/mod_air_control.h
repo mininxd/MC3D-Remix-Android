@@ -2,10 +2,24 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+
+#include "cpu/x86_context.h"
 
 namespace game::mods::vehicle {
 
 inline constexpr float kRadians = 0.01745329252f;
+
+// At 0x344A8A the alternate integrator overwrites its stack argument with
+// squared linear speed. The three multiplies at 0x344BC8..0x344BEC use XMM7.
+inline float RotationStepSeconds(uint32_t return_pc, const X86Context& ctx, float frame_dt) {
+    if (return_pc == 0x003447B0u) return frame_dt;
+    if (return_pc != 0x00344C08u) return 0.0f;
+    float dt;
+    std::memcpy(&dt, &ctx.xmm[7], sizeof(dt));
+    return dt;
+}
 
 struct AirRate {
     float direction, minimum, multiplier, limit;
