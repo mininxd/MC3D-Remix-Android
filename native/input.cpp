@@ -309,7 +309,16 @@ Pad Poll(int port) {
                 p.analog[1] = 0;  // Suppress stray Back (B) immediately after closing overlay
             }
         }
-        game::Telemetry().weight_transfer_held.store(touch::WeightTransferHeld(p), std::memory_order_relaxed);
+        auto& tel = game::Telemetry();
+        // Read the same steering channel as touch::ApplyRemappedSteer after overlay suppression.
+        const auto& slot = tel.bindings[static_cast<size_t>(game::GameAction::SteerAxis)];
+        const auto key = slot.dev.load(std::memory_order_relaxed) == 0x09u ? slot.key.load(std::memory_order_relaxed) : 0u;
+        auto axis = [](int16_t value) { return std::clamp(float(value) / 32767.0f, -1.0f, 1.0f); };
+        const float dpad = float((p.buttons >> 3) & 1u) - float((p.buttons >> 2) & 1u);
+        const float steer = key == 0x0Cu ? dpad : axis(key == 2u ? p.rx : p.lx);
+        tel.steer_axis.store(steer, std::memory_order_relaxed);
+        tel.lean_axis.store(axis(p.ly), std::memory_order_relaxed);
+        tel.weight_transfer_held.store(touch::WeightTransferHeld(p), std::memory_order_relaxed);
     }
     return p;
 }

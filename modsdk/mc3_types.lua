@@ -68,13 +68,23 @@ function mc3.ui.dialog(title, message) end
 ---@param message string Toast text.
 function mc3.ui.toast(message) end
 
---- Shows a Rockstar-style centered native MC3 HUD banner rendered with the game's bitmap HUD font.
+---@alias mc3.TextPosition 'left'|'center'|'right'|'Left'|'Center'|'Right'
+
+--- Show a gameplay HUD line. Send an empty message to clear this position.
+---@param message string
+---@param position? mc3.TextPosition Defaults to center.
+---@param duration_sec? number Seconds, 0.5..15 (default 2).
+---@param argb? integer Default 0xFFFFFFFF.
+function mc3.ui.text(message, position, duration_sec, argb) end
+
+--- Show a two-line banner using the game’s HUD font.
 ---@param title string Headline text.
 ---@param subtitle? string Secondary line below headline.
 ---@param duration_sec? number Duration in seconds (0.5..15.0, default 4.0).
 ---@param title_argb? integer ARGB hex color for title (default 0xFFF6C84C).
 ---@param sub_argb? integer ARGB hex color for subtitle (default 0xFFFFFFFF).
-function mc3.ui.banner(title, subtitle, duration_sec, title_argb, sub_argb) end
+---@param position? mc3.TextPosition Defaults to center.
+function mc3.ui.banner(title, subtitle, duration_sec, title_argb, sub_argb, position) end
 
 --- Triggers MC3's authentic hudSplashManager collectible splash (`splash_collectable`, slot 0x1D).
 --- Pass `(count, total)` to use the game's localized string, or pass a custom text string.
@@ -92,6 +102,11 @@ function mc3.ui.collectible_splash(count_or_text, total) end
 ---@field rotation_y number Tracked world Y rotation since last tick (radians).
 ---@field rotation_z number Tracked world Z rotation since last tick (radians).
 ---@field nitro_active boolean Whether a nitro burst is in progress.
+---@field steer number Mapped horizontal steering from left (-1) to right (+1).
+---@field lean number Left stick from down (-1) to up (+1).
+---@field spin_delta number Signed world yaw since the last sample, in radians.
+---@field flip_delta number Signed local pitch since the last sample, in radians.
+---@field air_time number Native airborne timer in seconds, zero on contact.
 
 ---@class mc3.car
 mc3.car = {}
@@ -99,6 +114,12 @@ mc3.car = {}
 --- Reads the latest mapped Weight Transfer input during tick.
 ---@return boolean
 function mc3.car.weight_transfer_held() end
+
+--- Hold Weight Transfer and steer for a spin or lean for a flip. Call once per offline tick.
+---@param scale number Multiplier, clamped to 1..3.
+---@param minimum_dps? number Full-stick base rate in degrees per second, 0..720 (default 360).
+---@return 'spin'|'flip'|nil mode
+function mc3.car.control_air_rotation(scale, minimum_dps) end
 
 --- Track this airborne tick and scale native rotation while Weight Transfer is held.
 ---@param scale number Clamped to 1..3.
@@ -283,7 +304,7 @@ function mc3.mem.write_f32(va, val) end
 ---| '"race_start"'
 
 ---@class mc3
----@field version string SDK version string (e.g. "1.2").
+---@field version string SDK version string (e.g. "1.3").
 mc3 = {}
 
 --- Logs an informational message tagged with the mod's folder name.

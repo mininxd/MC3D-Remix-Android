@@ -139,7 +139,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"1.2"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"1.3"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -177,7 +177,8 @@ Events:
 | `mc3.menu.add_button(label, callback)` | `boolean` | Appends a button on the native Main Menu right after **Options** (max `4` per mod, `16` total across all enabled mods). |
 | `mc3.ui.dialog(title, message?)` | `void` | Displays a native Android alert dialog with `title` and optional `message`. |
 | `mc3.ui.toast(message)` | `void` | Shows a short Android toast banner at screen bottom. |
-| `mc3.ui.banner(title, sub?, sec?, tCol?, sCol?)` | `void` | Displays a Rockstar-style centered native MC3 HUD banner during gameplay. |
+| `mc3.ui.text(message, position?, sec?, argb?)` | `void` | Gameplay text at `left`, `center` (default), or `right`. Defaults to 2 seconds and white. Empty text clears that position. |
+| `mc3.ui.banner(title, sub?, sec?, tCol?, sCol?, position?)` | `void` | Two lines in the same HUD position. The default is center. |
 | `mc3.ui.collectible_splash(count_or_text, total?)` | `boolean` | Triggers MC3's native `hudSplashManager` collectible splash (pass `(count, total)` for localized format, or a custom message). |
 
 ---
@@ -190,7 +191,8 @@ Events:
 | `mc3.car.get_special_fill()` | `number \| nil` | Active Zone/Agro/Roar fill ratio (`0.0..1.0`), or `nil` when unavailable. |
 | `mc3.car.set_special_fill(value)` | `boolean` | Sets special meter fill (`0.0..1.0`). Returns `true` if written. |
 | `mc3.car.weight_transfer_held()` | `boolean` | Latest mapped Weight Transfer input during `tick`, including touch and automatic bike input. |
-| `mc3.car.get_air_state()` | `table \| nil` | Offline driving ticks: `{vehicle_id, airborne, dt, up_y, rotation_x, rotation_y, rotation_z, nitro_active}`. `dt` is in seconds; `up_y` is 1 when upright. Reset jump tracking on `nil` or vehicle change. |
+| `mc3.car.get_air_state()` | `table \| nil` | Offline driving ticks: `{vehicle_id, airborne, dt, up_y, rotation_x, rotation_y, rotation_z, nitro_active, steer, lean, spin_delta, flip_delta, air_time}`. `dt` and `air_time` are seconds, `up_y` is 1 when upright. `steer` and `lean` range from -1 to 1. Read every tick for signed yaw and pitch deltas in radians, including touchdown. Reset jump tracking on `nil` or vehicle change. |
+| `mc3.car.control_air_rotation(scale, minimum_dps?)` | `"spin" \| "flip" \| nil` | SDK 1.3: hold Weight Transfer and steer left/right to spin or up/down to flip. Multiplies the larger of the native rate in that direction and the input-scaled minimum (360°/s at full input by default). Call once per offline tick. |
 | `mc3.car.scale_air_rotation(scale)` | `boolean` | Track one airborne tick. While Weight Transfer is held, multiply native rotation by `scale` (1–3). Next tick reports signed world-axis rotation in radians. |
 | `mc3.car.try_reward_boost()` | `boolean` | Start one free native nitro burst during offline driving. Retry later if busy or denied. Leaves bottles and upgrades unchanged. |
 | `mc3.car.spin_airborne(degrees_per_second)` | `boolean` | Applies one offline airborne tick of yaw, clamped to ±1440°/s. |

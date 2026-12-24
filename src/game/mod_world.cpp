@@ -49,10 +49,6 @@ void sub_000DE6A0(X86Context& ctx, uint8_t* base);  // modModel::ScalarDtor(flag
 void sub_000E8900(X86Context& ctx, uint8_t* base);  // modShader::modShader() (__thiscall, ret)
 void sub_000E32A0(X86Context& ctx, uint8_t* base);  // gfxPipeline::SetWorldMatrix(mat*) (cdecl, 1 arg)
 void sub_000DD550(X86Context& ctx, uint8_t* base);  // modModel::Draw(sc*, unk, bucket, arg4, lod) (__thiscall, ret 0x14)
-void sub_002BD910(X86Context& ctx, uint8_t* base);  // playerMgr::GetPlayer(idx) (__thiscall, ret 4)
-void sub_000EA750(X86Context& ctx, uint8_t* base);  // strStringTable::Find(key) (__thiscall, ret 4)
-void sub_000B4B10(X86Context& ctx, uint8_t* base);  // hudSplashManager::SetText(id, wchar_t16*) (__thiscall, ret 8)
-void sub_000B6330(X86Context& ctx, uint8_t* base);  // hudSplashManager::Show(id, unk0, unk1) (__thiscall, ret 0xC)
 void sub_00036F60(X86Context& ctx, uint8_t* base);  // fxParticles::Emit(count, pos*, baseVel*, velSpread*, col1*, col2*, life, groundY, scale) (cdecl)
 }
 
@@ -111,8 +107,6 @@ std::vector<uint32_t> g_pending_free_models;
 uint32_t g_next_mesh_id = 1;
 uint32_t g_next_inst_id = 1;
 std::atomic<uint32_t> g_visible_count{0};
-std::atomic<int32_t> g_bike_nos_bonus{0};
-NativeBannerState g_banner;
 
 // Guest scratch objects initialized once on render thread.
 struct GuestRenderCtx {
@@ -121,7 +115,7 @@ struct GuestRenderCtx {
     uint32_t world_mtx_va = 0;     // 64 bytes
     uint32_t shader_ctn_va = 0;    // 8 bytes: { count_or_0, ptr_array_va }
     uint32_t shader_ptrs_va = 0;   // kMaxBuckets * 4 bytes
-    uint32_t fx_scratch_va = 0;    // 768 bytes for particle arrays + UTF-16 splash string
+    uint32_t fx_scratch_va = 0;    // guest storage for particle parameters
     std::array<uint32_t, kMaxBuckets> shader_va{};
     uint32_t last_none_tex = 0;
 };
@@ -767,16 +761,6 @@ uint32_t EnsureFxScratch(X86Context& ctx, uint8_t* base) {
     return g_guest.fx_scratch_va;
 }
 
-std::u16string Utf8AsciiToUtf16(const std::string& s, size_t max_chars) {
-    std::u16string out;
-    out.reserve(std::min(s.size(), max_chars));
-    for (size_t i = 0; i < s.size() && out.size() < max_chars; ++i) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        out.push_back(static_cast<char16_t>(c < 0x80u ? c : '?'));
-    }
-    return out;
-}
-
 struct ScopedGuestCallRegs {
     X86Context& ctx;
     uint32_t eax, ebx, ecx, edx, esi, edi, ebp, esp;
@@ -937,156 +921,10 @@ void ClearAll() {
     g_meshes.clear();
     g_path_to_id.clear();
     g_visible_count.store(0, std::memory_order_relaxed);
-    g_bike_nos_bonus.store(0, std::memory_order_relaxed);
-    g_banner = NativeBannerState{};
 }
 
 bool HasVisibleInstances() {
     return g_visible_count.load(std::memory_order_relaxed) > 0u;
-}
-
-void SetBikeNosBonus(int32_t bonus) {
-    g_bike_nos_bonus.store(std::clamp(bonus, 0, 10), std::memory_order_relaxed);
-}
-
-int32_t BikeNosBonus() {
-    return g_bike_nos_bonus.load(std::memory_order_relaxed);
-}
-
-void ShowNativeBanner(const std::string& title, const std::string& subtitle,
-                      float duration_sec, uint32_t title_argb, uint32_t sub_argb) {
-    const uint64_t now_ms = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count());
-    const uint64_t dur_ms = static_cast<uint64_t>(std::clamp(duration_sec, 0.5f, 15.0f) * 1000.0f);
-    std::lock_guard<std::mutex> lk(g_mu);
-    g_banner.title = title;
-    g_banner.subtitle = subtitle;
-    g_banner.title_argb = title_argb;
-    g_banner.sub_argb = sub_argb;
-    g_banner.start_ms = now_ms;
-    g_banner.duration_ms = dur_ms;
-}
-
-bool GetActiveNativeBanner(uint64_t now_ms, NativeBannerState& out_banner) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (g_banner.duration_ms == 0 || g_banner.title.empty()) return false;
-    if (now_ms < g_banner.start_ms || now_ms >= g_banner.start_ms + g_banner.duration_ms) {
-        return false;
-    }
-    out_banner = g_banner;
-    return true;
-}
-
-bool TriggerCollectibleSplash(X86Context& ctx, uint8_t* base,
-                              int32_t count, int32_t total,
-                              const std::string& custom_text) {
-    const uint32_t car_mgr = safe_mem::Read32(0x00558814u, 0u);
-    if (!car_mgr || !base) return false;
-
-    const ScopedGuestCallRegs saved(ctx);
-    const uint32_t call_esp = (saved.esp - 128u) & ~0xFu;
-    if (call_esp < 0x10000u || !safe_mem::CanAccess(call_esp - 0x400u, 0x480u)) {
-        return false;
-    }
-
-    const uint32_t scratch = EnsureFxScratch(ctx, base);
-    if (!scratch) return false;
-
-    // Resolve live hudSplashManager via sub_001A1760's exact pointer chain:
-    // [[0x00558814] -> sub_002BD910(0) + 0x58] -> [+0x50]
-    ctx.esp = call_esp;
-    ctx.ecx = car_mgr;
-    ctx.esp -= 4u; kernel::W32(ctx.esp, 0u);
-    ctx.esp -= 4u; kernel::W32(ctx.esp, kFakeRetAddr);
-    sub_002BD910(ctx, base);  // __thiscall ret 4
-    const uint32_t ply_obj = ctx.eax;
-    if (!ply_obj || !safe_mem::CanAccess(ply_obj + 0x58u, 4u)) return false;
-
-    const uint32_t hud_obj = safe_mem::Read32(ply_obj + 0x58u, 0u);
-    if (!hud_obj || !safe_mem::CanAccess(hud_obj + 0x50u, 4u)) return false;
-
-    const uint32_t splash_mgr = safe_mem::Read32(hud_obj + 0x50u, 0u);
-    constexpr uint32_t kSplashCollectableId = 0x1Du;
-    if (!splash_mgr ||
-        !safe_mem::CanAccess(splash_mgr + 0x84u, 4u) ||
-        safe_mem::Read8(splash_mgr + 0x84u, 0u) == 0u ||
-        !safe_mem::CanAccess(splash_mgr + kSplashCollectableId * 4u + 0x0Cu, 4u)) {
-        return false;
-    }
-    const uint32_t slot_obj = safe_mem::Read32(splash_mgr + kSplashCollectableId * 4u + 0x0Cu, 0u);
-    if (!slot_obj || !safe_mem::CanAccess(slot_obj + 0x84u, 4u) ||
-        safe_mem::Read32(slot_obj + 0x84u, 0u) == 0u) {
-        return false;
-    }
-
-    std::u16string wmsg;
-    if (custom_text.empty() && total > 0) {
-        // Query MC3's localized "splash_collected %d of %d" template at 0x00466034.
-        ctx.esp = call_esp;
-        ctx.ecx = 0x00507E08u;
-        ctx.esp -= 4u; kernel::W32(ctx.esp, 0x00466034u);
-        ctx.esp -= 4u; kernel::W32(ctx.esp, kFakeRetAddr);
-        sub_000EA750(ctx, base);  // __thiscall ret 4
-        const uint32_t loc_entry = ctx.eax;
-        const uint32_t fmt_va = (loc_entry && safe_mem::CanAccess(loc_entry + 0x08u, 4u))
-                                    ? safe_mem::Read32(loc_entry + 0x08u, 0u)
-                                    : 0u;
-        std::u16string wfmt;
-        if (fmt_va && safe_mem::CanAccess(fmt_va, 4u)) {
-            for (size_t i = 0; i < 120u; ++i) {
-                if (!safe_mem::CanAccess(fmt_va + static_cast<uint32_t>(i * 2u), 2u)) break;
-                const char16_t ch = static_cast<char16_t>(kernel::R16(fmt_va + static_cast<uint32_t>(i * 2u)));
-                if (ch == u'\0') break;
-                wfmt.push_back(ch);
-            }
-        }
-        if (wfmt.empty()) {
-            wfmt = u"COLLECTED %d OF %d";
-        }
-        const std::u16string c_str = Utf8AsciiToUtf16(std::to_string(count), 16u);
-        const std::u16string t_str = Utf8AsciiToUtf16(std::to_string(total), 16u);
-        int arg_idx = 0;
-        for (size_t i = 0; i < wfmt.size(); ++i) {
-            if (wfmt[i] == u'%' && i + 1u < wfmt.size() && wfmt[i + 1u] == u'd') {
-                wmsg += (arg_idx == 0) ? c_str : t_str;
-                ++arg_idx;
-                ++i;
-            } else {
-                wmsg.push_back(wfmt[i]);
-            }
-        }
-    } else {
-        wmsg = Utf8AsciiToUtf16(custom_text, 120u);
-    }
-
-    if (wmsg.empty()) return false;
-    if (wmsg.size() > 120u) wmsg.resize(120u);
-
-    const uint32_t utf16_va = scratch + 256u;
-    for (size_t i = 0; i < wmsg.size(); ++i) {
-        kernel::W16(utf16_va + static_cast<uint32_t>(i * 2u), static_cast<uint16_t>(wmsg[i]));
-    }
-    kernel::W16(utf16_va + static_cast<uint32_t>(wmsg.size() * 2u), 0u);
-
-    // hudSplashManager::SetText(0x1D, utf16_va) (__thiscall ret 8)
-    ctx.esp = call_esp;
-    ctx.ecx = splash_mgr;
-    ctx.esp -= 4u; kernel::W32(ctx.esp, utf16_va);
-    ctx.esp -= 4u; kernel::W32(ctx.esp, kSplashCollectableId);
-    ctx.esp -= 4u; kernel::W32(ctx.esp, kFakeRetAddr);
-    sub_000B4B10(ctx, base);
-
-    // hudSplashManager::Show(0x1D, 0, 0) (__thiscall ret 0xC)
-    ctx.esp = call_esp;
-    ctx.ecx = splash_mgr;
-    ctx.esp -= 4u; kernel::W32(ctx.esp, 0u);
-    ctx.esp -= 4u; kernel::W32(ctx.esp, 0u);
-    ctx.esp -= 4u; kernel::W32(ctx.esp, kSplashCollectableId);
-    ctx.esp -= 4u; kernel::W32(ctx.esp, kFakeRetAddr);
-    sub_000B6330(ctx, base);
-    return true;
 }
 
 bool SpawnCollectibleParticles(X86Context& ctx, uint8_t* base,

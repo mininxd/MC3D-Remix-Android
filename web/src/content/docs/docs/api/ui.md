@@ -29,10 +29,22 @@ mc3.ui.toast(message)
 
 `message` is a string. Shows a short Android toast notification. No return value is documented. Use it for brief feedback rather than a blocking explanation.
 
+## mc3.ui.text (SDK 1.3)
+
+```lua
+mc3.ui.text("+1 SPIN", "center", 2, 0xFFFFFFFF)
+mc3.ui.text("LAP 2", "Left")
+mc3.ui.text("FINAL LAP", "Right")
+```
+
+`mc3.ui.text(message, position, duration_sec, argb)` draws one line with the game’s HUD font. The last three arguments are optional. Position accepts `left`, `center`, or `right`, including `Left`, `Center`, and `Right`. It defaults to center, two seconds, and white. Duration is clamped to 0.5 to 15 seconds. An invalid position raises a Lua error.
+
+Each position holds one message or banner. A new call updates that position and restarts its timer. Pass an empty message to clear it. Use short ASCII labels, especially when showing more than one at once. The HUD keeps up to 64 bytes for the title and 72 for a subtitle.
+
 ## mc3.ui.banner
 
 ```lua
-mc3.ui.banner(title, subtitle, duration_sec, title_argb, subtitle_argb)
+mc3.ui.banner(title, subtitle, duration_sec, title_argb, subtitle_argb, position)
 ```
 
 | Parameter | Type | Default / meaning |
@@ -43,7 +55,7 @@ mc3.ui.banner(title, subtitle, duration_sec, title_argb, subtitle_argb)
 | `title_argb` | Optional integer | Title ARGB color, default `0xFFF6C84C`. |
 | `subtitle_argb` | Optional integer | Subtitle ARGB color, default `0xFFFFFFFF`. |
 
-Draws a centered native MC3 HUD banner during gameplay, using the game’s bitmap font. No return value is documented. This is separate from an Android dialog or toast.
+Draws a two-line gameplay banner with the game’s bitmap font. The optional sixth argument `position` accepts the same values as `mc3.ui.text` and defaults to center. Existing five-argument calls still work.
 
 An illustrative gameplay notification:
 
@@ -64,7 +76,7 @@ local shown = mc3.ui.collectible_splash(count_or_text, total)
 
 Returns a **boolean** indicating whether the native `hudSplashManager` collectible splash was shown. Use the numeric form for the game’s localized collectible format, or supply a custom message.
 
-For example, after collecting an item in a twelve-item mod:
+For the centered pickup effect, pass a short custom message such as `mc3.ui.collectible_splash("+1 SPIN")`. If the splash manager is unavailable, the runtime queues a centered banner and returns `false`. You can also use the localized counter:
 
 ```lua
 local shown = mc3.ui.collectible_splash(1, 12)

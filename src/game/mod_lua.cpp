@@ -1,4 +1,5 @@
 #include "game/mod_lua.h"
+#include "game/mod_lua_bindings.h"
 
 #include <algorithm>
 #include <atomic>
@@ -27,10 +28,16 @@ extern "C" {
 #include "game/cheats_hook.h"
 #include "game/guest_mem_safe.h"
 #include "game/mod_world.h"
+#include "game/mod_vehicle.h"
+#include "game/mod_hud.h"
 #include "game/touch_context.h"
 #endif
 
 namespace game::mods::lua {
+
+thread_local X86Context* tl_guest_ctx = nullptr;
+thread_local uint8_t* tl_guest_base = nullptr;
+
 namespace {
 
 namespace fs = std::filesystem;
@@ -74,8 +81,6 @@ std::unordered_map<std::string, std::vector<EventEntry>> g_events;
 std::atomic<bool> g_has_tick{false};
 std::atomic<bool> g_has_main_menu{false};
 std::atomic<bool> g_has_race_start{false};
-thread_local X86Context* tl_guest_ctx = nullptr;
-thread_local uint8_t* tl_guest_base = nullptr;
 
 void InstructionTimeoutHook(lua_State* L, lua_Debug*) {
     luaL_error(L, "mod script exceeded instruction limit");
@@ -364,65 +369,6 @@ int LuaMenuAddButton(lua_State* L) {
     return 1;
 }
 
-int LuaUiDialog(lua_State* L) {
-    const char* title = luaL_checkstring(L, 1);
-    const char* msg = luaL_optstring(L, 2, "");
-    host::ShowModMessageDialog(title ? title : "", msg ? msg : "");
-    return 0;
-}
-
-int LuaUiToast(lua_State* L) {
-    const char* msg = luaL_checkstring(L, 1);
-    host::ShowModToast(msg ? msg : "");
-    return 0;
-}
-
-int LuaUiBanner(lua_State* L) {
-    const char* title = luaL_checkstring(L, 1);
-    const char* subtitle = luaL_optstring(L, 2, "");
-    const float duration = std::clamp(static_cast<float>(luaL_optnumber(L, 3, 4.0)), 0.5f, 15.0f);
-    const uint32_t title_col = static_cast<uint32_t>(luaL_optinteger(L, 4, 0xFFF6C84CL));
-    const uint32_t sub_col = static_cast<uint32_t>(luaL_optinteger(L, 5, 0xFFFFFFFFL));
-#ifndef MC3DR_MOD_HOST_TEST
-    game::mods::world::ShowNativeBanner(title ? title : "", subtitle ? subtitle : "",
-                                        duration, title_col, sub_col);
-#else
-    (void)title; (void)subtitle; (void)duration; (void)title_col; (void)sub_col;
-#endif
-    return 0;
-}
-
-int LuaUiCollectibleSplash(lua_State* L) {
-    bool ok = false;
-#ifndef MC3DR_MOD_HOST_TEST
-    int32_t count = 0;
-    int32_t total = 0;
-    std::string custom_text;
-    if (lua_type(L, 1) == LUA_TNUMBER && lua_type(L, 2) == LUA_TNUMBER) {
-        count = static_cast<int32_t>(lua_tointeger(L, 1));
-        total = static_cast<int32_t>(lua_tointeger(L, 2));
-    } else {
-        const char* txt = luaL_checkstring(L, 1);
-        if (txt) custom_text = txt;
-    }
-    if (tl_guest_ctx && tl_guest_base) {
-        ok = game::mods::world::TriggerCollectibleSplash(*tl_guest_ctx, tl_guest_base,
-                                                         count, total, custom_text);
-    }
-    if (!ok) {
-        const std::string fallback =
-            !custom_text.empty()
-                ? custom_text
-                : ("COLLECTED " + std::to_string(count) + " OF " + std::to_string(total));
-        game::mods::world::ShowNativeBanner(fallback, "", 3.8f, 0xFFF6C84Cu, 0xFFFFFFFFu);
-    }
-#else
-    (void)L;
-#endif
-    lua_pushboolean(L, ok ? 1 : 0);
-    return 1;
-}
-
 int LuaCarSetSpecialMult(lua_State* L) {
     ModContext* ctx = GetUpvalueContext(L, 1);
     const float v = std::clamp(static_cast<float>(luaL_checknumber(L, 1)), 0.1f, 5.0f);
@@ -453,218 +399,6 @@ int LuaCarSetRubberbandMult(lua_State* L) {
         ctx->has_car_tweaks = true;
         RecalcCarTweaksLocked();
     }
-    return 0;
-}
-
-#ifndef MC3DR_MOD_HOST_TEST
-uint32_t GetPlayerCarVa() {
-    const uint32_t car_mgr = game::safe_mem::Read32(0x00558814u, 0u);
-    return car_mgr ? game::safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
-}
-#endif
-
-int LuaCarGetPlayerPos(lua_State* L) {
-#ifndef MC3DR_MOD_HOST_TEST
-    const uint32_t player = GetPlayerCarVa();
-    const uint32_t veh = player ? game::safe_mem::Read32(player + 0x14u, 0u) : 0u;
-    const uint32_t mat = veh ? game::safe_mem::Read32(veh + 0x1Cu, 0u) : 0u;
-    if (mat && game::safe_mem::CanAccess(mat + 0x34u, 12u)) {
-        const float x = game::safe_mem::ReadF32(mat + 0x34u, 0.0f);
-        const float y = game::safe_mem::ReadF32(mat + 0x38u, 0.0f);
-        const float z = game::safe_mem::ReadF32(mat + 0x3Cu, 0.0f);
-        if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
-            lua_createtable(L, 0, 3);
-            lua_pushnumber(L, x); lua_setfield(L, -2, "x");
-            lua_pushnumber(L, y); lua_setfield(L, -2, "y");
-            lua_pushnumber(L, z); lua_setfield(L, -2, "z");
-            return 1;
-        }
-    }
-#else
-    (void)L;
-#endif
-    lua_pushnil(L);
-    return 1;
-}
-
-int LuaCarGetSpecialFill(lua_State* L) {
-#ifndef MC3DR_MOD_HOST_TEST
-    const uint32_t player = GetPlayerCarVa();
-    if (player && game::safe_mem::CanAccess(player + 0xD4u, 4u)) {
-        const float fill = game::safe_mem::ReadF32(player + 0xD4u, 0.0f);
-        if (std::isfinite(fill)) {
-            lua_pushnumber(L, fill);
-            return 1;
-        }
-    }
-#else
-    (void)L;
-#endif
-    lua_pushnil(L);
-    return 1;
-}
-
-int LuaCarSetSpecialFill(lua_State* L) {
-    const float fill = std::clamp(static_cast<float>(luaL_checknumber(L, 1)), 0.0f, 1.0f);
-#ifndef MC3DR_MOD_HOST_TEST
-    const uint32_t player = GetPlayerCarVa();
-    if (player && game::safe_mem::CanAccess(player + 0xD4u, 4u)) {
-        uint32_t bits = 0u;
-        std::memcpy(&bits, &fill, sizeof(bits));
-        kernel::W32(player + 0xD4u, bits);
-        lua_pushboolean(L, 1);
-        return 1;
-    }
-#else
-    (void)fill;
-#endif
-    lua_pushboolean(L, 0);
-    return 1;
-}
-
-int LuaCarWeightTransferHeld(lua_State* L) {
-    bool held = false;
-#ifndef MC3DR_MOD_HOST_TEST
-    held = tl_guest_ctx && !host::IsAdvancedOptionsOpen() &&
-           game::Telemetry().weight_transfer_held.load(std::memory_order_relaxed);
-#endif
-    lua_pushboolean(L, held);
-    return 1;
-}
-
-int LuaCarGetAirState(lua_State* L) {
-#ifndef MC3DR_MOD_HOST_TEST
-    game::cheats::AirState state;
-    if (tl_guest_ctx && !host::IsAdvancedOptionsOpen() && game::cheats::GetPlayerAirState(state)) {
-        lua_createtable(L, 0, 8);
-        lua_pushinteger(L, state.vehicle_id); lua_setfield(L, -2, "vehicle_id");
-        lua_pushboolean(L, state.airborne);   lua_setfield(L, -2, "airborne");
-        lua_pushnumber(L, state.dt);          lua_setfield(L, -2, "dt");
-        lua_pushnumber(L, state.up_y);        lua_setfield(L, -2, "up_y");
-        lua_pushnumber(L, state.rotation[0]); lua_setfield(L, -2, "rotation_x");
-        lua_pushnumber(L, state.rotation[1]); lua_setfield(L, -2, "rotation_y");
-        lua_pushnumber(L, state.rotation[2]); lua_setfield(L, -2, "rotation_z");
-        lua_pushboolean(L, state.nitro_active); lua_setfield(L, -2, "nitro_active");
-        return 1;
-    }
-#endif
-    lua_pushnil(L);
-    return 1;
-}
-
-int LuaCarSpinAirborne(lua_State* L) {
-    const float rate = static_cast<float>(luaL_checknumber(L, 1));
-    bool applied = false;
-#ifndef MC3DR_MOD_HOST_TEST
-    applied = tl_guest_ctx && !host::IsAdvancedOptionsOpen() &&
-              game::cheats::SpinAirborne(*tl_guest_ctx, tl_guest_base, rate);
-#else
-    (void)rate;
-#endif
-    lua_pushboolean(L, applied);
-    return 1;
-}
-
-int LuaCarScaleAirRotation(lua_State* L) {
-    const float scale = static_cast<float>(luaL_checknumber(L, 1));
-    bool ok = false;
-#ifndef MC3DR_MOD_HOST_TEST
-    ok = tl_guest_ctx && !host::IsAdvancedOptionsOpen() && game::cheats::SetAirRotationScale(scale);
-#else
-    (void)scale;
-#endif
-    lua_pushboolean(L, ok);
-    return 1;
-}
-
-int LuaCarTryRewardBoost(lua_State* L) {
-    bool ok = false;
-#ifndef MC3DR_MOD_HOST_TEST
-    ok = tl_guest_ctx && !host::IsAdvancedOptionsOpen() &&
-         game::cheats::TryRewardBoost(*tl_guest_ctx, tl_guest_base);
-#endif
-    lua_pushboolean(L, ok);
-    return 1;
-}
-
-int LuaCarAddNos(lua_State* L) {
-    const auto count = std::clamp<lua_Integer>(luaL_checkinteger(L, 1), 0, 10);
-    int added = 0;
-#ifndef MC3DR_MOD_HOST_TEST
-    if (tl_guest_ctx && !host::IsAdvancedOptionsOpen()) added = game::cheats::AddPlayerNos(static_cast<int>(count));
-#else
-    (void)count;
-#endif
-    lua_pushinteger(L, added);
-    return 1;
-}
-
-int LuaCarRefillNos(lua_State* L) {
-#ifndef MC3DR_MOD_HOST_TEST
-    const uint32_t player = GetPlayerCarVa();
-    const uint32_t veh_p14 = player ? game::safe_mem::Read32(player + 0x14u, 0u) : 0u;
-    const uint32_t veh_phys = veh_p14 ? game::safe_mem::Read32(veh_p14 + 0x08u, 0u) : 0u;
-    const uint32_t nitro = veh_phys ? game::safe_mem::Read32(veh_phys + 0x180u, 0u) : 0u;
-    if (nitro && game::safe_mem::CanAccess(nitro + 0x10u, 4u)) {
-        const int16_t cap = static_cast<int16_t>(kernel::R16(nitro + 0x10u));
-        const int16_t max_nos = static_cast<int16_t>(kernel::R16(nitro + 0x0Eu));
-        const int16_t target = std::max(cap, max_nos);
-        if (target > 0) {
-            kernel::W16(nitro + 0x12u, static_cast<uint16_t>(target));
-            lua_pushboolean(L, 1);
-            return 1;
-        }
-    }
-#else
-    (void)L;
-#endif
-    lua_pushboolean(L, 0);
-    return 1;
-}
-
-int LuaCarIsBike(lua_State* L) {
-#ifndef MC3DR_MOD_HOST_TEST
-    const uint32_t player = GetPlayerCarVa();
-    const uint32_t veh_p14 = player ? game::safe_mem::Read32(player + 0x14u, 0u) : 0u;
-    const uint32_t veh_p4c = veh_p14 ? game::safe_mem::Read32(veh_p14 + 0x4Cu, 0u) : 0u;
-    const uint32_t veh_p08 = veh_p4c ? game::safe_mem::Read32(veh_p4c + 0x08u, 0u) : 0u;
-    const bool is_bike = (veh_p08 != 0u) && (game::safe_mem::Read32(veh_p08 + 0x3808u, 0u) == 2u);
-    lua_pushboolean(L, is_bike ? 1 : 0);
-#else
-    lua_pushboolean(L, 0);
-#endif
-    return 1;
-}
-
-int LuaCarGetNos(lua_State* L) {
-#ifndef MC3DR_MOD_HOST_TEST
-    const uint32_t player = GetPlayerCarVa();
-    const uint32_t veh_p14 = player ? game::safe_mem::Read32(player + 0x14u, 0u) : 0u;
-    const uint32_t veh_phys = veh_p14 ? game::safe_mem::Read32(veh_p14 + 0x08u, 0u) : 0u;
-    const uint32_t nitro = veh_phys ? game::safe_mem::Read32(veh_phys + 0x180u, 0u) : 0u;
-    if (nitro && game::safe_mem::CanAccess(nitro + 0x0Eu, 6u)) {
-        const int16_t max_nos = static_cast<int16_t>(kernel::R16(nitro + 0x0Eu));
-        const int16_t cur_nos = static_cast<int16_t>(kernel::R16(nitro + 0x12u));
-        lua_pushinteger(L, cur_nos);
-        lua_pushinteger(L, max_nos);
-        return 2;
-    }
-#else
-    (void)L;
-#endif
-    lua_pushnil(L);
-    lua_pushnil(L);
-    return 2;
-}
-
-int LuaCarSetBikeNosBonus(lua_State* L) {
-    const int32_t bonus = static_cast<int32_t>(luaL_checkinteger(L, 1));
-#ifndef MC3DR_MOD_HOST_TEST
-    game::mods::world::SetBikeNosBonus(bonus);
-    game::cheats::ApplyBikeNosBonusToCurrentPlayer();
-#else
-    (void)bonus;
-#endif
     return 0;
 }
 
@@ -874,98 +608,6 @@ int LuaWorldGetFlarePositions(lua_State* L) {
     return 1;
 }
 
-int LuaMemReadU8(lua_State* L) {
-    const uint32_t va = static_cast<uint32_t>(luaL_checkinteger(L, 1));
-#ifndef MC3DR_MOD_HOST_TEST
-    if (game::safe_mem::CanAccess(va, 1u)) {
-        lua_pushinteger(L, game::safe_mem::Read8(va, 0u));
-        return 1;
-    }
-#else
-    (void)va;
-#endif
-    lua_pushnil(L);
-    return 1;
-}
-
-int LuaMemReadU32(lua_State* L) {
-    const uint32_t va = static_cast<uint32_t>(luaL_checkinteger(L, 1));
-#ifndef MC3DR_MOD_HOST_TEST
-    if (game::safe_mem::CanAccess(va, 4u)) {
-        lua_pushinteger(L, static_cast<lua_Integer>(game::safe_mem::Read32(va, 0u)));
-        return 1;
-    }
-#else
-    (void)va;
-#endif
-    lua_pushnil(L);
-    return 1;
-}
-
-int LuaMemReadF32(lua_State* L) {
-    const uint32_t va = static_cast<uint32_t>(luaL_checkinteger(L, 1));
-#ifndef MC3DR_MOD_HOST_TEST
-    if (game::safe_mem::CanAccess(va, 4u)) {
-        lua_pushnumber(L, game::safe_mem::ReadF32(va, 0.0f));
-        return 1;
-    }
-#else
-    (void)va;
-#endif
-    lua_pushnil(L);
-    return 1;
-}
-
-int LuaMemWriteU8(lua_State* L) {
-    const uint32_t va = static_cast<uint32_t>(luaL_checkinteger(L, 1));
-    const uint8_t val = static_cast<uint8_t>(luaL_checkinteger(L, 2));
-#ifndef MC3DR_MOD_HOST_TEST
-    if (game::safe_mem::CanAccess(va, 1u)) {
-        std::memcpy(kernel::HostPtr(va), &val, 1u);
-        lua_pushboolean(L, 1);
-        return 1;
-    }
-#else
-    (void)va; (void)val;
-#endif
-    lua_pushboolean(L, 0);
-    return 1;
-}
-
-int LuaMemWriteU32(lua_State* L) {
-    const uint32_t va = static_cast<uint32_t>(luaL_checkinteger(L, 1));
-    const uint32_t val = static_cast<uint32_t>(luaL_checkinteger(L, 2));
-#ifndef MC3DR_MOD_HOST_TEST
-    if (game::safe_mem::CanAccess(va, 4u)) {
-        kernel::W32(va, val);
-        lua_pushboolean(L, 1);
-        return 1;
-    }
-#else
-    (void)va; (void)val;
-#endif
-    lua_pushboolean(L, 0);
-    return 1;
-}
-
-int LuaMemWriteF32(lua_State* L) {
-    const uint32_t va = static_cast<uint32_t>(luaL_checkinteger(L, 1));
-    const float val = static_cast<float>(luaL_checknumber(L, 2));
-#ifndef MC3DR_MOD_HOST_TEST
-    if (game::safe_mem::CanAccess(va, 4u) && std::isfinite(val)) {
-        uint32_t bits = 0u;
-        std::memcpy(&bits, &val, 4u);
-        kernel::W32(va, bits);
-        lua_pushboolean(L, 1);
-        return 1;
-    }
-#else
-    (void)va; (void)val;
-#endif
-    lua_pushboolean(L, 0);
-    return 1;
-}
-
 void PushCtxFn(lua_State* L, lua_CFunction fn, ModContext* ctx) {
     lua_pushlightuserdata(L, ctx);
     lua_pushcclosure(L, fn, 1);
@@ -1003,7 +645,7 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
 
     // mc3 SDK namespace
     lua_newtable(L);
-    lua_pushliteral(L, "1.2");
+    lua_pushliteral(L, "1.3");
     lua_setfield(L, -2, "version");
     PushCtxFn(L, LuaLog, ctx);   lua_setfield(L, -2, "log");
     PushCtxFn(L, LuaWarn, ctx);  lua_setfield(L, -2, "warn");
@@ -1029,30 +671,15 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
 
     // mc3.ui
     lua_newtable(L);
-    lua_pushcfunction(L, LuaUiDialog);            lua_setfield(L, -2, "dialog");
-    lua_pushcfunction(L, LuaUiToast);             lua_setfield(L, -2, "toast");
-    lua_pushcfunction(L, LuaUiBanner);            lua_setfield(L, -2, "banner");
-    lua_pushcfunction(L, LuaUiCollectibleSplash); lua_setfield(L, -2, "collectible_splash");
+    RegisterUiFunctions(L);
     lua_setfield(L, -2, "ui");
 
     // mc3.car
     lua_newtable(L);
-    lua_pushcfunction(L, LuaCarWeightTransferHeld); lua_setfield(L, -2, "weight_transfer_held");
-    lua_pushcfunction(L, LuaCarGetAirState);        lua_setfield(L, -2, "get_air_state");
-    lua_pushcfunction(L, LuaCarSpinAirborne);       lua_setfield(L, -2, "spin_airborne");
-    lua_pushcfunction(L, LuaCarScaleAirRotation);   lua_setfield(L, -2, "scale_air_rotation");
-    lua_pushcfunction(L, LuaCarTryRewardBoost);     lua_setfield(L, -2, "try_reward_boost");
-    lua_pushcfunction(L, LuaCarAddNos);             lua_setfield(L, -2, "add_nos");
+    RegisterCarFunctions(L);
     PushCtxFn(L, LuaCarSetSpecialMult, ctx);     lua_setfield(L, -2, "set_special_recharge_mult");
     PushCtxFn(L, LuaCarSetAiRatioMult, ctx);     lua_setfield(L, -2, "set_ai_ratio_mult");
     PushCtxFn(L, LuaCarSetRubberbandMult, ctx);  lua_setfield(L, -2, "set_rubberband_mult");
-    lua_pushcfunction(L, LuaCarGetPlayerPos);    lua_setfield(L, -2, "get_player_pos");
-    lua_pushcfunction(L, LuaCarGetSpecialFill);  lua_setfield(L, -2, "get_special_fill");
-    lua_pushcfunction(L, LuaCarSetSpecialFill);  lua_setfield(L, -2, "set_special_fill");
-    lua_pushcfunction(L, LuaCarRefillNos);       lua_setfield(L, -2, "refill_nos");
-    lua_pushcfunction(L, LuaCarIsBike);          lua_setfield(L, -2, "is_bike");
-    lua_pushcfunction(L, LuaCarGetNos);          lua_setfield(L, -2, "get_nos");
-    lua_pushcfunction(L, LuaCarSetBikeNosBonus); lua_setfield(L, -2, "set_bike_nos_bonus");
     lua_setfield(L, -2, "car");
 
     // mc3.world
@@ -1074,12 +701,7 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
 
     // mc3.mem (bounds-checked guest memory access)
     lua_newtable(L);
-    lua_pushcfunction(L, LuaMemReadU8);   lua_setfield(L, -2, "read_u8");
-    lua_pushcfunction(L, LuaMemReadU32);  lua_setfield(L, -2, "read_u32");
-    lua_pushcfunction(L, LuaMemReadF32);  lua_setfield(L, -2, "read_f32");
-    lua_pushcfunction(L, LuaMemWriteU8);  lua_setfield(L, -2, "write_u8");
-    lua_pushcfunction(L, LuaMemWriteU32); lua_setfield(L, -2, "write_u32");
-    lua_pushcfunction(L, LuaMemWriteF32); lua_setfield(L, -2, "write_f32");
+    RegisterMemoryFunctions(L);
     lua_setfield(L, -2, "mem");
 
     lua_setfield(L, env, "mc3");
@@ -1093,6 +715,8 @@ void ShutdownLocked() {
     game::mods::ApplyScriptCarTweaks(1.0f, 1.0f, 1.0f, false);
 #ifndef MC3DR_MOD_HOST_TEST
     game::mods::world::ClearAll();
+    vehicle::SetBikeNosBonus(0);
+    hud::Clear();
 #endif
     if (g_L) {
         lua_close(g_L);

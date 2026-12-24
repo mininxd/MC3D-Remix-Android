@@ -48,13 +48,17 @@ declare namespace mc3 {
   namespace ui {
     function dialog(title: string, message?: string): void;
     function toast(message: string): void;
-    /** Displays a Rockstar-style centered native MC3 HUD banner using in-game bitmap typography. */
+    type TextPosition = "left" | "center" | "right" | "Left" | "Center" | "Right";
+    /** Show one line in the gameplay HUD. Empty text clears this position. */
+    function text(message: string, position?: TextPosition, durationSec?: number, colorArgb?: number): void;
+    /** Two lines in the gameplay HUD. Defaults to center. */
     function banner(
       title: string,
       subtitle?: string,
       durationSec?: number,
       titleColorArgb?: number,
       subColorArgb?: number,
+      position?: TextPosition,
     ): void;
     /** Triggers MC3's authentic hudSplashManager collectible splash (localized count/total or custom text). */
     function collectible_splash(countOrText: number | string, total?: number): boolean;
@@ -72,10 +76,21 @@ declare namespace mc3 {
     rotation_y: number;
     rotation_z: number;
     nitro_active: boolean;
+    /** Mapped horizontal steering, from left (-1) to right (+1). */
+    steer: number;
+    /** Left stick vertical input, from down (-1) to up (+1). */
+    lean: number;
+    /** Signed yaw and local pitch in radians between consecutive samples. */
+    spin_delta: number;
+    flip_delta: number;
+    /** Native airborne timer in simulation seconds, zero on contact. */
+    air_time: number;
   }
 
   namespace car {
     function weight_transfer_held(): boolean;
+    /** SDK 1.3: steer for a spin or lean for a flip while holding Weight Transfer. */
+    function control_air_rotation(scale: number, minimumDps?: number): "spin" | "flip" | undefined;
     /** Track this airborne tick and multiply native rotation while Weight Transfer is held (1..3). */
     function scale_air_rotation(scale: number): boolean;
     /** Attempt one free native nitro burst. Returns false if busy or denied. */

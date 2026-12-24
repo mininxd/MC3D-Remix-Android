@@ -12,7 +12,8 @@
 #include "cpu/x86_ops.h"
 #include "game/city_map_guard.h"
 #include "game/guest_mem_safe.h"
-#include "game/mod_world.h"
+#include "game/mod_hud.h"
+#include "game/mod_vehicle.h"
 #include "game/mp_spawn_logger.h"
 #include "game/object_logger.h"
 #include "game/online_session_state.h"
@@ -107,10 +108,6 @@ X86_EXTERN_FUNC(__imp__sub_002C1040);
 X86_EXTERN_FUNC(__imp__sub_002C1520);
 X86_EXTERN_FUNC(__imp__sub_002C79E0);
 X86_EXTERN_FUNC(__imp__sub_00344720);
-X86_EXTERN_FUNC(sub_00344350);
-X86_EXTERN_FUNC(__imp__sub_00344350);
-X86_EXTERN_FUNC(sub_00128E50);
-X86_EXTERN_FUNC(sub_002A37B0);
 X86_EXTERN_FUNC(__imp__sub_001923B0);
 X86_EXTERN_FUNC(__imp__sub_00292CD0);
 X86_EXTERN_FUNC(__imp__sub_00153510);
@@ -171,8 +168,6 @@ X86_EXTERN_FUNC(__imp__sub_002774B0);
 X86_EXTERN_FUNC(__imp__sub_00277530);
 X86_EXTERN_FUNC(__imp__sub_00277AE0);
 X86_EXTERN_FUNC(__imp__sub_0027F030);
-X86_EXTERN_FUNC(__imp__sub_00128BE0);
-X86_EXTERN_FUNC(__imp__sub_00128C20);
 X86_EXTERN_FUNC(sub_001CA410);
 X86_EXTERN_FUNC(sub_002D3FD0);
 
@@ -6309,27 +6304,13 @@ void RestoreOnlineExtraRacersAfterMapDraw(uint32_t roam_mgr, uint32_t orig_count
     }
 }
 
-// Both rigid-body integrators pass a world-space axis-angle vector to 0x344350.
-// Keep input scaling out of stored angular velocity and momentum.
-struct AirRotationStep {
-    uint32_t ics = 0;
-    float scale = 1.0f;
-    float delta[3]{};
-};
-static thread_local AirRotationStep air_step, previous_air_step;
-
-void BeginAirRotationTick() {
-    previous_air_step = air_step;
-    air_step = {};
-}
-
 void OnFrameTick() {
     ResetCheatsOnSaveSwitch();
     ApplyUnlockFlags();
     ApplyTrafficSettings();
     ApplyArcadeSettings();
     ApplyFullThrottleNos();
-    ApplyBikeNosBonusToCurrentPlayer();
+    game::mods::vehicle::ApplyBikeNosBonusToCurrentPlayer();
     TickOnlineCruise();
 }
 
@@ -6572,34 +6553,6 @@ X86_FUNC(sub_00344720) {
     }
     game::cheats::ScopedLocalZoneTimescale scoped(game::cheats::IsLocalPlayerIcs(ctx.ecx));
     __imp__sub_00344720(ctx, base);
-}
-
-X86_FUNC(sub_00344350) {
-    auto& step = game::cheats::air_step;
-    if (!step.ics || ctx.ecx != step.ics) {
-        __imp__sub_00344350(ctx, base);
-        return;
-    }
-    const uint32_t axis = game::safe_mem::Read32(ctx.esp + 4u);
-    if (!game::safe_mem::CanAccess(axis, 12u)) {
-        __imp__sub_00344350(ctx, base);
-        return;
-    }
-    float original[3];
-    std::memcpy(original, base + axis, sizeof(original));
-    const float scale = game::Telemetry().weight_transfer_held.load(std::memory_order_relaxed) ? step.scale : 1.0f;
-    float delta[3];
-    for (int i = 0; i < 3; ++i) {
-        delta[i] = original[i] * scale;
-        if (!std::isfinite(delta[i])) {
-            __imp__sub_00344350(ctx, base);
-            return;
-        }
-    }
-    if (scale != 1.0f) std::memcpy(base + axis, delta, sizeof(delta));
-    __imp__sub_00344350(ctx, base);
-    if (scale != 1.0f) std::memcpy(base + axis, original, sizeof(original));
-    for (int i = 0; i < 3; ++i) step.delta[i] += delta[i];
 }
 
 // phCollider::ApplyForce (__thiscall void sub_002A4410(vec3* force, vec3* pos, float) [ret 0x0C]):
@@ -8661,8 +8614,7 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
     }
 
     const uint64_t now_ms = SteadyNowMs();
-    game::mods::world::NativeBannerState mod_banner;
-    const bool has_mod_banner = game::mods::world::GetActiveNativeBanner(now_ms, mod_banner);
+    const auto mod_lines = game::mods::hud::ActiveLines(now_ms);
     const bool online_ok = game::Opt().online_mode && online::IsConnected();
 
     const int pad_bank = online_ok ? g_pad_qc_bank.load(std::memory_order_acquire) : 0;
@@ -8677,7 +8629,7 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
     if (online_ok) {
         online::CollectRecentChatMessages(msgs, 9000ull);
     }
-    if (msgs.empty() && pad_bank == 0 && !preview_wait && !has_mod_banner) return;
+    if (msgs.empty() && pad_bank == 0 && !preview_wait && mod_lines.empty()) return;
 
     const uint32_t font_va = FindLiveHud2dFont();
     if (!font_va) return;
@@ -8759,29 +8711,15 @@ void DrawNativeHudQuickChat(X86Context& ctx, uint8_t* base) {
     float cur_y = in_race_hud ? 64.0f : 26.0f;
 
     t_in_native_chat_draw = true;
-    if (has_mod_banner) {
-        const uint64_t elapsed = (now_ms >= mod_banner.start_ms) ? (now_ms - mod_banner.start_ms) : 0ull;
-        const uint64_t rem = (mod_banner.duration_ms > elapsed) ? (mod_banner.duration_ms - elapsed) : 0ull;
-        float alpha = 1.0f;
-        if (elapsed < 160ull) {
-            alpha = static_cast<float>(elapsed) / 160.0f;
-        } else if (rem < 750ull) {
-            alpha = static_cast<float>(rem) / 750.0f;
-        }
-        const uint32_t ta = static_cast<uint32_t>(std::clamp(static_cast<int>(alpha * ((mod_banner.title_argb >> 24) & 0xFFu)), 0, 255));
-        const uint32_t sa = static_cast<uint32_t>(std::clamp(static_cast<int>(alpha * ((mod_banner.sub_argb >> 24) & 0xFFu)), 0, 255));
-        if (ta >= 8u) {
-            init_style(style_va, 0x02u, 440u);
-            init_style(shadow_va, 0x02u, 440u);
-            draw_hud_line(100.0f, 152.0f, 0.88f, (ta << 24) | (mod_banner.title_argb & 0x00FFFFFFu),
-                          mod_banner.title.size() > 64u ? mod_banner.title.substr(0u, 64u) : mod_banner.title);
-            if (!mod_banner.subtitle.empty() && sa >= 8u) {
-                draw_hud_line(100.0f, 182.0f, 0.56f, (sa << 24) | (mod_banner.sub_argb & 0x00FFFFFFu),
-                              mod_banner.subtitle.size() > 72u ? mod_banner.subtitle.substr(0u, 72u) : mod_banner.subtitle);
-            }
-            init_style(style_va, 0x04u, 300u);
-            init_style(shadow_va, 0x04u, 300u);
-        }
+    for (const auto& line : mod_lines) {
+        const auto flags = static_cast<uint32_t>(line.position);
+        init_style(style_va, flags, 596u);
+        init_style(shadow_va, flags, 596u);
+        draw_hud_line(22.0f, line.y, line.scale, line.argb, line.text);
+    }
+    if (!mod_lines.empty()) {
+        init_style(style_va, 0x04u, 300u);
+        init_style(shadow_va, 0x04u, 300u);
     }
     if (preview_wait) {
         size_t ready_cnt = 1u;
@@ -10126,79 +10064,6 @@ X86_FUNC(sub_00325AB8) {
     ctx.esp += 8u;  // return address + 1 arg (__stdcall ret 0x04)
 }
 
-namespace {
-
-bool IsLocalPlayerBikeAndGetNitro(uint32_t& out_nitro_va) {
-    out_nitro_va = 0u;
-    const uint32_t car_mgr = game::safe_mem::Read32(0x00558814u, 0u);
-    const uint32_t player_car = car_mgr ? game::safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
-    if (!player_car) return false;
-    const uint32_t veh_p14 = game::safe_mem::Read32(player_car + 0x14u, 0u);
-    const uint32_t veh_p4c = veh_p14 ? game::safe_mem::Read32(veh_p14 + 0x4Cu, 0u) : 0u;
-    const uint32_t veh_p08 = veh_p4c ? game::safe_mem::Read32(veh_p4c + 0x08u, 0u) : 0u;
-    const bool is_bike = (veh_p08 != 0u) && (game::safe_mem::Read32(veh_p08 + 0x3808u, 0u) == 2u);
-    if (!is_bike) return false;
-    const uint32_t veh_phys = veh_p14 ? game::safe_mem::Read32(veh_p14 + 0x08u, 0u) : 0u;
-    const uint32_t nitro = veh_phys ? game::safe_mem::Read32(veh_phys + 0x180u, 0u) : 0u;
-    if (!nitro || !game::safe_mem::CanAccess(nitro + 0x04u, 0x14u)) return false;
-    out_nitro_va = nitro;
-    return true;
-}
-
-void EnsureNitroCapacity(uint32_t nitro, int desired, bool reset_max) {
-    if (static_cast<int16_t>(kernel::R16(nitro + 0x10u)) < desired) {
-        kernel::W16(nitro + 0x10u, static_cast<uint16_t>(desired));
-    }
-    if (reset_max || static_cast<int16_t>(kernel::R16(nitro + 0x0Eu)) < desired) {
-        kernel::W16(nitro + 0x0Eu, static_cast<uint16_t>(desired));
-    }
-}
-
-void ApplyBikeNitroBonusToStruct(uint32_t nitro, int32_t bonus, bool reset_max, bool refill_cur) {
-    if (bonus <= 0 || !nitro || !game::safe_mem::CanAccess(nitro + 0x04u, 0x18u)) return;
-    const uint32_t stock_ptr = game::safe_mem::Read32(nitro + 0x04u, 0u);
-    const int32_t stock_nos = (stock_ptr && game::safe_mem::CanAccess(stock_ptr, 2u))
-                                  ? std::max<int32_t>(0, static_cast<int16_t>(kernel::R16(stock_ptr)))
-                                  : 0;
-    const int32_t cap_nos = std::max<int32_t>(0, static_cast<int16_t>(kernel::R16(nitro + 0x10u)));
-    const int32_t base_nos = (cap_nos > 0) ? std::min(stock_nos, cap_nos) : stock_nos;
-    const int32_t desired = std::clamp(base_nos + bonus, 1, 10);
-    const int16_t cur_max = static_cast<int16_t>(kernel::R16(nitro + 0x0Eu));
-    const int16_t cur_nos = static_cast<int16_t>(kernel::R16(nitro + 0x12u));
-    const bool max_increased = (cur_max < desired);
-    EnsureNitroCapacity(nitro, desired, reset_max);
-    if (reset_max || refill_cur) {
-        if (cur_nos < desired) kernel::W16(nitro + 0x12u, static_cast<uint16_t>(desired));
-    } else if (max_increased) {
-        const int32_t added = std::max<int32_t>(1, desired - std::max<int32_t>(0, cur_max));
-        const int32_t next_nos = std::min<int32_t>(desired, std::max<int32_t>(0, cur_nos) + added);
-        kernel::W16(nitro + 0x12u, static_cast<uint16_t>(next_nos));
-    }
-}
-
-}  // namespace
-
-// Modding SDK Bike +N Nitro hooks: vehNitro::Reset (sub_00128BE0) & vehNitro::Refill (sub_00128C20).
-X86_FUNC(sub_00128BE0) {
-    const uint32_t nitro = ctx.ecx;
-    __imp__sub_00128BE0(ctx, base);
-    const int32_t bonus = game::mods::world::BikeNosBonus();
-    uint32_t player_nitro = 0u;
-    if (bonus > 0 && IsLocalPlayerBikeAndGetNitro(player_nitro) && player_nitro == nitro) {
-        ApplyBikeNitroBonusToStruct(nitro, bonus, true, true);
-    }
-}
-
-X86_FUNC(sub_00128C20) {
-    const uint32_t nitro = ctx.ecx;
-    __imp__sub_00128C20(ctx, base);
-    const int32_t bonus = game::mods::world::BikeNosBonus();
-    uint32_t player_nitro = 0u;
-    if (bonus > 0 && IsLocalPlayerBikeAndGetNitro(player_nitro) && player_nitro == nitro) {
-        ApplyBikeNitroBonusToStruct(nitro, bonus, false, true);
-    }
-}
-
 namespace game::cheats {
 
 bool ProbeWorldGroundY(X86Context& ctx, uint8_t* base, float x, float z,
@@ -10210,136 +10075,6 @@ bool ProbeWorldGroundY(X86Context& ctx, uint8_t* base, float x, float z,
         return true;
     }
     return false;
-}
-
-static uint32_t LocalDrivingSim() {
-    const auto& tel = game::Telemetry();
-    if (static_cast<UiContext>(tel.ui_context.load()) != UiContext::Gameplay ||
-        tel.in_game_pause || tel.in_city_map || tel.in_save_screen || tel.race_intro || tel.race_countdown ||
-        app::MenuOpen() || IsNativeReplayPlaybackActive() || IsOnlineCruiseActive() || online::IsInOnlineRaceSession()) {
-        return 0u;
-    }
-    const uint32_t mgr = safe_mem::Read32(0x00558814u);
-    const uint32_t player = mgr ? safe_mem::Read32(mgr + 8u) : 0u;
-    const uint32_t car = player ? safe_mem::Read32(player + 0x14u) : 0u;
-    const uint32_t sim = car ? safe_mem::Read32(car + 8u) : 0u;
-    return sim && safe_mem::CanAccess(sim, 0x184u) && safe_mem::Read32(sim + 4u) == car ? sim : 0u;
-}
-
-bool GetPlayerAirState(AirState& state) {
-    const uint32_t sim = LocalDrivingSim();
-    if (!sim) return false;
-    const uint32_t count = safe_mem::Read32(sim + 0x18u);
-    const uint32_t wheels = safe_mem::Read32(sim + 0x1Cu);
-    if (count < 2u || count > 8u || !safe_mem::CanAccess(wheels, count * 4u)) return false;
-    bool airborne = true;
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t wheel = safe_mem::Read32(wheels + i * 4u);
-        // Wheel probes set +0xA0 on intersection (0xA4720/0xA5561); suspension
-        // rejects back-facing hits and zero load at 0xA7DAA and 0xA862B.
-        if (!safe_mem::CanAccess(wheel, 0xA1u)) return false;
-        const uint8_t hit = safe_mem::Read8(wheel + 0xA0u, 0xFFu);
-        if (hit > 1u) return false;
-        if (hit) airborne = false;
-    }
-    const uint32_t collider = safe_mem::Read32(sim + 0x68u);
-    const uint32_t ics = collider ? safe_mem::Read32(collider + 0x10u) : 0u;
-    if (!safe_mem::CanAccess(ics, 0x1A4u)) return false;
-    const float up_y = safe_mem::ReadF32(ics + 0x6Cu);
-    const float dt = safe_mem::ReadF32(0x004B2D48u);
-    if (!std::isfinite(up_y) || std::abs(up_y) > 1.01f || !(dt > 0.0f && dt <= 0.25f)) return false;
-    state = {sim, airborne, dt, up_y};
-    if (previous_air_step.ics == ics) {
-        std::copy_n(previous_air_step.delta, 3, state.rotation);
-    }
-    const uint32_t nitro = safe_mem::Read32(sim + 0x180u);
-    state.nitro_active = nitro && safe_mem::Read8(nitro + 0x20u) != 0u;
-    return true;
-}
-
-bool SpinAirborne(X86Context& caller, uint8_t* base, float degrees_per_second) {
-    AirState state;
-    if (!base || !std::isfinite(degrees_per_second) || degrees_per_second == 0.0f ||
-        !GetPlayerAirState(state) || !state.airborne) return false;
-    const uint32_t collider = safe_mem::Read32(state.vehicle_id + 0x68u);
-    const uint32_t ics = safe_mem::Read32(collider + 0x10u);
-    const uint32_t mat = safe_mem::Read32(collider + 0x14u);
-    const uint32_t bound = safe_mem::Read32(collider + 0x0Cu);
-    const uint32_t vtable = safe_mem::Read32(ics);
-    if (!safe_mem::CanAccess(mat, 48u) || (bound && !safe_mem::CanAccess(bound, 0x38u)) ||
-        !safe_mem::CanAccess(vtable, 0x4Cu) || !safe_mem::Read32(vtable + 0x48u)) return false;
-
-    // Use the same axis-angle step as phInertialCS::UpdatePos. The game recomputes
-    // angular velocity from existing momentum, so releasing the button adds no drift.
-    const float radians = std::clamp(degrees_per_second, -1440.0f, 1440.0f) * state.dt * 0.01745329252f;
-    X86Context ctx = caller;
-    if (ctx.esp < 1152u) return false;
-    const uint32_t axis = (ctx.esp - 128u) & ~0xFu;
-    if (!safe_mem::CanAccess(axis - 1024u, 1036u)) return false;
-    ctx.esp = axis;
-    kernel::W32(axis, 0u);
-    kernel::W32(axis + 4u, FloatToBits(radians));
-    kernel::W32(axis + 8u, 0u);
-    ctx.ecx = ics;
-    X86_PUSH32(axis);
-    X86_PUSH32(0u);
-    sub_00344350(ctx, base);
-    ctx.ecx = collider;
-    X86_PUSH32(0u);
-    sub_002A37B0(ctx, base);
-    return true;
-}
-
-bool SetAirRotationScale(float scale) {
-    AirState state;
-    if (!std::isfinite(scale) || !GetPlayerAirState(state) || !state.airborne) return false;
-    const uint32_t collider = safe_mem::Read32(state.vehicle_id + 0x68u);
-    air_step.ics = safe_mem::Read32(collider + 0x10u);
-    air_step.scale = std::clamp(scale, 1.0f, 3.0f);
-    return air_step.ics != 0u;
-}
-
-bool TryRewardBoost(X86Context& caller, uint8_t* base) {
-    if (!base || caller.esp < 4224u) return false;
-    const uint32_t sim = LocalDrivingSim();
-    const uint32_t nitro = sim ? safe_mem::Read32(sim + 0x180u) : 0u;
-    if (!safe_mem::CanAccess(nitro, 0x28u) || safe_mem::Read8(nitro + 0x20u) ||
-        safe_mem::Read32(nitro + 8u) != safe_mem::Read32(sim + 4u) ||
-        !safe_mem::CanAccess(safe_mem::Read32(nitro + 4u), 2u)) return false;
-    const uint16_t current = kernel::R16(nitro + 0x12u);
-    if (current >= 0x7FFFu) return false;
-    X86Context ctx = caller;
-    ctx.esp = (ctx.esp - 128u) & ~0xFu;
-    if (!safe_mem::CanAccess(ctx.esp - 4096u, 4096u)) return false;
-    // The normal activation checks eligibility and consumes one bottle on success.
-    // Supply that bottle only for this call, including when activation is denied.
-    ctx.ecx = nitro;
-    X86_PUSH32(0u);
-    kernel::W16(nitro + 0x12u, current + 1u);
-    sub_00128E50(ctx, base);
-    kernel::W16(nitro + 0x12u, current);
-    return safe_mem::Read8(nitro + 0x20u) != 0u;
-}
-
-int AddPlayerNos(int count) {
-    const uint32_t sim = LocalDrivingSim();
-    const uint32_t nitro = sim ? safe_mem::Read32(sim + 0x180u) : 0u;
-    if (count <= 0 || !safe_mem::CanAccess(nitro, 0x14u) ||
-        !safe_mem::CanAccess(safe_mem::Read32(nitro + 4u), 2u)) return 0;
-    const int current = static_cast<int16_t>(kernel::R16(nitro + 0x12u));
-    if (current < 0 || current >= 10) return 0;
-    const int added = std::min(count, 10 - current);
-    EnsureNitroCapacity(nitro, current + added, false);
-    kernel::W16(nitro + 0x12u, static_cast<uint16_t>(current + added));
-    return added;
-}
-
-void ApplyBikeNosBonusToCurrentPlayer() {
-    const int32_t bonus = game::mods::world::BikeNosBonus();
-    uint32_t nitro = 0u;
-    if (bonus > 0 && IsLocalPlayerBikeAndGetNitro(nitro)) {
-        ApplyBikeNitroBonusToStruct(nitro, bonus, false, false);
-    }
 }
 
 }  // namespace game::cheats

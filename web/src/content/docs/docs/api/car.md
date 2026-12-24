@@ -63,6 +63,30 @@ On the following tick, `get_air_state()` includes `rotation_x`, `rotation_y` and
 
 `mc3.car.try_reward_boost()` attempts one free native nitro burst. It returns `true` only when a burst starts. For consecutive boosts, wait while `get_air_state().nitro_active` is true and retry on a later tick. The player keeps their bottles, capacity and upgrades. Both calls require active offline driving.
 
+### Analog spins and flips (SDK 1.3)
+
+Call `mc3.car.control_air_rotation(scale, minimum_dps)` once per offline driving tick. Hold Weight Transfer while airborne and steer left or right for a flat spin around world up. Push the stick up or down for a flip around the vehicle’s right axis. The function returns `"spin"`, `"flip"`, or `nil` when inactive. Repeated calls in the same tick reuse the first active command.
+
+```lua
+mc3.on("tick", function()
+    local state = mc3.car.get_air_state()
+    if state and state.airborne then
+        mc3.car.control_air_rotation(1.75, 360)
+    end
+end)
+```
+
+The stronger axis wins outside a 0.15 dead zone. Near a diagonal the previous choice stays active until the difference reaches 0.08. The target is the larger of the native speed in that direction and the minimum times stick deflection, multiplied by `scale` (1 to 3). `minimum_dps` defaults to 360°/s and accepts 0 to 720. At 1.75× that gives a full-stick minimum target of 630°/s and a half-stick minimum of 315°/s. The target is capped at 1440°/s and 150° per tick. Releasing the controls leaves the game’s momentum in effect. An active command takes precedence over `scale_air_rotation` for that tick.
+
+`get_air_state()` also reports:
+
+- `steer`: mapped steering, from left (−1) to right (+1), including touch arrows.
+- `lean`: vertical stick input, from down (−1) to up (+1).
+- `air_time`: the game’s airborne timer in seconds, zero on contact.
+- `spin_delta` and `flip_delta`: signed changes in heading and local pitch in radians. Read every tick, including the landing tick. The first sample after a gap or vehicle change is zero. Heading is skipped when the right axis is nearly vertical.
+
+Track each trick separately. Add the delta for the previous command before reading the next one. A full turn is `2 * math.pi` radians. On an upright landing, call `mc3.ui.collectible_splash("+1 SPIN")` for the native pickup message.
+
 ## Nitrous
 
 ### mc3.car.add_nos
