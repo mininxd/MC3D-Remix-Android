@@ -5,7 +5,42 @@
 
 using namespace game::mods::vehicle;
 
+static void CheckTrickAngles() {
+    // Facing left: forward is world -X and right is world -Z.
+    const AirBasis car{{0, 0, -1}, {0, 1, 0}, {1, 0, 0}};
+    for (int fps : {20, 30, 60, 90, 120}) {
+        const float dt = 1.0f / fps;
+        for (float steer : {-1.0f, -0.5f, 0.5f, 1.0f}) {
+            for (float lean : {-1.0f, -0.5f, 0.5f, 1.0f}) {
+                const auto roll = AirRate::FromInput(steer, 1.35f, 360, dt);
+                const auto flip = AirRate::FromInput(lean, 1.35f, 360, dt);
+                const float delta[] = {roll.Target(0) * dt, 0.1f, -flip.Target(0) * dt};
+                const auto angles = car.Project(delta);
+                assert(std::abs(angles.roll * fps - steer * 486 * kRadians) < 1e-5f);
+                assert(std::abs(angles.flip * fps + lean * 486 * kRadians) < 1e-5f);
+            }
+        }
+    }
+
+    // Coasting through 90 degrees about (right + back) / sqrt(2) gives
+    // 90 / sqrt(2) degrees per axis. Two independent atan2s would give 90 each.
+    const AirBasis start{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    const float a = std::sqrt(0.5f);
+    const AirBasis end{{0.5f, a, 0.5f}, {-a, 0, a}, {0.5f, -a, 0.5f}};
+    const auto coast = start.DeltaTo(end);
+    assert(std::abs(coast.roll + 90 * a * kRadians) < 1e-5f);
+    assert(std::abs(coast.flip - 90 * a * kRadians) < 1e-5f);
+    const auto reverse = end.DeltaTo(start);
+    assert(std::abs(coast.roll + reverse.roll) < 1e-5f);
+    assert(std::abs(coast.flip + reverse.flip) < 1e-5f);
+    for (const auto& next : {start, car}) {
+        const auto yaw = start.DeltaTo(next);
+        assert(yaw.roll == 0.0f && yaw.flip == 0.0f);
+    }
+}
+
 int main() {
+    CheckTrickAngles();
     X86Context ctx{};
     const float frame = 1.0f / 20.0f;
     const float half = frame / 2;

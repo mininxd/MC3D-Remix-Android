@@ -83,14 +83,23 @@ declare namespace mc3 {
     /** Signed yaw and local pitch in radians between consecutive samples. */
     spin_delta: number;
     flip_delta: number;
+    /** Signed rotation around the vehicle's forward axis, in radians per sample. */
+    roll_delta: number;
     /** Native airborne timer in simulation seconds, zero on contact. */
     air_time: number;
+    hydraulics_installed: boolean;
+    hydraulics_active: boolean;
+    has_nos: boolean;
+    is_bike: boolean;
+    speed_kmh: number;
   }
 
   namespace car {
     function weight_transfer_held(): boolean;
     /** SDK 1.3: steer for a spin or lean for a flip while holding Weight Transfer. */
     function control_air_rotation(scale: number, minimumDps?: number): "spin" | "flip" | undefined;
+    /** SDK 1.4: steer for a barrel roll, lean for a flip, or combine both while airborne with Weight Transfer. */
+    function control_air_tricks(scale: number, minimumDps?: number): "roll" | "flip" | "roll+flip" | undefined;
     /** Track this airborne tick and multiply native rotation while Weight Transfer is held (1..3). */
     function scale_air_rotation(scale: number): boolean;
     /** Attempt one free native nitro burst. Returns false if busy or denied. */

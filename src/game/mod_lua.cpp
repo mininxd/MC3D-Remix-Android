@@ -645,7 +645,7 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
 
     // mc3 SDK namespace
     lua_newtable(L);
-    lua_pushliteral(L, "1.3");
+    lua_pushliteral(L, "1.4");
     lua_setfield(L, -2, "version");
     PushCtxFn(L, LuaLog, ctx);   lua_setfield(L, -2, "log");
     PushCtxFn(L, LuaWarn, ctx);  lua_setfield(L, -2, "warn");

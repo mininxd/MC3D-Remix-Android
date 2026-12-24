@@ -139,7 +139,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"1.3"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"1.4"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -191,8 +191,9 @@ Events:
 | `mc3.car.get_special_fill()` | `number \| nil` | Active Zone/Agro/Roar fill ratio (`0.0..1.0`), or `nil` when unavailable. |
 | `mc3.car.set_special_fill(value)` | `boolean` | Sets special meter fill (`0.0..1.0`). Returns `true` if written. |
 | `mc3.car.weight_transfer_held()` | `boolean` | Latest mapped Weight Transfer input during `tick`, including touch and automatic bike input. |
-| `mc3.car.get_air_state()` | `table \| nil` | Offline driving ticks: `{vehicle_id, airborne, dt, up_y, rotation_x, rotation_y, rotation_z, nitro_active, steer, lean, spin_delta, flip_delta, air_time}`. `dt` and `air_time` are seconds, `up_y` is 1 when upright. `steer` and `lean` range from -1 to 1. Read every tick for signed yaw and pitch deltas in radians, including touchdown. Reset jump tracking on `nil` or vehicle change. |
+| `mc3.car.get_air_state()` | `table \| nil` | Offline driving ticks: `{vehicle_id, airborne, dt, up_y, rotation_x, rotation_y, rotation_z, nitro_active, steer, lean, spin_delta, flip_delta, roll_delta, air_time, hydraulics_installed, hydraulics_active, has_nos, is_bike, speed_kmh}`. `dt` and `air_time` are seconds. `up_y` is 1 when upright. `steer` and `lean` range from -1 to 1. |
 | `mc3.car.control_air_rotation(scale, minimum_dps?)` | `"spin" \| "flip" \| nil` | SDK 1.3: hold Weight Transfer and steer left/right to spin or up/down to flip. Multiplies the larger of the native rate in that direction and the input-scaled minimum (360°/s at full input by default). Call once per offline tick. |
+| `mc3.car.control_air_tricks(scale, minimum_dps?)` | `"roll" \| "flip" \| "roll+flip" \| nil` | SDK 1.4: hold Weight Transfer in the air and steer left/right for a barrel roll, up/down for a flip, or diagonally for both. Each axis activates at 0.15 deflection. |
 | `mc3.car.scale_air_rotation(scale)` | `boolean` | Track one airborne tick. While Weight Transfer is held, multiply native rotation by `scale` (1–3). Next tick reports signed world-axis rotation in radians. |
 | `mc3.car.try_reward_boost()` | `boolean` | Start one free native nitro burst during offline driving. Retry later if busy or denied. Leaves bottles and upgrades unchanged. |
 | `mc3.car.spin_airborne(degrees_per_second)` | `boolean` | Applies one offline airborne tick of yaw, clamped to ±1440°/s. |
@@ -204,6 +205,10 @@ Events:
 | `mc3.car.set_special_recharge_mult(mult)` | `void` | Scales special ability recharge rate (clamped `0.1..5.0`). |
 | `mc3.car.set_ai_ratio_mult(mult)` | `void` | Scales AI opponent pace multiplier (clamped `0.1..4.0`). |
 | `mc3.car.set_rubberband_mult(mult)` | `void` | Scales AI rubberbanding strength (clamped `0.0..3.0`). |
+
+Call `mc3.car.control_air_tricks(1.35, 360)` once per airborne tick for a full-stick minimum target of 486°/s on each active axis. The first active call to `control_air_tricks` or `control_air_rotation` takes precedence over the other function and `scale_air_rotation` for that tick.
+
+Read `get_air_state()` every tick, including touchdown. `roll_delta`, `flip_delta` and `spin_delta` are signed angles in radians since the previous sample. Sum roll and flip separately for a combined trick. Reset jump tracking on `nil` or a change of `vehicle_id`.
 
 ---
 

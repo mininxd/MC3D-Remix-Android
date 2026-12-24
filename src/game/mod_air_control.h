@@ -11,6 +11,36 @@ namespace game::mods::vehicle {
 
 inline constexpr float kRadians = 0.01745329252f;
 
+inline float Dot(const float a[3], const float b[3]) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+struct AirAngles {
+    float roll, flip;
+};
+
+struct AirBasis {
+    float right[3]{}, up[3]{}, back[3]{};
+
+    // Use the axes at the start of the tick for every physics substep.
+    AirAngles Project(const float rotation[3]) const {
+        return {-Dot(back, rotation), Dot(right, rotation)};
+    }
+
+    // When coasting, recover one axis-angle vector from the relative pose.
+    // Separate pitch and roll atan2s both overcount a diagonal turn.
+    AirAngles DeltaTo(const AirBasis& next) const {
+        const float x = Dot(back, next.up) - Dot(up, next.back);
+        const float y = Dot(right, next.back) - Dot(back, next.right);
+        const float z = Dot(up, next.right) - Dot(right, next.up);
+        const float twice_sin = std::sqrt(x * x + y * y + z * z);
+        const float twice_cos = Dot(right, next.right) + Dot(up, next.up) + Dot(back, next.back) - 1.0f;
+        if (twice_sin < 1e-6f) return {};
+        const float scale = std::atan2(twice_sin, twice_cos) / twice_sin;
+        return {-z * scale, x * scale};
+    }
+};
+
 // At 0x344A8A the alternate integrator overwrites its stack argument with
 // squared linear speed. The three multiplies at 0x344BC8..0x344BEC use XMM7.
 inline float RotationStepSeconds(uint32_t return_pc, const X86Context& ctx, float frame_dt) {

@@ -85,7 +85,46 @@ The stronger axis wins outside a 0.15 dead zone. Near a diagonal the previous ch
 - `air_time`: the game’s airborne timer in seconds, zero on contact.
 - `spin_delta` and `flip_delta`: signed changes in heading and local pitch in radians. Read every tick, including the landing tick. The first sample after a gap or vehicle change is zero. Heading is skipped when the right axis is nearly vertical.
 
-Track each trick separately. Add the delta for the previous command before reading the next one. A full turn is `2 * math.pi` radians. On an upright landing, call `mc3.ui.collectible_splash("+1 SPIN")` for the native pickup message.
+### Barrel rolls and combined tricks (SDK 1.4)
+
+Call `mc3.car.control_air_tricks(scale, minimum_dps)` once per airborne tick. Hold Weight Transfer and steer left or right to roll around the vehicle's forward axis. Push up or down to flip around its right axis. Each axis activates at 0.15 deflection, so diagonal input can do both at once. The function returns `"roll"`, `"flip"`, `"roll+flip"`, or `nil` when inactive.
+
+This example logs the net angles in radians on touchdown. It keeps measuring the last active axes while the vehicle coasts.
+
+```lua
+local vehicle, mode
+local roll, flip = 0, 0
+mc3.on("tick", function()
+    local state = mc3.car.get_air_state()
+    if not state or state.vehicle_id ~= vehicle then
+        vehicle, mode = state and state.vehicle_id, nil
+        roll, flip = 0, 0
+    end
+    if not state then return end
+
+    if mode == "roll" or mode == "roll+flip" then roll = roll + state.roll_delta end
+    if mode == "flip" or mode == "roll+flip" then flip = flip + state.flip_delta end
+    if state.airborne then
+        mode = mc3.car.control_air_tricks(1.35, 360) or mode
+    elseif mode then
+        mc3.log("Landing: roll", roll, "flip", flip, "up_y", state.up_y)
+        mode, roll, flip = nil, 0, 0
+    end
+end)
+```
+
+The rate and limits from `control_air_rotation` apply to each axis separately. With `scale = 1.35` and the default `minimum_dps = 360`, the minimum target is 486°/s at full deflection and 243°/s at half deflection. During a roll, the command replaces the vehicle's usual Weight Transfer steering yaw.
+
+Use one control function per tick. Once `control_air_tricks` or `control_air_rotation` starts a turn, repeating that call returns the same mode. The other function returns `nil`, and `scale_air_rotation` adds no extra multiplier.
+
+`get_air_state()` reports `roll_delta` and `flip_delta` in radians for the **previous** tick. Right rolls and downward stick input give positive deltas. Read both before issuing the next command, including on touchdown. Add each signed delta to its own running total. Each time a total reaches `2 * math.pi` in either direction, count one turn and keep the signed remainder. Check `up_y` on landing before rewarding the jump. For example, `mc3.ui.collectible_splash("+1 BARREL ROLL  +1 FLIP")` shows the native pickup message for one of each.
+
+SDK 1.4 also adds these fields to `get_air_state()`:
+
+- `hydraulics_installed` and `hydraulics_active`: whether the vehicle has hydraulics and whether the driver has engaged them.
+- `has_nos`: whether the vehicle has nitrous capacity. Use `nitro_active` to check for a burst in progress.
+- `is_bike`: `true` for a motorcycle.
+- `speed_kmh`: the vehicle's speed in km/h.
 
 ## Nitrous
 

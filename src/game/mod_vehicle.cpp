@@ -13,6 +13,7 @@
 #include "game/mod_air_control.h"
 #include "game/touch_context.h"
 
+X86_EXTERN_FUNC(__imp__sub_003423D0);
 X86_EXTERN_FUNC(sub_00344350);
 X86_EXTERN_FUNC(__imp__sub_00344350);
 X86_EXTERN_FUNC(sub_00128E50);
@@ -39,39 +40,53 @@ struct AirRotationStep {
     float scale = 1.0f;
     float delta[3]{};
 };
-struct Pose {
-    uint32_t ics = 0;
-    float right[3]{}, up[3]{}, back[3]{};
-    AirControl control = AirControl::None;
-    AirRate command{};
+struct AxisCommand {
+    AirRate rate{};
     float added_rate = 0.0f;
 };
 constexpr float kVertical[] = {0.0f, 1.0f, 0.0f};
+struct Pose : AirBasis {
+    uint32_t ics = 0;
+    AirControl control = AirControl::None;
+    AirTrickMode trick = AirTrickMode::None;
+    AxisCommand steer{}, lean{};
+
+    bool Commanded() const { return control != AirControl::None || trick != AirTrickMode::None; }
+    bool Rolling() const { return trick == AirTrickMode::Roll || trick == AirTrickMode::RollFlip; }
+    bool Flipping() const {
+        return control == AirControl::Flip || trick == AirTrickMode::Flip || trick == AirTrickMode::RollFlip;
+    }
+    const float* SteeringAxis() const {
+        if (control == AirControl::Spin) return kVertical;
+        return Rolling() ? back : nullptr;
+    }
+};
 static thread_local Pose pose, previous_pose;
 static thread_local AirRotationStep air_step, previous_air_step;
-
-static float Dot(const float a[3], const float b[3]) {
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
 
 // A Lua tick adds rotation immediately, before the next physics step. Torque
 // and damping can then change the rate. Reconcile only the commanded component
 // for the two native integrators, leaving direct calls and other bodies alone.
 static bool AdjustIntegratedTurn(const X86Context& ctx, float delta[3]) {
-    if (pose.control == AirControl::None || pose.ics != air_step.ics) return false;
+    if (!pose.Commanded() || pose.ics != air_step.ics) return false;
     const auto ret = safe_mem::Read32(ctx.esp);
     const float dt = RotationStepSeconds(ret, ctx, safe_mem::ReadF32(0x004B2D48u));
     if (!(dt > 0.0f && dt <= 0.25f)) return false;
-    const float* axis = pose.control == AirControl::Spin ? kVertical : pose.right;
-    // The alternate step also includes a contact correction from ICS +0xC8.
-    // Leave it intact and adjust just the angular velocity term.
     float omega[3];
     std::memcpy(omega, kernel::HostPtr(pose.ics + 0x50u), sizeof(omega));
-    const float native = Dot(axis, omega);
-    const float change = (pose.command.Target(native) - native - pose.added_rate) * dt;
-    if (!std::isfinite(change) || std::abs(change) < 1e-7f) return false;
-    for (int i = 0; i < 3; ++i) delta[i] += axis[i] * change;
-    return true;
+    bool changed = false;
+    auto apply = [&](const float axis[3], const AxisCommand& command) {
+        const float native = Dot(axis, omega);
+        const float change = (command.rate.Target(native) - native - command.added_rate) * dt;
+        if (!std::isfinite(change) || std::abs(change) < 1e-7f) return;
+        for (int i = 0; i < 3; ++i) delta[i] += axis[i] * change;
+        changed = true;
+    };
+    // The alternate step also includes a contact correction from ICS +0xC8.
+    // Leave it intact and adjust just the angular velocity terms.
+    if (const auto* axis = pose.SteeringAxis()) apply(axis, pose.steer);
+    if (pose.Flipping()) apply(pose.right, pose.lean);
+    return changed;
 }
 
 void BeginAirRotationTick() {
@@ -82,6 +97,19 @@ void BeginAirRotationTick() {
 }
 
 }  // namespace game::mods::vehicle
+
+X86_FUNC(sub_003423D0) {
+    // Only replace Weight Transfer steering torque on the rolling car or bike.
+    const auto& pose = game::mods::vehicle::pose;
+    if (pose.Rolling() && ctx.ecx == pose.ics) {
+        const auto pc = game::safe_mem::Read32(ctx.esp);
+        if (pc == 0x00126FF2u || pc == 0x0012E61Au) {
+            ctx.esp += 8u;  // ret 0x04
+            return;
+        }
+    }
+    __imp__sub_003423D0(ctx, base);
+}
 
 X86_FUNC(sub_00344350) {
     auto& step = game::mods::vehicle::air_step;
@@ -202,10 +230,10 @@ static uint32_t LocalDrivingSim() {
 }
 
 // Keep one pre-control sample per tick, even if several Lua listeners read it.
-// Right stays fixed during a flip, including when the car is upside down.
 static bool SamplePose(uint32_t ics, AirState& state) {
     if (pose.ics != ics) {
-        Pose sample{ics};
+        Pose sample{};
+        sample.ics = ics;
         std::memcpy(sample.right, kernel::HostPtr(ics + 0x5Cu), sizeof(sample.right));
         std::memcpy(sample.up, kernel::HostPtr(ics + 0x68u), sizeof(sample.up));
         std::memcpy(sample.back, kernel::HostPtr(ics + 0x74u), sizeof(sample.back));
@@ -221,7 +249,11 @@ static bool SamplePose(uint32_t ics, AirState& state) {
     if (std::abs(a[1]) < 0.95f && std::abs(b[1]) < 0.95f) {
         state.spin_delta = std::atan2(a[2] * b[0] - a[0] * b[2], a[0] * b[0] + a[2] * b[2]);
     }
-    state.flip_delta = std::atan2(Dot(pose.up, previous_pose.back), Dot(pose.up, previous_pose.up));
+    const auto angles = previous_pose.trick != AirTrickMode::None && previous_air_step.ics == ics
+                            ? previous_pose.Project(previous_air_step.delta)
+                            : previous_pose.DeltaTo(pose);
+    state.roll_delta = angles.roll;
+    state.flip_delta = angles.flip;
     return true;
 }
 
@@ -252,6 +284,11 @@ bool GetPlayerAirState(AirState& state) {
     const auto& input = game::Telemetry();
     state.steer = input.steer_axis.load(std::memory_order_relaxed);
     state.lean = input.lean_axis.load(std::memory_order_relaxed);
+    state.hydraulics_installed = input.has_hydraulics.load(std::memory_order_relaxed);
+    state.hydraulics_active = input.hydraulics_active.load(std::memory_order_relaxed);
+    state.has_nos = input.has_nos.load(std::memory_order_relaxed);
+    state.is_bike = input.is_bike.load(std::memory_order_relaxed);
+    state.speed_kmh = input.speed_kmh.load(std::memory_order_relaxed);
     // vehCarSim increments this counter at 0x123D08 and resets it on contact.
     const float time = safe_mem::ReadF32(sim + 0x154u);
     if (airborne && std::isfinite(time)) state.air_time = std::max(0.0f, time);
@@ -263,8 +300,8 @@ bool GetPlayerAirState(AirState& state) {
     return true;
 }
 
-static bool Turn(X86Context& caller, uint8_t* base, uint32_t sim, const float axis[3], float radians) {
-    if (!base || !std::isfinite(radians) || radians == 0.0f) return false;
+static bool Turn(X86Context& caller, uint8_t* base, uint32_t sim, const float delta[3]) {
+    if (!base) return false;
     const uint32_t collider = safe_mem::Read32(sim + 0x68u);
     const uint32_t ics = safe_mem::Read32(collider + 0x10u);
     const uint32_t mat = safe_mem::Read32(collider + 0x14u);
@@ -277,8 +314,7 @@ static bool Turn(X86Context& caller, uint8_t* base, uint32_t sim, const float ax
     if (ctx.esp < 4224u) return false;
     const uint32_t vector = (ctx.esp - 128u) & ~0xFu;
     if (!safe_mem::CanAccess(vector - 4096u, 4108u)) return false;
-    const float delta[] = {axis[0] * radians, axis[1] * radians, axis[2] * radians};
-    std::memcpy(base + vector, delta, sizeof(delta));
+    std::memcpy(base + vector, delta, 3 * sizeof(float));
     ctx.esp = vector;
     ctx.ecx = ics;
     X86_PUSH32(vector);
@@ -294,16 +330,50 @@ bool SpinAirborne(X86Context& caller, uint8_t* base, float degrees_per_second) {
     AirState state;
     if (!std::isfinite(degrees_per_second) || !GetPlayerAirState(state) || !state.airborne) return false;
     const float radians = std::clamp(degrees_per_second, -1440.0f, 1440.0f) * state.dt * kRadians;
-    return Turn(caller, base, state.vehicle_id, kVertical, radians);
+    const float delta[] = {0.0f, radians, 0.0f};
+    return radians != 0.0f && Turn(caller, base, state.vehicle_id, delta);
+}
+
+static bool StartAirCommand(X86Context& caller, uint8_t* base, const AirState& state,
+                            float scale, float minimum_dps, AirControl control, AirTrickMode trick) {
+    Pose next = pose;
+    next.control = control;
+    next.trick = trick;
+    float omega[3], delta[3]{};
+    std::memcpy(omega, base + pose.ics + 0x50u, sizeof(omega));
+    auto add = [&](AxisCommand& command, const float axis[3], float input) {
+        const float native = Dot(axis, omega);
+        command.rate = AirRate::FromInput(input, scale, minimum_dps, state.dt);
+        command.added_rate = command.rate.Target(native) - native;
+        for (int i = 0; i < 3; ++i) delta[i] += axis[i] * command.added_rate * state.dt;
+    };
+    if (const auto* axis = next.SteeringAxis()) add(next.steer, axis, state.steer);
+    if (next.Flipping()) add(next.lean, next.right, state.lean);
+    const float length_sq = Dot(delta, delta);
+    if (!std::isfinite(length_sq)) return false;
+
+    // Track the immediate turn once, then reconcile it with each native step.
+    const auto saved = air_step;
+    if (air_step.ics != pose.ics) air_step = {pose.ics};
+    air_step.scale = 1.0f;
+    if (length_sq > 1e-12f && !Turn(caller, base, state.vehicle_id, delta)) {
+        air_step = saved;
+        return false;
+    }
+    pose = next;
+    return true;
+}
+
+static bool CanControlAir(uint8_t* base, float scale, float minimum_dps, AirState& state) {
+    return base && std::isfinite(scale) && std::isfinite(minimum_dps) &&
+           game::Telemetry().weight_transfer_held.load(std::memory_order_relaxed) &&
+           GetPlayerAirState(state) && state.airborne && std::isfinite(state.steer) && std::isfinite(state.lean);
 }
 
 AirControl ControlAirRotation(X86Context& caller, uint8_t* base, float scale, float minimum_dps) {
     AirState state;
-    if (!base || !std::isfinite(scale) || !std::isfinite(minimum_dps) ||
-        !game::Telemetry().weight_transfer_held.load(std::memory_order_relaxed) ||
-        !GetPlayerAirState(state) || !state.airborne) return AirControl::None;
-    if (pose.control != AirControl::None) return pose.control;
-    if (!std::isfinite(state.steer) || !std::isfinite(state.lean)) return AirControl::None;
+    if (!CanControlAir(base, scale, minimum_dps, state)) return AirControl::None;
+    if (pose.Commanded()) return pose.control;
 
     // Car 0x126FED/0x127008 and bike 0x12E615/0x12E62E use yaw and pitch.
     // Keep the previous axis near a diagonal to avoid oscillating between tricks.
@@ -314,36 +384,30 @@ AirControl ControlAirRotation(X86Context& caller, uint8_t* base, float scale, fl
         std::min(x, y) >= 0.15f && std::abs(x - y) < 0.08f) {
         spin = previous_pose.control == AirControl::Spin;
     }
-    const float input = spin ? state.steer : state.lean;
-    const float* axis = spin ? kVertical : pose.right;
-    float omega[3];
-    std::memcpy(omega, base + pose.ics + 0x50u, sizeof(omega));
-    const float rate = Dot(axis, omega);
-    if (!std::isfinite(rate)) return AirControl::None;
-    const auto command = AirRate::FromInput(input, scale, minimum_dps, state.dt);
-    const float added_rate = command.Target(rate) - rate;
-    const float correction = added_rate * state.dt;
-    // Include the immediate turn in the reported per-tick rotation as well.
-    const auto saved = air_step;
-    if (air_step.ics != pose.ics) air_step = {pose.ics};
-    air_step.scale = 1.0f;
-    if (std::abs(correction) > 1e-6f && !Turn(caller, base, state.vehicle_id, axis, correction)) {
-        air_step = saved;
-        return AirControl::None;
-    }
-    pose.command = command;
-    pose.added_rate = added_rate;
-    pose.control = spin ? AirControl::Spin : AirControl::Flip;
-    return pose.control;
+    const auto mode = spin ? AirControl::Spin : AirControl::Flip;
+    return StartAirCommand(caller, base, state, scale, minimum_dps, mode, AirTrickMode::None)
+               ? mode : AirControl::None;
+}
+
+AirTrickMode ControlAirTricks(X86Context& caller, uint8_t* base, float scale, float minimum_dps) {
+    AirState state;
+    if (!CanControlAir(base, scale, minimum_dps, state)) return AirTrickMode::None;
+    if (pose.Commanded()) return pose.trick;
+    const bool roll = std::abs(state.steer) >= 0.15f;
+    const bool flip = std::abs(state.lean) >= 0.15f;
+    if (!roll && !flip) return AirTrickMode::None;
+
+    const auto mode = roll && flip ? AirTrickMode::RollFlip : roll ? AirTrickMode::Roll : AirTrickMode::Flip;
+    return StartAirCommand(caller, base, state, scale, minimum_dps, AirControl::None, mode)
+               ? mode : AirTrickMode::None;
 }
 
 bool SetAirRotationScale(float scale) {
     AirState state;
     if (!std::isfinite(scale) || !GetPlayerAirState(state) || !state.airborne) return false;
-    const uint32_t collider = safe_mem::Read32(state.vehicle_id + 0x68u);
-    air_step.ics = safe_mem::Read32(collider + 0x10u);
-    air_step.scale = pose.control == AirControl::None ? std::clamp(scale, 1.0f, 3.0f) : 1.0f;
-    return air_step.ics != 0u;
+    if (air_step.ics != pose.ics) air_step = {pose.ics};
+    if (!pose.Commanded()) air_step.scale = std::clamp(scale, 1.0f, 3.0f);
+    return true;
 }
 
 bool TryRewardBoost(X86Context& caller, uint8_t* base) {

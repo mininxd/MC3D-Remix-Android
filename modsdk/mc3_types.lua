@@ -106,7 +106,13 @@ function mc3.ui.collectible_splash(count_or_text, total) end
 ---@field lean number Left stick from down (-1) to up (+1).
 ---@field spin_delta number Signed world yaw since the last sample, in radians.
 ---@field flip_delta number Signed local pitch since the last sample, in radians.
+---@field roll_delta number Signed rotation around the vehicle forward axis since the last sample, in radians.
 ---@field air_time number Native airborne timer in seconds, zero on contact.
+---@field hydraulics_installed boolean Whether the current vehicle has hydraulics installed.
+---@field hydraulics_active boolean Whether the current vehicle's hydraulics are active.
+---@field has_nos boolean Whether the current vehicle has NOS capacity.
+---@field is_bike boolean Whether the current vehicle is a bike.
+---@field speed_kmh number Current vehicle speed in km/h.
 
 ---@class mc3.car
 mc3.car = {}
@@ -120,6 +126,12 @@ function mc3.car.weight_transfer_held() end
 ---@param minimum_dps? number Full-stick base rate in degrees per second, 0..720 (default 360).
 ---@return 'spin'|'flip'|nil mode
 function mc3.car.control_air_rotation(scale, minimum_dps) end
+
+--- Hold Weight Transfer and steer for a barrel roll, lean for a flip, or combine both. Call once per offline driving tick.
+---@param scale number Multiplier, clamped to 1..3.
+---@param minimum_dps? number Full-stick base rate in degrees per second, 0..720 (default 360).
+---@return 'roll'|'flip'|'roll+flip'|nil mode
+function mc3.car.control_air_tricks(scale, minimum_dps) end
 
 --- Track this airborne tick and scale native rotation while Weight Transfer is held.
 ---@param scale number Clamped to 1..3.
@@ -304,7 +316,7 @@ function mc3.mem.write_f32(va, val) end
 ---| '"race_start"'
 
 ---@class mc3
----@field version string SDK version string (e.g. "1.3").
+---@field version string SDK version string (e.g. "1.4").
 mc3 = {}
 
 --- Logs an informational message tagged with the mod's folder name.

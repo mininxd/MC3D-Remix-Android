@@ -99,7 +99,7 @@ int LuaCarGetAirState(lua_State* L) {
 #ifndef MC3DR_MOD_HOST_TEST
     vehicle::AirState state;
     if (tl_guest_ctx && !host::IsAdvancedOptionsOpen() && vehicle::GetPlayerAirState(state)) {
-        lua_createtable(L, 0, 13);
+        lua_createtable(L, 0, 19);
         lua_pushinteger(L, state.vehicle_id); lua_setfield(L, -2, "vehicle_id");
         lua_pushboolean(L, state.airborne);   lua_setfield(L, -2, "airborne");
         lua_pushnumber(L, state.dt);          lua_setfield(L, -2, "dt");
@@ -111,8 +111,14 @@ int LuaCarGetAirState(lua_State* L) {
         lua_pushnumber(L, state.lean);        lua_setfield(L, -2, "lean");
         lua_pushnumber(L, state.spin_delta);  lua_setfield(L, -2, "spin_delta");
         lua_pushnumber(L, state.flip_delta);  lua_setfield(L, -2, "flip_delta");
+        lua_pushnumber(L, state.roll_delta);  lua_setfield(L, -2, "roll_delta");
         lua_pushnumber(L, state.air_time);    lua_setfield(L, -2, "air_time");
         lua_pushboolean(L, state.nitro_active); lua_setfield(L, -2, "nitro_active");
+        lua_pushboolean(L, state.hydraulics_installed); lua_setfield(L, -2, "hydraulics_installed");
+        lua_pushboolean(L, state.hydraulics_active); lua_setfield(L, -2, "hydraulics_active");
+        lua_pushboolean(L, state.has_nos); lua_setfield(L, -2, "has_nos");
+        lua_pushboolean(L, state.is_bike); lua_setfield(L, -2, "is_bike");
+        lua_pushnumber(L, state.speed_kmh); lua_setfield(L, -2, "speed_kmh");
         return 1;
     }
 #endif
@@ -254,10 +260,30 @@ int LuaCarControlAirRotation(lua_State* L) {
     return 1;
 }
 
+int LuaCarControlAirTricks(lua_State* L) {
+    const float scale = static_cast<float>(luaL_checknumber(L, 1));
+    const float minimum = static_cast<float>(luaL_optnumber(L, 2, 360.0));
+#ifndef MC3DR_MOD_HOST_TEST
+    if (tl_guest_ctx && !host::IsAdvancedOptionsOpen()) {
+        const auto mode = vehicle::ControlAirTricks(*tl_guest_ctx, tl_guest_base, scale, minimum);
+        if (mode == vehicle::AirTrickMode::Roll) lua_pushliteral(L, "roll");
+        else if (mode == vehicle::AirTrickMode::Flip) lua_pushliteral(L, "flip");
+        else if (mode == vehicle::AirTrickMode::RollFlip) lua_pushliteral(L, "roll+flip");
+        else lua_pushnil(L);
+        return 1;
+    }
+#else
+    (void)scale; (void)minimum;
+#endif
+    lua_pushnil(L);
+    return 1;
+}
+
 }  // namespace
 
 void RegisterCarFunctions(lua_State* L) {
     lua_pushcfunction(L, LuaCarControlAirRotation); lua_setfield(L, -2, "control_air_rotation");
+    lua_pushcfunction(L, LuaCarControlAirTricks);   lua_setfield(L, -2, "control_air_tricks");
     lua_pushcfunction(L, LuaCarWeightTransferHeld); lua_setfield(L, -2, "weight_transfer_held");
     lua_pushcfunction(L, LuaCarGetAirState);        lua_setfield(L, -2, "get_air_state");
     lua_pushcfunction(L, LuaCarSpinAirborne);       lua_setfield(L, -2, "spin_airborne");

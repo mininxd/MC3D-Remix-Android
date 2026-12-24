@@ -22,7 +22,13 @@ struct AirState {
     float lean = 0.0f;
     float spin_delta = 0.0f;
     float flip_delta = 0.0f;
+    float roll_delta = 0.0f;
     float air_time = 0.0f;
+    bool hydraulics_installed = false;
+    bool hydraulics_active = false;
+    bool has_nos = false;
+    bool is_bike = false;
+    float speed_kmh = 0.0f;
 };
 bool GetPlayerAirState(AirState& state);
 bool SpinAirborne(X86Context& ctx, uint8_t* base, float degrees_per_second);
@@ -33,5 +39,8 @@ bool TryRewardBoost(X86Context& ctx, uint8_t* base);
 
 enum class AirControl { None, Spin, Flip };
 AirControl ControlAirRotation(X86Context& ctx, uint8_t* base, float scale, float minimum_dps);
+
+enum class AirTrickMode { None, Roll, Flip, RollFlip };
+AirTrickMode ControlAirTricks(X86Context& ctx, uint8_t* base, float scale, float minimum_dps);
 
 }  // namespace game::mods::vehicle
