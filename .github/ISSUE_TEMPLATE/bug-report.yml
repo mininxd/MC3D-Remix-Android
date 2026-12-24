@@ -1,0 +1,52 @@
+name: Report a bug
+description: Tell us how to reproduce a problem in MC3D Remix or the mods launcher.
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check [open bugs](https://github.com/mininxd/MC3D-Remix-Android/issues?q=is%3Aissue%20is%3Aopen%20label%3Abug) first. This report will be public. Remove personal information from logs and screenshots, and leave out game files.
+  - type: input
+    id: build
+    attributes:
+      label: MC3D Remix version or build
+      description: Include the release number, commit, or GitHub Actions run link.
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device model and Android version
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Where did you start, and what did you do next? Include how often the problem occurs.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened?
+      description: Include the exact error message if you saw one.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: mods
+    attributes:
+      label: Active mods
+      description: List names and versions. If you tried disabling mods, did the problem persist?
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Logs or screenshots
+      description: Attach a screenshot or paste the relevant lines from the log.

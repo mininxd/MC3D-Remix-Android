@@ -126,8 +126,12 @@ MC3D Remix renders 3D world mods directly through MC3's native `mshFile` -> `mod
    ```bash
     mcdk build "$(mcdk sdk-path)/examples/extra-collectibles" -o collectible.zip
    ```
-2. Open **MC3D Remix** on Android and tap the **MC3DR Mods** card on the title screen.
-3. Tap **Import Mod (.zip)**, pick `collectible.zip`, ensure the toggle is enabled, and tap **Save & Launch**.
+2. Open **MC3DR Mods** from your Android launcher. On **Installed**, tap **+** and select `collectible.zip`.
+3. Enable the mod and tap **Launch**. Test the mod before sharing it.
+
+To submit a ZIP for review, open **Options > Submit Mods**. Keep the same top-level folder name when updating a mod. The installer preserves `save.dat` and the enabled setting when replacing that folder.
+
+Players can also open **Library**, tap **Download**, and review the mod and destination before choosing **Install** or **Replace**. The Library lists ZIPs directly from the `mc3dr-mod` bucket. The storage credentials used by Verify Files need read access to that bucket (list objects and get objects).
 
 ---
 

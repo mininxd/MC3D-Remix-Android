@@ -12,24 +12,25 @@ import android.widget.Toast;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
+import java.io.Closeable;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.List;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
-// Installs user-selected mod .zip packages into mc3dr/mods/<mod name>/ safely.
-// Supports both flat zips (metadata.json at root) and single-folder zips (<folder>/metadata.json).
+// Local imports and Library downloads accept both flat and single-folder ZIPs.
 final class ModInstaller {
     static final int REQUEST_PICK_MOD_ZIP = 0x8A13;
     private static final String TAG = "MC3DR_Mods";
-    private static final long MAX_EXTRACT_BYTES = 512L * 1024L * 1024L;
+    static final long MAX_EXTRACT_BYTES = 512L * 1024L * 1024L;
     private static final int MAX_ENTRIES = 4096;
     private static final int MAX_MANIFEST_BYTES = 256 * 1024;
 
@@ -62,88 +63,111 @@ final class ModInstaller {
     }
 
     static void importFromUri(Activity activity, Uri uri, Callback callback) {
-        final String displayName = queryDisplayName(activity, uri);
         new Thread(() -> {
-            File stagingDir = null;
-            try {
-                File modsRoot = resolveModsRoot(activity);
-                if (!modsRoot.exists() && !modsRoot.mkdirs()) {
-                    throw new IOException("Cannot create mods folder: " + modsRoot.getAbsolutePath());
-                }
-
-                stagingDir = new File(modsRoot, ".tmp_install_" + System.currentTimeMillis());
-                if (stagingDir.exists()) deleteRecursive(stagingDir);
-                if (!stagingDir.mkdirs()) {
-                    throw new IOException("Cannot create temporary staging folder.");
-                }
-
-                extractZipSafely(activity, uri, stagingDir);
-
-                File modRoot = findModRoot(stagingDir);
-                if (modRoot == null) {
-                    throw new IOException("Invalid mod .zip: metadata.json not found at root or inside a single top-level folder.");
-                }
-
-                File manifest = new File(modRoot, "metadata.json");
-                long manifestLen = manifest.length();
-                if (manifestLen <= 0 || manifestLen > MAX_MANIFEST_BYTES) {
-                    throw new IOException("Invalid metadata.json size (" + manifestLen + " bytes).");
-                }
-                String manifestRaw = readUtf8(manifest);
-                JSONObject json = new JSONObject(manifestRaw);
-
-                String modName = json.optString("mod_name", "").trim();
-                String version = json.optString("version", "1.0.0").trim();
-                if (version.isEmpty()) version = "1.0.0";
-
-                String rawFolder;
-                if (!modRoot.equals(stagingDir)) {
-                    rawFolder = modRoot.getName();
-                } else if (!modName.isEmpty()) {
-                    rawFolder = modName;
-                } else {
-                    rawFolder = stripZipExtension(displayName);
-                }
-                String targetFolder = sanitizeFolderName(rawFolder);
-                if (targetFolder.isEmpty()) {
-                    targetFolder = "mod_" + (System.currentTimeMillis() / 1000L);
-                }
-
-                File destDir = new File(modsRoot, targetFolder);
-                if (destDir.exists()) {
-                    deleteRecursive(destDir);
-                }
-
-                boolean moved = modRoot.renameTo(destDir);
-                if (!moved) {
-                    copyDirectory(modRoot, destDir);
-                }
-
-                // Clean up staging directory after moving/copying
-                deleteRecursive(stagingDir);
-                stagingDir = null;
-
-                try {
-                    MC3DActivity.nativeReloadMods();
-                    MC3DActivity.nativeMarkModsPendingRestart();
-                } catch (Throwable t) {
-                    Log.w(TAG, "Native mod reload warning: " + t);
-                }
-
-                String label = modName.isEmpty() ? targetFolder : modName;
-                String msg = "Installed \"" + label + "\" v" + version + " into mods/" + targetFolder + ". Tap Launch to apply changes.";
-                Log.i(TAG, msg);
-                finishOnUi(activity, callback, true, msg);
+            try (InputStream stream = activity.getContentResolver().openInputStream(uri);
+                 PreparedMod mod = prepare(resolveModsRoot(activity), stream, queryDisplayName(activity, uri))) {
+                mod.install();
+                finishOnUi(activity, callback, true, mod.successMessage());
             } catch (Throwable t) {
                 Log.e(TAG, "Mod install failed", t);
                 String err = "Install failed: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
                 finishOnUi(activity, callback, false, err);
-            } finally {
-                if (stagingDir != null && stagingDir.exists()) {
-                    deleteRecursive(stagingDir);
-                }
             }
         }, "MC3DR-ModInstall").start();
+    }
+
+    // Keep the verified files hidden from both scanners until the player accepts the install.
+    static PreparedMod prepare(File modsRoot, InputStream stream, String displayName) throws Exception {
+        if (stream == null) throw new IOException("Unable to open selected .zip file.");
+        File staging = new File(modsRoot, ".tmp_install_" + UUID.randomUUID());
+        if (!staging.mkdirs()) throw new IOException("Cannot create temporary staging folder.");
+        try {
+            extractZipSafely(stream, staging);
+            File root = findModRoot(staging);
+            if (root == null) throw new IOException("The ZIP must contain one mod with metadata.json.");
+            File manifest = new File(root, "metadata.json");
+            if (manifest.length() <= 0 || manifest.length() > MAX_MANIFEST_BYTES) {
+                throw new IOException("Invalid metadata.json size.");
+            }
+            JSONObject json = new JSONObject(readUtf8(manifest));
+            String entry = json.optString("entry", "main.lua");
+            if (entry.startsWith("/") || entry.startsWith("\\") || entry.contains("..")
+                    || entry.indexOf(':') >= 0 || entry.indexOf('\0') >= 0) {
+                throw new IOException("Invalid entry path in metadata.json.");
+            }
+            String name = json.optString("mod_name", "").trim();
+            String rawFolder = root.equals(staging) ? (name.isEmpty() ? stripZipExtension(displayName) : name) : root.getName();
+            String folder = sanitizeFolderName(rawFolder);
+            if (folder.isEmpty()) throw new IOException("Invalid mod folder name.");
+            return new PreparedMod(staging, root, new File(modsRoot, folder), name, json);
+        } catch (Exception e) {
+            deleteRecursive(staging);
+            throw e;
+        }
+    }
+
+    static final class PreparedMod implements Closeable {
+        private final File staging, root, destination;
+        final String name, author, description, version, folder;
+        final boolean replacing;
+
+        private PreparedMod(File staging, File root, File destination, String name, JSONObject json) {
+            this.staging = staging;
+            this.root = root;
+            this.destination = destination;
+            folder = destination.getName();
+            this.name = name.isEmpty() ? folder : name;
+            author = json.optString("author", "").trim();
+            description = json.optString("description", "").trim();
+            String v = json.optString("version", "").trim();
+            version = v.isEmpty() ? "1.0.0" : v;
+            replacing = destination.exists();
+        }
+
+        void install() throws IOException {
+            synchronized (ModInstaller.class) {
+                if (destination.exists() != replacing || Files.isSymbolicLink(destination.toPath())
+                        || (replacing && !new File(destination, "metadata.json").isFile())) {
+                    throw new IOException("Cannot replace the contents of mods/" + folder + ". Check the folder and retry.");
+                }
+                // The switch belongs to the player, even if a ZIP includes its own .disabled file.
+                File marker = new File(root, ".disabled");
+                if (marker.exists() && !marker.delete()) throw new IOException("Invalid .disabled marker.");
+                if (new File(destination, ".disabled").exists() && !marker.createNewFile()) {
+                    throw new IOException("Could not preserve the disabled setting.");
+                }
+                File save = new File(destination, "save.dat");
+                if (save.exists()) {
+                    if (!save.isFile() || Files.isSymbolicLink(save.toPath())) {
+                        throw new IOException("Cannot preserve mods/" + folder + "/save.dat.");
+                    }
+                    Files.copy(save.toPath(), new File(root, "save.dat").toPath(), StandardCopyOption.REPLACE_EXISTING);
+                }
+                File backup = new File(staging.getParentFile(), ".backup_" + UUID.randomUUID());
+                if (replacing && !destination.renameTo(backup)) throw new IOException("Cannot back up mods/" + folder);
+                if (!root.renameTo(destination)) {
+                    if (replacing && !backup.renameTo(destination)) {
+                        throw new IOException("Could not restore the previous mod. Backup: " + backup.getAbsolutePath());
+                    }
+                    throw new IOException("Cannot install mods/" + folder);
+                }
+                if (replacing) deleteRecursive(backup);
+            }
+            try {
+                MC3DActivity.nativeReloadMods();
+                MC3DActivity.nativeMarkModsPendingRestart();
+            } catch (Throwable t) {
+                Log.w(TAG, "Native mod reload warning: " + t);
+            }
+        }
+
+        String successMessage() {
+            return "Installed \"" + name + "\" v" + version + " into mods/" + folder + ". Tap Launch to apply changes.";
+        }
+
+        @Override public void close() {
+            deleteRecursive(staging);
+        }
     }
 
     private static File resolveModsRoot(Activity activity) {
@@ -173,7 +197,7 @@ final class ModInstaller {
         return internal;
     }
 
-    private static void extractZipSafely(Activity activity, Uri uri, File stagingDir) throws IOException {
+    private static void extractZipSafely(InputStream raw, File stagingDir) throws IOException {
         String stagingCanonical = stagingDir.getCanonicalPath();
         String stagingPrefix = stagingCanonical.endsWith(File.separator)
                 ? stagingCanonical
@@ -183,53 +207,35 @@ final class ModInstaller {
         long totalBytes = 0L;
         byte[] buf = new byte[32 * 1024];
 
-        try (InputStream raw = activity.getContentResolver().openInputStream(uri)) {
-            if (raw == null) throw new IOException("Unable to open selected .zip file.");
-            try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(raw, 65536))) {
-                ZipEntry ze;
-                while ((ze = zis.getNextEntry()) != null) {
-                    try {
-                        String name = ze.getName().replace('\\', '/');
-                        if (name.isEmpty() || name.indexOf('\0') >= 0 || shouldSkipEntry(name)) {
-                            continue;
+        try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(raw, 65536))) {
+            ZipEntry ze;
+            while ((ze = zis.getNextEntry()) != null) {
+                if (++entries > MAX_ENTRIES) {
+                    throw new IOException("Mod .zip contains too many entries (limit " + MAX_ENTRIES + ").");
+                }
+                String name = ze.getName().replace('\\', '/');
+                if (name.isEmpty() || name.indexOf('\0') >= 0 || name.startsWith("/")
+                        || name.contains("../") || name.equals("..") || name.endsWith("/..")) {
+                    throw new IOException("Blocked unsafe path in zip: " + name);
+                }
+                File out = new File(stagingDir, name);
+                if (!out.getCanonicalPath().startsWith(stagingPrefix)) {
+                    throw new IOException("Blocked zip slip entry: " + name);
+                }
+                boolean skip = shouldSkipEntry(name);
+                File directory = ze.isDirectory() ? out : out.getParentFile();
+                if (!skip && !directory.isDirectory() && !directory.mkdirs()) {
+                    throw new IOException("Could not create directory for: " + name);
+                }
+                // Count discarded entries too, and stop immediately when the limit is reached.
+                try (FileOutputStream fos = skip || ze.isDirectory() ? null : new FileOutputStream(out)) {
+                    int n;
+                    while ((n = zis.read(buf)) != -1) {
+                        totalBytes += n;
+                        if (totalBytes > MAX_EXTRACT_BYTES) {
+                            throw new IOException("Mod .zip exceeds maximum extracted size (512 MiB).");
                         }
-                        if (name.startsWith("/") || name.contains("../") || name.equals("..")) {
-                            throw new IOException("Blocked unsafe path in zip: " + name);
-                        }
-                        if (++entries > MAX_ENTRIES) {
-                            throw new IOException("Mod .zip contains too many entries (limit " + MAX_ENTRIES + ").");
-                        }
-
-                        File out = new File(stagingDir, name);
-                        String outCanonical = out.getCanonicalPath();
-                        if (!outCanonical.startsWith(stagingPrefix) && !outCanonical.equals(stagingCanonical)) {
-                            throw new IOException("Blocked zip slip entry: " + name);
-                        }
-
-                        if (ze.isDirectory()) {
-                            if (!out.exists() && !out.mkdirs()) {
-                                throw new IOException("Could not create directory: " + name);
-                            }
-                            continue;
-                        }
-
-                        File parent = out.getParentFile();
-                        if (parent != null && !parent.exists() && !parent.mkdirs()) {
-                            throw new IOException("Could not create parent directory for: " + name);
-                        }
-
-                        try (FileOutputStream fos = new FileOutputStream(out)) {
-                            int n;
-                            while ((n = zis.read(buf)) != -1) {
-                                totalBytes += n;
-                                if (totalBytes > MAX_EXTRACT_BYTES) {
-                                    throw new IOException("Mod .zip exceeds maximum extracted size (512 MiB).");
-                                }
-                                fos.write(buf, 0, n);
-                            }
-                        }
-                    } finally {
-                        zis.closeEntry();
+                        if (fos != null) fos.write(buf, 0, n);
                     }
                 }
             }
@@ -255,23 +261,11 @@ final class ModInstaller {
 
         File[] children = stagingDir.listFiles();
         if (children == null) return null;
-        List<File> dirs = new ArrayList<>();
-        for (File c : children) {
-            if (c.isDirectory() && !c.getName().startsWith(".")) {
-                dirs.add(c);
-            }
-        }
-        if (dirs.size() == 1) {
-            File nestedManifest = new File(dirs.get(0), "metadata.json");
-            if (nestedManifest.isFile()) return dirs.get(0);
-        }
-        // Fallback: if multiple entries exist, pick the single directory that contains metadata.json
         File found = null;
-        for (File d : dirs) {
-            if (new File(d, "metadata.json").isFile()) {
-                if (found != null) return null; // ambiguous
-                found = d;
-            }
+        for (File dir : children) {
+            if (dir.getName().startsWith(".") || !new File(dir, "metadata.json").isFile()) continue;
+            if (found != null) return null;
+            found = dir;
         }
         return found;
     }
@@ -279,9 +273,7 @@ final class ModInstaller {
     private static String sanitizeFolderName(String name) {
         if (name == null) return "";
         String cleaned = name.replaceAll("[/\\\\:*?\"<>|\\x00-\\x1F]", " ").trim();
-        while (cleaned.startsWith(".") || cleaned.startsWith(" ")) {
-            cleaned = cleaned.substring(1).trim();
-        }
+        cleaned = cleaned.replaceFirst("^[.\\s]+", "");
         cleaned = cleaned.replaceAll("\\s+", " ");
         if (cleaned.length() > 64) {
             cleaned = cleaned.substring(0, 64).trim();
@@ -326,30 +318,9 @@ final class ModInstaller {
         }
     }
 
-    private static void copyDirectory(File src, File dst) throws IOException {
-        if (!dst.exists() && !dst.mkdirs()) {
-            throw new IOException("Cannot create folder: " + dst.getAbsolutePath());
-        }
-        File[] children = src.listFiles();
-        if (children == null) return;
-        byte[] buf = new byte[32 * 1024];
-        for (File c : children) {
-            File target = new File(dst, c.getName());
-            if (c.isDirectory()) {
-                copyDirectory(c, target);
-            } else {
-                try (FileInputStream in = new FileInputStream(c);
-                     FileOutputStream out = new FileOutputStream(target)) {
-                    int n;
-                    while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
-                }
-            }
-        }
-    }
-
     private static void deleteRecursive(File f) {
         if (f == null || !f.exists()) return;
-        if (f.isDirectory()) {
+        if (f.isDirectory() && !Files.isSymbolicLink(f.toPath())) {
             File[] children = f.listFiles();
             if (children != null) {
                 for (File c : children) deleteRecursive(c);

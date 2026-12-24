@@ -1,11 +1,11 @@
 package io.github.mininxd.midnightclub3remixrecomp
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,10 +15,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -27,6 +30,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -34,9 +38,14 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -68,9 +77,11 @@ import top.yukonga.miuix.kmp.basic.rememberPullToRefreshState
 import top.yukonga.miuix.kmp.extra.SuperArrow
 import top.yukonga.miuix.kmp.extra.SuperBottomSheet
 import top.yukonga.miuix.kmp.extra.SuperDialog
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.icons.useful.Settings
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
-private val DestructiveRed = Color(0xFFE53935)
+private val DestructiveRed = Color(0xFFB32624)
 private val DestructiveTintDark = Color(0xFF3A1A1C)
 private val DestructiveTintLight = Color(0xFFFDECEC)
 private val DestructiveTextDark = Color(0xFFFF7A76)
@@ -82,6 +93,8 @@ internal fun ModsMiuixScreen(
     isImporting: Boolean,
     pendingChanges: Boolean,
     onGrantStorage: () -> Unit,
+    onOptions: () -> Unit,
+    onInstalled: (String) -> Unit,
     onImportZip: () -> Unit,
     onRefresh: () -> Unit,
     onToggleMod: (String, Boolean) -> Unit,
@@ -93,11 +106,17 @@ internal fun ModsMiuixScreen(
     val barColor = MiuixTheme.colorScheme.surface
     val hazeStyle = remember(barColor) { HazeDefaults.style(backgroundColor = barColor) }
 
+    var showLibrary by rememberSaveable { mutableStateOf(false) }
     var filterIndex by remember { mutableIntStateOf(0) }
     var isRefreshing by remember { mutableStateOf(false) }
     var selectedModFolder by remember { mutableStateOf<String?>(null) }
     val showSheet = remember { mutableStateOf(false) }
     val showDeleteDialog = remember { mutableStateOf(false) }
+
+    BackHandler(enabled = showLibrary) { showLibrary = false }
+    LaunchedEffect(snapshot.mods.size) {
+        if (snapshot.mods.size < 2) filterIndex = 0
+    }
 
     LaunchedEffect(isRefreshing) {
         if (isRefreshing) {
@@ -123,40 +142,60 @@ internal fun ModsMiuixScreen(
         modifier = Modifier.fillMaxSize(),
         containerColor = MiuixTheme.colorScheme.surface,
         topBar = {
-            TopAppBar(
-                title = "ModLoader",
-                largeTitle = "ModLoader",
-                color = Color.Transparent,
-                scrollBehavior = scrollBehavior,
-                modifier = Modifier.hazeEffect(state = hazeState, style = hazeStyle),
-                actions = {
-                    LaunchTopBarAction(
-                        pendingChanges = pendingChanges,
-                        onClick = onLaunchGame,
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                },
-            )
+            Column(modifier = Modifier.hazeEffect(state = hazeState, style = hazeStyle)) {
+                TopAppBar(
+                    title = "ModLoader",
+                    color = Color.Transparent,
+                    scrollBehavior = scrollBehavior,
+                    actions = {
+                        IconButton(onClick = onOptions, modifier = Modifier.size(48.dp)) {
+                            Icon(
+                                imageVector = MiuixIcons.Useful.Settings,
+                                contentDescription = "Options",
+                                tint = MiuixTheme.colorScheme.onSurface,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
+                        LaunchTopBarAction(pendingChanges = pendingChanges, onClick = onLaunchGame)
+                        Spacer(modifier = Modifier.width(12.dp))
+                    },
+                )
+                ModsTabs(showLibrary) { showLibrary = it }
+            }
         },
         floatingActionButton = {
-            FloatingActionButton(
-                onClick = {
-                    if (!isImporting) {
+            if (!showLibrary && !isImporting) {
+                FloatingActionButton(
+                    onClick = {
                         if (hasStorage) onImportZip() else onGrantStorage()
-                    }
-                },
-            ) {
-                Icon(
-                    imageVector = ModsIcons.Add,
-                    contentDescription = "Import Mod (.zip)",
-                    tint = Color.White,
-                    modifier = Modifier
-                        .size(26.dp)
-                        .alpha(if (isImporting) 0.55f else 1f),
-                )
+                    },
+                ) {
+                    Icon(
+                        imageVector = ModsIcons.Add,
+                        contentDescription = "Import Mod (.zip)",
+                        tint = MiuixTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(26.dp),
+                    )
+                }
             }
         },
     ) { contentPadding ->
+        if (showLibrary) {
+            ModCatalogScreen(
+                modifier = Modifier.fillMaxSize().hazeSource(state = hazeState),
+                contentPadding = contentPadding,
+                scrollBehavior = scrollBehavior,
+                hasStorage = hasStorage,
+                isImporting = isImporting,
+                onGrantStorage = onGrantStorage,
+                onInstalled = {
+                    filterIndex = 0
+                    showLibrary = false
+                    onInstalled(it)
+                },
+            )
+            return@Scaffold
+        }
         val ptrState = rememberPullToRefreshState()
         PullToRefresh(
             isRefreshing = isRefreshing,
@@ -196,7 +235,7 @@ internal fun ModsMiuixScreen(
                     if (hasStorage && !isImporting) {
                         item(key = "empty_state") {
                             Box(
-                                modifier = Modifier.fillParentMaxSize(),
+                                modifier = Modifier.fillParentMaxWidth().padding(vertical = 56.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 EmptyModsState()
@@ -285,6 +324,38 @@ internal fun ModsMiuixScreen(
 }
 
 @Composable
+private fun ModsTabs(showLibrary: Boolean, onSelect: (Boolean) -> Unit) {
+    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).selectableGroup()) {
+        listOf("Installed", "Library").forEachIndexed { index, title ->
+            val library = index == 1
+            val selected = library == showLibrary
+            Column(
+                modifier = Modifier.weight(1f).selectable(
+                    selected = selected,
+                    role = Role.Tab,
+                    onClick = { onSelect(library) },
+                ),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Box(modifier = Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = title,
+                        fontSize = 16.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (selected) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurface,
+                    )
+                }
+                Box(
+                    modifier = Modifier.fillMaxWidth().height(2.dp).background(
+                        if (selected) MiuixTheme.colorScheme.primary else Color.Transparent,
+                    ),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun LaunchTopBarAction(
     pendingChanges: Boolean,
     onClick: () -> Unit,
@@ -292,29 +363,30 @@ private fun LaunchTopBarAction(
     if (pendingChanges) {
         Row(
             modifier = Modifier
+                .heightIn(min = 48.dp)
                 .clip(RoundedCornerShape(50))
                 .background(MiuixTheme.colorScheme.primary)
-                .clickable(onClick = onClick)
+                .clickable(role = Role.Button, onClick = onClick)
                 .padding(horizontal = 12.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
                 imageVector = ModsIcons.Play,
                 contentDescription = "Launch with updated mods",
-                tint = Color.White,
+                tint = MiuixTheme.colorScheme.onPrimary,
                 modifier = Modifier.size(16.dp),
             )
             Spacer(modifier = Modifier.width(5.dp))
             Text(
                 text = "Launch",
-                color = Color.White,
+                color = MiuixTheme.colorScheme.onPrimary,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
             )
         }
     } else {
-        IconButton(onClick = onClick) {
+        IconButton(onClick = onClick, modifier = Modifier.size(48.dp)) {
             Icon(
                 imageVector = ModsIcons.Play,
                 contentDescription = "Launch MC3D Remix",
@@ -325,7 +397,7 @@ private fun LaunchTopBarAction(
 }
 
 @Composable
-private fun StoragePermissionCard(onGrantStorage: () -> Unit) {
+internal fun StoragePermissionCard(onGrantStorage: () -> Unit) {
     Card(modifier = Modifier.fillMaxWidth()) {
         SuperArrow(
             title = "Storage Access Required",
@@ -434,24 +506,14 @@ private fun EmptyModsState() {
             color = MiuixTheme.colorScheme.onSurface,
             fontSize = 17.sp,
             fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
         )
         Spacer(modifier = Modifier.height(6.dp))
         Text(
-            text = "Tap + to import a mod .zip package",
+            text = "Choose a mod in Library or tap + to import a ZIP.",
             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
             fontSize = 13.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(modifier = Modifier.height(3.dp))
-        Text(
-            text = "or place folders in mc3dr/mods/",
-            color = MiuixTheme.colorScheme.onSurfaceVariantActions,
-            fontSize = 12.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
         )
     }
 }
@@ -485,11 +547,7 @@ private fun ModListItem(
 
         Spacer(modifier = Modifier.width(12.dp))
 
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .alpha(contentAlpha),
-        ) {
+        Column(modifier = Modifier.weight(1f)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -555,6 +613,7 @@ private fun ModListItem(
         Switch(
             checked = mod.enabled,
             onCheckedChange = onToggle,
+            modifier = Modifier.semantics { contentDescription = mod.name },
         )
     }
 }
@@ -610,7 +669,7 @@ private fun ModDetailsSheet(
     onToggle: (Boolean) -> Unit,
     onRequestRemove: () -> Unit,
 ) {
-    val isDark = isSystemInDarkTheme()
+    val isDark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
     val destructiveBg = if (isDark) DestructiveTintDark else DestructiveTintLight
     val destructiveFg = if (isDark) DestructiveTextDark else DestructiveRed
 
@@ -677,6 +736,7 @@ private fun ModDetailsSheet(
                         Switch(
                             checked = mod.enabled,
                             onCheckedChange = onToggle,
+                            modifier = Modifier.semantics { contentDescription = mod.name },
                         )
                     }
                 }

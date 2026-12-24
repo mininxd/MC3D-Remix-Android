@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
-// Pure-Java S3 SigV4 verifier & downloader for MC3D game assets (read-only u3_altare bucket).
+// Read-only S3 client for Verify Files and the mod Library. Each operation has its own instance.
 // Supports paginated ListObjectsV2, size verification, automatic resume (skipping intact files),
 // atomic .part writes, and ordering default.xbe last so the engine never boots partial data.
 final class S3GameDownloader {
@@ -40,6 +40,7 @@ final class S3GameDownloader {
     private static final int READ_TIMEOUT_MS = 30000;
     private static final int IO_BUFFER_BYTES = 256 * 1024;
     private static final int MAX_RETRIES = 3;
+    private static final String MOD_BUCKET = "mc3dr-mod";
 
     static final int STATE_IDLE = 0;
     static final int STATE_LISTING = 1;
@@ -79,7 +80,7 @@ final class S3GameDownloader {
         void onProgress(Progress progress);
     }
 
-    private static final class RemoteObject {
+    static final class RemoteObject {
         final String key;
         final long size;
 
@@ -93,10 +94,39 @@ final class S3GameDownloader {
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
 
     static boolean isConfigured() {
+        return isConfigured(BuildConfig.S3_BUCKET);
+    }
+
+    private static boolean isConfigured(String bucket) {
         return !isEmpty(BuildConfig.S3_ENDPOINT)
                 && !isEmpty(BuildConfig.S3_ACCESS_KEY)
                 && !isEmpty(BuildConfig.S3_SECRET_ACCESS_KEY)
-                && !isEmpty(BuildConfig.S3_BUCKET);
+                && !isEmpty(bucket);
+    }
+
+    List<RemoteObject> listModPackages() throws Exception {
+        if (!isConfigured(MOD_BUCKET)) {
+            throw new IOException("The mod Library is not configured in this build.");
+        }
+        List<RemoteObject> packages = listAllObjects(MOD_BUCKET);
+        packages.removeIf(obj -> !isModPackage(obj));
+        packages.sort(Comparator.comparing(obj -> obj.key, String.CASE_INSENSITIVE_ORDER));
+        return packages;
+    }
+
+    private static boolean isModPackage(RemoteObject obj) {
+        if (obj.size <= 0 || obj.size > ModInstaller.MAX_EXTRACT_BYTES
+                || !obj.key.toLowerCase(Locale.ROOT).endsWith(".zip")
+                || obj.key.indexOf('\\') >= 0) return false;
+        for (String part : obj.key.split("/")) {
+            if (part.isEmpty() || part.startsWith(".") || part.equalsIgnoreCase("__MACOSX")) return false;
+        }
+        return true;
+    }
+
+    void downloadModPackage(RemoteObject obj, File destination, BytesCallback progress) throws Exception {
+        if (!isConfigured(MOD_BUCKET) || !isModPackage(obj)) throw new IOException("Invalid mod package.");
+        downloadObjectWithRetry(MOD_BUCKET, obj, destination, new byte[IO_BUFFER_BYTES], progress);
     }
 
     boolean isRunning() {
@@ -148,7 +178,7 @@ final class S3GameDownloader {
         emit(listener, new Progress(STATE_LISTING, 0, 0, 0, 0, 0L, 0L, 0f, "",
                 "FETCHING FILE MANIFEST..."));
 
-        List<RemoteObject> rawObjects = listAllObjects();
+        List<RemoteObject> rawObjects = listAllObjects(BuildConfig.S3_BUCKET);
         if (cancelled.get()) {
             emit(listener, new Progress(STATE_ERROR, 0, rawObjects.size(), 0, 0, 0L, 0L, 0f, "", "CANCELLED"));
             return;
@@ -233,7 +263,7 @@ final class S3GameDownloader {
             final long[] speedBytesRef = {speedSampleBytes};
             final float[] speedRef = {speedMBps};
 
-            long written = downloadObjectWithRetry(obj, dst, buf, fileBytes -> {
+            long written = downloadObjectWithRetry(BuildConfig.S3_BUCKET, obj, dst, buf, fileBytes -> {
                 long curTotalDone = baseBytesDone + fileBytes;
                 long nowMs = System.currentTimeMillis();
                 if (nowMs - lastFileEmit[0] >= 100L) {
@@ -270,11 +300,11 @@ final class S3GameDownloader {
                 "DOWNLOADED " + repaired + " MISSING FILES OK"));
     }
 
-    private interface BytesCallback {
+    interface BytesCallback {
         void onBytes(long fileBytesSoFar);
     }
 
-    private long downloadObjectWithRetry(RemoteObject obj, File dst, byte[] buf, BytesCallback cb) throws Exception {
+    private long downloadObjectWithRetry(String bucket, RemoteObject obj, File dst, byte[] buf, BytesCallback cb) throws Exception {
         IOException lastErr = null;
         for (int attempt = 1; attempt <= MAX_RETRIES; attempt++) {
             if (cancelled.get()) {
@@ -282,7 +312,7 @@ final class S3GameDownloader {
             }
             File part = new File(dst.getParentFile(), dst.getName() + ".part");
             try {
-                long written = downloadObjectOnce(obj, part, buf, cb);
+                long written = downloadObjectOnce(bucket, obj, part, buf, cb);
                 if (obj.size >= 0L && written != obj.size) {
                     throw new IOException("Size mismatch for " + obj.key + ": got " + written + ", expected " + obj.size);
                 }
@@ -312,8 +342,8 @@ final class S3GameDownloader {
         throw lastErr != null ? lastErr : new IOException("Download failed: " + obj.key);
     }
 
-    private long downloadObjectOnce(RemoteObject obj, File partFile, byte[] buf, BytesCallback cb) throws Exception {
-        HttpURLConnection conn = openSignedGet(obj.key, Collections.emptyMap());
+    private long downloadObjectOnce(String bucket, RemoteObject obj, File partFile, byte[] buf, BytesCallback cb) throws Exception {
+        HttpURLConnection conn = openSignedGet(bucket, obj.key, Collections.emptyMap());
         try {
             int code = conn.getResponseCode();
             if (code != HttpURLConnection.HTTP_OK) {
@@ -327,8 +357,9 @@ final class S3GameDownloader {
                     if (cancelled.get()) {
                         throw new IOException("Cancelled");
                     }
-                    out.write(buf, 0, n);
                     total += n;
+                    if (obj.size >= 0 && total > obj.size) throw new IOException("File exceeds listed size: " + obj.key);
+                    out.write(buf, 0, n);
                     cb.onBytes(total);
                 }
                 out.flush();
@@ -339,7 +370,7 @@ final class S3GameDownloader {
         }
     }
 
-    private List<RemoteObject> listAllObjects() throws Exception {
+    private List<RemoteObject> listAllObjects(String bucket) throws Exception {
         List<RemoteObject> out = new ArrayList<>(1024);
         String token = null;
         while (!cancelled.get()) {
@@ -348,7 +379,7 @@ final class S3GameDownloader {
             if (token != null && !token.isEmpty()) {
                 query.put("continuation-token", token);
             }
-            HttpURLConnection conn = openSignedGet("", query);
+            HttpURLConnection conn = openSignedGet(bucket, "", query);
             try {
                 int code = conn.getResponseCode();
                 if (code != HttpURLConnection.HTTP_OK) {
@@ -423,7 +454,7 @@ final class S3GameDownloader {
         return truncated ? nextToken : null;
     }
 
-    private static HttpURLConnection openSignedGet(String objectKey, Map<String, String> queryParams) throws Exception {
+    private static HttpURLConnection openSignedGet(String bucket, String objectKey, Map<String, String> queryParams) throws Exception {
         String endpoint = BuildConfig.S3_ENDPOINT.trim();
         while (endpoint.endsWith("/")) {
             endpoint = endpoint.substring(0, endpoint.length() - 1);
@@ -434,9 +465,7 @@ final class S3GameDownloader {
             host = host + ":" + uri.getPort();
         }
         String region = isEmpty(BuildConfig.S3_REGION) ? "auto" : BuildConfig.S3_REGION.trim();
-        String bucket = BuildConfig.S3_BUCKET.trim();
-
-        String canonicalUri = "/" + encodeRfc3986(bucket);
+        String canonicalUri = "/" + encodeRfc3986(bucket.trim());
         if (objectKey != null && !objectKey.isEmpty()) {
             canonicalUri = canonicalUri + "/" + encodeKeyPath(objectKey);
         }

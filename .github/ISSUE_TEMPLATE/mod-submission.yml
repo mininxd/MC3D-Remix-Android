@@ -1,0 +1,58 @@
+name: Submit a mod
+description: Submit a new mod or an update for review in the MC3DR Mods Library.
+title: "[Mod] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Submit one mod per issue. A maintainer will review the ZIP before adding it to the Library. For an update, keep the same mod folder name and explain what changed.
+  - type: input
+    id: mod-name
+    attributes:
+      label: Mod name
+      description: Use the mod_name from metadata.json.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Mod version
+    validations:
+      required: true
+  - type: input
+    id: author
+    attributes:
+      label: Author and credits
+      description: Enter the names or handles to credit in the Library.
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What does the mod do?
+      description: Describe the changes, controls, and any dependencies or known conflicts.
+    validations:
+      required: true
+  - type: textarea
+    id: package
+    attributes:
+      label: Mod ZIP
+      description: Attach the ZIP here or paste a public download link. Put metadata.json at the ZIP root or inside one top-level mod folder.
+    validations:
+      required: true
+  - type: textarea
+    id: testing
+    attributes:
+      label: Compatibility and testing
+      description: Which MC3D Remix build did you test? How can a reviewer check that the mod works?
+    validations:
+      required: true
+  - type: checkboxes
+    id: distribution
+    attributes:
+      label: Distribution permission
+      options:
+        - label: I have permission to share all files in this ZIP and allow MC3DR Mods to distribute it through the Library.
+          required: true
+        - label: The ZIP contains no original game files, personal data, or credentials.
+          required: true

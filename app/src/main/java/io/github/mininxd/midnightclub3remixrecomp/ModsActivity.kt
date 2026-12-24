@@ -14,11 +14,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.mutableStateOf
-import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.theme.darkColorScheme
-import top.yukonga.miuix.kmp.theme.lightColorScheme
 import java.util.concurrent.Executors
 
 // Standalone "MC3DR Mods" launcher app (same APK, separate icon & taskAffinity).
@@ -33,11 +29,8 @@ class ModsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        refresh()
-
         setContent {
-            val colors = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
-            MiuixTheme(colors = colors) {
+            ModsTheme { _, _ ->
                 val zipPicker = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.OpenDocument(),
                 ) { uri: Uri? ->
@@ -59,6 +52,12 @@ class ModsActivity : ComponentActivity() {
                     isImporting = isImporting.value,
                     pendingChanges = pendingChanges.value,
                     onGrantStorage = { openStorageSettings() },
+                    onOptions = { startActivity(Intent(this, ModsOptionsActivity::class.java)) },
+                    onInstalled = { message ->
+                        pendingChanges.value = true
+                        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                        refresh()
+                    },
                     onImportZip = {
                         try {
                             zipPicker.launch(
@@ -162,6 +161,7 @@ class ModsActivity : ComponentActivity() {
     }
 
     private fun refresh() {
+        if (ioExecutor.isShutdown) return
         val storageOk = checkStorage()
         hasStorage.value = storageOk
         ioExecutor.execute {

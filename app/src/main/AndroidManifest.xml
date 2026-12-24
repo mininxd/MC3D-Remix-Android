@@ -66,6 +66,14 @@
         </activity>
 
         <activity
+            android:name=".ModsOptionsActivity"
+            android:label="@string/mods_app_name"
+            android:taskAffinity="io.github.mininxd.midnightclub3remixrecomp.mods"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
+        <activity
             android:name=".RestartActivity"
             android:exported="false"
             android:excludeFromRecents="true"
