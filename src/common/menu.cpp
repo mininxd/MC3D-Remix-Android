@@ -194,8 +194,18 @@ constexpr Row kDisplayRows[] = {
     {Kind::Value, kVsync, "VSync"},
 };
 
-// native Quality Options rows
+// native Quality Options rows (Draw Distance is shown only when Beta Features cheat "betaver" is active)
 constexpr Row kQualityRows[] = {
+    {Kind::Value, kAntiAliasing, "Anti Aliasing"},
+    {Kind::Value, kBloom, "Bloom"},
+    {Kind::Value, kMotionBlur, "Motion Blur"},
+    {Kind::Value, kReflections, "Reflections"},
+    {Kind::Value, kAniso, "Anisotropic Filtering"},
+    {Kind::Value, kVolumetric, "Volumetric Lighting"},
+};
+
+constexpr Row kQualityRowsBeta[] = {
+    {Kind::Value, kDrawDistance, "Draw Distance"},
     {Kind::Value, kAntiAliasing, "Anti Aliasing"},
     {Kind::Value, kBloom, "Bloom"},
     {Kind::Value, kMotionBlur, "Motion Blur"},
@@ -799,6 +809,10 @@ const rows::Row* rows::Page(int page, size_t* count) {
         return kGeneralRows;
     }
     if (page == rows::kQualityPage) {
+        if (game::cheats::BetaFeaturesActive()) {
+            *count = std::size(kQualityRowsBeta);
+            return kQualityRowsBeta;
+        }
         *count = std::size(kQualityRows);
         return kQualityRows;
     }

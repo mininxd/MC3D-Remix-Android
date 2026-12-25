@@ -1,4 +1,5 @@
 #include "game/city_map_guard.h"
+#include "game/cheats_hook.h"
 #include "game/city_detail.h"
 #include "game/guest_mem_safe.h"
 #include "common/options.h"
@@ -34,7 +35,7 @@ void ResetSkipCount() { g_skipped_passes.store(0u, std::memory_order_relaxed); }
 // and the distance cached by the builder independent of the user's preset.
 extern "C" void __imp__sub_000A0CC0(X86Context&, uint8_t*);
 extern "C" void sub_000A0CC0(X86Context& ctx, uint8_t* base) {
-    const auto mode = game::Opt().draw_distance;
+    const auto mode = game::cheats::BetaFeaturesActive() ? game::Opt().draw_distance : 1u;
     if ((mode == 2u || mode == 3u) && !game::aspect_fix::ShouldSkipWorldForCityMap() &&
         game::safe_mem::CanAccess(ctx.esp, 12u)) {
         const auto caller = X86_MEM32(ctx.esp);
@@ -56,7 +57,8 @@ extern "C" void sub_000A0CC0(X86Context& ctx, uint8_t* base) {
 // This pass walks the city's visible object list at PVS + 0x1024.
 extern "C" void __imp__sub_0009F590(X86Context&, uint8_t*);
 extern "C" void sub_0009F590(X86Context& ctx, uint8_t* base) {
-    const game::city_detail::DrawScope scope(static_cast<uint8_t>(game::Opt().draw_distance));
+    const auto mode = game::cheats::BetaFeaturesActive() ? game::Opt().draw_distance : 1u;
+    const game::city_detail::DrawScope scope(static_cast<uint8_t>(mode));
     __imp__sub_0009F590(ctx, base);
 }
 
