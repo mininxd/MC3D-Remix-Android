@@ -207,6 +207,7 @@ internal fun ModsMiuixScreen(
         if (showLibrary) {
             ModCatalogScreen(
                 listState = libraryList,
+                installedMods = snapshot.mods,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = contentPadding,
                 scrollBehavior = scrollBehavior,
@@ -242,7 +243,7 @@ internal fun ModsMiuixScreen(
                     start = 12.dp,
                     end = 12.dp,
                 ),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (!hasStorage) {
                     item(key = "storage_perm") {
@@ -566,102 +567,141 @@ private fun EmptyModsState() {
 }
 
 @Composable
+internal fun ModBadgeTag(
+    text: String,
+    modifier: Modifier = Modifier,
+    highlighted: Boolean = false,
+) {
+    val colors = MiuixTheme.colorScheme
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(
+                if (highlighted) colors.primary.copy(alpha = 0.12f)
+                else colors.surfaceContainerHigh,
+            )
+            .padding(horizontal = 5.dp, vertical = 2.dp),
+    ) {
+        Text(
+            text = text,
+            color = if (highlighted) colors.primary else colors.onBackgroundVariant,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
 private fun ModListItem(
     mod: InstalledMod,
     onToggle: (Boolean) -> Unit,
     onInspect: () -> Unit,
 ) {
+    val colors = MiuixTheme.colorScheme
     val contentAlpha by animateFloatAsState(
         targetValue = if (mod.enabled) 1f else 0.50f,
         animationSpec = tween(durationMillis = 200),
         label = "modContentAlpha",
     )
 
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(role = Role.Button, onClickLabel = "View mod details", onClick = onInspect)
             .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        ModSquircleIcon(
-            iconPath = mod.iconPath,
-            contentDescription = mod.name,
-            size = 44.dp,
-            cornerRadius = 12.dp,
-            modifier = Modifier.alpha(contentAlpha),
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            ModSquircleIcon(
+                iconPath = mod.iconPath,
+                contentDescription = mod.name,
+                size = 50.dp,
+                cornerRadius = 12.dp,
+                modifier = Modifier.alpha(contentAlpha),
+            )
 
-        Spacer(modifier = Modifier.width(12.dp))
-
-        Column(modifier = Modifier.weight(1f)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            Column(modifier = Modifier.weight(1f).alpha(contentAlpha)) {
                 Text(
                     text = mod.name,
-                    color = MiuixTheme.colorScheme.onSurface,
+                    color = colors.onSurface,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
                 )
-                Spacer(modifier = Modifier.width(6.dp))
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(MiuixTheme.colorScheme.surfaceContainerHigh)
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                Spacer(modifier = Modifier.height(2.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        text = "v${mod.version}",
-                        color = MiuixTheme.colorScheme.onBackgroundVariant,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium,
+                        text = "Version: ${mod.version}",
+                        color = colors.onBackgroundVariant,
+                        fontSize = 12.sp,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    ModBadgeTag(
+                        text = if (mod.hasScript) "Lua" else "Assets",
+                        highlighted = mod.enabled && mod.hasScript,
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(2.dp))
-
-            val metaLine = buildString {
-                append(mod.author)
-                append(if (mod.hasScript) " · Lua" else " · Assets")
-                if (mod.overrideCount > 0) {
-                    append(" · ").append(mod.overrideCount).append(" override")
-                    if (mod.overrideCount != 1) append('s')
-                }
-            }
-            Text(
-                text = metaLine,
-                color = MiuixTheme.colorScheme.onBackgroundVariant,
-                fontSize = 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            Switch(
+                checked = mod.enabled,
+                onCheckedChange = onToggle,
+                modifier = Modifier.semantics { contentDescription = mod.name },
             )
-
-            if (mod.description.isNotBlank()) {
-                Spacer(modifier = Modifier.height(3.dp))
-                Text(
-                    text = mod.description,
-                    color = MiuixTheme.colorScheme.onBackgroundVariant,
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
         }
 
-        Spacer(modifier = Modifier.width(12.dp))
+        if (mod.description.isNotBlank()) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = mod.description,
+                color = colors.onBackgroundVariant,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.alpha(contentAlpha),
+            )
+        }
 
-        Switch(
-            checked = mod.enabled,
-            onCheckedChange = onToggle,
-            modifier = Modifier.semantics { contentDescription = mod.name },
-        )
+        Spacer(modifier = Modifier.height(10.dp))
+        HorizontalDivider(modifier = Modifier.fillMaxWidth().alpha(0.55f))
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = mod.author.ifBlank { "Unknown author" },
+                color = colors.onBackgroundVariant,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).alpha(contentAlpha),
+            )
+            if (mod.overrideCount > 0) {
+                ModBadgeTag(
+                    text = if (mod.overrideCount == 1) "1 override" else "${mod.overrideCount} overrides",
+                )
+            }
+            ModBadgeTag(
+                text = if (mod.enabled) "Active" else "Off",
+                highlighted = mod.enabled,
+            )
+        }
     }
 }
 

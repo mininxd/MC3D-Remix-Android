@@ -34,6 +34,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -88,6 +89,7 @@ private sealed interface LibraryPreviewState {
 @Composable
 internal fun ModCatalogScreen(
     listState: androidx.compose.foundation.lazy.LazyListState,
+    installedMods: List<InstalledMod>,
     modifier: Modifier,
     contentPadding: PaddingValues,
     scrollBehavior: ScrollBehavior,
@@ -109,6 +111,9 @@ internal fun ModCatalogScreen(
     val previewJobs = remember { mutableMapOf<String, Job>() }
     val previewClients = remember { mutableMapOf<String, S3GameDownloader>() }
     val previewTokens = remember { mutableMapOf<String, Any>() }
+    val installedByFolder = remember(installedMods) {
+        installedMods.associateBy { it.folder.lowercase() }
+    }
 
     fun cancelPreview(key: String) {
         previewClients.remove(key)?.cancel()
@@ -254,9 +259,12 @@ internal fun ModCatalogScreen(
                 }
             }
             items(packages, key = { it.key }) { remote ->
+                val preview = (previews[remote.key] as? LibraryPreviewState.Ready)?.preview
+                val installedMatch = preview?.let { installedByFolder[it.folder.lowercase()] }
                 LibraryModRow(
                     remote = remote,
                     state = previews[remote.key],
+                    installedMod = installedMatch,
                     hasStorage = hasStorage,
                     isImporting = isImporting,
                     actionsEnabled = !loading,
@@ -296,6 +304,7 @@ internal fun ModCatalogScreen(
 private fun LibraryModRow(
     remote: S3GameDownloader.RemoteObject,
     state: LibraryPreviewState?,
+    installedMod: InstalledMod?,
     hasStorage: Boolean,
     isImporting: Boolean,
     actionsEnabled: Boolean,
@@ -303,123 +312,139 @@ private fun LibraryModRow(
     onDownload: () -> Unit,
 ) {
     val context = LocalContext.current
+    val colors = MiuixTheme.colorScheme
     val preview = (state as? LibraryPreviewState.Ready)?.preview
     val filename = remote.key.substringAfterLast('/')
     val fallbackTitle = filename.dropLast(4)
     val title = preview?.name?.ifBlank { fallbackTitle } ?: fallbackTitle
     val downloadSize = Formatter.formatShortFileSize(context, remote.size)
-    val summary = when {
+    val hasUpdate = installedMod != null && preview != null &&
+        installedMod.version.trim() != preview.version.trim()
+    val subtitle = when {
         preview != null -> {
             val author = preview.author.ifBlank { "Unknown author" }
-            val files = if (preview.files.size == 1) "1 file" else "${preview.files.size} files"
-            "$author · ZIP $downloadSize · $files"
+            "$author · v${preview.version}"
         }
-        state is LibraryPreviewState.Loading -> "Reading preview… · ZIP $downloadSize"
-        state is LibraryPreviewState.Failed -> "Preview unavailable · ZIP $downloadSize"
-        else -> "ZIP · $downloadSize download · Open Details for metadata and files"
+        state is LibraryPreviewState.Loading -> "Reading preview…"
+        state is LibraryPreviewState.Failed -> "Preview unavailable"
+        else -> "ZIP archive · Open Details to inspect"
+    }
+    val footerMeta = when {
+        hasUpdate && installedMod != null -> "Installed v${installedMod.version} · ZIP $downloadSize"
+        preview != null -> {
+            val files = if (preview.files.size == 1) "1 file" else "${preview.files.size} files"
+            "ZIP $downloadSize · $files"
+        }
+        else -> "ZIP $downloadSize"
+    }
+    val actionLabel = when {
+        hasUpdate -> "Update"
+        installedMod != null -> "Reinstall"
+        else -> "Download"
     }
 
     Card(modifier = Modifier.fillMaxWidth(), onClick = onOpenDetails) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Box(
                     modifier = Modifier
                         .size(44.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(MiuixTheme.colorScheme.surfaceContainerHigh),
+                        .background(colors.surfaceContainerHigh),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = ModsIcons.Archive,
                         contentDescription = null,
-                        tint = MiuixTheme.colorScheme.primary,
+                        tint = colors.primary,
                         modifier = Modifier.size(22.dp),
                     )
                 }
-                Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = title,
-                            color = MiuixTheme.colorScheme.onSurface,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        if (preview != null) {
-                            Spacer(Modifier.width(6.dp))
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(MiuixTheme.colorScheme.surfaceContainerHigh)
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                            ) {
-                                Text(
-                                    text = "v${preview.version}",
-                                    color = MiuixTheme.colorScheme.onBackgroundVariant,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(2.dp))
                     Text(
-                        text = summary,
-                        color = MiuixTheme.colorScheme.onBackgroundVariant,
-                        fontSize = 12.sp,
-                        maxLines = 2,
+                        text = title,
+                        color = colors.onSurface,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (preview != null && preview.description.isNotBlank()) {
-                        Spacer(Modifier.height(3.dp))
-                        Text(
-                            text = preview.description,
-                            color = MiuixTheme.colorScheme.onBackgroundVariant,
-                            fontSize = 13.sp,
-                            lineHeight = 18.sp,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = subtitle,
+                        color = colors.onBackgroundVariant,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                when {
+                    hasUpdate -> ModBadgeTag(text = "Update", highlighted = true)
+                    installedMod != null -> ModBadgeTag(text = "Installed", highlighted = true)
+                    preview != null -> ModBadgeTag(text = "v${preview.version}")
                 }
             }
-            if (state is LibraryPreviewState.Loading) {
+
+            if (preview != null && preview.description.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = preview.description,
+                    color = colors.onBackgroundVariant,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else if (state is LibraryPreviewState.Loading) {
                 Spacer(Modifier.height(10.dp))
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             } else if (state is LibraryPreviewState.Failed) {
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(8.dp))
                 Text(
                     text = "Tap Details to inspect or retry.",
-                    color = MiuixTheme.colorScheme.onBackgroundVariant,
-                    fontSize = 12.sp,
+                    color = colors.onBackgroundVariant,
+                    fontSize = 13.sp,
                 )
             }
-            Spacer(Modifier.height(4.dp))
+
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider(modifier = Modifier.fillMaxWidth().alpha(0.55f))
+            Spacer(Modifier.height(6.dp))
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                Text(
+                    text = footerMeta,
+                    color = colors.onBackgroundVariant,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
                 TextButton(
                     text = "Details",
                     onClick = onOpenDetails,
                     enabled = actionsEnabled,
-                    minHeight = 48.dp,
-                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    minHeight = 40.dp,
+                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     modifier = Modifier.semantics { contentDescription = "Details for ${remote.key}" },
                 )
-                Spacer(Modifier.width(4.dp))
                 TextButton(
-                    text = "Download",
+                    text = actionLabel,
                     onClick = onDownload,
                     enabled = actionsEnabled && hasStorage && !isImporting,
-                    minHeight = 48.dp,
-                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    modifier = Modifier.semantics { contentDescription = "Download ${remote.key}" },
+                    minHeight = 40.dp,
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.semantics { contentDescription = "$actionLabel ${remote.key}" },
                 )
             }
         }
