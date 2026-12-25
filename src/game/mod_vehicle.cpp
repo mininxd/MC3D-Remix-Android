@@ -266,10 +266,10 @@ bool GetPlayerAirState(AirState& state) {
     bool airborne = true;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t wheel = safe_mem::Read32(wheels + i * 4u);
-        // Wheel probes set +0xA0 on intersection (0xA4720/0xA5561); suspension
-        // rejects back-facing hits and zero load at 0xA7DAA and 0xA862B.
-        if (!safe_mem::CanAccess(wheel, 0xA1u)) return false;
-        const uint8_t hit = safe_mem::Read8(wheel + 0xA0u, 0xFFu);
+        // Match vehCarSim's grounded-wheel count in sub_000A3490: the suspension
+        // solver writes +0x165 only after accepting a wheel contact.
+        if (!safe_mem::CanAccess(wheel, 0x166u)) return false;
+        const uint8_t hit = safe_mem::Read8(wheel + 0x165u, 0xFFu);
         if (hit > 1u) return false;
         if (hit) airborne = false;
     }
