@@ -1187,6 +1187,9 @@ struct StaticBuf {
     uint64_t epoch = 0;
     uint64_t fast_sig = 0;
     uint64_t last_frame = 0;
+    // Reading cached bounds keeps the entry resident without proving GPU reuse.
+    uint64_t last_upload_frame = 0;
+    uint64_t bounds_epoch = 0;
     uint32_t stable_frames = 0;
     bool promoted = false;
     bool queued = false;
@@ -1470,16 +1473,17 @@ std::string PointsHlsl(const std::string& src) {
 }
 
 // Map fractional guest bounds conservatively to integer target pixels so right/bottom edges match draws.
-inline VkRect2D ClampScaledRect(float x0, float y0, float x1, float y1, float sc, int32_t max_w, int32_t max_h) {
+inline VkRect2D ClampScaledRect(float x0, float y0, float x1, float y1, float sx, float sy, int32_t max_w, int32_t max_h) {
+    if (!(x1 > x0 && y1 > y0)) return {};
     constexpr float kEps = 1e-4f;
-    const int32_t l = std::clamp(int32_t(std::floor(x0 * sc + kEps)), 0, max_w);
-    const int32_t tp = std::clamp(int32_t(std::floor(y0 * sc + kEps)), 0, max_h);
-    const int32_t r = std::clamp(int32_t(std::ceil(x1 * sc - kEps)), 0, max_w);
-    const int32_t b = std::clamp(int32_t(std::ceil(y1 * sc - kEps)), 0, max_h);
+    const int32_t l = std::clamp(int32_t(std::floor(x0 * sx + kEps)), 0, max_w);
+    const int32_t tp = std::clamp(int32_t(std::floor(y0 * sy + kEps)), 0, max_h);
+    const int32_t r = std::clamp(int32_t(std::ceil(x1 * sx - kEps)), 0, max_w);
+    const int32_t b = std::clamp(int32_t(std::ceil(y1 * sy - kEps)), 0, max_h);
     return {{l, tp}, {uint32_t(std::max(r - l, 0)), uint32_t(std::max(b - tp, 0))}};
 }
 
-inline void ScaledScissorBounds(const State& s, float sc, int32_t max_w, int32_t max_h,
+inline void ScaledScissorBounds(const State& s, float sx, float sy, int32_t max_w, int32_t max_h,
                                 int32_t& x0, int32_t& y0, int32_t& x1, int32_t& y1) {
     float fx0 = s.viewport.x, fy0 = s.viewport.y;
     float fx1 = s.viewport.x + s.viewport.w, fy1 = s.viewport.y + s.viewport.h;
@@ -1489,7 +1493,7 @@ inline void ScaledScissorBounds(const State& s, float sc, int32_t max_w, int32_t
         fx1 = std::min(fx1, float(s.scissors[2]));
         fy1 = std::min(fy1, float(s.scissors[3]));
     }
-    const VkRect2D rc = ClampScaledRect(fx0, fy0, fx1, fy1, sc, max_w, max_h);
+    const VkRect2D rc = ClampScaledRect(fx0, fy0, fx1, fy1, sx, sy, max_w, max_h);
     x0 = rc.offset.x;
     y0 = rc.offset.y;
     x1 = rc.offset.x + int32_t(rc.extent.width);
@@ -2156,7 +2160,7 @@ bool EvaluateDrawBoundsAndFrustumCull(const Assembled& a, const ProjScreen& proj
                 if (it != static_bufs.end() || static_bufs.size() < max_static_entries) {
                     StaticBuf& sb = (it != static_bufs.end()) ? it->second : static_bufs[key];
                     const uint64_t ep = DirtyEpoch(guest_va);
-                    if (!sb.has_aabb || sb.epoch != ep || sb.bytes != vb.bytes || sb.aabb_stride != vb.stride ||
+                    if (!sb.has_aabb || sb.bounds_epoch != ep || sb.aabb_stride != vb.stride ||
                         sb.aabb_offset != e.offset || sb.aabb_vcount != a.vertex_count) {
                         float mn[3] = {1e30f, 1e30f, 1e30f};
                         float mx[3] = {-1e30f, -1e30f, -1e30f};
@@ -2168,11 +2172,12 @@ bool EvaluateDrawBoundsAndFrustumCull(const Assembled& a, const ProjScreen& proj
                                 if (pt[k] > mx[k]) mx[k] = pt[k];
                             }
                         }
-                        if (!std::isfinite(mn[0]) || !std::isfinite(mx[0])) return false;
+                        for (int k = 0; k < 3; ++k) {
+                            if (!std::isfinite(mn[k]) || !std::isfinite(mx[k]) || mn[k] > mx[k]) return false;
+                        }
                         std::memcpy(sb.min_p, mn, sizeof(mn));
                         std::memcpy(sb.max_p, mx, sizeof(mx));
-                        sb.epoch = ep;
-                        sb.bytes = vb.bytes;
+                        sb.bounds_epoch = ep;
                         sb.aabb_stride = vb.stride;
                         sb.aabb_offset = e.offset;
                         sb.aabb_vcount = a.vertex_count;
@@ -4079,11 +4084,11 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
                     // Lazy FastBufSig: same-frame hits and mature static buffers skip cold RAM probes
                     // (re-verified 1-in-32 frames and always guarded by DirtyEpoch every frame).
                     const bool skip_probe =
-                        (sb.last_frame == presents_ + 1) ||
+                        (sb.last_upload_frame == presents_ + 1) ||
                         (sb.stable_frames >= 8u && (((presents_ + (guest_va >> 6)) & 31u) != 0u));
                     if (skip_probe || sb.fast_sig == get_sig()) {
-                        if (sb.last_frame != presents_ + 1 && sb.stable_frames < 64u) ++sb.stable_frames;
-                        sb.last_frame = presents_ + 1;
+                        if (sb.last_upload_frame != presents_ + 1 && sb.stable_frames < 64u) ++sb.stable_frames;
+                        sb.last_frame = sb.last_upload_frame = presents_ + 1;
                         ++perf_static_buf_hits_;
                         ++frame_buf_hits_;
                         return {sb.gpu.buf, 0, nullptr};
@@ -4103,7 +4108,7 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
                 if (!sb.promoted) {
                     const uint64_t cur_sig = get_sig();
                     if (sb.bytes == bytes && sb.epoch == ep && sb.fast_sig == cur_sig) {
-                        if (sb.last_frame != presents_ + 1) ++sb.stable_frames;
+                        if (sb.last_upload_frame != presents_ + 1) ++sb.stable_frames;
                     } else {
                         sb.bytes = bytes;
                         sb.epoch = ep;
@@ -4113,7 +4118,7 @@ VulkanBackend::Alloc VulkanBackend::UploadCached(const uint8_t* src, uint32_t by
                         sb.has_aabb = false;
                         sb.has_unit_uv = false;
                     }
-                    sb.last_frame = presents_ + 1;
+                    sb.last_frame = sb.last_upload_frame = presents_ + 1;
                     if (sb.stable_frames >= 4u && !sb.queued && bytes <= (8u << 20) &&
                         static_buf_bytes_ + bytes <= static_buf_budget_ &&
                         pending_promotes_.size() < max_promotes_frame) {
@@ -6244,18 +6249,21 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     Target& bt_pre = draw_rt_ ? *draw_rt_ : *draw_ds_;
     GuestExtent size;
     SurfaceSize(draw_rt_ ? s.rt : s.zs, size.w, size.h);
+    if (!size.w || !size.h) return;
+    // Render targets round width and height independently. Cull against the
+    // same pixel edges that Vulkan will use for the draw.
+    const auto pre_w = bt_pre.w, pre_h = bt_pre.h;
+    int32_t sc_x0, sc_y0, sc_x1, sc_y1;
     {
-        const float W = float(bt_pre.w), H = float(bt_pre.h);
-        const float sc = W / size.w;
-        int32_t x0, y0, x1, y1;
-        ScaledScissorBounds(s, sc, int32_t(W), int32_t(H), x0, y0, x1, y1);
-        if (x1 <= x0 || y1 <= y0) {
+        const float sx = float(pre_w) / size.w, sy = float(pre_h) / size.h;
+        ScaledScissorBounds(s, sx, sy, int32_t(pre_w), int32_t(pre_h), sc_x0, sc_y0, sc_x1, sc_y1);
+        if (sc_x1 <= sc_x0 || sc_y1 <= sc_y0) {
             ++perf_scissor_culled_;
             ++frame_culled_;
             return;
         }
         if (a.pretransformed && !s.rs[kRsVertexBlend] && a.topology != Topology::Points &&
-            HasValidPosStream(a) && a.vertex_count <= 256u && sc > 0.0f) {
+            HasValidPosStream(a) && a.vertex_count <= 256u && sx > 0.0f && sy > 0.0f) {
             const uint8_t fmt = a.elements[0].format;
             if (fmt == DXGI_FORMAT_R32G32B32_FLOAT || fmt == DXGI_FORMAT_R32G32B32A32_FLOAT) {
                 float mn_x = 1e30f, mx_x = -1e30f, mn_y = 1e30f, mx_y = -1e30f;
@@ -6267,8 +6275,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                     if (p[1] < mn_y) mn_y = p[1];
                     if (p[1] > mx_y) mx_y = p[1];
                 }
-                const float gx0 = float(x0) / sc, gx1 = float(x1) / sc;
-                const float gy0 = float(y0) / sc, gy1 = float(y1) / sc;
+                const float gx0 = float(sc_x0) / sx, gx1 = float(sc_x1) / sx;
+                const float gy0 = float(sc_y0) / sy, gy1 = float(sc_y1) / sy;
                 if (std::isfinite(mn_x) && std::isfinite(mn_y) &&
                     (mx_x <= gx0 || mn_x >= gx1 || mx_y <= gy0 || mn_y >= gy1 || mx_x <= mn_x || mx_y <= mn_y)) {
                     ++perf_scissor_culled_;
@@ -6519,9 +6527,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 
     Target& bt = draw_rt_ ? *draw_rt_ : *draw_ds_;
     float W = float(bt.w), H = float(bt.h);
-    float sc = W / size.w;
-    int32_t sc_x0, sc_y0, sc_x1, sc_y1;
-    ScaledScissorBounds(s, sc, int32_t(W), int32_t(H), sc_x0, sc_y0, sc_x1, sc_y1);
+    if (W != float(pre_w) || H != float(pre_h)) {
+        ScaledScissorBounds(s, W / size.w, H / size.h, int32_t(W), int32_t(H), sc_x0, sc_y0, sc_x1, sc_y1);
+    }
     float bf[4];
     Color(SimpleState(s, kMBlendColor), bf);
     const uint32_t sref = SimpleState(s, kMStencilRef) & 0xFF;
@@ -6673,7 +6681,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 }
 
 VkRect2D ScaledRect(const Target& t, int x0, int y0, int x1, int y1) {
-    return ClampScaledRect(float(x0), float(y0), float(x1), float(y1), float(t.w) / t.gw, int32_t(t.w), int32_t(t.h));
+    if (!t.gw || !t.gh) return {};
+    return ClampScaledRect(float(x0), float(y0), float(x1), float(y1), float(t.w) / t.gw, float(t.h) / t.gh,
+                           int32_t(t.w), int32_t(t.h));
 }
 
 void VulkanBackend::OnDepthCleared(const Target* ds, uint32_t count, const uint8_t* rects, const Viewport& vp, float z) {
