@@ -222,6 +222,8 @@ void OnPadEvent(const SDL_Event& e) {
 }
 
 bool ControllerOptionsAvailable() {
+    // Touch controls take precedence over connected/virtual devices in the Options menu.
+    if (TouchActive()) return false;
     // Touch and forwarded Android key events can synthesize port 0 without a device.
     std::lock_guard lock(g_lock);
     for (auto* pad : g_pads) {

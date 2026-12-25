@@ -196,7 +196,6 @@ constexpr Row kDisplayRows[] = {
 
 // native Quality Options rows
 constexpr Row kQualityRows[] = {
-    {Kind::Value, kDrawDistance, "Draw Distance"},
     {Kind::Value, kAntiAliasing, "Anti Aliasing"},
     {Kind::Value, kBloom, "Bloom"},
     {Kind::Value, kMotionBlur, "Motion Blur"},
