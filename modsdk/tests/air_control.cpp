@@ -39,7 +39,39 @@ static void CheckTrickAngles() {
     }
 }
 
+static void CheckAiTricks() {
+    for (int fps : {20, 30, 60, 90, 120, 73}) {
+        const float dt = 1.0f / fps;
+        AiAirTrick ai;
+        auto ground = [&]() {
+            for (int frame = 0; frame < fps / 4; ++frame) assert(ai.Step(false, dt, 1, 0, 0) == 0);
+        };
+        assert(ai.Step(true, dt, 1, 10, 0) == 0);
+        ground();
+        assert(ai.Step(true, dt, 1, 4, 0) == 0);
+        assert(ai.Step(true, dt, 1, 10, 0) == 0);
+        ground();
+        assert(ai.Step(true, dt, 0.1f, 10, 0) == 0);
+        for (int jump = 0; jump < 4; ++jump) {
+            ground();
+            float angle = 0;
+            for (int frame = 0; frame < fps; ++frame) {
+                angle += ai.Step(true, dt, frame ? -1 : 1, frame ? -2 : 6, 0);
+            }
+            assert(ai.flip == (jump % 2 == 1));
+            assert(std::abs(angle - (jump < 2 ? 360 : -360) * kRadians) < 1e-5f);
+        }
+        ground();
+        assert(ai.Step(true, dt, 1, 5, 1) != 0 && ai.flip);
+        assert(ai.Step(false, dt, 1, 0, 1) == 0);
+        assert(ai.Step(true, dt, 1, 10, 1) == 0);
+        ground();
+        assert(ai.Step(true, dt, 1, NAN, 1) == 0);
+    }
+}
+
 int main() {
+    CheckAiTricks();
     CheckTrickAngles();
     X86Context ctx{};
     const float frame = 1.0f / 20.0f;

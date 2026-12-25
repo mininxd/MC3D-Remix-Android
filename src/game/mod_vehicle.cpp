@@ -1,6 +1,7 @@
 #include "game/mod_vehicle.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -89,7 +90,22 @@ static bool AdjustIntegratedTurn(const X86Context& ctx, float delta[3]) {
     return changed;
 }
 
+struct AiRacer {
+    uint32_t sim = 0;
+    uint32_t ics = 0;
+    AiAirTrick trick{};
+};
+struct AiField {
+    uint32_t timer = 0, event = 0, entries = 0, count = 0;
+    bool updated = false;
+    std::array<AiRacer, 32> racers{};
+};
+static thread_local AiField ai;
+
 void BeginAirRotationTick() {
+    // A listener must opt in every tick, including after a mod reload.
+    if (!ai.updated && ai.timer) ai = {};
+    ai.updated = false;
     previous_pose = pose;
     pose = {};
     previous_air_step = air_step;
@@ -229,18 +245,23 @@ static uint32_t LocalDrivingSim() {
     return sim && safe_mem::CanAccess(sim, 0x184u) && safe_mem::Read32(sim + 4u) == car ? sim : 0u;
 }
 
+static bool ReadBasis(uint32_t ics, AirBasis& sample) {
+    std::memcpy(sample.right, kernel::HostPtr(ics + 0x5Cu), sizeof(sample.right));
+    std::memcpy(sample.up, kernel::HostPtr(ics + 0x68u), sizeof(sample.up));
+    std::memcpy(sample.back, kernel::HostPtr(ics + 0x74u), sizeof(sample.back));
+    for (const float* v : {sample.right, sample.up, sample.back}) {
+        const float norm = Dot(v, v);
+        if (!(norm > 0.8f && norm < 1.2f)) return false;
+    }
+    return true;
+}
+
 // Keep one pre-control sample per tick, even if several Lua listeners read it.
 static bool SamplePose(uint32_t ics, AirState& state) {
     if (pose.ics != ics) {
         Pose sample{};
         sample.ics = ics;
-        std::memcpy(sample.right, kernel::HostPtr(ics + 0x5Cu), sizeof(sample.right));
-        std::memcpy(sample.up, kernel::HostPtr(ics + 0x68u), sizeof(sample.up));
-        std::memcpy(sample.back, kernel::HostPtr(ics + 0x74u), sizeof(sample.back));
-        for (const float* v : {sample.right, sample.up, sample.back}) {
-            const float norm = Dot(v, v);
-            if (!(norm > 0.8f && norm < 1.2f)) return false;
-        }
+        if (!ReadBasis(ics, sample)) return false;
         pose = sample;
     }
     if (previous_pose.ics != ics) return true;
@@ -257,13 +278,11 @@ static bool SamplePose(uint32_t ics, AirState& state) {
     return true;
 }
 
-bool GetPlayerAirState(AirState& state) {
-    const uint32_t sim = LocalDrivingSim();
-    if (!sim) return false;
+static bool ReadAirborne(uint32_t sim, bool& airborne) {
     const uint32_t count = safe_mem::Read32(sim + 0x18u);
     const uint32_t wheels = safe_mem::Read32(sim + 0x1Cu);
     if (count < 2u || count > 8u || !safe_mem::CanAccess(wheels, count * 4u)) return false;
-    bool airborne = true;
+    airborne = true;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t wheel = safe_mem::Read32(wheels + i * 4u);
         // Match vehCarSim's grounded-wheel count in sub_000A3490: the suspension
@@ -273,6 +292,14 @@ bool GetPlayerAirState(AirState& state) {
         if (hit > 1u) return false;
         if (hit) airborne = false;
     }
+    return true;
+}
+
+bool GetPlayerAirState(AirState& state) {
+    const uint32_t sim = LocalDrivingSim();
+    if (!sim) return false;
+    bool airborne;
+    if (!ReadAirborne(sim, airborne)) return false;
     const uint32_t collider = safe_mem::Read32(sim + 0x68u);
     const uint32_t ics = collider ? safe_mem::Read32(collider + 0x10u) : 0u;
     if (!safe_mem::CanAccess(ics, 0x1A4u)) return false;
@@ -300,14 +327,14 @@ bool GetPlayerAirState(AirState& state) {
     return true;
 }
 
-static bool Turn(X86Context& caller, uint8_t* base, uint32_t sim, const float delta[3]) {
+static bool Turn(X86Context& caller, uint8_t* base, uint32_t sim, uint32_t expected_ics, const float delta[3]) {
     if (!base) return false;
     const uint32_t collider = safe_mem::Read32(sim + 0x68u);
     const uint32_t ics = safe_mem::Read32(collider + 0x10u);
     const uint32_t mat = safe_mem::Read32(collider + 0x14u);
     const uint32_t bound = safe_mem::Read32(collider + 0x0Cu);
     const uint32_t vtable = safe_mem::Read32(ics);
-    if (ics != pose.ics || !safe_mem::CanAccess(mat, 48u) || (bound && !safe_mem::CanAccess(bound, 0x38u)) ||
+    if (!ics || ics != expected_ics || !safe_mem::CanAccess(mat, 48u) || (bound && !safe_mem::CanAccess(bound, 0x38u)) ||
         !safe_mem::CanAccess(vtable, 0x4Cu) || !safe_mem::Read32(vtable + 0x48u)) return false;
 
     X86Context ctx = caller;
@@ -326,12 +353,100 @@ static bool Turn(X86Context& caller, uint8_t* base, uint32_t sim, const float de
     return true;
 }
 
+// The race manager walks mcRacers at 0x1E4893/0x1E48A2. Their vehCar is
+// at +0x20 (0x1EE1A8); the traffic manager owns a separate array.
+static bool StepRacer(X86Context& caller, uint8_t* base, uint32_t slot, uint32_t racer,
+                      uint32_t player_sim, uint32_t player_ics, float dt) {
+    const uint32_t car = safe_mem::Read32(racer + 0x20u);
+    const uint32_t driver = safe_mem::Read32(racer + 0x5Cu);
+    // Both regular driver constructors set racer kind 1 (0x1ED591/0x1ED5D5).
+    // Their base constructor links the driver back to its racer at 0x1EBF57.
+    if (safe_mem::Read32(racer + 0x68u) != 1u || !safe_mem::CanAccess(driver, 0x10u) ||
+        safe_mem::Read32(driver + 0x0Cu) != racer || !safe_mem::CanAccess(car, 12u) ||
+        car == safe_mem::Read32(player_sim + 4u)) return false;
+    const uint32_t kind = safe_mem::Read32(driver + 8u);
+    if (kind != 2u && kind != 3u) return false;  // mcRacer update at 0x1EE3BA
+    const uint32_t sim = safe_mem::Read32(car + 8u);
+    if (sim == player_sim || !safe_mem::CanAccess(sim, 0x184u) || safe_mem::Read32(sim + 4u) != car ||
+        safe_mem::Read32(sim + 0x18u) != 4u) return false;
+    const uint32_t collider = safe_mem::Read32(sim + 0x68u);
+    if (!safe_mem::CanAccess(collider, 0x18u)) return false;
+    const uint32_t ics = safe_mem::Read32(collider + 0x10u);
+    if (ics == player_ics || !safe_mem::CanAccess(ics, 0x1A4u)) return false;
+    for (uint32_t i = 0; i < slot; ++i) {
+        if (ai.racers[i].ics == ics) return false;
+    }
+    bool airborne;
+    if (!ReadAirborne(sim, airborne)) return false;
+    auto& entry = ai.racers[slot];
+    if (entry.sim != sim || entry.ics != ics) entry = {sim, ics};
+    const float angle = entry.trick.Step(airborne, dt, safe_mem::ReadF32(ics + 0x6Cu),
+                                        safe_mem::ReadF32(ics + 0x48u), slot);
+    if (angle == 0.0f) return true;
+    AirBasis basis;
+    if (!ReadBasis(ics, basis)) return false;
+
+    // Match mcRacer's simulation check at 0x1EE1F1 before changing the pose.
+    const uint32_t vtable = safe_mem::Read32(sim);
+    if (!safe_mem::CanAccess(vtable, 0x30u) || caller.esp < 4224u) return false;
+    const uint32_t active = safe_mem::Read32(vtable + 0x2Cu);
+    X86Context ctx = caller;
+    ctx.esp = (ctx.esp - 128u) & ~0xFu;
+    if (!active || !safe_mem::CanAccess(ctx.esp - 4096u, 4096u)) return false;
+    ctx.ecx = sim;
+    X86_PUSH32(0u);
+    x86_icall(ctx, base, active);
+    if (!(ctx.eax & 0xFFu)) return false;
+
+    const auto* axis = entry.trick.flip ? basis.right : basis.back;
+    const float delta[] = {angle * axis[0], angle * axis[1], angle * axis[2]};
+    return Turn(caller, base, sim, ics, delta);
+}
+
+void ControlAiTricks(X86Context& caller, uint8_t* base) {
+    if (ai.updated) return;
+    const uint32_t player = LocalDrivingSim();
+    const uint32_t timer = safe_mem::Read32(0x00557EECu);
+    if (!base || !player || !safe_mem::CanAccess(timer, 8u) || safe_mem::Read32(timer + 4u) != 5u) {
+        ai = {};
+        return;
+    }
+    const uint32_t collider = safe_mem::Read32(player + 0x68u);
+    const uint32_t player_ics = collider ? safe_mem::Read32(collider + 0x10u) : 0u;
+    const uint32_t city = safe_mem::Read32(0x00533E24u);
+    const uint32_t event = safe_mem::CanAccess(city, 8u) ? safe_mem::Read32(city + 4u) : 0u;
+    const uint32_t manager = safe_mem::Read32(0x00534074u);
+    // The manager copies the current event's opponent count at 0x1E43E2.
+    // Cruise (mode 1) also has a roster and can have a running timer.
+    if (!safe_mem::CanAccess(manager, 12u) || !safe_mem::CanAccess(event, 0x1Cu) ||
+        safe_mem::Read32(event + 0x10u) == 1u) {
+        ai = {};
+        return;
+    }
+    const uint32_t count = safe_mem::Read32(manager);
+    const uint32_t entries = safe_mem::Read32(manager + 8u);
+    constexpr uint32_t stride = 0x43Cu;
+    if (!safe_mem::CanAccess(player_ics, 0x1A4u) || !count || count > ai.racers.size() ||
+        count != safe_mem::Read32(event + 0x18u) || !safe_mem::CanAccess(entries, count * stride)) {
+        ai = {};
+        return;
+    }
+    if (ai.timer != timer || ai.event != event || ai.entries != entries || ai.count != count) {
+        ai = {timer, event, entries, count};
+    }
+    ai.updated = true;
+    const float dt = safe_mem::ReadF32(0x004B2D48u);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!StepRacer(caller, base, i, entries + i * stride, player, player_ics, dt)) ai.racers[i] = {};
+    }
+}
+
 bool SpinAirborne(X86Context& caller, uint8_t* base, float degrees_per_second) {
     AirState state;
     if (!std::isfinite(degrees_per_second) || !GetPlayerAirState(state) || !state.airborne) return false;
     const float radians = std::clamp(degrees_per_second, -1440.0f, 1440.0f) * state.dt * kRadians;
     const float delta[] = {0.0f, radians, 0.0f};
-    return radians != 0.0f && Turn(caller, base, state.vehicle_id, delta);
+    return radians != 0.0f && Turn(caller, base, state.vehicle_id, pose.ics, delta);
 }
 
 static bool StartAirCommand(X86Context& caller, uint8_t* base, const AirState& state,
@@ -356,7 +471,7 @@ static bool StartAirCommand(X86Context& caller, uint8_t* base, const AirState& s
     const auto saved = air_step;
     if (air_step.ics != pose.ics) air_step = {pose.ics};
     air_step.scale = 1.0f;
-    if (length_sq > 1e-12f && !Turn(caller, base, state.vehicle_id, delta)) {
+    if (length_sq > 1e-12f && !Turn(caller, base, state.vehicle_id, pose.ics, delta)) {
         air_step = saved;
         return false;
     }

@@ -17,7 +17,14 @@ Use a car and a bike offline. Start each jump upright, hold Weight Transfer and 
 - At full deflection on both axes, expect `"roll+flip"` and both signed rates. A physical stick with a circular range can deliver less than full deflection on each axis at a diagonal. Compare with the reported `steer` and `lean`.
 - Verify that an active roll suppresses Weight Transfer yaw only for the player. MC3 calls `0x3423D0` with return addresses `0x126FF2` (car) and `0x12E61A` (bike). Other callers and the SDK 1.3 spin command retain native yaw.
 - Release Weight Transfer, center the stick, touch down or open a menu. Each should stop new commands. Continuing angular momentum can still move the vehicle.
-- For the Rumble mod, check a full turn, a partial turn reversed before completion, a combined jump, and an inverted landing. Count turns on each axis separately. An upright landing with one of each should display `+1 BARREL ROLL  +1 FLIP` and start two successive free nitro bursts. Check that the bottle count stays the same.
+- For the Rumble mod, check a full turn, a partial turn reversed before completion, a combined jump, and an inverted landing. An upright landing with a full turn on each axis should show a random phrase followed by `+1 BARREL ROLL  +1 FLIP` and start two successive free nitro bursts. Check that the bottle count stays the same.
+
+- After counting full turns, 315° of roll and 45° of flip earn one more roll. Try reversing the axes and signs. Neither 315° + 44° nor 180° + 180° earns a burst. Consecutive successes should use different phrases from `stuntlist.json`.
+
+## Offline opponents (SDK 1.5)
+
+- Call `control_ai_tricks()` every tick in a standard offline race. Take two four-wheeled opponents over a ramp with at least 5 m/s of upward speed. Each upright car should start one turn, alternate axes on the next qualifying jump and stop at touchdown. Repeat with two listeners; the rate should stay at 720°/s.
+- Check a short bounce, pause, countdown, cruise, replay and online play. No new AI rotation should apply. Check that traffic and motorcycles stay unaffected, and an AI-only jump gives the player no message or nitro.
 
 ## Rumble Racing reference
 
@@ -31,4 +38,4 @@ Static reference: PS2 `SLUS_201.74`, SHA-256 `e3c2c19b5fdeeac9fb1f5a9b893346e789
 | `0x137460`, `0x137490`, `0x137600`, `0x143DA8` | The game records up to 48 events at `+0xAAC`, combines matching adjacent events, computes a score and stores it at `+0xA28`. It then clears the angles and event count. |
 | `0x1AFD6C`, `0x1ECF40` | A separate lookup selects a stunt message from a table of 20 string pointers. |
 
-These paths support handling both directions in one update and measuring rotation over time. The static analysis leaves the PS2 score-to-boost conversion unresolved. The mod uses MC3's analog input, a 1.35× multiplier, independent full turns and one native burst per completed turn on an upright landing. Those are choices for this mod.
+These paths support handling both directions in one update and measuring rotation over time. The static analysis leaves the PS2 score-to-boost conversion unresolved. The mod uses MC3's analog input, a 1.35× multiplier, one native burst per full turn, and one more for unused angles totaling at least 360° when either exceeds 180°. Rewards require an upright landing. Those are choices for this mod.

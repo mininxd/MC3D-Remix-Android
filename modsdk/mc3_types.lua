@@ -133,6 +133,9 @@ function mc3.car.control_air_rotation(scale, minimum_dps) end
 ---@return 'roll'|'flip'|'roll+flip'|nil mode
 function mc3.car.control_air_tricks(scale, minimum_dps) end
 
+--- SDK 1.5: call every tick to let offline race opponents roll or flip on jumps.
+function mc3.car.control_ai_tricks() end
+
 --- Track this airborne tick and scale native rotation while Weight Transfer is held.
 ---@param scale number Clamped to 1..3.
 ---@return boolean tracking
@@ -316,7 +319,7 @@ function mc3.mem.write_f32(va, val) end
 ---| '"race_start"'
 
 ---@class mc3
----@field version string SDK version string (e.g. "1.4").
+---@field version string SDK version string (e.g. "1.5").
 mc3 = {}
 
 --- Logs an informational message tagged with the mod's folder name.

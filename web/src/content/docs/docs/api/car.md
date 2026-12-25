@@ -126,6 +126,18 @@ SDK 1.4 also adds these fields to `get_air_state()`:
 - `is_bike`: `true` for a motorcycle.
 - `speed_kmh`: the vehicle's speed in km/h.
 
+### Opponent rolls and flips (SDK 1.5)
+
+Call `mc3.car.control_ai_tricks()` each tick to enable stunts during an offline race. It returns no value. Multiple calls in the same tick have the same effect as one call.
+
+```lua
+if mc3.car.control_ai_tricks then
+    mc3.on("tick", mc3.car.control_ai_tricks)
+end
+```
+
+Four-wheeled opponents with standard race drivers alternate between rolls and flips. Cruise challengers, traffic and special event drivers are excluded. A jump qualifies after 0.15 seconds on the ground if the car takes off mostly upright (`up_y >= 0.8`) with at least 5 m/s of upward speed. Each attempt stops on wheel contact or after one turn. Player controls, stunt messages and nitro rewards remain separate.
+
 ## Nitrous
 
 ### mc3.car.add_nos

@@ -51,6 +51,37 @@ inline float RotationStepSeconds(uint32_t return_pc, const X86Context& ctx, floa
     return dt;
 }
 
+// A clean takeoff can start one turn. A short bounce cannot rearm it.
+struct AiAirTrick {
+    float grounded = 0.0f;
+    float remaining = 0.0f;
+    unsigned sequence = 0;
+    bool flip = false;
+    float direction = 1.0f;
+
+    float Step(bool airborne, float dt, float up_y, float vertical_speed, unsigned slot) {
+        if (!(dt > 0.0f && dt <= 0.25f) || !std::isfinite(up_y) || !std::isfinite(vertical_speed)) {
+            grounded = remaining = 0.0f;
+            return 0.0f;
+        }
+        if (!airborne) {
+            remaining = 0.0f;
+            grounded = std::min(grounded + dt, 0.15f);
+            return 0.0f;
+        }
+        if (grounded >= 0.15f && up_y >= 0.8f && vertical_speed >= 5.0f) {
+            const auto choice = slot + sequence++;
+            flip = (choice & 1u) != 0;
+            direction = (choice & 2u) ? -1.0f : 1.0f;
+            remaining = 360.0f;
+        }
+        grounded = 0.0f;
+        const float degrees = std::min(remaining, 720.0f * dt);
+        remaining -= degrees;
+        return direction * degrees * kRadians;
+    }
+};
+
 struct AirRate {
     float direction, minimum, multiplier, limit;
 

@@ -100,6 +100,8 @@ declare namespace mc3 {
     function control_air_rotation(scale: number, minimumDps?: number): "spin" | "flip" | undefined;
     /** SDK 1.4: steer for a barrel roll, lean for a flip, or combine both while airborne with Weight Transfer. */
     function control_air_tricks(scale: number, minimumDps?: number): "roll" | "flip" | "roll+flip" | undefined;
+    /** SDK 1.5: call every tick to let offline race opponents roll or flip on jumps. */
+    function control_ai_tricks(): void;
     /** Track this airborne tick and multiply native rotation while Weight Transfer is held (1..3). */
     function scale_air_rotation(scale: number): boolean;
     /** Attempt one free native nitro burst. Returns false if busy or denied. */

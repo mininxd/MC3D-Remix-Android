@@ -10,7 +10,7 @@ section: sdk
 mc3.version -- string
 ```
 
-The current SDK version is `"1.4"`. Read `mc3.version` for the installed runtime. Each mod has its own version in `mc3.mod.version()`.
+The current SDK version is `"1.5"`. Read `mc3.version` for the installed runtime. Each mod has its own version in `mc3.mod.version()`.
 
 ```lua
 mc3.log("SDK version", mc3.version)

@@ -260,6 +260,15 @@ int LuaCarControlAirRotation(lua_State* L) {
     return 1;
 }
 
+int LuaCarControlAiTricks(lua_State*) {
+#ifndef MC3DR_MOD_HOST_TEST
+    if (tl_guest_ctx && !host::IsAdvancedOptionsOpen()) {
+        vehicle::ControlAiTricks(*tl_guest_ctx, tl_guest_base);
+    }
+#endif
+    return 0;
+}
+
 int LuaCarControlAirTricks(lua_State* L) {
     const float scale = static_cast<float>(luaL_checknumber(L, 1));
     const float minimum = static_cast<float>(luaL_optnumber(L, 2, 360.0));
@@ -282,6 +291,7 @@ int LuaCarControlAirTricks(lua_State* L) {
 }  // namespace
 
 void RegisterCarFunctions(lua_State* L) {
+    lua_pushcfunction(L, LuaCarControlAiTricks);    lua_setfield(L, -2, "control_ai_tricks");
     lua_pushcfunction(L, LuaCarControlAirRotation); lua_setfield(L, -2, "control_air_rotation");
     lua_pushcfunction(L, LuaCarControlAirTricks);   lua_setfield(L, -2, "control_air_tricks");
     lua_pushcfunction(L, LuaCarWeightTransferHeld); lua_setfield(L, -2, "weight_transfer_held");

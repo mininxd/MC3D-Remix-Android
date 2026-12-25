@@ -143,7 +143,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"1.4"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"1.5"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -199,6 +199,7 @@ Events:
 | `mc3.car.control_air_rotation(scale, minimum_dps?)` | `"spin" \| "flip" \| nil` | SDK 1.3: hold Weight Transfer and steer left/right to spin or up/down to flip. Multiplies the larger of the native rate in that direction and the input-scaled minimum (360°/s at full input by default). Call once per offline tick. |
 | `mc3.car.control_air_tricks(scale, minimum_dps?)` | `"roll" \| "flip" \| "roll+flip" \| nil` | SDK 1.4: hold Weight Transfer in the air and steer left/right for a barrel roll, up/down for a flip, or diagonally for both. Each axis activates at 0.15 deflection. |
 | `mc3.car.scale_air_rotation(scale)` | `boolean` | Track one airborne tick. While Weight Transfer is held, multiply native rotation by `scale` (1–3). Next tick reports signed world-axis rotation in radians. |
+| `mc3.car.control_ai_tricks()` | `void` | SDK 1.5: call every tick to let four-wheeled offline race opponents attempt a roll or flip on a fast upward jump. Each car can attempt one turn per jump. The call leaves player rewards unchanged. |
 | `mc3.car.try_reward_boost()` | `boolean` | Start one free native nitro burst during offline driving. Retry later if busy or denied. Leaves bottles and upgrades unchanged. |
 | `mc3.car.spin_airborne(degrees_per_second)` | `boolean` | Applies one offline airborne tick of yaw, clamped to ±1440°/s. |
 | `mc3.car.add_nos(count)` | `integer` | Offline driving ticks: returns bottles actually granted, raising live capacity as needed up to 10 total. Leaves saved upgrades alone. |
