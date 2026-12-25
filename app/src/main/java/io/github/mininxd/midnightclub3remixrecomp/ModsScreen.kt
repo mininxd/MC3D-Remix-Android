@@ -677,7 +677,7 @@ private fun ModDetailsSheet(
 
     SuperBottomSheet(
         show = show,
-        title = mod?.name ?: "Mod Details",
+        title = "Mod Details",
         onDismissRequest = { show.value = false },
     ) {
         if (mod != null) {
@@ -707,37 +707,40 @@ private fun ModDetailsSheet(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = "v${mod.version} · ${mod.author}",
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                fontSize = 13.sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(
-                                        if (mod.enabled) {
-                                            MiuixTheme.colorScheme.primary.copy(alpha = 0.14f)
-                                        } else {
-                                            MiuixTheme.colorScheme.surfaceContainerHigh
-                                        },
-                                    )
-                                    .padding(horizontal = 7.dp, vertical = 2.dp),
-                            ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    text = if (mod.enabled) "Active" else "Disabled",
-                                    color = if (mod.enabled) {
-                                        MiuixTheme.colorScheme.primary
-                                    } else {
-                                        MiuixTheme.colorScheme.onSurfaceVariantSummary
-                                    },
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
+                                    text = "v${mod.version} · ${mod.author}",
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    fontSize = 13.sp,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
                                 )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(
+                                            if (mod.enabled) {
+                                                MiuixTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                            } else {
+                                                MiuixTheme.colorScheme.surfaceContainerHigh
+                                            },
+                                        )
+                                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        text = if (mod.enabled) "Active" else "Disabled",
+                                        color = if (mod.enabled) {
+                                            MiuixTheme.colorScheme.primary
+                                        } else {
+                                            MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                        },
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                }
                             }
                         }
                         Spacer(modifier = Modifier.width(12.dp))
