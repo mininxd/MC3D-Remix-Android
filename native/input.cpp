@@ -222,18 +222,12 @@ void OnPadEvent(const SDL_Event& e) {
 }
 
 bool ControllerOptionsAvailable() {
-    // Port 0 is also synthesized for touch. Only SDL's open slots track hotplug.
-    {
-        std::lock_guard lock(g_lock);
-        for (auto* pad : g_pads) {
-            if (pad) return true;
-        }
+    // Touch and forwarded Android key events can synthesize port 0 without a device.
+    std::lock_guard lock(g_lock);
+    for (auto* pad : g_pads) {
+        if (pad && SDL_GamepadConnected(pad) && !SDL_IsJoystickVirtual(SDL_GetGamepadID(pad))) return true;
     }
-    // Android can forward virtual controller events without a device lifetime.
-    if (TouchActive()) return false;
-    if (KeyboardActive()) return true;
-    std::lock_guard lock(g_loose_lock);
-    return g_loose.seen;
+    return false;
 }
 
 void NotifyOverlayClosed() {

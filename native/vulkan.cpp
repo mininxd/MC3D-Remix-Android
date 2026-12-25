@@ -40,6 +40,7 @@
 #include "core/log.h"
 #include "d3d/gpu_frame.h"
 #include "game/guest_mem_safe.h"
+#include "game/city_detail.h"
 #include "game/object_logger.h"
 #include "game/touch_context.h"
 #include "gpu/backend.h"
@@ -1423,6 +1424,7 @@ struct BlitOptions {
 };
 
 struct DrawTextures {
+    uint32_t city_mips = 0;
     TexInfo info[4];
     TextureDesc desc[4] = {};
     bool valid[4] = {};
@@ -2083,6 +2085,7 @@ inline bool ReadDrawTriIndices(const Assembled& a, uint32_t tri, uint32_t idx[3]
 }
 
 struct DrawScreenBounds {
+    float nearest_w = 1e30f;
     bool valid = false;
     bool all_front_w = false;
     float min_nx = 0.0f, max_nx = 1.0f;
@@ -2131,6 +2134,7 @@ bool EvaluateDrawBoundsAndFrustumCull(const Assembled& a, const ProjScreen& proj
         if (cw <= 1e-4f) {
             out_bounds.all_front_w = false;
         } else if (out_bounds.all_front_w) {
+            if (cw < out_bounds.nearest_w) out_bounds.nearest_w = cw;
             if (nx < out_bounds.min_nx) out_bounds.min_nx = nx;
             if (nx > out_bounds.max_nx) out_bounds.max_nx = nx;
             if (ny < out_bounds.min_ny) out_bounds.min_ny = ny;
@@ -2853,7 +2857,10 @@ private:
     void ReleaseTarget(std::unordered_map<uint64_t, Target>::iterator it);
     void UploadTarget(Target& t, const Surface& s);
     bool PixelImage(Image& im, const std::vector<uint8_t>& px, uint32_t pitch, uint32_t w, uint32_t h);
-    void Blit(Image& dst, const VkRect2D& to, Image& src, const float uvrect[4], const BlitOptions& o);
+    bool Blit(Image& dst, const VkRect2D& to, Image& src, const float uvrect[4], const BlitOptions& o,
+              Image* multisample = nullptr);
+    void BeginNativeUi(Target& t);
+    void ResumeScene(Target& t, bool discard);
     Image* Feedback(Target& t);
     bool DepthCopy(const State& s);
     bool Shrink(Image& src, uint32_t w, uint32_t h, Image& down, uint32_t taps = 1);
@@ -3158,6 +3165,11 @@ private:
     VkPipeline present_pipe_ = VK_NULL_HANDLE;
     Target* draw_rt_ = nullptr;
     Target* draw_ds_ = nullptr;
+    // While a HUD pass is active the guest target owns the large image. Keep
+    // the original attachments here for the next clear or depth-tested draw.
+    Target* native_ui_owner_ = nullptr;
+    Image ui_color_, saved_msaa_, saved_feedback_;
+    bool ui_started_ = false;
     Target* scene_rt_ = nullptr;
     Target* scene_ds_ = nullptr;
     uint32_t scene_3d_draws_ = 0;
@@ -5263,12 +5275,15 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
     const auto& t = s.tss[size_t(i)];
     // Keep wrapping on texture stages with a texture matrix or texgen (XboxXBERecomp 6c63e71).
     if (fixed && ((t[kTssTexCoordIndex] >> 16 & 7) || (t[kTssTextureTransformFlags] & 7))) clamp = false;
-    const uint32_t user_aniso = app::Get().aniso;
+    const uint32_t extra_mips = stages.city_mips && t[kTssMipFilter] && stages.levels[i] > 1 &&
+        stages.info[i].kind == kTex2D && !stages.rt[i] && !stages.info[i].shadow && !stages.info[i].rect
+        ? std::min(stages.city_mips, stages.levels[i] - 1) : 0u;
+    const uint32_t user_aniso = extra_mips ? 1u : app::Get().aniso;
     const uint32_t shadow_func = stages.info[i].shadow ? CmpIndex(s.rs[kRsShadowFunc]) : 0u;
     const bool filterable = stages.fmt[i] != VK_FORMAT_R32_SFLOAT || r32f_linear_;
     const uint32_t flags = (clamp ? 1u : 0u) | (filterable ? 2u : 0u) | (stages.rt[i] ? 4u : 0u) |
                            (stages.info[i].shadow ? 8u : 0u) | (stages.info[i].rect ? 16u : 0u) |
-                           (uint32_t(stages.info[i].kind & 3u) << 5) | (shadow_func << 8);
+                           (uint32_t(stages.info[i].kind & 3u) << 5) | (shadow_func << 8) | (extra_mips << 12);
     const uint32_t sk[12] = {
         t[kTssMagFilter], t[kTssMinFilter], t[kTssMipFilter], t[kTssMaxAnisotropy],
         t[kTssAddressU], t[kTssAddressV], t[kTssAddressW], t[kTssMipLodBias],
@@ -5299,12 +5314,12 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
     const bool eligible_af = (stages.info[i].kind == kTex2D) && !stages.rt[i] &&
                              !stages.info[i].shadow && !stages.info[i].rect && filterable && mipped;
     uint32_t an = 1;
-    if (eligible_af && user_aniso > 1 && lin(min)) {
+    if (!extra_mips && eligible_af && user_aniso > 1 && lin(min)) {
         an = user_aniso;
         sd.minFilter = VK_FILTER_LINEAR;
         sd.magFilter = VK_FILTER_LINEAR;
         if (user_aniso >= 8u) sd.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-    } else if (eligible_af && user_aniso > 0 && (min == kTexfAnisotropic || mag == kTexfAnisotropic)) {
+    } else if (!extra_mips && eligible_af && user_aniso > 0 && (min == kTexfAnisotropic || mag == kTexfAnisotropic)) {
         an = std::max<uint32_t>(t[kTssMaxAnisotropy], 1);
     }
     if (an > 1 && feats_.samplerAnisotropy) {
@@ -5322,7 +5337,7 @@ VkSampler VulkanBackend::StageSampler(const State& s, int i, const DrawTextures&
     const float limit = props_.limits.maxSamplerLodBias;
     float bias = mipped ? std::clamp(Bits(t[kTssMipLodBias]), -limit, limit) : 0.0f;
     if (sd.anisotropyEnable) bias = std::clamp(bias, -0.5f, 0.5f);
-    sd.mipLodBias = bias;
+    sd.mipLodBias = std::clamp(bias + float(extra_mips), -limit, limit);
     sd.minLod = std::min(float(t[kTssMaxMipLevel]), float(stages.levels[i] - 1));
     sd.maxLod = mip ? VK_LOD_CLAMP_NONE : sd.minLod;
     sd.borderColor = Border(t[kTssBorderColor]);
@@ -5356,6 +5371,7 @@ Target* VulkanBackend::FindTarget(const Surface& s, bool depth) {
 }
 
 void VulkanBackend::ReleaseTarget(std::unordered_map<uint64_t, Target>::iterator it) {
+    if (native_ui_owner_ == &it->second) ResumeScene(it->second, true);
     if (draw_rt_ == &it->second) draw_rt_ = nullptr;
     if (draw_ds_ == &it->second) draw_ds_ = nullptr;
     if (scene_rt_ == &it->second) scene_rt_ = nullptr;
@@ -5435,6 +5451,7 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
 // (e.g. volumetric headlight front/back face cancellation). UNORM targets clamp negative intermediates to 0,
 // so promote the colour target to RGBA16F on first signed blend while preserving its current pixels.
 void VulkanBackend::UpgradeTargetSigned(Target& t) {
+    if (native_ui_owner_ == &t) ResumeScene(t, false);
     constexpr VkFormat kSignedFmt = VK_FORMAT_R16G16B16A16_SFLOAT;
     if (t.depth || t.img.fmt == kSignedFmt) return;
     if (!signed_sfloat_checked_) {
@@ -5546,12 +5563,15 @@ void VulkanBackend::UploadTarget(Target& t, const Surface& s) {
 }
 
 // src over the rect of dst through the blit shader: its constants first, then the rendering
-void VulkanBackend::Blit(Image& dst, const VkRect2D& to, Image& src, const float uvrect[4], const BlitOptions& o) {
+bool VulkanBackend::Blit(Image& dst, const VkRect2D& to, Image& src, const float uvrect[4], const BlitOptions& o,
+                         Image* multisample) {
     float c[8] = {uvrect[0], uvrect[1], uvrect[2], uvrect[3], o.gamma ? 1.0f : 0.0f, o.alpha ? 1.0f : 0.0f,
                   float(o.taps), o.mul};
     Alloc cb = Constants(c, sizeof(c));
-    VkPipeline pipe = FullScreenPipeline(kBlitHlsl, "psmain", dst.fmt, VK_FORMAT_UNDEFINED, o.over ? 1u : 0u);
-    if (!pipe) return;
+    VkPipeline pipe = FullScreenPipeline(kBlitHlsl, "psmain", dst.fmt, VK_FORMAT_UNDEFINED, o.over ? 1u : 0u,
+                                         0xF, multisample ? multisample->samples : VK_SAMPLE_COUNT_1_BIT,
+                                         multisample != nullptr);
+    if (!pipe) return false;
     Transition(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     Transition(lut_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     const VkImageView views[4] = {src.view, lut_.view, VK_NULL_HANDLE, VK_NULL_HANDLE};
@@ -5559,12 +5579,13 @@ void VulkanBackend::Blit(Image& dst, const VkRect2D& to, Image& src, const float
     VkDescriptorSet set = Set(views, samplers);
     const bool full_overwrite =
         !o.over && to.offset.x == 0 && to.offset.y == 0 && to.extent.width == dst.w && to.extent.height == dst.h;
-    BeginRender(&dst, nullptr, nullptr, full_overwrite);
+    BeginRender(multisample ? multisample : &dst, nullptr, multisample ? &dst : nullptr, full_overwrite);
     BindPipeline(pipe);
     BindSet(set, cb.off, cb.off);
     SetViewport(float(to.offset.x), float(to.offset.y), float(to.extent.width), float(to.extent.height));
     SetScissor(0, 0, int32_t(dst.w), int32_t(dst.h));
     vkCmdDraw(Cb(), 3, 1, 0, 0);
+    return true;
 }
 
 // a copy of the target to read while drawing to it
@@ -6201,6 +6222,52 @@ bool VulkanBackend::GlowComposite(const State& s, const DrawTextures& stages) co
     return false;
 }
 
+void VulkanBackend::BeginNativeUi(Target& t) {
+    const float aspect = game::Aspect();
+    if (!swap_logical_w_ || !swap_logical_h_ || !(aspect > 0.0f) || !std::isfinite(aspect)) return;
+    const float width = std::min(float(swap_logical_w_), float(swap_logical_h_) * aspect);
+    const auto w = uint32_t(std::lround(width)), h = uint32_t(std::lround(width / aspect));
+    if (h <= t.h || !w || t.img.fmt != color_fmt_) return;
+    // Preflight the return path before redirecting an MSAA target. A later
+    // depth-tested draw needs its original multisample color attachment too.
+    if (t.msaa && !FullScreenPipeline(kBlitHlsl, "psmain", t.img.fmt, VK_FORMAT_UNDEFINED,
+                                     0u, 0xF, t.msaa.samples, true)) return;
+    if (native_ui_owner_) ResumeScene(*native_ui_owner_, !ui_started_);
+    if (ui_color_ && (ui_color_.w != w || ui_color_.h != h || ui_color_.fmt != t.img.fmt)) Retire(ui_color_);
+    if (!ui_color_) {
+        constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (!CreateImage(ui_color_, t.img.fmt, w, h, 1, 1, 1, usage, VK_IMAGE_VIEW_TYPE_2D)) return;
+    }
+    EndRender();
+    const float uv[4] = {0, 0, 1, 1};
+    if (!Blit(ui_color_, {{0, 0}, {w, h}}, t.img, uv, {.alpha = true})) return;
+    EndRender();
+    std::swap(t.img, ui_color_);
+    std::swap(t.msaa, saved_msaa_);
+    std::swap(t.fb, saved_feedback_);
+    t.w = w;
+    t.h = h;
+    native_ui_owner_ = &t;
+    ui_started_ = true;
+}
+
+void VulkanBackend::ResumeScene(Target& t, bool discard) {
+    EndRender();
+    Retire(t.fb);
+    std::swap(t.fb, saved_feedback_);
+    std::swap(t.msaa, saved_msaa_);
+    std::swap(t.img, ui_color_);
+    t.w = t.img.w;
+    t.h = t.img.h;
+    native_ui_owner_ = nullptr;
+    if (!discard) {
+        const float uv[4] = {0, 0, 1, 1};
+        Blit(t.img, {{0, 0}, {t.w, t.h}}, ui_color_, uv, {.alpha = true}, t.msaa ? &t.msaa : nullptr);
+        EndRender();
+    }
+}
+
 void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
     if (DepthCopy(s)) return;
     Assembled& a = asm_;
@@ -6211,6 +6278,13 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 
     // the targets, CPU writes to them first
     Target* rt = EnsureTarget(s.rt, false);
+    if (rt && rt == native_ui_owner_ && !ui_started_) {
+        const auto context = static_cast<game::UiContext>(game::Telemetry().ui_context.load(std::memory_order_relaxed));
+        if (context != game::UiContext::MainMenu && context != game::UiContext::Garage &&
+            context != game::UiContext::Gameplay) ResumeScene(*rt, true);
+    }
+    const bool depth_free = !s.rs[kRsZEnable] && !s.rs[kRsStencilEnable];
+    if (rt && rt == native_ui_owner_ && !depth_free) ResumeScene(*rt, !ui_started_);
     Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true) : nullptr;
     if (!ds && rt && rendering_ && rend_depth_ && s.zs.header) {
         const bool use_msaa_cur = (msaa_samples_ > VK_SAMPLE_COUNT_1_BIT) && bool(rt->msaa);
@@ -6365,6 +6439,14 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     EnsureVertexShader(s, a, sh);
 
     DrawTextures stages;
+    const uint32_t city_mode = game::city_detail::draw_mode;
+    if (city_mode != 1 && !in_city_map && bounds.valid && bounds.all_front_w && draw_rt_ && draw_ds_ &&
+        draw_rt_->gw >= guest_w_ && draw_rt_->gh >= guest_h_ && s.rs[kRsZEnable] && !s.rs[kRsStencilEnable] &&
+        !SimpleState(s, kMBlendEnable) && !SimpleState(s, kMAlphaTestEnable) && SimpleState(s, kMZWriteEnable) &&
+        a.topology == Topology::Triangles && !s.scissor_count && !a.pretransformed) {
+        stages.city_mips = game::city_detail::MipSteps(city_mode, bounds.nearest_w,
+            std::max(bounds.max_nx - bounds.min_nx, bounds.max_ny - bounds.min_ny));
+    }
     if (!BindStageTextures(s, stages) || (!draw_rt_ && !draw_ds_)) return;
     if (!game::Opt().bloom && GlowComposite(s, stages)) return;
     if (game::Opt().volumetric > 0u && !scene_postfx_done_ && scene_rt_ &&
@@ -6374,6 +6456,21 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             ApplyScenePostFx();
         }
     }
+    // The stock HUD and menu text are guest draws. The Android touch overlay
+    // already runs at swapchain resolution. Wait for the first screen-space
+    // draw after scene effects, then retain normal guest ordering and blending.
+    if (rt && rt == draw_rt_ && !ui_started_ && native_ui_owner_ != rt && depth_free &&
+        rt->gw == guest_w_ && rt->gh == guest_h_ && !in_city_map && !signed_blend &&
+        a.topology == Topology::Triangles && !s.rs[kRsVertexBlend] &&
+        !stages.rt[0] && !stages.rt[1] && !stages.rt[2] && !stages.rt[3]) {
+        const auto context = static_cast<game::UiContext>(game::Telemetry().ui_context.load(std::memory_order_relaxed));
+        const bool menu = context == game::UiContext::MainMenu || context == game::UiContext::Garage;
+        const bool hud = context == game::UiContext::Gameplay && scene_3d_draws_ >= 8u;
+        const bool ortho = sh.fixed_transform && fixed_full[3] == 0 && fixed_full[7] == 0 &&
+                           fixed_full[11] == 0 && fixed_full[15] != 0;
+        if ((menu || hud) && (a.pretransformed || ortho)) BeginNativeUi(*rt);
+    }
+    if (rt && rt == native_ui_owner_) draw_ds_ = nullptr;
     PixelKey pk = MakePixelKey(s, stages.info);
     // Fixed-function stages without a bound texture pass current colour (XboxXBERecomp c9cda4a).
     if (!pk.programmable) {
@@ -6839,6 +6936,12 @@ void VulkanBackend::ClearTarget(Target& t, const State& s, uint32_t count, const
 void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color,
                           float z, uint32_t stencil) {
     Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
+    if (rt && rt == native_ui_owner_) {
+        const auto& v = s.viewport;
+        const bool overwrite = ((flags >> 4) & 0xFu) == 0xFu && (!count || !rects) &&
+                               v.x == 0 && v.y == 0 && v.w >= rt->gw && v.h >= rt->gh;
+        ResumeScene(*rt, overwrite);
+    }
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
 
     // Fast tile-friendly full-screen clear path for Mali-G57: coalesces color + depth/stencil
@@ -7920,6 +8023,8 @@ void VulkanBackend::ApplySettings() {
     const float want = app::RenderScale(guest_h_);
     const VkSampleCountFlagBits want_msaa = DesiredMsaaSamples();
     if (std::fabs(want - scale_) <= 1e-4f && want_msaa == msaa_samples_) return;
+    if (native_ui_owner_) ResumeScene(*native_ui_owner_, true);
+    Retire(ui_color_);
     Submit(true, false);
     for (auto& [key, t] : targets_) {
         Retire(t.img);
@@ -8047,6 +8152,7 @@ void VulkanBackend::RequestLowMemoryTrim() {
 void VulkanBackend::Present(const Surface& front) {
     UpdateWindowFrameRate();
     Target* t = EnsureTarget(front, false);
+    ui_started_ = false;
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();
     if (!skin_tried_) UploadSkin();

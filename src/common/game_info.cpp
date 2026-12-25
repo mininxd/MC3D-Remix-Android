@@ -35,6 +35,7 @@ void Rumble(int port, uint16_t& left, uint16_t& right) {
 void Load(const void* table) {
     const toml::table& t = *static_cast<const toml::table*>(table);
     Options& o = Opt();
+    if (o.draw_distance < 1u || o.draw_distance > 3u) o.draw_distance = 1u;
     o.touch_controls = t["touch_controls"].value_or(o.touch_controls);
     o.radar_on_top = t["radar_on_top"].value_or(o.radar_on_top);
     o.auto_burnout = t["auto_burnout"].value_or(o.auto_burnout);
@@ -172,6 +173,7 @@ const app::GameInfo app::kGame = {
                 {"bloom", &game::Opt().bloom, nullptr},
                 {"motion_blur", nullptr, &game::Opt().motion_blur},
                 {"reflections", nullptr, &game::Opt().reflections},
+                {"draw_distance", nullptr, &game::Opt().draw_distance},
                 {"anti_aliasing", nullptr, &game::Opt().anti_aliasing},
                 {"volumetric", nullptr, &game::Opt().volumetric},
                 {"screen_filter", nullptr, &game::Opt().screen_filter},

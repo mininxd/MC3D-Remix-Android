@@ -79,8 +79,8 @@ namespace {
 
 constexpr uint32_t kAnisoValues[] = {0, 2, 4, 8, 16};
 const char* const kAnisoNames[] = {"Off", "2x", "4x", "8x", "16x"};
-constexpr uint32_t kDistances[] = {1, 2, 4, 8};
-const char* const kDistanceNames[] = {"Default", "2x", "4x", "8x"};
+constexpr uint32_t kDistances[] = {1, 2, 3};
+const char* const kDistanceNames[] = {"Default", "Medium", "Short"};
 constexpr uint32_t kAntiAliasings[] = {0, 1, 2, 4};
 const char* const kAntiAliasingNames[] = {"Off", "FXAA", "MSAA", "SSAA"};
 constexpr uint32_t kMotionBlurs[] = {0, 1};
@@ -155,9 +155,7 @@ uint32_t NormalizedMaxFps(uint32_t fps_cap) {
     return fps_cap >= 30u ? fps_cap : 60u;
 }
 
-void SyncDynamicResolutionBounds(game::Options& o, uint32_t fps_cap) {
-    o.dynamic_min_percent = 25;
-    o.dynamic_max_percent = 90;
+void SyncDynamicResolutionTarget(game::Options& o, uint32_t fps_cap) {
     o.dynamic_target_fps = NormalizedMaxFps(fps_cap);
 }
 
@@ -176,7 +174,7 @@ enum RowId { kRenderResolution, kMaxFps, kVsync, kFpsCounter, kAniso, kReloadBlu
              kInvertMouse, kWalkSpeed, kFov, kViewmodelFov, kHoldAim, kDrawDistance, kAudioOutput, kLanguage,
              kFmvScale, kGyro, kGyroSensitivity, kTouchLayout, kTouchOpacity, kTouchSize, kTouchEdit,
              kCheckUpdates, kTouchSensitivity, kLeftDeadzone, kRightDeadzone, kLeftSensitivity, kRightSensitivity,
-             kScreenFilter, kGyroInvertX, kGyroInvertY, kTouchSkin, kCredit, kBloom,
+             kScreenFilter, kGyroInvertX, kGyroInvertY, kTouchSkin, kBloom,
              kAntiAliasing, kMotionBlur, kReflections, kVolumetric, kTouchStick, kDynamicRes, kDynamicTarget, kDynamicMin,
              kDynamicMax, kDynamicHold, kAutoUpdate, kTouchReset, kRadarOnTop, kAutoBurnout, kAutoWeightTransfer, kDisplayLogs, kResetHints, kDifficulty,
              kButtonStyle, kFrameskip, kOnlineMode, kOnlineNickname, kOnlineServer, kOnlineRoom,
@@ -198,6 +196,7 @@ constexpr Row kDisplayRows[] = {
 
 // native Quality Options rows
 constexpr Row kQualityRows[] = {
+    {Kind::Value, kDrawDistance, "Draw Distance"},
     {Kind::Value, kAntiAliasing, "Anti Aliasing"},
     {Kind::Value, kBloom, "Bloom"},
     {Kind::Value, kMotionBlur, "Motion Blur"},
@@ -302,43 +301,6 @@ constexpr Row kGeneralRows[] = {
     {Kind::Value, kCheckUpdates, "CHECK FOR UPDATES"},
     {Kind::Value, kAutoUpdate, "STARTUP UPDATE CHECK"},
 };
-
-// the title menu's CREDITS page: who and what, and the links, which open in the browser. Its rows take no step; a
-// row's id is kCredit and its place in kCredits
-struct Credit {
-    const char* label;  // a heading when there is no value
-    const char* value;
-    const char* url;
-};
-constexpr Credit kCredits[] = {
-    {"CONTRIBUTORS", nullptr, nullptr},
-    {"Rangga Casper", "ANDROID PORT", "https://github.com/RanggaCasper"},
-    {"BAGASROMADON", "BUTTON SKIN", "https://github.com/bagasromadon"},
-    {"BUILT WITH", nullptr, nullptr},
-    {"XBOXXBE-RECOMP", "TGP482", nullptr},
-    {"SDL3, GLSLANG, TOML++", "LIBRARIES", nullptr},
-    {"DEAR IMGUI", "LIBRARY", nullptr},
-    {"XEMU, CXBX-RELOADED", "REFERENCES", nullptr},
-    {"LINKS", nullptr, nullptr},
-    {"YOUTUBE", "OPEN", "https://youtube.com/c/@RanggaCasper"},
-    {"GITHUB", "OPEN", "https://github.com/RanggaCasper"},
-    {"SUPPORT", "OPEN", "https://sociabuzz.com/racas/tribe"},
-};
-
-const std::vector<Row>& CreditRows() {
-    static const std::vector<Row> list = [] {
-        std::vector<Row> out;
-        for (const Credit& c : kCredits) out.push_back({c.value ? Kind::Value : Kind::Heading, kCredit, c.label});
-        return out;
-    }();
-    return list;
-}
-
-const Credit* CreditOf(const Row& row) {
-    for (const Credit& c : kCredits)
-        if (row.label == c.label) return &c;
-    return nullptr;
-}
 
 const std::vector<Row>& InputRows() {
     static const std::vector<Row> list = [] {
@@ -725,7 +687,7 @@ std::string RowText(int id, int step, Settings& s = Get()) {
     if (bool* on = ToggleFlag(s, id)) {
         Flip(*on, step);
         if (step && id == kDynamicRes && *on) {
-            SyncDynamicResolutionBounds(game::Opt(), s.fps_cap);
+            SyncDynamicResolutionTarget(game::Opt(), s.fps_cap);
         }
         std::snprintf(text, sizeof(text), "%s", OnOff(*on));
     } else if (!StepDisplayRow(id, step, s, text) && !StepGraphicsRow(id, step, s, text)) {
@@ -745,7 +707,6 @@ std::string KeyText(std::string keys) {
 
 constexpr int kGeneralPage = 2;
 constexpr int kKeyboardPage = 3;
-constexpr int kCreditsPage = 5;
 
 void RestoreDefaults(int page) {
     game::Options& o = game::Opt();
@@ -794,10 +755,6 @@ const rows::Row* rows::Page(int page, size_t* count) {
     if (page == kKeyboardPage) {
         *count = InputRows().size();
         return InputRows().data();
-    }
-    if (page == kCreditsPage) {
-        *count = CreditRows().size();
-        return CreditRows().data();
     }
     if (page == rows::kCheatCollectionsPage) {
         return game::cheats::CollectionRows(count);
@@ -860,12 +817,6 @@ std::string rows::Value(const Row& row, int step) {
         return game::cheats::FormatCollectionRowValue(row.id, step);
     }
     if (row.kind == Kind::Bind) return KeyText(input::Binding(size_t(row.id)));
-    if (row.id == kCredit) {
-        const Credit* c = CreditOf(row);
-        if (!c || !c->value) return " ";
-        if (step && c->url) SDL_OpenURL(c->url);
-        return c->value;
-    }
     return RowText(row.id, step);
 }
 
@@ -886,7 +837,7 @@ bool rows::Enabled(const Row& row) {
 }
 
 bool rows::Opens(const Row& row) {
-    return row.kind == Kind::Value && (row.id == kTouchEdit || row.id == kCheckUpdates || row.id == kCredit);
+    return row.kind == Kind::Value && (row.id == kTouchEdit || row.id == kCheckUpdates);
 }
 
 bool rows::SliderRatio(int id, float* out_ratio) {

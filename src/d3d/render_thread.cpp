@@ -22,6 +22,7 @@
 #include "core/log.h"
 #include "d3d/gpu_frame.h"
 #include "game/object_logger.h"
+#include "game/city_detail.h"
 #include "gpu/backend.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -59,6 +60,7 @@ enum class Op : uint8_t { State, Draw, Clear, Copy, Present, Sync, RecordLate, F
 
 struct Cmd {
     Op op;
+    uint8_t city_mode = 1;
     uint32_t a = 0;
     uint32_t b = 0;
     uint32_t c = 0;
@@ -162,6 +164,7 @@ public:
         if (perf) t = Clock::now();
         SendState(s);
         Cmd c{Op::Draw};
+        c.city_mode = game::city_detail::draw_mode;
         c.a = prim;
         c.b = start;
         c.c = count;
@@ -603,7 +606,11 @@ private:
                 if (c.ps >= 0) state_.ps = b.ps[size_t(c.ps)];
                 break;
             }
-            case Op::Draw: inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr); break;
+            case Op::Draw: {
+                    const game::city_detail::DrawScope scope(c.city_mode);
+                    inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
+                    break;
+                }
             case Op::Clear: inner_->Clear(state_, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d); break;
             case Op::Copy: inner_->Copy(c.s1, c.s2, c.a, c.b, c.c); break;
             case Op::Present: inner_->Present(c.s1); break;

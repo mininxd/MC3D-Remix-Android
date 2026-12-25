@@ -19,7 +19,21 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -50,10 +64,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.chrisbanes.haze.HazeDefaults
-import dev.chrisbanes.haze.hazeEffect
-import dev.chrisbanes.haze.hazeSource
-import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -67,7 +77,6 @@ import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.PullToRefresh
 import top.yukonga.miuix.kmp.basic.Scaffold
-import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.TabRowWithContour
 import top.yukonga.miuix.kmp.basic.Text
@@ -103,21 +112,31 @@ internal fun ModsMiuixScreen(
     onDeleteMod: (InstalledMod) -> Unit,
     onLaunchGame: () -> Unit,
 ) {
-    val hazeState = rememberHazeState()
-    val scrollBehavior = MiuixScrollBehavior()
-    val barColor = MiuixTheme.colorScheme.surface
-    val hazeStyle = remember(barColor) { HazeDefaults.style(backgroundColor = barColor) }
+    val installedScroll = MiuixScrollBehavior()
+    val libraryScroll = MiuixScrollBehavior()
+    val installedList = rememberLazyListState()
+    val libraryList = rememberLazyListState()
+    var query by rememberSaveable { mutableStateOf("") }
+    val focus = LocalFocusManager.current
 
     var showLibrary by rememberSaveable { mutableStateOf(false) }
-    var filterIndex by remember { mutableIntStateOf(0) }
+    val scrollBehavior = if (showLibrary) libraryScroll else installedScroll
+    var filterIndex by rememberSaveable { mutableIntStateOf(0) }
     var isRefreshing by remember { mutableStateOf(false) }
     var selectedModFolder by remember { mutableStateOf<String?>(null) }
     val showSheet = remember { mutableStateOf(false) }
     val showDeleteDialog = remember { mutableStateOf(false) }
 
     BackHandler(enabled = showLibrary) { showLibrary = false }
+    BackHandler(enabled = !showLibrary && query.isNotEmpty() && !showSheet.value && !showDeleteDialog.value) {
+        focus.clearFocus()
+        query = ""
+    }
     LaunchedEffect(snapshot.mods.size) {
-        if (snapshot.mods.size < 2) filterIndex = 0
+        if (snapshot.mods.size < 2) {
+            filterIndex = 0
+            query = ""
+        }
     }
 
     LaunchedEffect(isRefreshing) {
@@ -129,11 +148,16 @@ internal fun ModsMiuixScreen(
     }
 
     val activeCount = remember(snapshot.mods) { snapshot.mods.count { it.enabled } }
-    val filteredMods = remember(snapshot.mods, filterIndex) {
-        when (filterIndex) {
+    val filteredMods = remember(snapshot.mods, filterIndex, query) {
+        val term = query.trim()
+        val visible = when (filterIndex) {
             1 -> snapshot.mods.filter { it.enabled }
             2 -> snapshot.mods.filter { !it.enabled }
             else -> snapshot.mods
+        }
+        if (term.isEmpty()) visible else visible.filter {
+            it.name.contains(term, ignoreCase = true) || it.author.contains(term, ignoreCase = true) ||
+                it.folder.contains(term, ignoreCase = true)
         }
     }
     val selectedMod = remember(snapshot.mods, selectedModFolder) {
@@ -141,28 +165,26 @@ internal fun ModsMiuixScreen(
     }
 
     Scaffold(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
         containerColor = MiuixTheme.colorScheme.surface,
         topBar = {
-            Column(modifier = Modifier.hazeEffect(state = hazeState, style = hazeStyle)) {
-                TopAppBar(
-                    title = "ModLoader",
-                    color = Color.Transparent,
-                    scrollBehavior = scrollBehavior,
-                    actions = {
-                        IconButton(onClick = onOptions, modifier = Modifier.size(48.dp)) {
-                            Icon(
-                                imageVector = MiuixIcons.Useful.Settings,
-                                contentDescription = "Options",
-                                tint = MiuixTheme.colorScheme.onSurface,
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(4.dp))
-                        LaunchTopBarAction(pendingChanges = pendingChanges, onClick = onLaunchGame)
-                        Spacer(modifier = Modifier.width(12.dp))
-                    },
-                )
-                ModsTabs(showLibrary) { showLibrary = it }
+            TopAppBar(
+                title = if (showLibrary) "Library" else "Mods",
+                color = MiuixTheme.colorScheme.surface,
+                scrollBehavior = scrollBehavior,
+                actions = {
+                    IconButton(onClick = onOptions, modifier = Modifier.size(48.dp)) {
+                        Icon(MiuixIcons.Useful.Settings, contentDescription = "Options", tint = MiuixTheme.colorScheme.onSurface)
+                    }
+                    LaunchTopBarAction(pendingChanges = pendingChanges, onClick = onLaunchGame)
+                    Spacer(modifier = Modifier.width(12.dp))
+                },
+            )
+        },
+        bottomBar = {
+            ModsNavigation(showLibrary) {
+                focus.clearFocus()
+                showLibrary = it
             }
         },
         floatingActionButton = {
@@ -184,7 +206,8 @@ internal fun ModsMiuixScreen(
     ) { contentPadding ->
         if (showLibrary) {
             ModCatalogScreen(
-                modifier = Modifier.fillMaxSize().hazeSource(state = hazeState),
+                listState = libraryList,
+                modifier = Modifier.fillMaxSize(),
                 contentPadding = contentPadding,
                 scrollBehavior = scrollBehavior,
                 hasStorage = hasStorage,
@@ -192,6 +215,7 @@ internal fun ModsMiuixScreen(
                 onGrantStorage = onGrantStorage,
                 onInstalled = {
                     filterIndex = 0
+                    query = ""
                     showLibrary = false
                     onInstalled(it)
                 },
@@ -205,11 +229,10 @@ internal fun ModsMiuixScreen(
             pullToRefreshState = ptrState,
             contentPadding = PaddingValues(top = contentPadding.calculateTopPadding() + ModsRefreshInset),
             topAppBarScrollBehavior = scrollBehavior,
-            modifier = Modifier
-                .fillMaxSize()
-                .hazeSource(state = hazeState),
+            modifier = Modifier.fillMaxSize(),
         ) {
             LazyColumn(
+                state = installedList,
                 modifier = Modifier
                     .fillMaxSize()
                     .nestedScroll(scrollBehavior.nestedScrollConnection),
@@ -246,6 +269,9 @@ internal fun ModsMiuixScreen(
                     }
                 } else {
                     if (snapshot.mods.size >= 2) {
+                        item(key = "search") {
+                            InstalledSearch(query) { query = it }
+                        }
                         item(key = "filter") {
                             TabRowWithContour(
                                 tabs = listOf(
@@ -260,42 +286,29 @@ internal fun ModsMiuixScreen(
                         }
                     }
 
-                    item(key = "mods_section_header") {
-                        val sectionLabel = when (filterIndex) {
-                            1 -> "ACTIVE (${filteredMods.size})"
-                            2 -> "DISABLED (${filteredMods.size})"
-                            else -> "INSTALLED (${filteredMods.size})"
+                    if (filteredMods.isEmpty()) {
+                        item(key = "no_results") {
+                            BasicComponent(
+                                title = when {
+                                    query.isNotBlank() -> "No matching mods"
+                                    filterIndex == 1 -> "No active mods"
+                                    else -> "No disabled mods"
+                                },
+                                summary = if (query.isNotBlank()) "Try another name or clear the search."
+                                          else "Select All to see every installed mod.",
+                            )
                         }
-                        SmallTitle(
-                            text = sectionLabel,
-                            insideMargin = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                        )
                     }
-
-                    item(key = "mods_group_card") {
+                    items(filteredMods, key = { "installed:${it.folder}" }) { mod ->
                         Card(modifier = Modifier.fillMaxWidth()) {
-                            if (filteredMods.isEmpty()) {
-                                BasicComponent(
-                                    title = if (filterIndex == 1) "No active mods" else "No disabled mods",
-                                    summary = "Switch filter above to view other mods",
-                                )
-                            } else {
-                                filteredMods.forEachIndexed { idx, mod ->
-                                    if (idx > 0) {
-                                        HorizontalDivider(
-                                            modifier = Modifier.padding(start = 72.dp, end = 16.dp),
-                                        )
-                                    }
-                                    ModListItem(
-                                        mod = mod,
-                                        onToggle = { onToggleMod(mod.folder, it) },
-                                        onInspect = {
-                                            selectedModFolder = mod.folder
-                                            showSheet.value = true
-                                        },
-                                    )
-                                }
-                            }
+                            ModListItem(
+                                mod = mod,
+                                onToggle = { onToggleMod(mod.folder, it) },
+                                onInspect = {
+                                    selectedModFolder = mod.folder
+                                    showSheet.value = true
+                                },
+                            )
                         }
                     }
                 }
@@ -326,31 +339,63 @@ internal fun ModsMiuixScreen(
 }
 
 @Composable
-private fun ModsTabs(showLibrary: Boolean, onSelect: (Boolean) -> Unit) {
-    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).selectableGroup()) {
-        listOf("Installed", "Library").forEachIndexed { index, title ->
-            val library = index == 1
-            val selected = library == showLibrary
+private fun InstalledSearch(query: String, onChange: (String) -> Unit) {
+    val colors = MiuixTheme.colorScheme
+    val focus = LocalFocusManager.current
+    Row(
+        Modifier.fillMaxWidth().background(colors.background, RoundedCornerShape(16.dp)),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        BasicTextField(
+            value = query,
+            onValueChange = onChange,
+            modifier = Modifier.weight(1f).semantics { contentDescription = "Search installed mods" },
+            textStyle = MiuixTheme.textStyles.body2.copy(color = colors.onSurface),
+            cursorBrush = SolidColor(colors.primary),
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+            decorationBox = { input ->
+                Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 16.dp),
+                    contentAlignment = Alignment.CenterStart) {
+                    if (query.isEmpty()) Text("Search by mod or author", color = colors.onBackgroundVariant,
+                        fontSize = MiuixTheme.textStyles.body2.fontSize, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    input()
+                }
+            },
+        )
+        if (query.isNotEmpty()) {
+            TextButton("Clear", onClick = { onChange("") }, minHeight = 48.dp)
+        }
+    }
+}
+
+@Composable
+private fun ModsNavigation(showLibrary: Boolean, onSelect: (Boolean) -> Unit) {
+    val colors = MiuixTheme.colorScheme
+    Row(
+        modifier = Modifier.fillMaxWidth().background(colors.background)
+            .navigationBarsPadding().selectableGroup(),
+    ) {
+        listOf("Installed" to ModsIcons.Modules, "Library" to ModsIcons.Archive).forEachIndexed { index, (label, icon) ->
+            val selected = showLibrary == (index == 1)
+            val tint = if (selected) colors.primary else colors.onBackgroundVariant
             Column(
                 modifier = Modifier.weight(1f).selectable(
                     selected = selected,
                     role = Role.Tab,
-                    onClick = { onSelect(library) },
-                ),
+                    onClick = { onSelect(index == 1) },
+                ).heightIn(min = 64.dp).padding(vertical = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
             ) {
-                Box(modifier = Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
-                    Text(
-                        text = title,
-                        fontSize = 16.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (selected) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurface,
-                    )
-                }
-                Box(
-                    modifier = Modifier.fillMaxWidth().height(2.dp).background(
-                        if (selected) MiuixTheme.colorScheme.primary else Color.Transparent,
-                    ),
+                Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(24.dp), tint = tint)
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = label,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                    fontSize = 13.sp,
+                    color = tint,
                 )
             }
         }
@@ -461,7 +506,7 @@ private fun ImportingStatusCard() {
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Importing Mod Package...",
+                    text = "Importing mod…",
                     color = MiuixTheme.colorScheme.onSurface,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Medium,
@@ -470,7 +515,7 @@ private fun ImportingStatusCard() {
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = "Extracting archive into mc3dr/mods/",
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    color = MiuixTheme.colorScheme.onBackgroundVariant,
                     fontSize = 13.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -498,13 +543,13 @@ private fun EmptyModsState() {
             Icon(
                 imageVector = ModsIcons.Modules,
                 contentDescription = null,
-                tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                tint = MiuixTheme.colorScheme.onBackgroundVariant,
                 modifier = Modifier.size(28.dp),
             )
         }
         Spacer(modifier = Modifier.height(16.dp))
         Text(
-            text = "No Mods Installed",
+            text = "No mods installed",
             color = MiuixTheme.colorScheme.onSurface,
             fontSize = 17.sp,
             fontWeight = FontWeight.Medium,
@@ -513,7 +558,7 @@ private fun EmptyModsState() {
         Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = "Choose a mod in Library or tap + to import a ZIP.",
-            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            color = MiuixTheme.colorScheme.onBackgroundVariant,
             fontSize = 13.sp,
             textAlign = TextAlign.Center,
         )
@@ -535,7 +580,7 @@ private fun ModListItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onInspect)
+            .clickable(role = Role.Button, onClickLabel = "View mod details", onClick = onInspect)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -571,7 +616,7 @@ private fun ModListItem(
                 ) {
                     Text(
                         text = "v${mod.version}",
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        color = MiuixTheme.colorScheme.onBackgroundVariant,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
@@ -591,7 +636,7 @@ private fun ModListItem(
             }
             Text(
                 text = metaLine,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                color = MiuixTheme.colorScheme.onBackgroundVariant,
                 fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -601,7 +646,7 @@ private fun ModListItem(
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
                     text = mod.description,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    color = MiuixTheme.colorScheme.onBackgroundVariant,
                     fontSize = 13.sp,
                     lineHeight = 18.sp,
                     maxLines = 2,
@@ -657,7 +702,7 @@ private fun ModSquircleIcon(
             Icon(
                 imageVector = ModsIcons.Modules,
                 contentDescription = null,
-                tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                tint = MiuixTheme.colorScheme.onBackgroundVariant,
                 modifier = Modifier.size(size * 0.48f),
             )
         }
@@ -710,7 +755,7 @@ private fun ModDetailsSheet(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
                                     text = "v${mod.version} · ${mod.author}",
-                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    color = MiuixTheme.colorScheme.onBackgroundVariant,
                                     fontSize = 13.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -734,7 +779,7 @@ private fun ModDetailsSheet(
                                         color = if (mod.enabled) {
                                             MiuixTheme.colorScheme.primary
                                         } else {
-                                            MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                            MiuixTheme.colorScheme.onBackgroundVariant
                                         },
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,

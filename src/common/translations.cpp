@@ -68,6 +68,8 @@ constexpr Entry kEntries[] = {
     {"MAX RESOLUTION", {u"Résolution max.", u"Max. Auflösung", u"Risoluzione massima", u"Resolución máx.", u"Resolusi maksimum"}},
     {"HOLD BEFORE RAISING", {u"Délai avant de remonter", u"Wartezeit vor dem Erhöhen", u"Attesa prima di aumentare", u"Espera antes de subir", u"Jeda sebelum naik"}},
     {"ANISOTROPIC FILTERING", {u"Filtrage anisotropique", u"Anisotropische Filterung", u"Filtro anisotropico", u"Filtro anisotrópico", u"Filter anisotropik"}},
+    {"MEDIUM", {u"Moyenne", u"Mittel", u"Media", u"Media", u"Sedang"}},
+    {"SHORT", {u"Courte", u"Kurz", u"Breve", u"Corta", u"Pendek"}},
     {"DRAW DISTANCE", {u"Distance d'affichage", u"Sichtweite", u"Distanza visiva", u"Distancia de dibujado", u"Jarak pandang"}},
     {"AMBIENT OCCLUSION", {u"Occlusion ambiante", u"Ambient Occlusion", u"Occlusione ambientale", u"Oclusión ambiental", u"Oklusi ambien"}},
     {"RELOAD BLUR", {u"Flou au rechargement", u"Nachlade-Unschärfe", u"Sfocatura in ricarica", u"Desenfoque al recargar", u"Blur saat isi ulang"}},

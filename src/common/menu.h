@@ -30,7 +30,7 @@ inline constexpr int kServerStatusPage = 9;
 inline constexpr int kOnlineOptionsPage = 10;
 inline constexpr int kHudOptionsPage = 11;
 
-// 0 display, 1 touch controls, 2 general, 3 mouse and keyboard, 4 quality, 5 credits, 6 cheat collections, 7 game options, 8 networking, 9 server status, 10 online options, 11 hud options
+// 0 display, 1 touch controls, 2 general, 3 mouse and keyboard, 4 quality, 6 cheat collections, 7 game options, 8 networking, 9 server status, 10 online options, 11 hud options
 const Row* Page(int page, size_t* count);
 // the sticks' rows, on the game's control setup page
 const Row* Controller(size_t* count);

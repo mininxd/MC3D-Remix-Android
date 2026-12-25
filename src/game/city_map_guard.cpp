@@ -1,4 +1,8 @@
 #include "game/city_map_guard.h"
+#include "game/city_detail.h"
+#include "game/guest_mem_safe.h"
+#include "common/options.h"
+#include <cstring>
 
 #include <atomic>
 #include <cstdint>
@@ -24,6 +28,37 @@ void ResetSkipCount() { g_skipped_passes.store(0u, std::memory_order_relaxed); }
 
 }  // namespace city_map_guard
 }  // namespace game
+
+// cityPVS::Update passes (view, radius) to the circular visibility table
+// builder. Only change the by-value radius; leave the game's adaptive range
+// and the distance cached by the builder independent of the user's preset.
+extern "C" void __imp__sub_000A0CC0(X86Context&, uint8_t*);
+extern "C" void sub_000A0CC0(X86Context& ctx, uint8_t* base) {
+    const auto mode = game::Opt().draw_distance;
+    if ((mode == 2u || mode == 3u) && !game::aspect_fix::ShouldSkipWorldForCityMap() &&
+        game::safe_mem::CanAccess(ctx.esp, 12u)) {
+        const auto caller = X86_MEM32(ctx.esp);
+        if (caller == 0xA18B0u || caller == 0xA1933u || caller == 0xA19AAu) {
+            float radius, cell;
+            const uint32_t bits = X86_MEM32(ctx.esp + 8u);
+            const uint32_t grid = X86_MEM32(0x004B01A4u);
+            std::memcpy(&radius, &bits, sizeof(radius));
+            std::memcpy(&cell, &grid, sizeof(cell));
+            radius = game::city_detail::Radius(mode, radius, cell);
+            uint32_t scaled;
+            std::memcpy(&scaled, &radius, sizeof(scaled));
+            X86_MEM32(ctx.esp + 8u) = scaled;
+        }
+    }
+    __imp__sub_000A0CC0(ctx, base);
+}
+
+// This pass walks the city's visible object list at PVS + 0x1024.
+extern "C" void __imp__sub_0009F590(X86Context&, uint8_t*);
+extern "C" void sub_0009F590(X86Context& ctx, uint8_t* base) {
+    const game::city_detail::DrawScope scope(static_cast<uint8_t>(game::Opt().draw_distance));
+    __imp__sub_0009F590(ctx, base);
+}
 
 #define SKIP_PASS_WHEN_MAP(name, esp_pop)                                    \
     extern "C" void __imp__##name(X86Context& ctx, uint8_t* base);           \

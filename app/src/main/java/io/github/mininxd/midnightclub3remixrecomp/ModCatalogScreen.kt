@@ -87,6 +87,7 @@ private sealed interface LibraryPreviewState {
 
 @Composable
 internal fun ModCatalogScreen(
+    listState: androidx.compose.foundation.lazy.LazyListState,
     modifier: Modifier,
     contentPadding: PaddingValues,
     scrollBehavior: ScrollBehavior,
@@ -202,6 +203,7 @@ internal fun ModCatalogScreen(
         topAppBarScrollBehavior = scrollBehavior,
     ) {
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize().nestedScroll(scrollBehavior.nestedScrollConnection),
             contentPadding = PaddingValues(
                 top = contentPadding.calculateTopPadding() + ModsRefreshInset + 8.dp,
@@ -356,7 +358,7 @@ private fun LibraryModRow(
                             ) {
                                 Text(
                                     text = "v${preview.version}",
-                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    color = MiuixTheme.colorScheme.onBackgroundVariant,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Medium,
                                     maxLines = 1,
@@ -367,7 +369,7 @@ private fun LibraryModRow(
                     Spacer(Modifier.height(2.dp))
                     Text(
                         text = summary,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        color = MiuixTheme.colorScheme.onBackgroundVariant,
                         fontSize = 12.sp,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
@@ -376,7 +378,7 @@ private fun LibraryModRow(
                         Spacer(Modifier.height(3.dp))
                         Text(
                             text = preview.description,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            color = MiuixTheme.colorScheme.onBackgroundVariant,
                             fontSize = 13.sp,
                             lineHeight = 18.sp,
                             maxLines = 3,
@@ -392,7 +394,7 @@ private fun LibraryModRow(
                 Spacer(Modifier.height(6.dp))
                 Text(
                     text = "Tap Details to inspect or retry.",
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    color = MiuixTheme.colorScheme.onBackgroundVariant,
                     fontSize = 12.sp,
                 )
             }
@@ -665,7 +667,7 @@ private fun LibraryPreviewSummary(preview: ModInstaller.Preview) {
                 Spacer(Modifier.height(2.dp))
                 Text(
                     text = "v${preview.version} · ${preview.author.ifBlank { "Unknown author" }}",
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    color = MiuixTheme.colorScheme.onBackgroundVariant,
                     fontSize = 13.sp,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -703,7 +705,7 @@ private fun ArchiveFileRow(file: ModInstaller.ArchiveFile, context: Context) {
             Spacer(Modifier.width(12.dp))
             Text(
                 text = Formatter.formatShortFileSize(context, file.size),
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                color = MiuixTheme.colorScheme.onBackgroundVariant,
                 fontSize = 12.sp,
                 maxLines = 1,
             )
