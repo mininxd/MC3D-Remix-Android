@@ -685,13 +685,11 @@ private fun ModDetailsSheet(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    insideMargin = PaddingValues(16.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         ModSquircleIcon(
                             iconPath = mod.iconPath,
                             contentDescription = mod.name,
@@ -701,14 +699,22 @@ private fun ModDetailsSheet(
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "v${mod.version} · ${mod.author}",
+                                text = mod.name,
                                 color = MiuixTheme.colorScheme.onSurface,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Spacer(modifier = Modifier.height(4.dp))
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "v${mod.version} · ${mod.author}",
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                fontSize = 13.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(6.dp))
@@ -741,13 +747,8 @@ private fun ModDetailsSheet(
                             modifier = Modifier.semantics { contentDescription = mod.name },
                         )
                     }
-                }
-
-                if (mod.description.isNotBlank()) {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        insideMargin = PaddingValues(16.dp),
-                    ) {
+                    if (mod.description.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(12.dp))
                         Text(
                             text = mod.description,
                             color = MiuixTheme.colorScheme.onSurface,
