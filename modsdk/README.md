@@ -131,7 +131,7 @@ MC3D Remix renders 3D world mods directly through MC3's native `mshFile` -> `mod
 
 To submit a ZIP for review, open **Options > Submit Mods**. Keep the same top-level folder name when updating a mod. The installer preserves `save.dat` and the enabled setting when replacing that folder.
 
-Players can also open **Library**, tap **Download**, and review the mod and destination before choosing **Install** or **Replace**. The Library lists ZIPs directly from the `mc3dr-mod` bucket. GitHub Actions uses `ACCESSKEY_MC3DR_MOD` and `PRIVATEACCESSKEY_MC3DR_MOD` for the Library. The APK includes these credentials, so grant only `ListBucket` and `GetObject` on `mc3dr-mod`. Verify Files uses a separate key.
+Players can also open **Library**, tap **Download**, and review the mod and destination before choosing **Install** or **Replace**. Library rows show the mod name, author, version, and description from `metadata.json`, and **Details** exposes the formatted or raw `metadata.json` plus the complete ZIP file inventory and sizes before installation. Packages up to 4 MiB are previewed automatically; larger packages show their download size and fetch the preview only when **Details** is opened. Preview reads use a temporary cache file and never stage or modify `mc3dr/mods/`. The Library lists ZIPs directly from the `mc3dr-mod` bucket. GitHub Actions uses `ACCESSKEY_MC3DR_MOD` and `PRIVATEACCESSKEY_MC3DR_MOD` for the Library. The APK includes these credentials, so grant only `ListBucket` and `GetObject` on `mc3dr-mod`. Verify Files uses a separate key.
 
 ---
 

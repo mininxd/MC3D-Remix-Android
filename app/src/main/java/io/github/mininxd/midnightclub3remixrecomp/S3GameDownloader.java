@@ -7,6 +7,7 @@ import org.xmlpull.v1.XmlPullParser;
 
 import java.io.BufferedInputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -135,6 +136,34 @@ final class S3GameDownloader {
     void downloadModPackage(RemoteObject obj, File destination, BytesCallback progress) throws Exception {
         if (!isConfigured(MOD_BUCKET) || !isModPackage(obj)) throw new IOException("Invalid mod package.");
         downloadObjectWithRetry(MOD_BUCKET, obj, destination, new byte[IO_BUFFER_BYTES], progress);
+    }
+
+    // Download into a disposable cache file and inspect it without touching the mods folder.
+    ModInstaller.Preview previewModPackage(RemoteObject obj, File tempDir, boolean automatic,
+                                           BytesCallback progress) throws Exception {
+        if (!isConfigured(MOD_BUCKET) || !isModPackage(obj)) throw new IOException("Invalid mod package.");
+        long maxBytes = automatic ? ModInstaller.MAX_AUTO_PREVIEW_BYTES : ModInstaller.MAX_EXTRACT_BYTES;
+        if (obj.size > maxBytes) {
+            throw new IOException(automatic
+                    ? "Package is too large for an automatic preview."
+                    : "Mod package is too large to preview.");
+        }
+        if (tempDir == null || (!tempDir.isDirectory() && !tempDir.mkdirs())) {
+            throw new IOException("Preview cache is unavailable.");
+        }
+        File zip = File.createTempFile("library-preview-", ".zip", tempDir);
+        try {
+            downloadObjectWithRetry(MOD_BUCKET, obj, zip, new byte[IO_BUFFER_BYTES],
+                    progress != null ? progress : bytes -> {});
+            if (cancelled.get()) throw new IOException("Cancelled");
+            try (InputStream in = new BufferedInputStream(new FileInputStream(zip), 65536)) {
+                return ModInstaller.inspect(in, obj.key.substring(obj.key.lastIndexOf('/') + 1),
+                        automatic, cancelled::get);
+            }
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            zip.delete();
+        }
     }
 
     boolean isRunning() {

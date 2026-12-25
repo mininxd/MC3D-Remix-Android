@@ -802,7 +802,7 @@ private fun ModDetailsSheet(
 }
 
 @Composable
-private fun DetailInfoRow(
+internal fun DetailInfoRow(
     label: String,
     value: String,
 ) {
