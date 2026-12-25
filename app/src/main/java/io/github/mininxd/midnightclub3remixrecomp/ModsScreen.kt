@@ -86,6 +86,8 @@ private val DestructiveTintDark = Color(0xFF3A1A1C)
 private val DestructiveTintLight = Color(0xFFFDECEC)
 private val DestructiveTextDark = Color(0xFFFF7A76)
 
+internal val ModsRefreshInset = 16.dp
+
 @Composable
 internal fun ModsMiuixScreen(
     snapshot: ModLibrarySnapshot,
@@ -201,7 +203,7 @@ internal fun ModsMiuixScreen(
             isRefreshing = isRefreshing,
             onRefresh = { isRefreshing = true },
             pullToRefreshState = ptrState,
-            contentPadding = contentPadding,
+            contentPadding = PaddingValues(top = contentPadding.calculateTopPadding() + ModsRefreshInset),
             topAppBarScrollBehavior = scrollBehavior,
             modifier = Modifier
                 .fillMaxSize()
@@ -212,7 +214,7 @@ internal fun ModsMiuixScreen(
                     .fillMaxSize()
                     .nestedScroll(scrollBehavior.nestedScrollConnection),
                 contentPadding = PaddingValues(
-                    top = contentPadding.calculateTopPadding() + 8.dp,
+                    top = contentPadding.calculateTopPadding() + ModsRefreshInset + 8.dp,
                     bottom = contentPadding.calculateBottomPadding() + 92.dp,
                     start = 12.dp,
                     end = 12.dp,

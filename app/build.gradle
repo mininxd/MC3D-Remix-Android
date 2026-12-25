@@ -41,11 +41,15 @@ android {
         def s3Region = escapeJava(System.getenv("S3_REGION") ?: (project.findProperty("s3Region")?.toString() ?: "auto"))
         def s3AccessKey = escapeJava(System.getenv("S3_ACCESS_KEY") ?: (project.findProperty("s3AccessKey")?.toString() ?: ""))
         def s3SecretKey = escapeJava(System.getenv("S3_SECRET_ACCESS_KEY") ?: (project.findProperty("s3SecretKey")?.toString() ?: ""))
+        def s3ModAccessKey = escapeJava((System.getenv("S3_MOD_ACCESS_KEY") ?: project.findProperty("s3ModAccessKey")?.toString() ?: "").trim())
+        def s3ModSecretKey = escapeJava((System.getenv("S3_MOD_SECRET_ACCESS_KEY") ?: project.findProperty("s3ModSecretKey")?.toString() ?: "").trim())
         def s3Bucket = escapeJava(System.getenv("S3_BUCKET") ?: (project.findProperty("s3Bucket")?.toString() ?: "mininxd-altare-buckets"))
         buildConfigField "String", "S3_ENDPOINT", "\"${s3Endpoint}\""
         buildConfigField "String", "S3_REGION", "\"${s3Region}\""
         buildConfigField "String", "S3_ACCESS_KEY", "\"${s3AccessKey}\""
         buildConfigField "String", "S3_SECRET_ACCESS_KEY", "\"${s3SecretKey}\""
+        buildConfigField "String", "S3_MOD_ACCESS_KEY", "\"${s3ModAccessKey}\""
+        buildConfigField "String", "S3_MOD_SECRET_ACCESS_KEY", "\"${s3ModSecretKey}\""
         buildConfigField "String", "S3_BUCKET", "\"${s3Bucket}\""
         ndk {
             abiFilters "arm64-v8a"

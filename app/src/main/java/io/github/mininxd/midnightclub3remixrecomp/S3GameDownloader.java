@@ -97,10 +97,18 @@ final class S3GameDownloader {
         return isConfigured(BuildConfig.S3_BUCKET);
     }
 
+    private static String accessKey(String bucket) {
+        return MOD_BUCKET.equals(bucket) ? BuildConfig.S3_MOD_ACCESS_KEY : BuildConfig.S3_ACCESS_KEY;
+    }
+
+    private static String secretAccessKey(String bucket) {
+        return MOD_BUCKET.equals(bucket) ? BuildConfig.S3_MOD_SECRET_ACCESS_KEY : BuildConfig.S3_SECRET_ACCESS_KEY;
+    }
+
     private static boolean isConfigured(String bucket) {
         return !isEmpty(BuildConfig.S3_ENDPOINT)
-                && !isEmpty(BuildConfig.S3_ACCESS_KEY)
-                && !isEmpty(BuildConfig.S3_SECRET_ACCESS_KEY)
+                && !isEmpty(accessKey(bucket))
+                && !isEmpty(secretAccessKey(bucket))
                 && !isEmpty(bucket);
     }
 
@@ -510,10 +518,10 @@ final class S3GameDownloader {
                 + credentialScope + "\n"
                 + sha256Hex(canonicalRequest.getBytes(StandardCharsets.UTF_8));
 
-        byte[] signingKey = getSignatureKey(BuildConfig.S3_SECRET_ACCESS_KEY, dateStamp, region, "s3");
+        byte[] signingKey = getSignatureKey(secretAccessKey(bucket), dateStamp, region, "s3");
         String signature = hexLower(hmacSha256(signingKey, stringToSign));
 
-        String authorization = "AWS4-HMAC-SHA256 Credential=" + BuildConfig.S3_ACCESS_KEY + "/" + credentialScope
+        String authorization = "AWS4-HMAC-SHA256 Credential=" + accessKey(bucket) + "/" + credentialScope
                 + ", SignedHeaders=" + signedHeaders
                 + ", Signature=" + signature;
 

@@ -98,13 +98,13 @@ internal fun ModCatalogScreen(
         modifier = modifier,
         isRefreshing = loading,
         onRefresh = { loading = true },
-        contentPadding = contentPadding,
+        contentPadding = PaddingValues(top = contentPadding.calculateTopPadding() + ModsRefreshInset),
         topAppBarScrollBehavior = scrollBehavior,
     ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize().nestedScroll(scrollBehavior.nestedScrollConnection),
             contentPadding = PaddingValues(
-                top = contentPadding.calculateTopPadding() + 8.dp,
+                top = contentPadding.calculateTopPadding() + ModsRefreshInset + 8.dp,
                 bottom = contentPadding.calculateBottomPadding() + 16.dp,
                 start = 12.dp, end = 12.dp,
             ),

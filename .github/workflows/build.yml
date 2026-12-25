@@ -44,6 +44,8 @@ jobs:
           S3_REGION: ${{ secrets.REGION }}
           S3_ACCESS_KEY: ${{ secrets.ACCESS_KEY }}
           S3_SECRET_ACCESS_KEY: ${{ secrets.SECRET_ACCESS_KEY }}
+          S3_MOD_ACCESS_KEY: ${{ secrets.ACCESSKEY_MC3DR_MOD }}
+          S3_MOD_SECRET_ACCESS_KEY: ${{ secrets.PRIVATEACCESSKEY_MC3DR_MOD }}
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease
