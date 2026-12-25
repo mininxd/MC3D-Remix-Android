@@ -127,7 +127,7 @@ enum class NativePage : int {
 
 std::atomic<int> g_native_page{static_cast<int>(NativePage::None)};
 std::atomic<bool> g_entering_networking{false};
-std::atomic<bool> g_options_populated_touch_active{false};
+std::atomic<bool> g_options_show_controller{false};
 std::atomic<int32_t> g_options_controller_idx{-1};
 uint32_t g_last_mm_status_widget = 0u;
 std::string g_last_mm_status_text;
@@ -933,7 +933,7 @@ extern "C" void sub_00348BE0(X86Context& ctx, uint8_t* base) {
                 ? static_cast<int32_t>(X86_MEM32(ctx.esp + 4u))
                 : 0;
             g_options_controller_idx.store(orig_idx, std::memory_order_relaxed);
-            if (g_options_populated_touch_active.load(std::memory_order_relaxed)) {
+            if (!g_options_show_controller.load(std::memory_order_relaxed)) {
                 g_skipped_controller = true;
                 ctx.eax = 0u;
                 ctx.esp += 32u;  // return address + 0x1C args
@@ -1009,7 +1009,7 @@ extern "C" void sub_00348BE0(X86Context& ctx, uint8_t* base) {
 
 // Intercept CMenuList::SetItemText (sub_00348D70: __thiscall ret 0x0C):
 //  - Main Menu: skip label assignment for filtered Networking handle.
-//  - Options Menu: skip filtered Control Options handle when touchscreen active; right after Audio Options
+//  - Options Menu: skip the label for a filtered Control Options row; right after Audio Options
 //    insert Display Options, Quality Options, Touchscreen Options.
 //  - Multiplayer Race Pause Menu: skip label assignment for filtered Restart Race handle.
 extern "C" void sub_00348D70(X86Context& ctx, uint8_t* base) {
@@ -1126,7 +1126,7 @@ extern "C" void sub_0018CAD0(X86Context& ctx, uint8_t* base) {
     ctx.esp += 4u;  // __thiscall ret 0
 }
 
-// Override Options menu populate: hide Control Options on touchscreen, show on external controller,
+// Override Options menu populate: keep Control Options available for connected controllers,
 // and insert Display/Quality/Touchscreen Options underneath Audio Options.
 extern "C" void sub_0018D610(X86Context& ctx, uint8_t* base) {
     if (g_entering_networking.load(std::memory_order_relaxed)) {
@@ -1139,7 +1139,8 @@ extern "C" void sub_0018D610(X86Context& ctx, uint8_t* base) {
     }
     ClearNativeEntries();
     g_native_page.store(static_cast<int>(NativePage::None));
-    g_options_populated_touch_active.store(input::TouchActive(), std::memory_order_relaxed);
+    g_options_controller_idx.store(-1, std::memory_order_relaxed);
+    g_options_show_controller.store(input::ControllerOptionsAvailable(), std::memory_order_relaxed);
     bool inserted_audio = false;
     bool inserted_cheats = false;
     bool inserted_verify = false;
@@ -1159,7 +1160,7 @@ extern "C" void sub_0018D610(X86Context& ctx, uint8_t* base) {
     g_inserted_verify_files = false;
 }
 
-// Live-rebuild root Options list when switching between touchscreen and external controller while Options is open,
+// Rebuild the root Options list if the controller row changes while Options is open,
 // and refresh native Networking rows when Android dialog text edits arrive.
 extern "C" void sub_0018D590(X86Context& ctx, uint8_t* base) {
     if (g_native_page.load(std::memory_order_relaxed) == static_cast<int>(NativePage::Networking) &&
@@ -1178,24 +1179,21 @@ extern "C" void sub_0018D590(X86Context& ctx, uint8_t* base) {
     if (!g_rebuilding_options &&
         g_native_page.load(std::memory_order_relaxed) == static_cast<int>(NativePage::None) &&
         ctx.ecx != 0u && (game::safe_mem::Read8(ctx.ecx + 0x44u, 0u) & 0x01u) != 0u) {
+        // MC3 tests the current menu action at 0x18D5A4. The callback owner
+        // and the Options widget receiving this update are different objects.
         uint32_t active_owner = 0u;
         const uint32_t list_va = GetOptionScreenList(&active_owner);
-        const bool cur_touch = input::TouchActive();
-        if (list_va != 0u && active_owner == ctx.ecx &&
-            cur_touch != g_options_populated_touch_active.load(std::memory_order_relaxed) &&
-            ctx.esp > kScratchBytes + 128u) {
+        const int32_t ctrl_idx = g_options_controller_idx.load(std::memory_order_relaxed);
+        const bool was_visible = g_options_show_controller.load(std::memory_order_relaxed);
+        if (list_va && active_owner && ctrl_idx >= 0 &&
+            game::safe_mem::Read32(active_owner + 0xD8u) == kActionOptionsRoot &&
+            input::ControllerOptionsAvailable() != was_visible && ctx.esp > kScratchBytes + 128u) {
             g_rebuilding_options = true;
             const SavedRegs saved = SavedRegs::Save(ctx);
             const uint32_t active_list = game::safe_mem::Read32(list_va + 0x258u, 0u);
             const uint32_t col = game::safe_mem::Read32(list_va + 0x25Cu, 0u);
             const uint32_t old_sel = (col < 4u) ? game::safe_mem::Read32(list_va + (col << 4) + 0x268u, 0u) : 0u;
-            const int32_t ctrl_idx = g_options_controller_idx.load(std::memory_order_relaxed);
-
-            ctx.ecx = list_va;
-            X86_PUSH32(1u);
-            X86_PUSH32(0u);
-            sub_00348950(ctx, base);
-
+            // The native populate function resets the list itself (0x18D629).
             X86_PUSH32(0u);
             sub_0018D610(ctx, base);
 
@@ -1203,11 +1201,10 @@ extern "C" void sub_0018D590(X86Context& ctx, uint8_t* base) {
                 ? game::safe_mem::Read32(list_va + active_list * 4u + 0x238u, 0u)
                 : 0u;
             uint32_t new_sel = old_sel;
-            if (ctrl_idx >= 0) {
-                const uint32_t u_ctrl = static_cast<uint32_t>(ctrl_idx);
-                if (cur_touch && old_sel > u_ctrl) --new_sel;
-                else if (!cur_touch && old_sel >= u_ctrl) ++new_sel;
-            }
+            const auto row = static_cast<uint32_t>(ctrl_idx);
+            const bool visible = g_options_show_controller.load(std::memory_order_relaxed);
+            if (was_visible && !visible && old_sel > row) --new_sel;
+            if (!was_visible && visible && old_sel >= row) ++new_sel;
             if (new_count > 0u) {
                 if (new_sel >= new_count) new_sel = new_count - 1u;
                 ctx.ecx = list_va;

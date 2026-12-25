@@ -17,7 +17,7 @@ Use a car and a bike offline. Start each jump upright, hold Weight Transfer and 
 - At full deflection on both axes, expect `"roll+flip"` and both signed rates. A physical stick with a circular range can deliver less than full deflection on each axis at a diagonal. Compare with the reported `steer` and `lean`.
 - Verify that an active roll suppresses Weight Transfer yaw only for the player. MC3 calls `0x3423D0` with return addresses `0x126FF2` (car) and `0x12E61A` (bike). Other callers and the SDK 1.3 spin command retain native yaw.
 - Release Weight Transfer, center the stick, touch down or open a menu. Each should stop new commands. Continuing angular momentum can still move the vehicle.
-- For the Rumble mod, check a full turn, a partial turn reversed before completion, a combined jump, and an inverted landing. An upright landing with a full turn on each axis should show a random phrase followed by `+1 BARREL ROLL  +1 FLIP` and start two successive free nitro bursts. Check that the bottle count stays the same.
+- For the Rumble mod, check a full turn, a partial turn reversed before completion, a combined jump, and an inverted landing. An upright landing with a full turn on each axis should show just one phrase from `stuntlist.json` with no counts or stunt labels and start two successive free nitro bursts. Check that the bottle count stays the same.
 
 - After counting full turns, 315° of roll and 45° of flip earn one more roll. Try reversing the axes and signs. Neither 315° + 44° nor 180° + 180° earns a burst. Consecutive successes should use different phrases from `stuntlist.json`.
 

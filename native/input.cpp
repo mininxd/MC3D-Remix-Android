@@ -16,6 +16,7 @@
 #include <SDL3/SDL.h>
 
 #include "app/app.h"
+#include "common/mouse_keyboard.h"
 #include "common/options.h"
 #include "core/log.h"
 #include "game/cheats_hook.h"
@@ -218,6 +219,21 @@ void OnPadEvent(const SDL_Event& e) {
     std::lock_guard lock(g_lock);
     if (e.type == SDL_EVENT_GAMEPAD_ADDED) AddPad(e.gdevice.which);
     else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) RemovePad(e.gdevice.which);
+}
+
+bool ControllerOptionsAvailable() {
+    // Port 0 is also synthesized for touch. Only SDL's open slots track hotplug.
+    {
+        std::lock_guard lock(g_lock);
+        for (auto* pad : g_pads) {
+            if (pad) return true;
+        }
+    }
+    // Android can forward virtual controller events without a device lifetime.
+    if (TouchActive()) return false;
+    if (KeyboardActive()) return true;
+    std::lock_guard lock(g_loose_lock);
+    return g_loose.seen;
 }
 
 void NotifyOverlayClosed() {

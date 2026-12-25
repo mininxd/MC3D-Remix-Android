@@ -39,6 +39,7 @@ std::string ButtonKey(int button);
 // the touch controls used last, and the name of the one that presses a pad button, numbered as ButtonKey numbers
 // them, empty for none
 bool TouchActive();
+bool ControllerOptionsAvailable();
 std::string TouchName(int button);
 
 // the game's own menus
