@@ -366,6 +366,48 @@ Matrix34 WheelFrame(const Matrix34& frame, const Wheel& wheel, float travel, flo
     return world;
 }
 
+constexpr float kMaxGroundRaise = 1.0f;
+
+std::array<float, 3> TransformPoint(const Matrix34& frame, float x, float y, float z,
+                                    const Scale3& scale) {
+    std::array<float, 3> world{};
+    const float local[] = {x * scale.x, y * scale.y, z * scale.z};
+    for (int k = 0; k < 3; ++k) {
+        world[k] = frame[9 + k] + frame[k] * local[0] +
+                   frame[3 + k] * local[1] + frame[6 + k] * local[2];
+    }
+    return world;
+}
+
+float GroundRaise(const X86Context& ctx, uint8_t* base, const Matrix34& frame,
+                  const VehicleDef& def, const Scale3& scale) {
+    auto probe = [&](const std::array<float, 3>& point, float contact_height) {
+        const float bottom_margin = std::max(0.5f, contact_height + 0.5f);
+        const float top = point[1] + kMaxGroundRaise;
+        const float bottom = point[1] - bottom_margin;
+        X86Context probe_ctx = ctx;
+        float ground_y = 0.0f;
+        if (!cheats::ProbeWorldGroundY(probe_ctx, base, point[0], point[2], top, bottom, ground_y)) {
+            return 0.0f;
+        }
+        const float raise = ground_y + contact_height - point[1];
+        return raise > 0.002f && raise <= kMaxGroundRaise ? raise : 0.0f;
+    };
+
+    float raise = 0.0f;
+    if (!def.wheels.empty()) {
+        for (const auto& wheel : def.wheels) {
+            const auto point = TransformPoint(frame, wheel.x, wheel.y, wheel.z, scale);
+            raise = std::max(raise, probe(point, wheel.radius * scale.y));
+        }
+        return raise;
+    }
+
+    world::MeshGroundPoint point{};
+    if (!world::GetMeshGroundPoint(def.body_mesh, point)) return 0.0f;
+    return probe(TransformPoint(frame, point.x, point.y, point.z, scale), 0.0f);
+}
+
 }  // namespace
 
 bool Draw(const X86Context& ctx, uint8_t* base) {
@@ -468,8 +510,19 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
     if (driving) motion.Update(frame);
     else motion.positioned = false;
     const auto steer = driving ? std::clamp(Telemetry().steer_axis.load(), -1.f, 1.f) * -0.55f : 0.f;
-    const vehicle::CarScale scaling{frame, driving ? vehicle::GetScale() : Scale3{}};
     for (int k = 0; k < 3; ++k) frame[9+k] += def.offset_y * frame[3+k];
+    const Scale3 scale = driving ? vehicle::GetScale() : Scale3{};
+    if (driving) {
+        const float ground_raise = GroundRaise(ctx, base, frame, def, scale);
+        if (ground_raise > 0.0f) {
+            frame[10] += ground_raise;
+            TraceDraw(512, entry->dir, [&] {
+                return "local vehicle visual raised " + std::to_string(ground_raise) +
+                       " m to match road contact";
+            });
+        }
+    }
+    const vehicle::CarScale scaling{frame, scale};
     std::vector<world::CarPart> parts;
     parts.reserve(1 + def.wheels.size());
     parts.push_back({def.body_mesh, frame});

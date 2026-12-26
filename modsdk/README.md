@@ -155,7 +155,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.12"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.13"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -219,6 +219,8 @@ assert(ok, reason)
 `units` is meters per source unit (default 1). `axes` specifies the signed source axes for game X, Y and Z (default `x y z`). Each wheel lists space-separated object or group names and a pivot in game meters. Unlisted geometry stays on the body. Omit `wheels` for fixed wheels. Set `paint_name` to the exact `usemtl` name for body color. The loader accepts up to five million triangles and 256 materials per OBJ.
 
 `register_vehicle` returns `true, nil, vehicle_id` on success. Compare this session ID with `mc3.car.current_vehicle_id()` to identify the selected profile car. IDs 0–101 are reserved for native models. New definitions receive IDs starting at 102. Registration order can change on reload. Save identity uses the mod folder and string `id`. The game still uses the stock model number for physics and collision lookup.
+
+During driving, MC3DR probes the static road surface beneath each configured wheel and raises the rendered custom vehicle by at most 1 meter when a wheel would intersect that surface. Vehicles without wheel attachments use the lowest point in the body mesh. This keeps the visible model above roads while leaving the donor vehicle's handling and physical collision unchanged. Binary `.mesh` files do not expose a ground point to the SDK, so automatic body alignment for those meshes is unavailable.
 
 #### Separate mesh handles
 

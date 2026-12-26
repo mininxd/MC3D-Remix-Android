@@ -27,9 +27,16 @@ struct CarPart {
     std::array<float, 3> paint{};
 };
 
+struct MeshGroundPoint {
+    float x = 0;
+    float y = 0;
+    float z = 0;
+};
+
 bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& error);
 bool DrawObjParts(const std::vector<CarPart>& parts);
 bool ValidCarMesh(uint32_t mesh_id, const std::string& mod_dir, int material = -1);
+bool GetMeshGroundPoint(uint32_t mesh_id, MeshGroundPoint& out);
 bool DrawCarParts(const X86Context& caller, uint8_t* base, const std::vector<CarPart>& parts);
 
 // Spawns an instance of a loaded mesh in the 3D game world.

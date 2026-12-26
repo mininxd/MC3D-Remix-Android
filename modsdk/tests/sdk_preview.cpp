@@ -39,6 +39,9 @@ static bool cruise, race, replay, reflection;
 static uint32_t caller;
 static std::vector<Matrix34> submitted;
 static std::string native_log;
+static bool ground_probe_enabled;
+static float ground_probe_y;
+static size_t ground_probe_calls;
 
 fs::path app::ExeDir() { return root; }
 void host::ShowModMessageDialog(const std::string&, const std::string&) {}
@@ -61,6 +64,12 @@ namespace online { bool IsInOnlineRaceSession() { return race; } }
 namespace game::cheats {
 bool IsOnlineCruiseActive() { return cruise; }
 bool IsNativeReplayPlaybackActive() { return replay; }
+bool ProbeWorldGroundY(X86Context&, uint8_t*, float, float, float top_y, float bot_y, float& out_y) {
+    ++ground_probe_calls;
+    if (!ground_probe_enabled || ground_probe_y > top_y || ground_probe_y < bot_y) return false;
+    out_y = ground_probe_y;
+    return true;
+}
 }
 
 constexpr uint32_t kModel = 0x18000, kPart = 0x20000, kStack = 0x40000;
@@ -187,7 +196,7 @@ static void check_lua() {
     std::ofstream(mods / "beta/main.lua") << "print('beta only')";
     std::ofstream(mods / "alpha/test.mesh") << "version: 1.10\nverts: 1\nv 0 0 0\n";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.12' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.13' and mc3.car.get_scale().x == 1)
         assert(mc3.car.set_scale(-1, 2, 500))
         local s = mc3.car.get_scale()
         assert(math.abs(s.x - 0.01) < 0.00001 and s.y == 2 and s.z == 100)
@@ -306,7 +315,7 @@ static void check_cars(const fs::path& external = {}) {
     fs::create_directories(dir);
     if (external.empty()) {
         std::ofstream(dir / "metadata.json") << R"({"mod_name":"Two racers"})";
-        std::ofstream(dir / "car.mesh") << "version: 1.10\nverts: 1\nv 1 0 0\nmtl #0 {\ndiffuse: 1 0 0\n}\n";
+        std::ofstream(dir / "car.mesh") << "version: 1.10\nverts: 1\nv 1 -0.5 0\nmtl #0 {\ndiffuse: 1 0 0\n}\n";
         std::ofstream(dir / "main.lua") << R"(
             local mesh = assert(mc3.world.load_mesh('car.mesh'))
             local add = mc3.car.register_vehicle
@@ -331,13 +340,14 @@ static void check_cars(const fs::path& external = {}) {
             car.wheels[1].x=0.9
             local success, _, second = add(car)
             assert(success and second == 103)
+            assert(add({id='c', name='Racer C', class='Exotic', body_mesh=mesh}))
         )";
     } else {
         fs::copy(external, dir, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
     }
     Reload();
     assert(cars::HasVehicles());
-    const int added = external.empty() ? 2 : 1;
+    const int added = external.empty() ? 3 : 1;
     auto put = [](uint32_t p, const char* value) { std::strcpy(reinterpret_cast<char*>(memory+p), value); };
     const uint32_t table = 0x55000;
     kernel::W32(0x557EB0, table);
@@ -376,13 +386,17 @@ static void check_cars(const fs::path& external = {}) {
     assert(std::strcmp(reinterpret_cast<char*>(memory+custom+0xE3), expected_model) == 0);
     assert(!cars::IgnoreOwnershipComparison(owned + 0xE3));
     assert(cars::IgnoreOwnershipComparison(custom + 0xE3));
-    if (added == 2) assert(kernel::R32(custom+0xF5) != kernel::R32(custom+stride+0xF5));
+    if (added >= 2) assert(kernel::R32(custom+0xF5) != kernel::R32(custom+stride+0xF5));
     assert(cars::CurrentVehicleId() == 1);
     memory[count+1] = 1;
     assert(cars::CurrentVehicleId() == 102);
-    if (added == 2) {
+    if (added >= 2) {
         memory[count+1] = 2;
         assert(cars::CurrentVehicleId() == 103);
+    }
+    if (added >= 3) {
+        memory[count+1] = 3;
+        assert(cars::CurrentVehicleId() == 104);
     }
     memory[custom + 0x40] = 255;
     memory[custom + 0x41] = 88;
@@ -523,6 +537,27 @@ static void check_cars(const fs::path& external = {}) {
         assert(parts.size()==2);
         assert(parts[0].matrix == frame && parts[0].paint_material==(0));
         assert(parts[0].paint[2] == rgb[2] && parts[1].paint_material == -1);
+        native_copy(local, data, sub_00272010);
+        kernel::W32(0x12010, local);
+        kernel::W32(app + 4, 2);
+        kernel::W32(0x53F2D4, 2);
+        ui.store(static_cast<uint8_t>(game::UiContext::MainMenu));
+        ground_probe_enabled = true;
+        ground_probe_y = 20.1f;
+        ground_probe_calls = 0;
+        kernel::W32(kStack + 4, 0x100);
+        render.esp = kStack;
+        assert(cars::Draw(render, memory));
+        assert(ground_probe_calls == 1);
+        assert(std::abs(parts[0].matrix[10] - 20.1f) < 0.0001f);
+        assert(std::abs(parts[1].matrix[10] - 20.45f) < 0.0001f);
+        ground_probe_y = 21.3f;
+        ground_probe_calls = 0;
+        assert(cars::Draw(render, memory));
+        assert(ground_probe_calls == 1);
+        assert(std::abs(parts[0].matrix[10] - 20.0f) < 0.0001f);
+        ground_probe_enabled = false;
+        kernel::W32(app + 4, 5);
         memory[data + 0x40] = 1;
         kernel::W32(0x509E1C, 0x84000);
         kernel::W32(0x84048, 0x85000);
@@ -559,7 +594,7 @@ static void check_cars(const fs::path& external = {}) {
     assert(render.esp == kStack + 8);
     if (!external.empty()) assert(triangles > before_hook_draw);
     render.esp = kStack;
-    if (added == 2) {
+    if (added >= 2) {
         const float first_wheel_x = parts[1].matrix[9];
         memory[count + 1] = 2;
         assert(cars::Draw(render, memory));
@@ -590,6 +625,25 @@ static void check_cars(const fs::path& external = {}) {
     kernel::W32(0x12010, local);
     kernel::W32(kStack + 4, 0x100);
     assert(cars::Draw(render, memory));
+    if (external.empty()) {
+        const uint32_t no_wheel = custom + 2 * stride;
+        native_copy(local, no_wheel, sub_00272010);
+        kernel::W32(0x12010, local);
+        memory[count + 1] = 3;
+        ground_probe_enabled = true;
+        ground_probe_y = 19.7f;
+        ground_probe_calls = 0;
+        kernel::W32(kStack + 4, 0x100);
+        render.esp = kStack;
+        assert(cars::Draw(render, memory));
+        assert(ground_probe_calls == 1 && parts.size() == 1);
+        assert(std::abs(parts[0].matrix[10] - 20.2f) < 0.0001f);
+        ground_probe_enabled = false;
+        memory[count + 1] = 1;
+        native_copy(local, custom, sub_00272010);
+        kernel::W32(0x12010, local);
+        memory[count + 1] = 0;
+    }
     native_copy(staged, owned, sub_00272010);
     kernel::W32(0x12010, 0);
     kernel::W32(kStack + 4, 0x100);

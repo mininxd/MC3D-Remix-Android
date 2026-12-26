@@ -101,6 +101,8 @@ struct MeshEntry {
     std::string host_mesh_path;
     std::string virtual_rel_path;
     std::vector<MaterialDef> materials;
+    MeshGroundPoint ground_point{};
+    bool has_ground_point = false;
     float radius = 1.0f;
     uint32_t guest_model_va = 0;
     bool guest_attempted = false;
@@ -458,9 +460,13 @@ bool ConvertObjToMc3Mesh(const std::filesystem::path& obj_path,
 // Parses bounding radius and material colors from an ASCII version: 1.10 .mesh file.
 bool ParseMeshMetadata(const std::filesystem::path& mesh_path,
                        std::vector<MaterialDef>& out_mats,
-                       float& out_radius) {
+                       float& out_radius,
+                       MeshGroundPoint& out_ground_point,
+                       bool& out_has_ground_point) {
     out_mats.clear();
     out_radius = 1.0f;
+    out_ground_point = {};
+    out_has_ground_point = false;
 
     std::ifstream in(mesh_path, std::ios::binary);
     if (!in.is_open()) return false;
@@ -486,8 +492,14 @@ bool ParseMeshMetadata(const std::filesystem::path& mesh_path,
         if (t.rfind("v ", 0) == 0) {
             float x = 0, y = 0, z = 0;
             if (std::sscanf(t.c_str() + 2, "%f %f %f", &x, &y, &z) == 3) {
-                const float r2 = x * x + y * y + z * z;
-                if (r2 > max_r2) max_r2 = r2;
+                if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
+                    const float r2 = x * x + y * y + z * z;
+                    if (r2 > max_r2) max_r2 = r2;
+                    if (!out_has_ground_point || y < out_ground_point.y) {
+                        out_ground_point = {x, y, z};
+                        out_has_ground_point = true;
+                    }
+                }
             }
         } else if (t.rfind("mtl ", 0) == 0) {
             in_mtl = true;
@@ -838,7 +850,9 @@ bool LoadMesh(const std::string& path, uint32_t& out_mesh_id, const std::string&
 
     std::vector<MaterialDef> mats;
     float radius = 1.0f;
-    if (!ParseMeshMetadata(host_mesh, mats, radius)) {
+    MeshGroundPoint ground_point{};
+    bool has_ground_point = false;
+    if (!ParseMeshMetadata(host_mesh, mats, radius, ground_point, has_ground_point)) {
         WriteModLog(mod_dir, logx::Level::Warn, "invalid MC3 mesh header: " + host_mesh.string());
         return false;
     }
@@ -856,6 +870,8 @@ bool LoadMesh(const std::string& path, uint32_t& out_mesh_id, const std::string&
     entry.host_mesh_path = host_mesh.string();
     entry.virtual_rel_path = "__mc3dr_mesh/m_" + std::to_string(id) + ".mesh";
     entry.materials = std::move(mats);
+    entry.ground_point = ground_point;
+    entry.has_ground_point = has_ground_point;
     entry.radius = radius;
 
     // Register at stream open only. Lua init already holds the SDK scan lock.
@@ -1181,6 +1197,15 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
         entry.mod_dir = dir;
         entry.host_mesh_path = path.string();
         entry.materials = mats;
+        for (const auto& batch : builders[i].batches) {
+            for (const auto& vertex : batch.vertices) {
+                const auto& p = vertex.position;
+                if (!entry.has_ground_point || p.y < entry.ground_point.y) {
+                    entry.ground_point = {p.x, p.y, p.z};
+                    entry.has_ground_point = true;
+                }
+            }
+        }
         entry.geometry = std::make_shared<Geometry>(std::move(builders[i].batches));
         (i ? def.wheels[i-1].mesh : def.body_mesh) = entry.id;
         g_meshes.emplace(entry.id, std::move(entry));
@@ -1244,6 +1269,14 @@ bool ValidCarMesh(uint32_t id, const std::string& dir, int material) {
     return it != g_meshes.end() && it->second.mod_dir == dir &&
            (it->second.geometry || it->second.materials.size() <= kMaxBuckets) && material >= -1 &&
            material < static_cast<int>(it->second.materials.size());
+}
+
+bool GetMeshGroundPoint(uint32_t id, MeshGroundPoint& out) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto it = g_meshes.find(id);
+    if (it == g_meshes.end() || !it->second.has_ground_point) return false;
+    out = it->second.ground_point;
+    return true;
 }
 
 static bool RenderMeshes(X86Context& ctx, uint8_t* base, const std::vector<CarPart>* car) {
