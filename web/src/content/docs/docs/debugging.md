@@ -26,7 +26,7 @@ mc3.on("init", function()
 end)
 ```
 
-`mc3.log`, `mc3.warn`, and `mc3.error` tag output with the mod folder. The global `print()` also routes to logging.
+`mc3.log`, `mc3.warn`, and `mc3.error` tag output with the mod folder and append to `mc3dr/mods/<mod-folder>.log`. The global `print()` also routes to logging. The file records load status and Lua script or event errors too.
 
 Use Android logcat or the game’s **Display Logs** diagnostics. Set Display Logs to **Debug** when gathering detail, then disable unnecessary verbose output afterward. Avoid logging every tick.
 

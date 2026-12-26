@@ -13,6 +13,7 @@
 #include "game/city_map_guard.h"
 #include "game/guest_mem_safe.h"
 #include "game/mod_hud.h"
+#include "game/mod_scale.h"
 #include "game/mod_vehicle.h"
 #include "game/mp_spawn_logger.h"
 #include "game/object_logger.h"
@@ -82,7 +83,6 @@ X86_EXTERN_FUNC(__imp__sub_0006CC90);
 X86_EXTERN_FUNC(__imp__sub_00080C10);
 X86_EXTERN_FUNC(__imp__sub_00080D10);
 X86_EXTERN_FUNC(__imp__sub_000BFFB0);
-X86_EXTERN_FUNC(__imp__sub_000FDC60);
 X86_EXTERN_FUNC(__imp__sub_00113500);
 X86_EXTERN_FUNC(__imp__sub_00122A80);
 X86_EXTERN_FUNC(__imp__sub_00124FF0);
@@ -6616,7 +6616,7 @@ X86_FUNC(sub_000FDC60) {
         ctx.esp += 8u;  // __thiscall ret 0x04
         return;
     }
-    __imp__sub_000FDC60(ctx, base);
+    game::mods::vehicle::DrawCarModel(ctx, base);
 }
 
 // mcRacerManager::Init (__thiscall void sub_001E43C0(uint32_t arg) [ret 0x04]):

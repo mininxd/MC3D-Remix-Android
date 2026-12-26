@@ -163,6 +163,20 @@ function mc3.car.add_nos(count) end
 ---@return mc3.Vec3|nil
 function mc3.car.get_player_pos() end
 
+--- Resizes the offline player's rendered car. Finite factors clamp to 0.01..100.
+---@param x number Width
+---@param y number Height
+---@param z number Length
+---@return boolean accepted
+function mc3.car.set_scale(x, y, z) end
+
+--- Current shared player scale. Each axis defaults to 1.
+---@return mc3.Vec3
+function mc3.car.get_scale() end
+
+--- Restores the original size on all three axes.
+function mc3.car.reset_scale() end
+
 --- Returns the player car special meter fill (0.0..1.0), or nil if unavailable.
 ---@return number|nil
 function mc3.car.get_special_fill() end
@@ -238,12 +252,34 @@ function mc3.world.load_obj(rel_path) end
 ---@return integer|nil instance_id
 function mc3.world.spawn_mesh(mesh_id, x, y, z, scale, spin_speed, bob_amp, city_id) end
 
+--- Spawns a mesh with independent X, Y, and Z scale values, clamped to 0.01..100.
+---@param mesh_id integer
+---@param x number
+---@param y number
+---@param z number
+---@param scale_x number
+---@param scale_y number
+---@param scale_z number
+---@param spin_speed? number
+---@param bob_amp? number
+---@param city_id? integer
+---@return integer|nil instance_id
+function mc3.world.spawn_mesh_scaled(mesh_id, x, y, z, scale_x, scale_y, scale_z, spin_speed, bob_amp, city_id) end
+
 ---@param instance_id integer
 ---@param x number
 ---@param y number
 ---@param z number
 ---@return boolean
 function mc3.world.set_mesh_pos(instance_id, x, y, z) end
+
+--- Changes independent X, Y, and Z scale values for a mesh instance.
+---@param instance_id integer
+---@param scale_x number
+---@param scale_y number
+---@param scale_z number
+---@return boolean applied
+function mc3.world.set_mesh_scale(instance_id, scale_x, scale_y, scale_z) end
 
 ---@param instance_id integer
 ---@param visible boolean
@@ -319,7 +355,7 @@ function mc3.mem.write_f32(va, val) end
 ---| '"race_start"'
 
 ---@class mc3
----@field version string SDK version string (e.g. "1.5").
+---@field version string SDK version string (e.g. "0.1.6").
 mc3 = {}
 
 --- Logs an informational message tagged with the mod's folder name.

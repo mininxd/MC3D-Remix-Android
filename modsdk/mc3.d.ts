@@ -6,7 +6,7 @@
  */
 
 declare namespace mc3 {
-  /** SDK version string. */
+  /** SDK runtime version string ("0.1.6"). */
   const version: string;
 
   /** Log an informational message tagged with this mod's folder name. */
@@ -113,6 +113,11 @@ declare namespace mc3 {
     /** Returns bottles actually added to this vehicle, up to 10 total. */
     function add_nos(count: number): number;
     function get_player_pos(): Vec3 | undefined;
+    /** Offline player visuals: X width, Y height, Z length. Finite factors clamp to 0.01..100. */
+    function set_scale(x: number, y: number, z: number): boolean;
+    /** Current shared player scale, initially {x: 1, y: 1, z: 1}. */
+    function get_scale(): Vec3;
+    function reset_scale(): void;
     function get_special_fill(): number | undefined;
     function set_special_fill(value: number): boolean;
     function refill_nos(): boolean;
@@ -142,7 +147,11 @@ declare namespace mc3 {
       bobAmp?: number,
       cityId?: number,
     ): number | undefined;
+    /** Spawn with independent X, Y, and Z scale values, clamped to 0.01..100. */
+    function spawn_mesh_scaled(meshId: number, x: number, y: number, z: number, scaleX: number, scaleY: number, scaleZ: number, spinSpeed?: number, bobAmp?: number, cityId?: number): number | undefined;
     function set_mesh_pos(instanceId: number, x: number, y: number, z: number): boolean;
+    /** Change independent X, Y, and Z scale values for an existing instance. */
+    function set_mesh_scale(instanceId: number, scaleX: number, scaleY: number, scaleZ: number): boolean;
     function set_mesh_visible(instanceId: number, visible: boolean): boolean;
     function remove_mesh(instanceId: number): boolean;
     function clear_meshes(): void;

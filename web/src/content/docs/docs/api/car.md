@@ -14,6 +14,20 @@ local position = mc3.car.get_player_pos()
 
 Takes no arguments. Returns **`Vec3 | nil`**, where `Vec3` has numeric `x`, `y`, and `z` world coordinates in meters. Returns `nil` when no player driving position is available.
 
+## Player car size (SDK preview 0.1.6)
+
+`mc3.car.set_scale(x, y, z)` sets the width, height and length multipliers for the local player's car and wheels during offline driving. The axes turn with the car. Collision bounds, handling and saves stay unchanged. The visual change is inactive in the garage, during replays and in online sessions.
+
+```lua
+if mc3.car.set_scale then
+    mc3.car.set_scale(1.15, 1, 1) -- 15% wider
+    local size = mc3.car.get_scale()
+    mc3.log("Car scale", size.x, size.y, size.z)
+end
+```
+
+The setter clamps each finite number to `0.01..100` and returns `true` on success. NaN or infinity returns `false` and preserves the previous setting. `mc3.car.get_scale()` returns a fresh `{x, y, z}` table. All mods share the last accepted setting. `mc3.car.reset_scale()` restores `(1, 1, 1)` and returns no values. Reloading mods also resets the scale before scripts run again.
+
 ## Special ability fill
 
 ### mc3.car.get_special_fill

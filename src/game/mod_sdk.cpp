@@ -17,6 +17,7 @@
 
 #include "app/app.h"
 #include "core/log.h"
+#include "game/mod_log.h"
 #include "game/mod_lua.h"
 
 namespace game::mods {
@@ -305,16 +306,22 @@ void ScanLocked() {
         if (!fs::is_regular_file(manifest, entry_ec) || entry_ec) continue;
 
         std::ifstream in(manifest, std::ios::binary);
-        if (!in) continue;
+        if (!in) {
+            WriteModLog(dir.string(), logx::Level::Error, "cannot read metadata.json");
+            continue;
+        }
         std::ostringstream ss;
         ss << in.rdbuf();
         const std::string raw = ss.str();
-        if (raw.empty() || raw.size() > (256u << 10)) continue;
+        if (raw.empty() || raw.size() > (256u << 10)) {
+            WriteModLog(dir.string(), logx::Level::Error, "metadata.json has invalid size");
+            continue;
+        }
 
         JsonVal root;
         JsonParser parser(raw);
         if (!parser.Parse(root) || root.type != JsonVal::Type::Object) {
-            LOGW("[WARN] mods: invalid metadata.json in %s", folder.c_str());
+            WriteModLog(dir.string(), logx::Level::Error, "invalid metadata.json");
             continue;
         }
 
@@ -329,6 +336,7 @@ void ScanLocked() {
         info.load_order = static_cast<int>(root.Num("load_order", 100.0));
 
         const std::string entry = root.Str("entry", kDefaultEntry);
+        info.entry_declared = root.Get("entry") != nullptr;
         info.entry = IsSafeEntryName(entry) ? entry : kDefaultEntry;
 
         {

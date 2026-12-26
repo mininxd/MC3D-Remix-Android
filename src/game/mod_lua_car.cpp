@@ -1,4 +1,5 @@
 #include "game/mod_lua_bindings.h"
+#include "game/mod_scale.h"
 
 #include <algorithm>
 #include <cmath>
@@ -25,6 +26,28 @@ uint32_t GetPlayerCarVa() {
     return car_mgr ? game::safe_mem::Read32(car_mgr + 0x08u, 0u) : 0u;
 }
 #endif
+
+int LuaCarSetScale(lua_State* L) {
+    const Scale3 scale{static_cast<float>(luaL_checknumber(L, 1)),
+                       static_cast<float>(luaL_checknumber(L, 2)),
+                       static_cast<float>(luaL_checknumber(L, 3))};
+    lua_pushboolean(L, vehicle::SetScale(scale));
+    return 1;
+}
+
+int LuaCarGetScale(lua_State* L) {
+    const auto scale = vehicle::GetScale();
+    lua_createtable(L, 0, 3);
+    lua_pushnumber(L, scale.x); lua_setfield(L, -2, "x");
+    lua_pushnumber(L, scale.y); lua_setfield(L, -2, "y");
+    lua_pushnumber(L, scale.z); lua_setfield(L, -2, "z");
+    return 1;
+}
+
+int LuaCarResetScale(lua_State*) {
+    vehicle::SetScale({});
+    return 0;
+}
 
 int LuaCarGetPlayerPos(lua_State* L) {
 #ifndef MC3DR_MOD_HOST_TEST
@@ -291,6 +314,9 @@ int LuaCarControlAirTricks(lua_State* L) {
 }  // namespace
 
 void RegisterCarFunctions(lua_State* L) {
+    lua_pushcfunction(L, LuaCarSetScale);           lua_setfield(L, -2, "set_scale");
+    lua_pushcfunction(L, LuaCarGetScale);           lua_setfield(L, -2, "get_scale");
+    lua_pushcfunction(L, LuaCarResetScale);         lua_setfield(L, -2, "reset_scale");
     lua_pushcfunction(L, LuaCarControlAiTricks);    lua_setfield(L, -2, "control_ai_tricks");
     lua_pushcfunction(L, LuaCarControlAirRotation); lua_setfield(L, -2, "control_air_rotation");
     lua_pushcfunction(L, LuaCarControlAirTricks);   lua_setfield(L, -2, "control_air_tricks");

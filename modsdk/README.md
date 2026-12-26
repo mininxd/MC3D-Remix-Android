@@ -143,10 +143,11 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"1.5"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.6"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
+| Log file | `mods/<folder>.log` | Appends load status, log calls, mesh diagnostics and Lua errors. A new line that would exceed 1 MiB starts a fresh file. |
 | `print` | `print(...args)` | Redirected safely to `mc3.log(...)`. |
 | `mc3.on` | `mc3.on(event, callback)` | Registers a listener for `"init"`, `"main_menu"`, `"tick"`, or `"race_start"`. |
 | `require` | `require(modulePath)` | Sandboxed module loader scoped strictly inside the mod folder. |
@@ -189,8 +190,13 @@ Events:
 
 ### Vehicles, Bikes & Gameplay Multipliers (`mc3.car`)
 
+SDK preview `0.1.6` scales the local player's car and wheels during offline driving. Physics, collision bounds and saves stay unchanged. Mods share one setting: the last successful call applies until reset, reload or shutdown. To support older SDKs, check `if mc3.car.set_scale then ... end`.
+
 | Method | Return Type | Description |
 | :--- | :--- | :--- |
+| `mc3.car.set_scale(x, y, z)` | `boolean` | Width, height and length multipliers. Clamps each to `0.01..100`. Rejects non-finite input without changing the current size. |
+| `mc3.car.get_scale()` | `Vec3` | Current `{x, y, z}` multipliers. Each defaults to `1`. |
+| `mc3.car.reset_scale()` | `void` | Returns all three multipliers to `1`. |
 | `mc3.car.get_player_pos()` | `Vec3 \| nil` (`{x, y, z}`) | Current player vehicle world position, or `nil` when not driving. |
 | `mc3.car.get_special_fill()` | `number \| nil` | Active Zone/Agro/Roar fill ratio (`0.0..1.0`), or `nil` when unavailable. |
 | `mc3.car.set_special_fill(value)` | `boolean` | Sets special meter fill (`0.0..1.0`). Returns `true` if written. |
@@ -229,6 +235,8 @@ City ID constants: `0 = "San Diego"`, `1 = "Atlanta"`, `2 = "Detroit"`, `3 = "To
 | `mc3.world.load_mesh(rel_path)` | `integer \| nil` | Loads a native MC3 `.mesh` (ASCII `1.10` or binary `2.00`/`2.1x`) or auto-converts `.obj` + `.mtl` -> `.mesh` and returns `mesh_id`. |
 | `mc3.world.load_obj(rel_path)` | `integer \| nil` | Compatibility alias for `mc3.world.load_mesh(rel_path)`. |
 | `mc3.world.spawn_mesh(mesh_id, x, y, z, scale?, spin_speed?, bob_amp?, city_id?)` | `integer \| nil` | Spawns an animated 3D `modModel` instance at `(x, y, z)`. `spin_speed` is rad/s around Y, `bob_amp` is vertical sine amplitude in meters, `city_id` filters visibility (`-1` for all). Returns `instance_id`. |
+| `mc3.world.spawn_mesh_scaled(mesh_id, x, y, z, sx, sy, sz, spin_speed?, bob_amp?, city_id?)` | `integer \| nil` | Spawns with independent local-axis scales. Clamps each finite factor to `0.01..100` and rejects non-finite scales. |
+| `mc3.world.set_mesh_scale(instance_id, sx, sy, sz)` | `boolean` | Resizes one existing instance with the same limits. Returns `false` for invalid scales or an unknown instance. |
 | `mc3.world.set_mesh_pos(instance_id, x, y, z)` | `boolean` | Moves an active spawned instance. |
 | `mc3.world.set_mesh_visible(instance_id, visible)` | `boolean` | Shows or hides a spawned instance without removing it. |
 | `mc3.world.remove_mesh(instance_id)` | `boolean` | Destroys a spawned instance. |

@@ -11,7 +11,7 @@ namespace world {
 
 // Loads a native MC3 .mesh file (ASCII version 1.10 or binary version 2.00/2.1x)
 // or converts a Wavefront .obj (+ .mtl) into an MC3 .mesh under a local cache and registers it.
-bool LoadMesh(const std::string& path, uint32_t& out_mesh_id);
+bool LoadMesh(const std::string& path, uint32_t& out_mesh_id, const std::string& mod_dir = {});
 
 // Compatibility alias for LoadMesh (auto-converts .obj + .mtl to native MC3 .mesh).
 bool LoadObj(const std::string& obj_path, uint32_t& out_mesh_id);
@@ -21,8 +21,13 @@ bool LoadObj(const std::string& obj_path, uint32_t& out_mesh_id);
 bool SpawnMesh(uint32_t mesh_id, float x, float y, float z,
                float scale, float spin_deg_per_sec, float bob_amp,
                int32_t city_id, uint32_t& out_inst_id);
+bool SpawnMeshScaled(uint32_t mesh_id, float x, float y, float z,
+                     float scale_x, float scale_y, float scale_z,
+                     float spin_deg_per_sec, float bob_amp,
+                     int32_t city_id, uint32_t& out_inst_id);
 
 bool SetMeshPos(uint32_t inst_id, float x, float y, float z);
+bool SetMeshScale(uint32_t inst_id, float scale_x, float scale_y, float scale_z);
 bool SetMeshVisible(uint32_t inst_id, bool visible);
 bool RemoveMesh(uint32_t inst_id);
 void ClearAll();

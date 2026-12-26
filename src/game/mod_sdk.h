@@ -17,6 +17,7 @@ struct ModInfo {
     std::string icon_path;
     int load_order = 100;
     bool enabled = true;
+    bool entry_declared = false;
     bool has_script = false;
     bool script_loaded = false;
     bool has_car_tweaks = false;

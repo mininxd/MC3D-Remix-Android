@@ -39,6 +39,8 @@ local mesh_id = mc3.world.load_mesh(relative_path)
 
 Accepts native ASCII `1.10` and documented binary `2.00` / `2.1x` meshes. An `.obj` path can trigger conversion of its OBJ/MTL data into a native mesh. Absolute and traversal paths are rejected.
 
+When shipping only converted meshes, pass the `.mesh` path directly. SDK preview `0.1.6` also checks for a sibling `.mesh` when an `.obj` file is absent. Native model construction happens on the render thread. Check `mods/<folder>.log` for the result after entering gameplay.
+
 ### mc3.world.load_obj
 
 `mc3.world.load_obj(relative_path)` is a compatibility alias for `load_mesh()`, with the same **`integer | nil`** result and native-mesh conversion behavior.
@@ -66,7 +68,19 @@ Returns **`integer | nil`**, an instance handle or `nil` on failure. Instance ha
 
 See [meshes & 3D objects](/docs/assets/meshes#spawn-a-mesh-during-gameplay) for a complete example.
 
+### mc3.world.spawn_mesh_scaled
+
+```lua
+local id = mc3.world.spawn_mesh_scaled(mesh_id, x, y, z, 1.2, 1, 0.8, 0, 0, -1)
+```
+
+SDK preview `0.1.6` takes three required scale factors in local X, Y, Z order after the position. The remaining arguments match `spawn_mesh`: spin speed, bob amplitude and city ID. The example turns off spin and bob. The axes stay aligned with the mesh as it spins. Each finite factor is clamped to `0.01..100`. Returns an instance ID or `nil` for an unknown mesh or non-finite scale.
+
 ## Update and remove instances
+
+### mc3.world.set_mesh_scale
+
+`mc3.world.set_mesh_scale(instance_id, sx, sy, sz)` changes all three scale factors on one instance. It uses the same limits as `spawn_mesh_scaled` and returns `false` if the instance is missing or a scale is non-finite. Call it with `(instance_id, 1, 1, 1)` to restore the mesh's original size.
 
 ### mc3.world.set_mesh_pos
 

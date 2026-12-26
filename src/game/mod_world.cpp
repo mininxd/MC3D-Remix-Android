@@ -24,6 +24,8 @@
 #include "game/aspect_fix.h"
 #include "game/d3d_guest_sync.h"
 #include "game/guest_mem_safe.h"
+#include "game/mod_log.h"
+#include "game/mod_scale.h"
 #include "game/mod_sdk.h"
 #include "game/touch_context.h"
 #include "gpu/state.h"
@@ -75,7 +77,7 @@ struct MaterialDef {
 
 struct MeshEntry {
     uint32_t id = 0;
-    std::string source_path;
+    std::string mod_dir;
     std::string host_mesh_path;
     std::string virtual_rel_path;
     std::vector<MaterialDef> materials;
@@ -91,7 +93,7 @@ struct MeshInstance {
     float x = 0.0f;
     float y = 0.0f;
     float z = 0.0f;
-    float scale = 1.0f;
+    Scale3 scale;
     float spin_speed = 0.0f;
     float bob_amp = 0.0f;
     float yaw = 0.0f;
@@ -618,7 +620,8 @@ bool EnsureGuestRendererCtx(X86Context& ctx, uint8_t* base) {
 
 uint32_t BuildGuestModelFromMeshFile(X86Context& ctx, uint8_t* base,
                                      const std::string& virtual_rel,
-                                     const std::string& host_mesh_path) {
+                                     const std::string& host_mesh_path,
+                                     const std::string& mod_dir) {
     // Make sure virtual asset mapping is active for files.cpp Resolve("D:\__mc3dr_mesh\...").
     game::mods::RegisterRuntimeOverride(virtual_rel, host_mesh_path);
 
@@ -630,8 +633,7 @@ uint32_t BuildGuestModelFromMeshFile(X86Context& ctx, uint8_t* base,
 
     const uint32_t stream_va = GuestOpenStream(ctx, base, xbox_path);
     if (!stream_va) {
-        LOGW("[WARN] mod_world: fiStream::Open failed for \"%s\" (host=\"%s\")",
-             xbox_path.c_str(), host_mesh_path.c_str());
+        WriteModLog(mod_dir, logx::Level::Error, "native mesh stream open failed: " + host_mesh_path);
         return 0u;
     }
 
@@ -640,6 +642,7 @@ uint32_t BuildGuestModelFromMeshFile(X86Context& ctx, uint8_t* base,
     const uint32_t msh_va = GuestAlloc(ctx, base, 0x54u);
     const uint32_t mdl_va = GuestAlloc(ctx, base, 0x20u);
     if (!hdr_va || !tok_va || !msh_va || !mdl_va) {
+        WriteModLog(mod_dir, logx::Level::Error, "native mesh allocation failed: " + host_mesh_path);
         GuestFree(ctx, base, hdr_va);
         GuestFree(ctx, base, tok_va);
         GuestFree(ctx, base, msh_va);
@@ -726,14 +729,13 @@ uint32_t BuildGuestModelFromMeshFile(X86Context& ctx, uint8_t* base,
     GuestFree(ctx, base, msh_va);
 
     if (!mdl_ok) {
-        LOGW("[WARN] mod_world: native msh/modModel build failed (hdr=\"%s\", msh_ok=%d) path=\"%s\"",
-             hdr_line.c_str(), msh_ok ? 1 : 0, host_mesh_path.c_str());
+        WriteModLog(mod_dir, logx::Level::Error,
+                    (msh_ok ? "native model creation failed: " : "native mesh parsing failed: ") + host_mesh_path);
         GuestFree(ctx, base, mdl_va);
         return 0u;
     }
 
-    LOGI("[OK] mod_world: built native modModel 0x%X from %s (hdr=\"%s\")",
-         mdl_va, virtual_rel.c_str(), hdr_line.c_str());
+    WriteModLog(mod_dir, logx::Level::Info, "built native model: " + host_mesh_path);
     return mdl_va;
 }
 
@@ -776,11 +778,19 @@ struct ScopedGuestCallRegs {
 
 }  // namespace
 
-bool LoadMesh(const std::string& path, uint32_t& out_mesh_id) {
+bool LoadMesh(const std::string& path, uint32_t& out_mesh_id, const std::string& mod_dir) {
     if (path.empty()) return false;
     const std::filesystem::path src(path);
-    if (!std::filesystem::is_regular_file(src)) {
-        LOGW("[WARN] mod_world: mesh file not found \"%s\"", path.c_str());
+    const std::string ext = ToLowerAscii(src.extension().string());
+    std::filesystem::path host_mesh = src;
+    std::error_code ec;
+    if (ext == ".obj") {
+        auto sibling = src;
+        sibling.replace_extension(".mesh");
+        if (std::filesystem::is_regular_file(sibling, ec)) host_mesh = sibling;
+    }
+    if (!std::filesystem::is_regular_file(host_mesh, ec)) {
+        WriteModLog(mod_dir, logx::Level::Warn, "mesh file not found: " + path);
         return false;
     }
 
@@ -792,35 +802,27 @@ bool LoadMesh(const std::string& path, uint32_t& out_mesh_id) {
         }
     }
 
-    const std::string ext = ToLowerAscii(src.extension().string());
-    std::filesystem::path host_mesh = src;
     if (ext == ".obj") {
-        // Prefer pre-converted sibling .mesh if present; otherwise convert into mod's .mc3_cache dir.
-        std::filesystem::path sibling_mesh = src;
-        sibling_mesh.replace_extension(".mesh");
-        if (std::filesystem::is_regular_file(sibling_mesh)) {
-            host_mesh = sibling_mesh;
-        } else {
+        if (host_mesh == src) {
             const uint64_t key = Fnv1a64(path);
             char buf[32];
             std::snprintf(buf, sizeof(buf), "%016llx.mesh", static_cast<unsigned long long>(key));
             host_mesh = src.parent_path() / ".mc3_cache" / buf;
             if (!ConvertObjToMc3Mesh(src, host_mesh)) {
-                LOGW("[WARN] mod_world: OBJ -> MC3 .mesh conversion failed for \"%s\"", path.c_str());
+                WriteModLog(mod_dir, logx::Level::Warn, "OBJ conversion failed: " + path);
                 return false;
             }
-            LOGI("[OK] mod_world: converted OBJ \"%s\" -> native .mesh \"%s\"",
-                 src.filename().c_str(), host_mesh.c_str());
+            WriteModLog(mod_dir, logx::Level::Info, "converted OBJ: " + host_mesh.string());
         }
     } else if (ext != ".mesh") {
-        LOGW("[WARN] mod_world: unsupported mesh format \"%s\" (expected .mesh or .obj)", path.c_str());
+        WriteModLog(mod_dir, logx::Level::Warn, "expected .mesh or .obj: " + path);
         return false;
     }
 
     std::vector<MaterialDef> mats;
     float radius = 1.0f;
     if (!ParseMeshMetadata(host_mesh, mats, radius)) {
-        LOGW("[WARN] mod_world: invalid MC3 .mesh header in \"%s\"", host_mesh.c_str());
+        WriteModLog(mod_dir, logx::Level::Warn, "invalid MC3 mesh header: " + host_mesh.string());
         return false;
     }
 
@@ -833,18 +835,17 @@ bool LoadMesh(const std::string& path, uint32_t& out_mesh_id) {
     const uint32_t id = g_next_mesh_id++;
     MeshEntry entry;
     entry.id = id;
-    entry.source_path = path;
+    entry.mod_dir = mod_dir;
     entry.host_mesh_path = host_mesh.string();
     entry.virtual_rel_path = "__mc3dr_mesh/m_" + std::to_string(id) + ".mesh";
     entry.materials = std::move(mats);
     entry.radius = radius;
 
-    game::mods::RegisterRuntimeOverride(entry.virtual_rel_path, entry.host_mesh_path);
+    // Register at stream open only. Lua init already holds the SDK scan lock.
     g_meshes.emplace(id, std::move(entry));
     g_path_to_id[path] = id;
     out_mesh_id = id;
-    LOGI("[OK] mod_world: registered mesh #%u \"%s\" (%zu materials, radius=%.2f)",
-         id, host_mesh.filename().c_str(), g_meshes[id].materials.size(), radius);
+    WriteModLog(mod_dir, logx::Level::Info, "registered mesh #" + std::to_string(id) + ": " + host_mesh.filename().string());
     return true;
 }
 
@@ -852,9 +853,8 @@ bool LoadObj(const std::string& obj_path, uint32_t& out_mesh_id) {
     return LoadMesh(obj_path, out_mesh_id);
 }
 
-bool SpawnMesh(uint32_t mesh_id, float x, float y, float z,
-               float scale, float spin_deg_per_sec, float bob_amp,
-               int32_t city_id, uint32_t& out_inst_id) {
+static bool Spawn(uint32_t mesh_id, float x, float y, float z, Scale3 scale,
+                  float spin_deg_per_sec, float bob_amp, int32_t city_id, uint32_t& out_inst_id) {
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_meshes.find(mesh_id) == g_meshes.end()) return false;
 
@@ -864,7 +864,7 @@ bool SpawnMesh(uint32_t mesh_id, float x, float y, float z,
     inst.x = x;
     inst.y = y;
     inst.z = z;
-    inst.scale = (scale > 0.01f) ? scale : 1.0f;
+    inst.scale = scale;
     inst.spin_speed = spin_deg_per_sec;
     inst.bob_amp = std::max(0.0f, bob_amp);
     inst.city_id = city_id;
@@ -873,6 +873,34 @@ bool SpawnMesh(uint32_t mesh_id, float x, float y, float z,
     UpdateVisibleCountLocked();
     out_inst_id = inst.id;
     return true;
+}
+
+bool SpawnMesh(uint32_t mesh_id, float x, float y, float z,
+               float scale, float spin_deg_per_sec, float bob_amp,
+               int32_t city_id, uint32_t& out_inst_id) {
+    const float s = scale > 0.01f ? scale : 1.0f;
+    return Spawn(mesh_id, x, y, z, {s, s, s}, spin_deg_per_sec, bob_amp, city_id, out_inst_id);
+}
+
+bool SpawnMeshScaled(uint32_t mesh_id, float x, float y, float z,
+                     float scale_x, float scale_y, float scale_z,
+                     float spin_deg_per_sec, float bob_amp,
+                     int32_t city_id, uint32_t& out_inst_id) {
+    Scale3 scale{scale_x, scale_y, scale_z};
+    return scale.Validate() && Spawn(mesh_id, x, y, z, scale, spin_deg_per_sec, bob_amp, city_id, out_inst_id);
+}
+
+bool SetMeshScale(uint32_t inst_id, float scale_x, float scale_y, float scale_z) {
+    Scale3 scale{scale_x, scale_y, scale_z};
+    if (!scale.Validate()) return false;
+    std::lock_guard<std::mutex> lk(g_mu);
+    for (auto& inst : g_instances) {
+        if (inst.id == inst_id) {
+            inst.scale = scale;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool SetMeshPos(uint32_t inst_id, float x, float y, float z) {
@@ -984,6 +1012,7 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
         uint32_t id;
         std::string vrel;
         std::string host;
+        std::string mod_dir;
     };
     std::vector<PendingMesh> to_build;
     struct ReadyMesh {
@@ -1016,7 +1045,8 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
                 if (mit != g_meshes.end()) {
                     if (!mit->second.guest_attempted) {
                         mit->second.guest_attempted = true;
-                        to_build.push_back({mit->second.id, mit->second.virtual_rel_path, mit->second.host_mesh_path});
+                        to_build.push_back({mit->second.id, mit->second.virtual_rel_path, mit->second.host_mesh_path,
+                                            mit->second.mod_dir});
                     } else if (mit->second.guest_ok && mit->second.guest_model_va) {
                         ready_meshes.emplace(mit->second.id, ReadyMesh{mit->second.guest_model_va, mit->second.materials});
                     }
@@ -1045,6 +1075,15 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
     }
 
     if (!EnsureGuestRendererCtx(ctx, base)) {
+        for (const auto& pm : to_build) {
+            if (g_guest.failed) {
+                WriteModLog(pm.mod_dir, logx::Level::Error, "could not initialize mesh renderer: " + pm.host);
+            } else {
+                std::lock_guard<std::mutex> lk(g_mu);
+                auto it = g_meshes.find(pm.id);
+                if (it != g_meshes.end()) it->second.guest_attempted = false;
+            }
+        }
         ctx.ebx = saved_ebx;
         ctx.esi = saved_esi;
         ctx.edi = saved_edi;
@@ -1054,7 +1093,7 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
 
     if (!to_build.empty()) {
         for (const auto& pm : to_build) {
-            const uint32_t mdl_va = BuildGuestModelFromMeshFile(ctx, base, pm.vrel, pm.host);
+            const uint32_t mdl_va = BuildGuestModelFromMeshFile(ctx, base, pm.vrel, pm.host, pm.mod_dir);
             std::lock_guard<std::mutex> lk(g_mu);
             auto mit = g_meshes.find(pm.id);
             if (mit != g_meshes.end()) {
@@ -1165,25 +1204,16 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
 
         if (!s_logged_first_draw) {
             s_logged_first_draw = true;
-            LOGI("[OK] mod_world: first draw (%zu active) pos=(%.1f, %.1f, %.1f) scale=%.2f",
-                 active_insts.size(), inst.x, inst.y, inst.z, inst.scale);
+            LOGI("[OK] mod_world: first draw (%zu active) pos=(%.1f, %.1f, %.1f) scale=(%.2f, %.2f, %.2f)",
+                 active_insts.size(), inst.x, inst.y, inst.z, inst.scale.x, inst.scale.y, inst.scale.z);
         }
 
         const float angle = inst.yaw + inst.spin_speed * time_sec;
         const float bob = (inst.bob_amp > 0.0f)
                               ? (std::sin(time_sec * 2.6f + inst.x * 0.13f + inst.z * 0.17f) * inst.bob_amp)
                               : 0.0f;
-        const float c = std::cos(angle) * inst.scale;
-        const float sn = std::sin(angle) * inst.scale;
-        // sub_000E32A0 (gfxPipeline::SetWorldMatrix) reads a packed 12-float Matrix34 (48 bytes):
-        // row0 (Xx,Xy,Xz), row1 (Yx,Yy,Yz), row2 (Zx,Zy,Zz), row3 (Px,Py,Pz at +0x24..+0x2C).
-        const float world[12] = {
-            c,      0.0f,         -sn,
-            0.0f,   inst.scale,    0.0f,
-            sn,     0.0f,          c,
-            inst.x, inst.y + bob,  inst.z,
-        };
-        std::memcpy(kernel::HostPtr(g_guest.world_mtx_va), world, sizeof(world));
+        const auto world = inst.scale.World(angle, inst.x, inst.y + bob, inst.z);
+        std::memcpy(kernel::HostPtr(g_guest.world_mtx_va), world.data(), sizeof(world));
         ctx.esp -= 4u;
         kernel::W32(ctx.esp, g_guest.world_mtx_va);
         ctx.esp -= 4u;

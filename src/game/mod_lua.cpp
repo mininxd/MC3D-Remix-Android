@@ -1,5 +1,8 @@
 #include "game/mod_lua.h"
 #include "game/mod_lua_bindings.h"
+#include "game/mod_log.h"
+#include "game/mod_scale.h"
+#include "game/mod_world.h"
 
 #include <algorithm>
 #include <atomic>
@@ -27,7 +30,6 @@ extern "C" {
 #ifndef MC3DR_MOD_HOST_TEST
 #include "game/cheats_hook.h"
 #include "game/guest_mem_safe.h"
-#include "game/mod_world.h"
 #include "game/mod_vehicle.h"
 #include "game/mod_hud.h"
 #include "game/touch_context.h"
@@ -41,7 +43,9 @@ thread_local uint8_t* tl_guest_base = nullptr;
 namespace {
 
 namespace fs = std::filesystem;
+using logx::Level;
 
+constexpr char kSdkVersion[] = "0.1.6";
 constexpr int kMaxInstructionsPerCall = 2000000;
 constexpr size_t kMaxButtonsTotal = 16u;
 constexpr size_t kMaxButtonsPerMod = 4u;
@@ -81,6 +85,15 @@ std::unordered_map<std::string, std::vector<EventEntry>> g_events;
 std::atomic<bool> g_has_tick{false};
 std::atomic<bool> g_has_main_menu{false};
 std::atomic<bool> g_has_race_start{false};
+
+void WriteModLogByFolder(const std::string& folder, Level level, const std::string& msg) {
+    for (const auto& ctx : g_contexts) {
+        if (ctx.folder == folder) {
+            WriteModLog(ctx.dir, level, msg);
+            return;
+        }
+    }
+}
 
 void InstructionTimeoutHook(lua_State* L, lua_Debug*) {
     luaL_error(L, "mod script exceeded instruction limit");
@@ -134,22 +147,19 @@ std::string JoinArgs(lua_State* L, int start_idx) {
 
 int LuaLog(lua_State* L) {
     ModContext* ctx = GetUpvalueContext(L, 1);
-    const std::string msg = JoinArgs(L, 1);
-    LOGI("[MOD:%s] %s", ctx ? ctx->folder.c_str() : "?", msg.c_str());
+    if (ctx) WriteModLog(ctx->dir, Level::Info, JoinArgs(L, 1));
     return 0;
 }
 
 int LuaWarn(lua_State* L) {
     ModContext* ctx = GetUpvalueContext(L, 1);
-    const std::string msg = JoinArgs(L, 1);
-    LOGW("[MOD:%s] %s", ctx ? ctx->folder.c_str() : "?", msg.c_str());
+    if (ctx) WriteModLog(ctx->dir, Level::Warn, JoinArgs(L, 1));
     return 0;
 }
 
 int LuaError(lua_State* L) {
     ModContext* ctx = GetUpvalueContext(L, 1);
-    const std::string msg = JoinArgs(L, 1);
-    LOGE("[MOD:%s] %s", ctx ? ctx->folder.c_str() : "?", msg.c_str());
+    if (ctx) WriteModLog(ctx->dir, Level::Error, JoinArgs(L, 1));
     return 0;
 }
 
@@ -356,7 +366,7 @@ int LuaMenuAddButton(lua_State* L) {
         return 1;
     }
     if (g_buttons.size() >= kMaxButtonsTotal || ctx->button_count >= kMaxButtonsPerMod) {
-        LOGW("[MOD:%s] menu.add_button ignored (limit reached)", ctx->folder.c_str());
+        WriteModLog(ctx->dir, Level::Warn, "menu.add_button ignored (limit reached)");
         lua_pushboolean(L, 0);
         return 1;
     }
@@ -364,7 +374,7 @@ int LuaMenuAddButton(lua_State* L) {
     const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
     g_buttons.push_back(ButtonEntry{ctx->folder, ctx->name, label, ref});
     ctx->button_count += 1u;
-    LOGI("[MOD:%s] registered Main Menu button \"%s\"", ctx->folder.c_str(), label.c_str());
+    WriteModLog(ctx->dir, Level::Info, "registered Main Menu button \"" + label + "\"");
     lua_pushboolean(L, 1);
     return 1;
 }
@@ -453,22 +463,20 @@ int LuaWorldInGameplay(lua_State* L) {
 
 int LuaWorldLoadMesh(lua_State* L) {
     ModContext* ctx = GetUpvalueContext(L, 1);
-    const char* rel_c = luaL_checkstring(L, 1);
-    const std::string rel(rel_c ? rel_c : "");
-#ifndef MC3DR_MOD_HOST_TEST
+    size_t size = 0;
+    const char* rel_c = luaL_checklstring(L, 1, &size);
+    const std::string rel(rel_c, size);
     if (!ctx || !IsSafeRelativePath(rel)) {
+        if (ctx) WriteModLog(ctx->dir, Level::Warn, "load_mesh: invalid relative path");
         lua_pushnil(L);
         return 1;
     }
     const fs::path full = fs::path(ctx->dir) / rel;
     uint32_t mesh_id = 0u;
-    if (game::mods::world::LoadMesh(full.string(), mesh_id)) {
+    if (world::LoadMesh(full.string(), mesh_id, ctx->dir)) {
         lua_pushinteger(L, static_cast<lua_Integer>(mesh_id));
         return 1;
     }
-#else
-    (void)ctx; (void)rel;
-#endif
     lua_pushnil(L);
     return 1;
 }
@@ -482,16 +490,42 @@ int LuaWorldSpawnMesh(lua_State* L) {
     const float spin = static_cast<float>(luaL_optnumber(L, 6, 1.8));
     const float bob = static_cast<float>(luaL_optnumber(L, 7, 0.14));
     const int32_t city_id = static_cast<int32_t>(luaL_optinteger(L, 8, -1));
-#ifndef MC3DR_MOD_HOST_TEST
     uint32_t inst_id = 0u;
     if (game::mods::world::SpawnMesh(mesh_id, x, y, z, scale, spin, bob, city_id, inst_id)) {
         lua_pushinteger(L, static_cast<lua_Integer>(inst_id));
         return 1;
     }
-#else
-    (void)mesh_id; (void)x; (void)y; (void)z; (void)scale; (void)spin; (void)bob; (void)city_id;
-#endif
     lua_pushnil(L);
+    return 1;
+}
+
+int LuaWorldSpawnMeshScaled(lua_State* L) {
+    const uint32_t mesh_id = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    const float x = static_cast<float>(luaL_checknumber(L, 2));
+    const float y = static_cast<float>(luaL_checknumber(L, 3));
+    const float z = static_cast<float>(luaL_checknumber(L, 4));
+    const float scale_x = static_cast<float>(luaL_checknumber(L, 5));
+    const float scale_y = static_cast<float>(luaL_checknumber(L, 6));
+    const float scale_z = static_cast<float>(luaL_checknumber(L, 7));
+    const float spin = static_cast<float>(luaL_optnumber(L, 8, 1.8));
+    const float bob = static_cast<float>(luaL_optnumber(L, 9, 0.14));
+    const int32_t city_id = static_cast<int32_t>(luaL_optinteger(L, 10, -1));
+    uint32_t inst_id = 0u;
+    if (world::SpawnMeshScaled(mesh_id, x, y, z, scale_x, scale_y, scale_z,
+                               spin, bob, city_id, inst_id)) {
+        lua_pushinteger(L, static_cast<lua_Integer>(inst_id));
+        return 1;
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+int LuaWorldSetMeshScale(lua_State* L) {
+    const uint32_t inst_id = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    const float scale_x = static_cast<float>(luaL_checknumber(L, 2));
+    const float scale_y = static_cast<float>(luaL_checknumber(L, 3));
+    const float scale_z = static_cast<float>(luaL_checknumber(L, 4));
+    lua_pushboolean(L, world::SetMeshScale(inst_id, scale_x, scale_y, scale_z));
     return 1;
 }
 
@@ -500,43 +534,26 @@ int LuaWorldSetMeshPos(lua_State* L) {
     const float x = static_cast<float>(luaL_checknumber(L, 2));
     const float y = static_cast<float>(luaL_checknumber(L, 3));
     const float z = static_cast<float>(luaL_checknumber(L, 4));
-#ifndef MC3DR_MOD_HOST_TEST
-    lua_pushboolean(L, game::mods::world::SetMeshPos(inst_id, x, y, z) ? 1 : 0);
-#else
-    (void)inst_id; (void)x; (void)y; (void)z;
-    lua_pushboolean(L, 0);
-#endif
+    lua_pushboolean(L, world::SetMeshPos(inst_id, x, y, z));
     return 1;
 }
 
 int LuaWorldSetMeshVisible(lua_State* L) {
     const uint32_t inst_id = static_cast<uint32_t>(luaL_checkinteger(L, 1));
     const bool vis = lua_toboolean(L, 2) != 0;
-#ifndef MC3DR_MOD_HOST_TEST
-    lua_pushboolean(L, game::mods::world::SetMeshVisible(inst_id, vis) ? 1 : 0);
-#else
-    (void)inst_id; (void)vis;
-    lua_pushboolean(L, 0);
-#endif
+    lua_pushboolean(L, world::SetMeshVisible(inst_id, vis));
     return 1;
 }
 
 int LuaWorldRemoveMesh(lua_State* L) {
     const uint32_t inst_id = static_cast<uint32_t>(luaL_checkinteger(L, 1));
-#ifndef MC3DR_MOD_HOST_TEST
-    lua_pushboolean(L, game::mods::world::RemoveMesh(inst_id) ? 1 : 0);
-#else
-    (void)inst_id;
-    lua_pushboolean(L, 0);
-#endif
+    lua_pushboolean(L, world::RemoveMesh(inst_id));
     return 1;
 }
 
 int LuaWorldClearMeshes(lua_State* L) {
     (void)L;
-#ifndef MC3DR_MOD_HOST_TEST
-    game::mods::world::ClearAll();
-#endif
+    world::ClearAll();
     return 0;
 }
 
@@ -645,7 +662,7 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
 
     // mc3 SDK namespace
     lua_newtable(L);
-    lua_pushliteral(L, "1.5");
+    lua_pushstring(L, kSdkVersion);
     lua_setfield(L, -2, "version");
     PushCtxFn(L, LuaLog, ctx);   lua_setfield(L, -2, "log");
     PushCtxFn(L, LuaWarn, ctx);  lua_setfield(L, -2, "warn");
@@ -690,7 +707,9 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     PushCtxFn(L, LuaWorldLoadMesh, ctx);             lua_setfield(L, -2, "load_mesh");
     PushCtxFn(L, LuaWorldLoadMesh, ctx);             lua_setfield(L, -2, "load_obj");
     lua_pushcfunction(L, LuaWorldSpawnMesh);         lua_setfield(L, -2, "spawn_mesh");
+    lua_pushcfunction(L, LuaWorldSpawnMeshScaled);   lua_setfield(L, -2, "spawn_mesh_scaled");
     lua_pushcfunction(L, LuaWorldSetMeshPos);        lua_setfield(L, -2, "set_mesh_pos");
+    lua_pushcfunction(L, LuaWorldSetMeshScale);      lua_setfield(L, -2, "set_mesh_scale");
     lua_pushcfunction(L, LuaWorldSetMeshVisible);    lua_setfield(L, -2, "set_mesh_visible");
     lua_pushcfunction(L, LuaWorldRemoveMesh);        lua_setfield(L, -2, "remove_mesh");
     lua_pushcfunction(L, LuaWorldClearMeshes);       lua_setfield(L, -2, "clear_meshes");
@@ -708,20 +727,21 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
 }
 
 void ShutdownLocked() {
+    if (g_L) {
+        lua_close(g_L);
+        g_L = nullptr;
+    }
     g_buttons.clear();
     g_events.clear();
     g_contexts.clear();
     SyncEventFlagsLocked();
     game::mods::ApplyScriptCarTweaks(1.0f, 1.0f, 1.0f, false);
-#ifndef MC3DR_MOD_HOST_TEST
+    vehicle::SetScale({});
     game::mods::world::ClearAll();
+#ifndef MC3DR_MOD_HOST_TEST
     vehicle::SetBikeNosBonus(0);
     hud::Clear();
 #endif
-    if (g_L) {
-        lua_close(g_L);
-        g_L = nullptr;
-    }
 }
 
 void FireEventLocked(const char* event_name) {
@@ -741,8 +761,7 @@ void FireEventLocked(const char* event_name) {
         ClearCallHook(g_L);
         if (rc != LUA_OK) {
             const char* err = lua_tostring(g_L, -1);
-            LOGE("[MOD:%s] error in \"%s\" handler: %s",
-                 e.mod_folder.c_str(), event_name, err ? err : "unknown error");
+            WriteModLogByFolder(e.mod_folder, Level::Error, std::string("error in \"") + event_name + "\" handler: " + (err ? err : "unknown error"));
             lua_pop(g_L, 1);
         }
     }
@@ -782,22 +801,36 @@ void LoadAll(std::vector<ModInfo>& mods) {
         m.script_loaded = false;
         m.menu_button_count = 0u;
         m.has_car_tweaks = false;
-        if (!m.enabled || !m.has_script) continue;
+        if (!m.enabled) continue;
+        if (!m.has_script && !m.entry_declared && m.override_count) {
+            WriteModLog(m.path, Level::Info, "loaded file overrides");
+            continue;
+        }
 
         const fs::path script_path = fs::path(m.path) / m.entry;
         std::error_code ec;
-        if (!fs::is_regular_file(script_path, ec) || ec) continue;
+        if (!fs::is_regular_file(script_path, ec) || ec) {
+            WriteModLog(m.path, Level::Error, "entry script not found: " + m.entry);
+            continue;
+        }
         const uintmax_t sz = fs::file_size(script_path, ec);
         if (ec || sz == 0u || sz > kMaxScriptBytes) {
-            LOGW("[WARN] mod_lua: skipping invalid script size in %s/%s", m.folder.c_str(), m.entry.c_str());
+            WriteModLog(m.path, Level::Error, "entry script has invalid size: " + m.entry);
             continue;
         }
 
         std::ifstream in(script_path, std::ios::binary);
-        if (!in) continue;
+        if (!in) {
+            WriteModLog(m.path, Level::Error, "failed to open entry script: " + m.entry);
+            continue;
+        }
         std::ostringstream ss;
         ss << in.rdbuf();
         const std::string code = ss.str();
+        if (in.bad() || code.size() != sz) {
+            WriteModLog(m.path, Level::Error, "failed to read entry script: " + m.entry);
+            continue;
+        }
 
         g_contexts.push_back(ModContext{
             m.folder, m.mod_name, m.path, m.version, m.author,
@@ -808,7 +841,7 @@ void LoadAll(std::vector<ModInfo>& mods) {
         const std::string chunk_name = "@" + m.folder + "/" + m.entry;
         if (luaL_loadbufferx(g_L, code.data(), code.size(), chunk_name.c_str(), "t") != LUA_OK) {
             const char* err = lua_tostring(g_L, -1);
-            LOGE("[MOD:%s] syntax error in %s: %s", m.folder.c_str(), m.entry.c_str(), err ? err : "?");
+            WriteModLog(m.path, Level::Error, "syntax error in " + m.entry + ": " + (err ? err : "?"));
             lua_pop(g_L, 1);
             continue;
         }
@@ -821,12 +854,13 @@ void LoadAll(std::vector<ModInfo>& mods) {
         ClearCallHook(g_L);
         if (rc != LUA_OK) {
             const char* err = lua_tostring(g_L, -1);
-            LOGE("[MOD:%s] runtime error in %s: %s", m.folder.c_str(), m.entry.c_str(), err ? err : "?");
+            WriteModLog(m.path, Level::Error, "runtime error in " + m.entry + ": " + (err ? err : "?"));
             lua_pop(g_L, 1);
             continue;
         }
 
         m.script_loaded = true;
+        WriteModLog(m.path, Level::Info, "loaded " + m.entry + " with SDK " + kSdkVersion);
         m.menu_button_count = static_cast<uint32_t>(ctx->button_count);
         m.has_car_tweaks = ctx->has_car_tweaks;
     }
@@ -860,8 +894,8 @@ std::vector<ScriptButtonMeta> GetButtons() {
 void TriggerButton(size_t index) {
     std::lock_guard<std::mutex> lk(g_lua_mu);
     if (!g_L || index >= g_buttons.size()) return;
-    const ButtonEntry& b = g_buttons[index];
-    LOGI("[MOD:%s] button clicked: \"%s\"", b.mod_folder.c_str(), b.label.c_str());
+    const ButtonEntry b = g_buttons[index];  // The callback can register more buttons.
+    WriteModLogByFolder(b.mod_folder, Level::Info, "button clicked: \"" + b.label + "\"");
     lua_rawgeti(g_L, LUA_REGISTRYINDEX, b.lua_ref);
     if (!lua_isfunction(g_L, -1)) {
         lua_pop(g_L, 1);
@@ -872,7 +906,7 @@ void TriggerButton(size_t index) {
     ClearCallHook(g_L);
     if (rc != LUA_OK) {
         const char* err = lua_tostring(g_L, -1);
-        LOGE("[MOD:%s] button \"%s\" error: %s", b.mod_folder.c_str(), b.label.c_str(), err ? err : "?");
+        WriteModLogByFolder(b.mod_folder, Level::Error, "button \"" + b.label + "\" error: " + (err ? err : "?"));
         lua_pop(g_L, 1);
     }
 }

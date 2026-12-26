@@ -10,7 +10,7 @@ section: sdk
 mc3.version -- string
 ```
 
-The current SDK version is `"1.5"`. Read `mc3.version` for the installed runtime. Each mod has its own version in `mc3.mod.version()`.
+The current SDK version is `"0.1.6"`. Read `mc3.version` for the installed runtime. Each mod has its own version in `mc3.mod.version()`.
 
 ```lua
 mc3.log("SDK version", mc3.version)
@@ -25,6 +25,8 @@ mc3.log(...)
 ```
 
 Logs an informational message, tagged with the mod’s folder name. Accepts a variable number of arguments and has no documented return value.
+
+SDK preview `0.1.6` writes `print`, `mc3.log`, `mc3.warn` and `mc3.error` to `mc3dr/mods/<mod-folder>.log` and the native log. The filename follows the installed folder, independently of the display name. Load status, menu callbacks, mesh diagnostics and Lua errors appear in the same file. Messages longer than 8192 bytes are truncated. The file starts over when the next entry would exceed 1 MiB.
 
 ### mc3.warn
 
