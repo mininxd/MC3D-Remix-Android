@@ -922,7 +922,7 @@ private fun ModSettingsSheet(
     onSaveSettings: (String, Map<String, Long>, (String?) -> Unit) -> Unit,
 ) {
     var drafts by remember(mod?.folder, mod?.settingsValues) {
-        mutableStateOf(mod?.settingsValues?.mapValues { it.value.toString() } ?: emptyMap())
+        mutableStateOf<Map<String, String>>(mod?.settingsValues.orEmpty().mapValues { it.value.toString() })
     }
     var saving by remember(mod?.folder) { mutableStateOf(false) }
     var saveError by remember(mod?.folder) { mutableStateOf<String?>(null) }
