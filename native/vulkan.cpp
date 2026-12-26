@@ -644,7 +644,8 @@ float4 psmain(O i) : SV_Target {
         float4 sp = half_a.SampleLevel(ls, saturate(suv), 0);
         float lum = Luma(sp.rgb);
         float sky_mask = smoothstep(0.955, 0.997, sp.a);
-        float emissive = sky_mask * max(lum - 0.20, 0.0) + max(lum - 0.42, 0.0) * 0.55;
+        // Keep normally lit foreground surfaces out of the light shafts; bright emitters still qualify.
+        float emissive = sky_mask * max(lum - 0.20, 0.0) + max(lum - 0.82, 0.0) * 0.55;
         shafts += sp.rgb * emissive * decay;
         decay *= VOL_DECAY;
         suv += delta;
