@@ -53,6 +53,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.luminance
@@ -61,7 +62,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -922,12 +925,14 @@ private fun ModSettingsSheet(
     onSaveSettings: (String, Map<String, Long>, (String?) -> Unit) -> Unit,
 ) {
     var drafts by remember(mod?.folder, mod?.settingsValues) {
-        mutableStateOf<Map<String, String>>(mod?.settingsValues.orEmpty().mapValues { it.value.toString() })
+        mutableStateOf<Map<String, TextFieldValue>>(
+            mod?.settingsValues.orEmpty().mapValues { TextFieldValue(it.value.toString()) },
+        )
     }
     var saving by remember(mod?.folder) { mutableStateOf(false) }
     var saveError by remember(mod?.folder) { mutableStateOf<String?>(null) }
     val fields = mod?.settingsValues.orEmpty().toSortedMap()
-    val parsed = fields.mapValues { (key, _) -> drafts[key]?.toLongOrNull() }
+    val parsed = fields.mapValues { (key, _) -> drafts[key]?.text?.toLongOrNull() }
     val canSave = !saving && fields.isNotEmpty() && parsed.values.all { it != null && it in 0L..999_999_999L }
 
     SuperBottomSheet(
@@ -967,15 +972,23 @@ private fun ModSettingsSheet(
                                 fontWeight = FontWeight.Medium,
                             )
                             BasicTextField(
-                                value = drafts[key].orEmpty(),
+                                value = drafts[key] ?: TextFieldValue(),
                                 onValueChange = { value ->
-                                    if (value.length <= 9 && value.all(Char::isDigit)) {
-                                        drafts = drafts + (key to value)
-                                        saveError = null
-                                    }
+                                    drafts = drafts + (key to value)
+                                    saveError = null
                                 },
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .onFocusChanged { focus ->
+                                        if (focus.isFocused) {
+                                            val current = drafts[key] ?: TextFieldValue()
+                                            drafts = drafts + (
+                                                key to current.copy(
+                                                    selection = TextRange(0, current.text.length),
+                                                )
+                                            )
+                                        }
+                                    }
                                     .background(
                                         MiuixTheme.colorScheme.surfaceContainerHigh,
                                         RoundedCornerShape(10.dp),
@@ -990,7 +1003,7 @@ private fun ModSettingsSheet(
                         }
                     }
                     Text(
-                        text = "Whole numbers from 0 to 999999999. Applied when the game opens.",
+                        text = "Tap the amount to replace it. Use a whole number from 0 to 999999999; it applies when the game opens.",
                         color = MiuixTheme.colorScheme.onBackgroundVariant,
                         fontSize = 13.sp,
                         lineHeight = 18.sp,
