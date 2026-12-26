@@ -42,6 +42,9 @@ constexpr uint32_t kOwned = kProfile + 0x508, kShowroom = kProfile + 0x23F8;
 constexpr uint32_t kStride = 0x108, kCapacity = 30, kModels = 102;
 constexpr uint32_t kTable = 0x00557EB0, kModel = 0xE3, kNickname = 0xF9;
 constexpr uint32_t kGarage = 0x0050F12C;
+constexpr uint32_t kGameMode = 0x0053F2D4, kCareer = 2;
+constexpr uint32_t kCareerSettings = 0x0053F2E4;
+constexpr uint32_t kApp = 0x00557ED0, kPlayers = 0x00558814;
 // Assignment at 271E30 copies all 22 bytes. Keep the native name, its NUL,
 // a two-byte signature and a folder-scoped id in that same field.
 constexpr uint32_t kTag = kNickname - 6, kMagic = 0xC34D;
@@ -71,6 +74,39 @@ Car Lookup(uint32_t data) {
     std::lock_guard lock(registry_lock);
     for (const auto& car : registry) if (car->def.tag == tag) return car;
     return {};
+}
+
+uint32_t OwnedAt(uint32_t index) {
+    if (index >= kCapacity || index >= safe_mem::Read8(kCount)) return 0;
+    return kOwned + kStride * index;
+}
+
+bool SameNativeModel(uint32_t first, uint32_t second) {
+    if (!safe_mem::CanAccess(first, kStride) || !safe_mem::CanAccess(second, kStride)) return false;
+    const auto id = kernel::R32(first + 4);
+    return id < kModels && id == kernel::R32(second + 4) &&
+           std::strncmp(static_cast<const char*>(kernel::HostPtr(first + kModel)),
+                        static_cast<const char*>(kernel::HostPtr(second + kModel)), kTag - kModel) == 0;
+}
+
+Car DrivingEntry(uint32_t& data) {
+    if (TagAt(data)) return Lookup(data);
+    if (safe_mem::Read32(kGameMode) != kCareer) return {};
+    if (data >= kOwned && data < kShowroom) return {};
+    const auto selected = OwnedAt(safe_mem::Read8(kCurrent, 0xff));
+    auto entry = Lookup(selected);
+    if (!entry) return {};
+    if (!safe_mem::CanAccess(data, kStride)) {
+        const auto staged = safe_mem::Read32(safe_mem::Read32(kCareerSettings) + 0x120);
+        if (TagAt(staged) != entry->def.tag || !SameNativeModel(staged, selected)) return {};
+        data = staged;
+        return entry;
+    }
+    if (!SameNativeModel(data, selected)) return {};
+    // Career can build a live record from the donor. The selected owned slot
+    // supplies the identity and paint when that copy has no mod tag.
+    data = selected;
+    return entry;
 }
 
 uint32_t StableId(const std::string& owner, const std::string& id) {
@@ -188,9 +224,8 @@ uint32_t GarageData(uint32_t garage) {
 }
 
 int CurrentVehicleId() {
-    const auto index = safe_mem::Read8(kCurrent);
-    if (index >= kCapacity || index >= safe_mem::Read8(kCount)) return -1;
-    const auto data = kOwned + index * kStride;
+    const auto data = OwnedAt(safe_mem::Read8(kCurrent, 0xff));
+    if (!data) return -1;
     if (auto car = Lookup(data)) return static_cast<int>(car->number);
     const auto native = safe_mem::Read32(data + 4, ~0u);
     return native < kModels ? static_cast<int>(native) : -1;
@@ -328,23 +363,26 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
     if (!safe_mem::CanAccess(model, 0x2EC) || (pass != 0x100 && pass != 0x80 && pass != 4)) return false;
     const auto car = safe_mem::Read32(model - 4);
     if (!safe_mem::CanAccess(car, 0x20)) return false;
-    const auto ui = static_cast<UiContext>(Telemetry().ui_context.load(std::memory_order_relaxed));
-    const bool driving = ui == UiContext::Gameplay;
+    // Touch UI telemetry classifies the pause overlay as a menu even while
+    // the game is still drawing the driving scene underneath it.
+    const auto scene = safe_mem::Read32(safe_mem::Read32(kApp) + 4);
+    const bool driving = scene == 2;
     uint32_t data = 0;
+    Car entry;
     if (driving) {
-        const uint32_t player = safe_mem::Read32(safe_mem::Read32(0x00558814) + 8);
+        const uint32_t player = safe_mem::Read32(safe_mem::Read32(kPlayers) + 8);
         if (safe_mem::Read32(player + 0x14) != car || cheats::IsOnlineCruiseActive() ||
             online::IsInOnlineRaceSession() || cheats::IsNativeReplayPlaybackActive()) return false;
         data = safe_mem::Read32(player + 0x10);
-        if (!safe_mem::CanAccess(data, kStride)) data = safe_mem::Read32(safe_mem::Read32(0x0053F2E4) + 0x120);
-    } else if (ui == UiContext::Garage) {
+        entry = DrivingEntry(data);
+    } else if (scene == 5) {
         const auto garage = safe_mem::Read32(kGarage);
         if (!safe_mem::CanAccess(garage, 0x730)) return false;
         for (uint32_t i = 0; i < 2; ++i) {
             if (car == kernel::R32(garage + 0x714 + 4 * i)) data = kernel::R32(garage + 0x71C + 4 * i);
         }
+        entry = Lookup(data);
     } else return false;
-    const auto entry = Lookup(data);
     if (!entry) return false;
     if (entry->def.tag != motion.vehicle || car != motion.car) {
         motion = {};
@@ -353,10 +391,9 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
     }
     if (pass != 0x100) return motion.ready;
     motion.ready = false;
-    const auto inst = safe_mem::Read32(car + 0x1C);
-    if (!safe_mem::CanAccess(inst, 0x40)) return false;
     Matrix34 frame;
-    std::memcpy(frame.data(), base + inst + 0x10, sizeof(frame));
+    // The model update copies the vehicle pose to this field at 0xFEFB2.
+    std::memcpy(frame.data(), base + model + 0x98, sizeof(frame));
     if (!std::all_of(frame.begin(), frame.end(), [](float f) { return std::isfinite(f); })) return false;
     for (int i = 0; i < 9; i += 3) {
         const float norm = frame[i]*frame[i] + frame[i+1]*frame[i+1] + frame[i+2]*frame[i+2];
@@ -381,7 +418,8 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
     motion.ready = def.obj.empty() ? world::DrawCarParts(ctx, base, parts) : world::DrawObjParts(parts);
     if (motion.ready && !motion.reported) {
         motion.reported = true;
-        WriteModLog(entry->dir, logx::Level::Info, def.id + ": submitted vehicle " + std::to_string(entry->number));
+        WriteModLog(entry->dir, logx::Level::Info, def.id + ": submitted vehicle " + std::to_string(entry->number) +
+                    (driving ? " in driving scene" : " in garage"));
     }
     return motion.ready;
 }
@@ -389,11 +427,6 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
 namespace {
 
 constexpr uint32_t kDisabled = 0x004582F8;  // Native SWF status string "5".
-
-uint32_t OwnedAt(uint32_t index) {
-    if (index >= kCapacity || index >= safe_mem::Read8(kCount)) return 0;
-    return kOwned + kStride * index;
-}
 
 bool GarageMovie(uint32_t garage, uint32_t movie) {
     return movie && safe_mem::CanAccess(garage, 0x775) && kernel::R32(garage + 0x18) == movie;

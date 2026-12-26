@@ -6,7 +6,7 @@
  */
 
 declare namespace mc3 {
-  /** SDK runtime version string ("0.1.8"). */
+  /** SDK runtime version string. */
   const version: string;
 
   /** Log an informational message tagged with this mod's folder name. */

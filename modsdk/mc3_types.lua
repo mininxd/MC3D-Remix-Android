@@ -390,7 +390,7 @@ function mc3.mem.write_f32(va, val) end
 ---| '"race_start"'
 
 ---@class mc3
----@field version string SDK version string (e.g. "0.1.8").
+---@field version string SDK runtime version string.
 mc3 = {}
 
 --- Logs an informational message tagged with the mod's folder name.

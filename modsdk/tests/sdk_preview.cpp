@@ -187,7 +187,7 @@ static void check_lua() {
     std::ofstream(mods / "beta/main.lua") << "print('beta only')";
     std::ofstream(mods / "alpha/test.mesh") << "version: 1.10\nverts: 1\nv 0 0 0\n";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.8' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.9' and mc3.car.get_scale().x == 1)
         assert(mc3.car.set_scale(-1, 2, 500))
         local s = mc3.car.get_scale()
         assert(math.abs(s.x - 0.01) < 0.00001 and s.y == 2 and s.z == 100)
@@ -291,6 +291,8 @@ static void check_cars(const fs::path& external = {}) {
     constexpr uint32_t garage = 0x62000, data = 0x67000, local = 0x69000, paint = 0x80000;
     const auto mods = root / "mods";
     const auto dir = mods / "racer";
+    constexpr uint32_t app = 0x17000;
+    kernel::W32(0x557ED0, app);
     fs::create_directories(dir);
     if (external.empty()) {
         std::ofstream(dir / "metadata.json") << R"({"mod_name":"Two racers"})";
@@ -316,6 +318,7 @@ static void check_cars(const fs::path& external = {}) {
             car.body_mesh=0
             assert(not add(car))
             car.body_mesh=mesh
+            car.wheels[1].x=0.9
             local success, _, second = add(car)
             assert(success and second == 103)
         )";
@@ -459,11 +462,12 @@ static void check_cars(const fs::path& external = {}) {
     assert(purchased == 1 && buy.esp == kStack+4);
     auto& ui = game::Telemetry().ui_context;
     ui.store(static_cast<uint8_t>(game::UiContext::Garage));
+    kernel::W32(app + 4, 5);
     kernel::W32(kModel+0x2E8,paint);
     float rgb[] = {0.25f,0.1f,0.9f};
     std::memcpy(memory+paint+0x1254,rgb,sizeof(rgb));
     const Matrix34 frame{1,0,0, 0,1,0, 0,0,1, 10,20,30};
-    std::memcpy(memory+0x14010,frame.data(),sizeof(frame));
+    std::memcpy(memory+kModel+0x98,frame.data(),sizeof(frame));
     kernel::W32(kStack+4,0x100);
     X86Context render = ctx; render.ecx = kModel;
     draw_ready = false;
@@ -478,7 +482,8 @@ static void check_cars(const fs::path& external = {}) {
         native_copy(local,data,sub_00272010);
         kernel::W32(kStack+4,0x100);
         kernel::W32(0x12010,local);
-        ui.store(static_cast<uint8_t>(game::UiContext::Gameplay));
+        kernel::W32(app + 4, 2);
+        ui.store(static_cast<uint8_t>(game::UiContext::MainMenu));
         render.esp=kStack;
         const auto first_count=triangles;
         assert(cars::Draw(render,memory) && triangles==first_count*2);
@@ -498,17 +503,52 @@ static void check_cars(const fs::path& external = {}) {
         native_copy(local,data,sub_00272010);
         kernel::W32(kStack+4,0x100);
         kernel::W32(0x12010,local);
-        ui.store(static_cast<uint8_t>(game::UiContext::Gameplay));
+        kernel::W32(app + 4, 2);
+        ui.store(static_cast<uint8_t>(game::UiContext::MainMenu));
         render.esp = kStack;
         assert(cars::Draw(render,memory));
         const auto first = parts[1].matrix;
         float back = 29.5f;
-        std::memcpy(memory + 0x14010 + 44, &back, 4);
+        std::memcpy(memory + kModel + 0x98 + 44, &back, 4);
         assert(cars::Draw(render,memory) && parts[1].matrix[4] != first[4]);
     }
     for (auto flag : {&cruise, &race, &replay}) {
         *flag = true; assert(!cars::Draw(render,memory)); *flag = false;
     }
+    kernel::W32(0x53F2D4, 2);
+    native_copy(local, owned, sub_00272010);
+    kernel::W32(kStack + 4, 0x100);
+    assert(!cars::IsRegisteredCar(local));
+    assert(cars::Draw(render, memory));
+    if (added == 2) {
+        const float first_wheel_x = parts[1].matrix[9];
+        memory[count + 1] = 2;
+        assert(cars::Draw(render, memory));
+        assert(parts[1].matrix[9] > first_wheel_x);
+        memory[count + 1] = 1;
+    }
+    kernel::W32(0x12014, 0x13100);
+    assert(!cars::Draw(render, memory));
+    kernel::W32(0x12014, 0x13000);
+    kernel::W32(local + 4, 0);
+    assert(!cars::Draw(render, memory));
+    kernel::W32(local + 4, 1);
+    memory[count + 1] = 0;
+    assert(!cars::Draw(render, memory));
+    memory[count + 1] = 1;
+    kernel::W32(0x53F2D4, 1);
+    assert(!cars::Draw(render, memory));
+    kernel::W32(0x53F2D4, 2);
+    constexpr uint32_t staged = 0x6B000, settings = 0x6D000;
+    kernel::W32(0x53F2E4, settings);
+    kernel::W32(settings + 0x120, staged);
+    kernel::W32(0x12010, 0);
+    native_copy(staged, custom, sub_00272010);
+    kernel::W32(kStack + 4, 0x100);
+    assert(cars::Draw(render, memory));
+    memory[count + 1] = 0;
+    assert(!cars::Draw(render, memory));
+    memory[count + 1] = 1;
     kernel::W32(0x12010,owned);
     assert(!cars::Draw(render,memory));
     std::ofstream(dir/".disabled") << "1";

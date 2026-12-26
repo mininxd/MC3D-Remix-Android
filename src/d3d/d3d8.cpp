@@ -1268,7 +1268,9 @@ uint32_t UpVertices(const void* src, uint32_t bytes) {
     }
     bytes = std::min(bytes, kUpHalf);
     uint32_t room = (bytes + 63) & ~63u;
-    uint32_t pos = g_up_pos + room > kUpRing ? 0 : g_up_pos;
+    uint32_t pos = g_up_pos;
+    if ((pos % kUpHalf) + room > kUpHalf) pos = (pos + kUpHalf - 1) & ~(kUpHalf - 1);
+    if (pos >= kUpRing) pos = 0;
     // the halves the last copy ended in and this one ends in
     uint32_t from = g_up_pos ? (g_up_pos - 1) / kUpHalf : 1;
     uint32_t to = (pos + room - 1) / kUpHalf;
