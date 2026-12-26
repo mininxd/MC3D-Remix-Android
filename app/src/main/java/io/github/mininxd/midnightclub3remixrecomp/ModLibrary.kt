@@ -9,6 +9,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import org.json.JSONObject
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 @Immutable
 internal data class InstalledMod(
@@ -24,6 +26,9 @@ internal data class InstalledMod(
     val hasScript: Boolean,
     val overrideCount: Int,
     val iconPath: String,
+    val hasSettings: Boolean,
+    val settingsValues: Map<String, Long>,
+    val settingsError: String?,
 )
 
 @Immutable
@@ -33,6 +38,8 @@ internal data class ModLibrarySnapshot(
 )
 
 internal object ModLibrary {
+    private const val MAX_SETTING_VALUE = 999_999_999L
+
     fun resolveModsDir(context: Context): File {
         val ext = File(Environment.getExternalStorageDirectory(), "${MC3DActivity.SHARED}/mods")
         if ((ext.exists() || ext.mkdirs()) && ext.canRead()) return ext
@@ -69,6 +76,7 @@ internal object ModLibrary {
             val icon = File(dir, "icon.png")
             val script = File(dir, entry)
             val disabled = File(dir, ".disabled")
+            val settings = readSettings(dir)
 
             found.add(
                 InstalledMod(
@@ -84,6 +92,9 @@ internal object ModLibrary {
                     hasScript = script.isFile,
                     overrideCount = countFiles(File(dir, "override")),
                     iconPath = if (icon.isFile) icon.absolutePath else "",
+                    hasSettings = settings.present,
+                    settingsValues = settings.values,
+                    settingsError = settings.error,
                 ),
             )
         }
@@ -119,6 +130,50 @@ internal object ModLibrary {
         return changed
     }
 
+    fun writeSettings(modsDir: String, folder: String, values: Map<String, Long>): String? {
+        if (!isSafeFolder(folder)) return "Invalid mod folder."
+        val dir = File(modsDir, folder)
+        if (!dir.isDirectory) return "Mod folder was not found."
+        val current = readSettings(dir)
+        if (!current.present) return "This mod has no settings.json file."
+        current.error?.let { return it }
+        if (values.keys != current.values.keys) return "The settings changed. Close and reopen this editor."
+        if (values.values.any { it < 0L || it > MAX_SETTING_VALUE }) {
+            return "Values must be between 0 and 999999999."
+        }
+
+        val content = try {
+            JSONObject().apply {
+                for (key in current.values.keys.sorted()) put(key, values.getValue(key))
+            }.toString(2) + "\n"
+        } catch (t: Throwable) {
+            return t.message ?: "Could not encode settings.json."
+        }
+
+        val destination = File(dir, "settings.json")
+        val temporary = File(dir, ".settings.json.tmp")
+        return try {
+            temporary.outputStream().use { stream ->
+                stream.write(content.toByteArray(StandardCharsets.UTF_8))
+                stream.fd.sync()
+            }
+            try {
+                Files.move(
+                    temporary.toPath(),
+                    destination.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+            null
+        } catch (t: Throwable) {
+            temporary.delete()
+            t.message ?: "Could not save settings.json."
+        }
+    }
+
     fun delete(modsDir: String, folder: String): Boolean {
         if (!isSafeFolder(folder)) return false
         val dir = File(modsDir, folder)
@@ -148,6 +203,45 @@ internal object ModLibrary {
         var total = 0
         dir.walkTopDown().forEach { if (it.isFile) total++ }
         return total
+    }
+
+    private data class SettingsRead(
+        val present: Boolean,
+        val values: Map<String, Long> = emptyMap(),
+        val error: String? = null,
+    )
+
+    private fun readSettings(dir: File): SettingsRead {
+        val file = File(dir, "settings.json")
+        if (!file.exists()) return SettingsRead(present = false)
+        if (!file.isFile || file.length() <= 0L || file.length() > 64 * 1024L) {
+            return SettingsRead(true, error = "settings.json is empty or larger than 64 KiB.")
+        }
+        return try {
+            val json = JSONObject(file.readText(StandardCharsets.UTF_8))
+            if (json.length() == 0) return SettingsRead(true, error = "settings.json has no numeric settings.")
+            if (json.length() > 32) return SettingsRead(true, error = "settings.json has more than 32 settings.")
+
+            val values = linkedMapOf<String, Long>()
+            val keys = json.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                if (!key.matches(Regex("[A-Za-z][A-Za-z0-9_]{0,39}"))) {
+                    return SettingsRead(true, error = "Setting names must use letters, numbers, and underscores.")
+                }
+                val raw = json.get(key)
+                if (raw !is Number) return SettingsRead(true, error = "Only integer settings can be edited.")
+                val number = raw.toDouble()
+                val value = raw.toLong()
+                if (!number.isFinite() || number != value.toDouble() || value < 0L || value > MAX_SETTING_VALUE) {
+                    return SettingsRead(true, error = "Settings must be whole numbers from 0 to 999999999.")
+                }
+                values[key] = value
+            }
+            SettingsRead(true, values)
+        } catch (_: Throwable) {
+            SettingsRead(true, error = "settings.json is not a valid JSON object.")
+        }
     }
 
     private fun isSafeFolder(name: String): Boolean {

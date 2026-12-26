@@ -88,6 +88,20 @@ class ModsActivity : ComponentActivity() {
                             }
                         }
                     },
+                    onSaveSettings = { folder, values, complete ->
+                        val modsDir = library.value.modsDir
+                        ioExecutor.execute {
+                            val error = ModLibrary.writeSettings(modsDir, folder, values)
+                            runOnUiThread {
+                                if (error == null) {
+                                    pendingChanges.value = true
+                                    Toast.makeText(this, "Settings saved.", Toast.LENGTH_SHORT).show()
+                                    refresh()
+                                }
+                                complete(error)
+                            }
+                        }
+                    },
                     onDeleteMod = { mod ->
                         val modsDir = library.value.modsDir
                         ioExecutor.execute {

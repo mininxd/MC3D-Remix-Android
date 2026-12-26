@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -34,6 +36,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -109,6 +112,7 @@ internal fun ModsMiuixScreen(
     onImportZip: () -> Unit,
     onRefresh: () -> Unit,
     onToggleMod: (String, Boolean) -> Unit,
+    onSaveSettings: (String, Map<String, Long>, (String?) -> Unit) -> Unit,
     onDeleteMod: (InstalledMod) -> Unit,
     onLaunchGame: () -> Unit,
 ) {
@@ -125,6 +129,7 @@ internal fun ModsMiuixScreen(
     var isRefreshing by remember { mutableStateOf(false) }
     var selectedModFolder by remember { mutableStateOf<String?>(null) }
     val showSheet = remember { mutableStateOf(false) }
+    val showSettingsSheet = remember { mutableStateOf(false) }
     val showDeleteDialog = remember { mutableStateOf(false) }
 
     BackHandler(enabled = showLibrary) { showLibrary = false }
@@ -327,6 +332,16 @@ internal fun ModsMiuixScreen(
             showSheet.value = false
             showDeleteDialog.value = true
         },
+        onEditSettings = {
+            showSheet.value = false
+            showSettingsSheet.value = true
+        },
+    )
+
+    ModSettingsSheet(
+        mod = selectedMod,
+        show = showSettingsSheet,
+        onSaveSettings = onSaveSettings,
     )
 
     RemoveModDialog(
@@ -755,6 +770,7 @@ private fun ModDetailsSheet(
     show: androidx.compose.runtime.MutableState<Boolean>,
     onToggle: (Boolean) -> Unit,
     onRequestRemove: () -> Unit,
+    onEditSettings: () -> Unit,
 ) {
     val isDark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
     val destructiveBg = if (isDark) DestructiveTintDark else DestructiveTintLight
@@ -862,6 +878,15 @@ private fun ModDetailsSheet(
                     DetailInfoRow(label = "Load Order", value = "#${mod.loadOrder}")
                 }
 
+                if (mod.hasSettings) {
+                    TextButton(
+                        text = "Edit Settings",
+                        onClick = onEditSettings,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.textButtonColorsPrimary(),
+                    )
+                }
+
                 Spacer(modifier = Modifier.height(4.dp))
 
                 Row(
@@ -888,6 +913,122 @@ private fun ModDetailsSheet(
             }
         }
     }
+}
+
+@Composable
+private fun ModSettingsSheet(
+    mod: InstalledMod?,
+    show: androidx.compose.runtime.MutableState<Boolean>,
+    onSaveSettings: (String, Map<String, Long>, (String?) -> Unit) -> Unit,
+) {
+    var drafts by remember(mod?.folder, mod?.settingsValues) {
+        mutableStateOf(mod?.settingsValues?.mapValues { it.value.toString() } ?: emptyMap())
+    }
+    var saving by remember(mod?.folder) { mutableStateOf(false) }
+    var saveError by remember(mod?.folder) { mutableStateOf<String?>(null) }
+    val fields = mod?.settingsValues.orEmpty().toSortedMap()
+    val parsed = fields.mapValues { (key, _) -> drafts[key]?.toLongOrNull() }
+    val canSave = !saving && fields.isNotEmpty() && parsed.values.all { it != null && it in 0L..999_999_999L }
+
+    SuperBottomSheet(
+        show = show,
+        title = mod?.let { "${it.name} Settings" } ?: "Mod Settings",
+        onDismissRequest = { show.value = false },
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            when {
+                mod == null -> Text(
+                    text = "Select a mod to edit its settings.",
+                    color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                    fontSize = 14.sp,
+                )
+                mod.settingsError != null -> Text(
+                    text = mod.settingsError,
+                    color = DestructiveRed,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                )
+                fields.isEmpty() -> Text(
+                    text = "settings.json has no editable integer settings.",
+                    color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                )
+                else -> {
+                    fields.forEach { (key, _) ->
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = settingLabel(key),
+                                color = MiuixTheme.colorScheme.onSurface,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            BasicTextField(
+                                value = drafts[key].orEmpty(),
+                                onValueChange = { value ->
+                                    if (value.length <= 9 && value.all(Char::isDigit)) {
+                                        drafts = drafts + (key to value)
+                                        saveError = null
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(
+                                        MiuixTheme.colorScheme.surfaceContainerHigh,
+                                        RoundedCornerShape(10.dp),
+                                    )
+                                    .padding(horizontal = 14.dp, vertical = 13.dp)
+                                    .semantics { contentDescription = "${settingLabel(key)} value" },
+                                textStyle = MiuixTheme.textStyles.body2.copy(color = MiuixTheme.colorScheme.onSurface),
+                                cursorBrush = SolidColor(MiuixTheme.colorScheme.primary),
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Whole numbers from 0 to 999999999. Applied when the game opens.",
+                        color = MiuixTheme.colorScheme.onBackgroundVariant,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                    )
+                    saveError?.let { message ->
+                        Text(text = message, color = DestructiveRed, fontSize = 13.sp)
+                    }
+                    TextButton(
+                        text = if (saving) "Saving..." else "Save Settings",
+                        onClick = {
+                            if (saving) {
+                                Unit
+                            } else if (!canSave) {
+                                saveError = "Enter a whole number from 0 to 999999999 for each setting."
+                            } else {
+                                val values = parsed.mapValues { it.value!! }
+                                val folder = mod.folder
+                                saving = true
+                                saveError = null
+                                onSaveSettings(folder, values) { error ->
+                                    saving = false
+                                    if (error == null) show.value = false else saveError = error
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.textButtonColorsPrimary(),
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+    }
+}
+
+private fun settingLabel(key: String): String {
+    val spaced = key.replace('_', ' ').replace(Regex("([a-z0-9])([A-Z])"), "\$1 \$2")
+    return spaced.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
 }
 
 @Composable

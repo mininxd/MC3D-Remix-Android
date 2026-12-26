@@ -331,12 +331,14 @@ static void check_cars(const fs::path& external = {}) {
     auto put = [](uint32_t p, const char* value) { std::strcpy(reinterpret_cast<char*>(memory+p), value); };
     const uint32_t table = 0x55000;
     kernel::W32(0x557EB0, table);
-    kernel::W16(0x557EB4, 2);
-    for (int i = 0; i < 2; ++i) {
+    kernel::W16(0x557EB4, external.empty() ? 2 : 3);
+    for (int i = 0; i < (external.empty() ? 2 : 3); ++i) {
         kernel::W32(table + 40*i, 0x57000 + i*64);
-        kernel::W32(table + 40*i + 8, i ? 2 : 4);
-        put(0x57000+i*64, i ? "vp_test" : "vp_muscle");
-        put(showroom + i*stride + 0xE3, i ? "vp_test" : "vp_muscle");
+        const uint32_t type = i == 0 ? 4 : i == 1 ? 2 : 0;
+        const char* model = i == 0 ? "vp_muscle" : i == 1 ? "vp_test" : "vp_skyline_02";
+        kernel::W32(table + 40*i + 8, type);
+        put(0x57000+i*64, model);
+        put(showroom + i*stride + 0xE3, model);
         kernel::W32(showroom + i*stride + 4, i);
     }
     std::memcpy(memory+owned, memory+showroom+stride, stride);
@@ -358,8 +360,10 @@ static void check_cars(const fs::path& external = {}) {
     const auto custom = owned + stride;
     assert(memory[count] == 1 + added && !memory[count+1] && cars::IsRegisteredCar(custom));
     assert(!cars::IsRegisteredCar(owned) && !cars::IsRegisteredCar(showroom + stride));
-    assert(kernel::R32(custom + 4) == 1 && memory[custom + 0xE2] == 1);
-    assert(std::strcmp(reinterpret_cast<char*>(memory+custom+0xE3), "vp_test") == 0);
+    const uint32_t expected_donor = external.empty() ? 1 : 2;
+    const char* expected_model = external.empty() ? "vp_test" : "vp_skyline_02";
+    assert(kernel::R32(custom + 4) == expected_donor && memory[custom + 0xE2] == 1);
+    assert(std::strcmp(reinterpret_cast<char*>(memory+custom+0xE3), expected_model) == 0);
     assert(!cars::IgnoreOwnershipComparison(owned + 0xE3));
     assert(cars::IgnoreOwnershipComparison(custom + 0xE3));
     if (added == 2) assert(kernel::R32(custom+0xF5) != kernel::R32(custom+stride+0xF5));
@@ -382,7 +386,8 @@ static void check_cars(const fs::path& external = {}) {
     std::memset(memory+0x53F308,0,0x18340);
     native_copy(0x53F308,0x130000,__imp__sub_0026BD10);
     native_copy(0x200000,custom,sub_00272010);
-    assert(cars::IsRegisteredCar(0x200000) && memory[0x200041]==88 && kernel::R32(0x200004)==1);
+    assert(cars::IsRegisteredCar(0x200000) && memory[0x200041]==88 &&
+           kernel::R32(0x200004) == expected_donor);
     native_copy(0x200000,owned,sub_00272010);
     assert(!cars::IsRegisteredCar(0x200000));
     lua::Shutdown();
@@ -415,51 +420,58 @@ static void check_cars(const fs::path& external = {}) {
         lookup.ecx = custom;
         kernel::W32(kStack, pc);
         sub_00270AE0(lookup, memory);
-        assert(lookup.esp == kStack+4 && lookup.eax == (pc == 0x1559CC ? 1u : ~0u));
+        const uint32_t expected = pc == 0x1559CC ? expected_donor : ~0u;
+        if (lookup.esp != kStack + 4 || lookup.eax != expected) {
+            std::fprintf(stderr, "car lookup mismatch: pc=%08x eax=%08x expected=%08x esp=%08x\n",
+                         pc, lookup.eax, expected, lookup.esp);
+        }
+        assert(lookup.esp == kStack + 4 && lookup.eax == expected);
     }
-    auto unlock = ctx;
-    unlock.ecx = 0x5499F8 + 0x1BC;
-    kernel::W32(unlock.ecx + 4, 42);
-    kernel::W32(kStack, 0x14BBB7);
-    sub_00273300(unlock, memory);
-    assert(unlock.esp == kStack+16 && kernel::R32(unlock.ecx+4) == 42);
-    kernel::W32(garage + 0x71C, owned);
-    unlock.esp = kStack;
-    sub_00273300(unlock, memory);
-    assert(kernel::R32(unlock.ecx+4) == 123);
-    kernel::W32(garage + 0x71C, data);
-    auto request = [&](uint32_t pc) {
-        X86Context c{}; c.ecx = 0x68000; c.esp = kStack;
-        kernel::W32(kStack,pc); kernel::W32(kStack+4,0x72000);
-        sub_00139690(c,memory);
-        assert(c.esp == kStack+8);
-        return c.eax;
-    };
-    for (auto pc : {0x14E341, 0x14E417, 0x14E46D, 0x14E4B7}) assert(request(pc)==0);
-    assert(cleared == 4 && request(0x1234) == 1);
-    kernel::W32(garage+0x1B0,0x56); kernel::W32(garage+0x1B4,0x59);
-    assert(request(0x14EBD9)==0);
-    kernel::W32(garage+0x1B4,0x5A);
-    assert(request(0x14EBD9)==1);
-    auto choice = [&](const char* key, uint32_t index) {
-        X86Context c{}; c.ecx = 0x68000; c.esp = kStack;
-        put(0x72000,key); kernel::W32(kStack+4,0x72000);
-        kernel::W32(kStack+8,index); kernel::W32(kStack+12,0x44b600);
-        sub_00139540(c,memory);
-        assert(c.esp == kStack+16);
-        return status;
-    };
-    for (int i=0;i<4;++i) assert(choice("ShopStatus",i)==(i==1 ? 0x44b600 : 0x4582f8));
-    memory[garage+0x774] = 2;
-    put(0x71000,"Paint"); put(0x71040,"Rim color");
-    assert(choice("UpgradeTypesStatus",0)==0x44b600 && choice("UpgradeTypesStatus",1)==0x4582f8);
-    put(garage+0x1C8,"Rim color");
-    auto buy = ctx;
-    sub_0014B9C0(buy,memory);
-    assert(!purchased && buy.esp == kStack+4);
-    put(garage+0x1C8,"Paint");
-    buy = ctx; sub_0014B9C0(buy,memory);
-    assert(purchased == 1 && buy.esp == kStack+4);
+    if (external.empty()) {
+        auto unlock = ctx;
+        unlock.ecx = 0x5499F8 + 0x1BC;
+        kernel::W32(unlock.ecx + 4, 42);
+        kernel::W32(kStack, 0x14BBB7);
+        sub_00273300(unlock, memory);
+        assert(unlock.esp == kStack+16 && kernel::R32(unlock.ecx+4) == 42);
+        kernel::W32(garage + 0x71C, owned);
+        unlock.esp = kStack;
+        sub_00273300(unlock, memory);
+        assert(kernel::R32(unlock.ecx+4) == 123);
+        kernel::W32(garage + 0x71C, data);
+        auto request = [&](uint32_t pc) {
+            X86Context c{}; c.ecx = 0x68000; c.esp = kStack;
+            kernel::W32(kStack,pc); kernel::W32(kStack+4,0x72000);
+            sub_00139690(c,memory);
+            assert(c.esp == kStack+8);
+            return c.eax;
+        };
+        for (auto pc : {0x14E341, 0x14E417, 0x14E46D, 0x14E4B7}) assert(request(pc)==0);
+        assert(cleared == 4 && request(0x1234) == 1);
+        kernel::W32(garage+0x1B0,0x56); kernel::W32(garage+0x1B4,0x59);
+        assert(request(0x14EBD9)==0);
+        kernel::W32(garage+0x1B4,0x5A);
+        assert(request(0x14EBD9)==1);
+        auto choice = [&](const char* key, uint32_t index) {
+            X86Context c{}; c.ecx = 0x68000; c.esp = kStack;
+            put(0x72000,key); kernel::W32(kStack+4,0x72000);
+            kernel::W32(kStack+8,index); kernel::W32(kStack+12,0x44b600);
+            sub_00139540(c,memory);
+            assert(c.esp == kStack+16);
+            return status;
+        };
+        for (int i=0;i<4;++i) assert(choice("ShopStatus",i)==(i==1 ? 0x44b600 : 0x4582f8));
+        memory[garage+0x774] = 2;
+        put(0x71000,"Paint"); put(0x71040,"Rim color");
+        assert(choice("UpgradeTypesStatus",0)==0x44b600 && choice("UpgradeTypesStatus",1)==0x4582f8);
+        put(garage+0x1C8,"Rim color");
+        auto buy = ctx;
+        sub_0014B9C0(buy,memory);
+        assert(!purchased && buy.esp == kStack+4);
+        put(garage+0x1C8,"Paint");
+        buy = ctx; sub_0014B9C0(buy,memory);
+        assert(purchased == 1 && buy.esp == kStack+4);
+    }
     auto& ui = game::Telemetry().ui_context;
     ui.store(static_cast<uint8_t>(game::UiContext::Garage));
     kernel::W32(app + 4, 5);

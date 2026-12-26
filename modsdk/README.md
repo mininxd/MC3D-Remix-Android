@@ -109,6 +109,18 @@ Optional fields:
 - `entry` (string, default `"main.lua"`): Entry Lua script relative to the mod folder (max `512 KiB`).
 - `load_order` (number, default `100`): Ascending scan order; higher `load_order` wins `override/` file conflicts.
 
+### Modloader settings (`settings.json`)
+
+Mods may include a root-level `settings.json` containing an object of up to 32 named integer values. The Android modloader shows an **Edit Settings** control in that mod's details and saves changes back to this file. Keys use letters, numbers, and underscores; values must be from `0` to `999999999`. For example:
+
+```json
+{
+  "cash": 5000
+}
+```
+
+Read the file from the mod script with `mc3.mod.read_file("settings.json")`. The modloader editor handles integer values; other JSON value types are not editable there.
+
 ---
 
 ## Native 3D Objects (`.mesh` & `.obj`)
