@@ -143,7 +143,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.9"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.10"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |

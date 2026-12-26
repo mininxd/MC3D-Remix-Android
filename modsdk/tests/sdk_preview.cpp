@@ -187,7 +187,7 @@ static void check_lua() {
     std::ofstream(mods / "beta/main.lua") << "print('beta only')";
     std::ofstream(mods / "alpha/test.mesh") << "version: 1.10\nverts: 1\nv 0 0 0\n";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.9' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.10' and mc3.car.get_scale().x == 1)
         assert(mc3.car.set_scale(-1, 2, 500))
         local s = mc3.car.get_scale()
         assert(math.abs(s.x - 0.01) < 0.00001 and s.y == 2 and s.z == 100)
@@ -483,6 +483,7 @@ static void check_cars(const fs::path& external = {}) {
         kernel::W32(kStack+4,0x100);
         kernel::W32(0x12010,local);
         kernel::W32(app + 4, 2);
+        kernel::W32(0x53F2D4, 2);
         ui.store(static_cast<uint8_t>(game::UiContext::MainMenu));
         render.esp=kStack;
         const auto first_count=triangles;
@@ -504,6 +505,7 @@ static void check_cars(const fs::path& external = {}) {
         kernel::W32(kStack+4,0x100);
         kernel::W32(0x12010,local);
         kernel::W32(app + 4, 2);
+        kernel::W32(0x53F2D4, 2);
         ui.store(static_cast<uint8_t>(game::UiContext::MainMenu));
         render.esp = kStack;
         assert(cars::Draw(render,memory));
@@ -520,6 +522,12 @@ static void check_cars(const fs::path& external = {}) {
     kernel::W32(kStack + 4, 0x100);
     assert(!cars::IsRegisteredCar(local));
     assert(cars::Draw(render, memory));
+    render.esp = kStack;
+    const auto before_hook_draw = triangles;
+    vehicle::DrawCarModel(render, memory);
+    assert(render.esp == kStack + 8);
+    if (!external.empty()) assert(triangles > before_hook_draw);
+    render.esp = kStack;
     if (added == 2) {
         const float first_wheel_x = parts[1].matrix[9];
         memory[count + 1] = 2;
@@ -531,7 +539,7 @@ static void check_cars(const fs::path& external = {}) {
     assert(!cars::Draw(render, memory));
     kernel::W32(0x12014, 0x13000);
     kernel::W32(local + 4, 0);
-    assert(!cars::Draw(render, memory));
+    assert(cars::Draw(render, memory));
     kernel::W32(local + 4, 1);
     memory[count + 1] = 0;
     assert(!cars::Draw(render, memory));
@@ -550,7 +558,7 @@ static void check_cars(const fs::path& external = {}) {
     assert(!cars::Draw(render, memory));
     memory[count + 1] = 1;
     kernel::W32(0x12010,owned);
-    assert(!cars::Draw(render,memory));
+    assert(cars::Draw(render,memory));
     std::ofstream(dir/".disabled") << "1";
     Reload(); sync();
     assert(!cars::HasVehicles() && memory[count] == 1 && !memory[count+1]);

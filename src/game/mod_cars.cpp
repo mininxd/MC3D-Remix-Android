@@ -43,7 +43,6 @@ constexpr uint32_t kStride = 0x108, kCapacity = 30, kModels = 102;
 constexpr uint32_t kTable = 0x00557EB0, kModel = 0xE3, kNickname = 0xF9;
 constexpr uint32_t kGarage = 0x0050F12C;
 constexpr uint32_t kGameMode = 0x0053F2D4, kCareer = 2;
-constexpr uint32_t kCareerSettings = 0x0053F2E4;
 constexpr uint32_t kApp = 0x00557ED0, kPlayers = 0x00558814;
 // Assignment at 271E30 copies all 22 bytes. Keep the native name, its NUL,
 // a two-byte signature and a folder-scoped id in that same field.
@@ -60,6 +59,23 @@ std::mutex registry_lock;
 std::vector<Car> registry;
 std::atomic<bool> active{false};
 bool loaded = false;
+
+struct DrawDiagnostics {
+    uint32_t scene = ~0u, mode = ~0u, player_car = 0, selected = 0, tag = 0, mask = 0;
+};
+thread_local DrawDiagnostics draw_diagnostics;
+
+std::string DiagnosticDir() {
+    std::lock_guard lock(registry_lock);
+    return registry.empty() ? std::string{} : registry.front()->dir;
+}
+
+template <typename Message>
+void TraceDraw(uint32_t bit, const std::string& dir, Message&& message) {
+    if (draw_diagnostics.mask & bit) return;
+    draw_diagnostics.mask |= bit;
+    WriteModLog(dir.empty() ? DiagnosticDir() : dir, logx::Level::Info, message());
+}
 
 uint32_t TagAt(uint32_t data) {
     if (!safe_mem::CanAccess(data, kStride) || kernel::R16(data + kTag) != kMagic ||
@@ -81,30 +97,14 @@ uint32_t OwnedAt(uint32_t index) {
     return kOwned + kStride * index;
 }
 
-bool SameNativeModel(uint32_t first, uint32_t second) {
-    if (!safe_mem::CanAccess(first, kStride) || !safe_mem::CanAccess(second, kStride)) return false;
-    const auto id = kernel::R32(first + 4);
-    return id < kModels && id == kernel::R32(second + 4) &&
-           std::strncmp(static_cast<const char*>(kernel::HostPtr(first + kModel)),
-                        static_cast<const char*>(kernel::HostPtr(second + kModel)), kTag - kModel) == 0;
-}
-
 Car DrivingEntry(uint32_t& data) {
-    if (TagAt(data)) return Lookup(data);
     if (safe_mem::Read32(kGameMode) != kCareer) return {};
-    if (data >= kOwned && data < kShowroom) return {};
     const auto selected = OwnedAt(safe_mem::Read8(kCurrent, 0xff));
     auto entry = Lookup(selected);
     if (!entry) return {};
-    if (!safe_mem::CanAccess(data, kStride)) {
-        const auto staged = safe_mem::Read32(safe_mem::Read32(kCareerSettings) + 0x120);
-        if (TagAt(staged) != entry->def.tag || !SameNativeModel(staged, selected)) return {};
-        data = staged;
-        return entry;
-    }
-    if (!SameNativeModel(data, selected)) return {};
-    // Career can build a live record from the donor. The selected owned slot
-    // supplies the identity and paint when that copy has no mod tag.
+    // This is called only for the actual local player's vehicle object. Career
+    // copies the donor's vehicle data into temporary records, so its selected
+    // owned slot is the durable source of visual identity and paint.
     data = selected;
     return entry;
 }
@@ -328,7 +328,7 @@ struct Motion {
     uint32_t car = 0;
     Matrix34 last{};
     float travel = 0;
-    bool ready = false, reported = false;
+    bool ready = false, reported_garage = false, reported_driving = false;
 
     void Update(const Matrix34& frame) {
         float advance = 0;
@@ -360,19 +360,48 @@ Matrix34 WheelFrame(const Matrix34& frame, const Wheel& wheel, float travel, flo
 
 bool Draw(const X86Context& ctx, uint8_t* base) {
     const uint32_t model = ctx.ecx, pass = safe_mem::Read32(ctx.esp + 4);
-    if (!safe_mem::CanAccess(model, 0x2EC) || (pass != 0x100 && pass != 0x80 && pass != 4)) return false;
+    if (!safe_mem::CanAccess(model, 0x2EC)) return false;
     const auto car = safe_mem::Read32(model - 4);
     if (!safe_mem::CanAccess(car, 0x20)) return false;
-    // Touch UI telemetry classifies the pause overlay as a menu even while
-    // the game is still drawing the driving scene underneath it.
-    const auto scene = safe_mem::Read32(safe_mem::Read32(kApp) + 4);
+    const auto app = safe_mem::Read32(kApp);
+    const auto scene = safe_mem::Read32(app + 4, ~0u);
+    const auto mode = safe_mem::Read32(kGameMode, ~0u);
+    const auto manager = safe_mem::Read32(kPlayers);
+    const auto player = safe_mem::Read32(manager + 8);
+    const auto player_car = safe_mem::Read32(player + 0x14);
+    const auto selected = OwnedAt(safe_mem::Read8(kCurrent, 0xff));
+    const auto selected_tag = TagAt(selected);
+    if (draw_diagnostics.scene != scene || draw_diagnostics.mode != mode ||
+        draw_diagnostics.player_car != player_car || draw_diagnostics.selected != selected ||
+        draw_diagnostics.tag != selected_tag) {
+        draw_diagnostics = {scene, mode, player_car, selected, selected_tag, 0};
+    }
+    TraceDraw(1, {}, [&] {
+        return "vehicle draw hook: state=" + std::to_string(scene) + ", mode=" + std::to_string(mode) +
+               ", pass=" + std::to_string(pass) + ", object=" + std::to_string(car) +
+               ", player=" + std::to_string(player_car);
+    });
+    const bool local = car == player_car;
+    if (local) {
+        const uint32_t pass_bit = pass == 0x100 ? 2u : pass == 0x80 ? 4u : pass == 4 ? 8u : 16u;
+        TraceDraw(pass_bit, {}, [&] {
+            const auto runtime = safe_mem::Read32(player + 0x10);
+            return "local vehicle draw: state=" + std::to_string(scene) + ", pass=" + std::to_string(pass) +
+                   ", selected=" + std::to_string(selected) + ", selected_tag=" +
+                   std::to_string(selected_tag) + ", data=" + std::to_string(runtime) +
+                   ", data_tag=" + std::to_string(TagAt(runtime));
+        });
+    }
+    if (pass != 0x100 && pass != 0x80 && pass != 4) return false;
     const bool driving = scene == 2;
     uint32_t data = 0;
     Car entry;
     if (driving) {
-        const uint32_t player = safe_mem::Read32(safe_mem::Read32(kPlayers) + 8);
-        if (safe_mem::Read32(player + 0x14) != car || cheats::IsOnlineCruiseActive() ||
-            online::IsInOnlineRaceSession() || cheats::IsNativeReplayPlaybackActive()) return false;
+        if (!local) return false;
+        if (cheats::IsOnlineCruiseActive() || online::IsInOnlineRaceSession() || cheats::IsNativeReplayPlaybackActive()) {
+            TraceDraw(32, {}, [] { return "local vehicle draw skipped by online or replay guard"; });
+            return false;
+        }
         data = safe_mem::Read32(player + 0x10);
         entry = DrivingEntry(data);
     } else if (scene == 5) {
@@ -382,8 +411,23 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
             if (car == kernel::R32(garage + 0x714 + 4 * i)) data = kernel::R32(garage + 0x71C + 4 * i);
         }
         entry = Lookup(data);
-    } else return false;
-    if (!entry) return false;
+    } else {
+        if (local) TraceDraw(32, {}, [&] {
+            return "local vehicle draw skipped: unsupported app state=" + std::to_string(scene);
+        });
+        return false;
+    }
+    if (!entry) {
+        if (local) TraceDraw(32, {}, [&] {
+            return "local vehicle draw has no registered selection: mode=" + std::to_string(mode) +
+                   ", slot=" + std::to_string(safe_mem::Read8(kCurrent, 0xff)) +
+                   ", selected_tag=" + std::to_string(selected_tag);
+        });
+        return false;
+    }
+    if (driving) TraceDraw(64, entry->dir, [&] {
+        return "local vehicle resolved to mod " + entry->def.id + " (" + std::to_string(entry->number) + ")";
+    });
     if (entry->def.tag != motion.vehicle || car != motion.car) {
         motion = {};
         motion.vehicle = entry->def.tag;
@@ -394,10 +438,18 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
     Matrix34 frame;
     // The model update copies the vehicle pose to this field at 0xFEFB2.
     std::memcpy(frame.data(), base + model + 0x98, sizeof(frame));
-    if (!std::all_of(frame.begin(), frame.end(), [](float f) { return std::isfinite(f); })) return false;
+    if (!std::all_of(frame.begin(), frame.end(), [](float f) { return std::isfinite(f); })) {
+        if (driving) TraceDraw(128, entry->dir, [] { return "local vehicle draw rejected: non-finite render pose"; });
+        return false;
+    }
     for (int i = 0; i < 9; i += 3) {
         const float norm = frame[i]*frame[i] + frame[i+1]*frame[i+1] + frame[i+2]*frame[i+2];
-        if (norm < 0.98f || norm > 1.02f) return false;
+        if (norm < 0.98f || norm > 1.02f) {
+            if (driving) TraceDraw(128, entry->dir, [&] {
+                return "local vehicle draw rejected: invalid render basis=" + std::to_string(i / 3);
+            });
+            return false;
+        }
     }
     const auto& def = entry->def;
     if (driving) motion.Update(frame);
@@ -416,8 +468,10 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
     }
     for (auto& part : parts) if (!scaling.Transform(part.matrix)) return false;
     motion.ready = def.obj.empty() ? world::DrawCarParts(ctx, base, parts) : world::DrawObjParts(parts);
-    if (motion.ready && !motion.reported) {
-        motion.reported = true;
+    if (driving && !motion.ready) TraceDraw(256, entry->dir, [] { return "local vehicle OBJ submission failed"; });
+    bool& reported = driving ? motion.reported_driving : motion.reported_garage;
+    if (motion.ready && !reported) {
+        reported = true;
         WriteModLog(entry->dir, logx::Level::Info, def.id + ": submitted vehicle " + std::to_string(entry->number) +
                     (driving ? " in driving scene" : " in garage"));
     }
