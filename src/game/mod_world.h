@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "game/mod_scale.h"
+#include "game/mod_cars.h"
 
 struct X86Context;
 
@@ -26,6 +27,8 @@ struct CarPart {
     std::array<float, 3> paint{};
 };
 
+bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& error);
+bool DrawObjParts(const std::vector<CarPart>& parts);
 bool ValidCarMesh(uint32_t mesh_id, const std::string& mod_dir, int material = -1);
 bool DrawCarParts(const X86Context& caller, uint8_t* base, const std::vector<CarPart>& parts);
 

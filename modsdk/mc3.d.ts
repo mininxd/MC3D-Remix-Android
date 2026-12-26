@@ -6,7 +6,7 @@
  */
 
 declare namespace mc3 {
-  /** SDK runtime version string ("0.1.7"). */
+  /** SDK runtime version string ("0.1.8"). */
   const version: string;
 
   /** Log an informational message tagged with this mod's folder name. */
@@ -109,14 +109,16 @@ declare namespace mc3 {
       name: string;
       class: "Tuner" | "Luxury" | "Exotic" | "SUV" | "Muscle";
       physics?: string;
-      body_mesh: number;
       offset_y?: number;
-      wheels?: Wheel[];
-    } & ({ customization: "color"; paint_material: number } |
-         { customization?: "none"; paint_material?: never });
+    } & (({ body_mesh: number; obj?: never; wheels?: Wheel[] } &
+          ({ customization: "color"; paint_material: number } | { customization?: "none"; paint_material?: never })) |
+         ({ obj: string; body_mesh?: never; units?: number; axes?: string;
+            wheels?: (Omit<Wheel, "mesh"> & { groups: string })[] } &
+          ({ customization: "color"; paint_name: string } | { customization?: "none"; paint_name?: never })));
 
-    /** Register an owned garage car during mod load. Mesh handles belong to this mod. */
-    function register_vehicle(vehicle: Vehicle): LuaMultiReturn<[true | undefined, string | undefined]>;
+    function register_vehicle(vehicle: Vehicle): LuaMultiReturn<[true | undefined, string | undefined, number | undefined]>;
+    /** ID of the selected profile car for this SDK session. */
+    function current_vehicle_id(): number | undefined;
 
     function weight_transfer_held(): boolean;
     /** SDK 1.3: steer for a spin or lean for a flip while holding Weight Transfer. */

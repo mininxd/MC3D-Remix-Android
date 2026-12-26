@@ -18,6 +18,17 @@
 #include "game/mod_world.h"
 #include "game/touch_context.h"
 #include "host.h"
+#include "gpu/state.h"
+static size_t triangles;
+namespace d3d {
+gpu::State& State() { static gpu::State s; return s; }
+bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint16_t* indices, uint32_t count) {
+    assert(v && bytes && bytes <= (2u<<20) && count && count%3==0 && s.vs_handle==0x12);
+    for (uint32_t i=0;i<count;++i) assert(indices[i]<bytes/24);
+    triangles += count/3;
+    return true;
+}
+}
 
 namespace fs = std::filesystem;
 using namespace game::mods;
@@ -176,7 +187,7 @@ static void check_lua() {
     std::ofstream(mods / "beta/main.lua") << "print('beta only')";
     std::ofstream(mods / "alpha/test.mesh") << "version: 1.10\nverts: 1\nv 0 0 0\n";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.7' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.8' and mc3.car.get_scale().x == 1)
         assert(mc3.car.set_scale(-1, 2, 500))
         local s = mc3.car.get_scale()
         assert(math.abs(s.x - 0.01) < 0.00001 and s.y == 2 and s.z == 100)
@@ -289,7 +300,8 @@ static void check_cars(const fs::path& external = {}) {
             local add = mc3.car.register_vehicle
             local car = {id='a', name='Racer A', class='Exotic', customization='color', paint_material=0,
                 body_mesh=mesh, wheels={{mesh=mesh, x=0.6, y=0.35, z=-1.5, radius=0.35, steer=true}}}
-            assert(add(car))
+            local ok, err, id = add(car)
+            assert(ok and not err and id == 102)
             mc3.world.clear_meshes()
             assert(not add(car))
             car.id='b'
@@ -304,7 +316,8 @@ static void check_cars(const fs::path& external = {}) {
             car.body_mesh=0
             assert(not add(car))
             car.body_mesh=mesh
-            assert(add(car))
+            local success, _, second = add(car)
+            assert(success and second == 103)
         )";
     } else {
         fs::copy(external, dir, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
@@ -347,6 +360,13 @@ static void check_cars(const fs::path& external = {}) {
     assert(!cars::IgnoreOwnershipComparison(owned + 0xE3));
     assert(cars::IgnoreOwnershipComparison(custom + 0xE3));
     if (added == 2) assert(kernel::R32(custom+0xF5) != kernel::R32(custom+stride+0xF5));
+    assert(cars::CurrentVehicleId() == 1);
+    memory[count+1] = 1;
+    assert(cars::CurrentVehicleId() == 102);
+    if (added == 2) {
+        memory[count+1] = 2;
+        assert(cars::CurrentVehicleId() == 103);
+    }
     memory[custom + 0x40] = 255;
     memory[custom + 0x41] = 88;
     memory[count+1] = 1;
@@ -447,31 +467,45 @@ static void check_cars(const fs::path& external = {}) {
     kernel::W32(kStack+4,0x100);
     X86Context render = ctx; render.ecx = kModel;
     draw_ready = false;
-    draw(false);
+    if (external.empty()) draw(false);
     draw_ready = true;
+    triangles = 0;
     vehicle::DrawCarModel(render,memory);
-    assert(render.esp == kStack + 8 && parts.size()==(external.empty() ? 2 : 5));
-    assert(parts[0].matrix == frame && parts[0].paint_material==(external.empty() ? 0 : 13));
-    assert(parts[0].paint[2] == rgb[2] && parts[1].paint_material == -1);
-    memory[data + 0x40] = 1;
-    kernel::W32(0x509E1C, 0x84000);
-    kernel::W32(0x84048, 0x85000);
-    kernel::W32(0x84060, 2);
-    float palette[] = {0.11f, 0.55f, 0.99f};
-    std::memcpy(memory+0x85048+0x2C, palette, sizeof(palette));
-    render.esp = kStack;
-    assert(cars::Draw(render,memory) && parts.front().paint[1] == palette[1]);
-    memory[data + 0x40] = 255;
-    native_copy(local,data,sub_00272010);
-    kernel::W32(kStack+4,0x100);
-    kernel::W32(0x12010,local);
-    ui.store(static_cast<uint8_t>(game::UiContext::Gameplay));
-    render.esp = kStack;
-    assert(cars::Draw(render,memory));
-    const auto first = parts[1].matrix;
-    float back = 29.5f;
-    std::memcpy(memory + 0x14010 + 44, &back, 4);
-    assert(cars::Draw(render,memory) && parts[1].matrix[4] != first[4]);
+    assert(render.esp == kStack + 8);
+    if (!external.empty()) {
+        assert(triangles > 0);
+        std::printf("Submitted %zu triangles per car draw\n", triangles);
+        native_copy(local,data,sub_00272010);
+        kernel::W32(kStack+4,0x100);
+        kernel::W32(0x12010,local);
+        ui.store(static_cast<uint8_t>(game::UiContext::Gameplay));
+        render.esp=kStack;
+        const auto first_count=triangles;
+        assert(cars::Draw(render,memory) && triangles==first_count*2);
+    } else {
+        assert(parts.size()==2);
+        assert(parts[0].matrix == frame && parts[0].paint_material==(0));
+        assert(parts[0].paint[2] == rgb[2] && parts[1].paint_material == -1);
+        memory[data + 0x40] = 1;
+        kernel::W32(0x509E1C, 0x84000);
+        kernel::W32(0x84048, 0x85000);
+        kernel::W32(0x84060, 2);
+        float palette[] = {0.11f, 0.55f, 0.99f};
+        std::memcpy(memory+0x85048+0x2C, palette, sizeof(palette));
+        render.esp = kStack;
+        assert(cars::Draw(render,memory) && parts.front().paint[1] == palette[1]);
+        memory[data + 0x40] = 255;
+        native_copy(local,data,sub_00272010);
+        kernel::W32(kStack+4,0x100);
+        kernel::W32(0x12010,local);
+        ui.store(static_cast<uint8_t>(game::UiContext::Gameplay));
+        render.esp = kStack;
+        assert(cars::Draw(render,memory));
+        const auto first = parts[1].matrix;
+        float back = 29.5f;
+        std::memcpy(memory + 0x14010 + 44, &back, 4);
+        assert(cars::Draw(render,memory) && parts[1].matrix[4] != first[4]);
+    }
     for (auto flag : {&cruise, &race, &replay}) {
         *flag = true; assert(!cars::Draw(render,memory)); *flag = false;
     }

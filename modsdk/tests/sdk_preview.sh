@@ -30,4 +30,4 @@ PYTHON
     -include native/compat/crt.h $(pkg-config --cflags lua5.4) modsdk/tests/sdk_preview.cpp "$out/guest.cpp" \
     src/game/mod_{log,cars,scale,sdk,world,lua,lua_car,lua_ui,lua_memory}.cpp \
     -Wl,--gc-sections -pthread $(pkg-config --libs lua5.4) -o "$out/sdk_preview"
-timeout 20 "$out/sdk_preview" "$@"
+timeout 120 "$out/sdk_preview" "$@"

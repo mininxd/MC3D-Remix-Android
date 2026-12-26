@@ -12,10 +12,13 @@ struct Wheel {
     uint32_t mesh = 0;
     float x = 0, y = 0, z = 0, radius = 0;
     bool steer = false;
+    std::string groups;
 };
 
 struct VehicleDef {
     std::string owner, id, name, physics;
+    std::string obj, axes, paint_name;
+    float units = 1;
     uint32_t type = 0;
     uint32_t body_mesh = 0;
     int paint_material = -1;
@@ -24,7 +27,8 @@ struct VehicleDef {
     uint32_t tag = 0;
 };
 
-bool Register(VehicleDef def, const std::string& dir, std::string& error);
+bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32_t& number);
+int CurrentVehicleId();
 void Clear();
 void FinishLoad();
 bool UsesMesh(uint32_t id);

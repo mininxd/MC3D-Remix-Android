@@ -143,7 +143,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.7"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.8"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -189,6 +189,26 @@ Events:
 ---
 
 ### Add a garage car (`mc3.car.register_vehicle`, SDK 0.1.7)
+
+SDK 0.1.8 accepts original Wavefront files. Put the OBJ and its referenced MTL together in your mod and build with `--no-convert-obj`. The loader reads the files directly and triangulates polygons in memory. It uses positions, normals and material colors. Texture maps are unsupported. Export concave polygons as triangles for accurate surfaces. Large models cost memory and frame time.
+
+```lua
+local ok, reason, id = mc3.car.register_vehicle({
+    id = "tourer", name = "Tourer", class = "Exotic",
+    obj = "models/tourer.obj", units = 0.01, axes = "-x z y",
+    customization = "color", paint_name = "bodywork",
+    wheels = {
+        {groups = "tire_fl rim_fl", x = -0.7, y = 0.34, z = -1.2, radius = 0.34, steer = true},
+    },
+})
+assert(ok, reason)
+```
+
+`units` is meters per source unit (default 1). `axes` specifies the signed source axes for game X, Y and Z (default `x y z`). Each wheel lists space-separated object or group names and a pivot in game meters. Unlisted geometry stays on the body. Omit `wheels` for fixed wheels. Set `paint_name` to the exact `usemtl` name for body color. The loader accepts up to five million triangles and 256 materials per OBJ.
+
+`register_vehicle` returns `true, nil, vehicle_id` on success. Compare this session ID with `mc3.car.current_vehicle_id()` to identify the selected profile car. IDs 0–101 are reserved for native models. New definitions receive IDs starting at 102. Registration order can change on reload. Save identity uses the mod folder and string `id`. The game still uses the stock model number for physics and collision lookup.
+
+#### Separate mesh handles
 
 Load the meshes from your own mod folder in `main.lua`. Call `register_vehicle` once per car. The example reuses one centered wheel mesh at four axle positions. You can also include fixed wheels in the body and omit `wheels`.
 

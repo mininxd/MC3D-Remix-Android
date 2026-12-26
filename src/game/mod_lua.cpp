@@ -46,7 +46,7 @@ namespace {
 namespace fs = std::filesystem;
 using logx::Level;
 
-constexpr char kSdkVersion[] = "0.1.7";
+constexpr char kSdkVersion[] = "0.1.8";
 constexpr int kMaxInstructionsPerCall = 2000000;
 constexpr size_t kMaxButtonsTotal = 16u;
 constexpr size_t kMaxButtonsPerMod = 4u;
@@ -413,6 +413,13 @@ int LuaCarSetRubberbandMult(lua_State* L) {
     return 0;
 }
 
+int LuaCurrentVehicleId(lua_State* L) {
+    int id = cars::CurrentVehicleId();
+    if (id < 0) lua_pushnil(L);
+    else lua_pushinteger(L, id);
+    return 1;
+}
+
 int LuaCarRegisterVehicle(lua_State* L) {
     auto* ctx = GetUpvalueContext(L, 1);
     luaL_checktype(L, 1, LUA_TTABLE);
@@ -450,12 +457,19 @@ int LuaCarRegisterVehicle(lua_State* L) {
     const std::string cls = text("class");
     constexpr const char* types[] = {"Tuner", "Luxury", "Exotic", "SUV", "Muscle"};
     def.type = std::find(std::begin(types), std::end(types), cls) - std::begin(types);
+    def.obj = text("obj");
+    def.axes = text("axes", "x y z");
+    def.units = number(1, "units", 1);
+    def.paint_name = text("paint_name");
     def.body_mesh = integer(1, "body_mesh", 0);
     def.paint_material = integer(1, "paint_material", -1);
     def.offset_y = number(1, "offset_y", 0);
     std::string error;
     if (def.name == "?" || def.name.empty()) error = "expected a display name";
-    if (text("customization", "none") != (def.paint_material >= 0 ? "color" : "none"))
+    if (!def.obj.empty() && (!IsSafeRelativePath(def.obj) || def.body_mesh || def.paint_material != -1))
+        error = "use a relative obj path without body_mesh or paint_material";
+    if (def.obj.empty() && !def.paint_name.empty()) error = "paint_name requires obj";
+    if (text("customization", "none") != (def.paint_material >= 0 || !def.paint_name.empty() ? "color" : "none"))
         error = "use customization='color' with paint_material, or 'none' without it";
     int type = field(1, "wheels");
     if (type != LUA_TNIL && (type != LUA_TTABLE || lua_rawlen(L, -1) > 8)) error = "expected up to eight wheels";
@@ -468,6 +482,11 @@ int LuaCarRegisterVehicle(lua_State* L) {
                 break;
             }
             cars::Wheel wheel;
+            if (!def.obj.empty()) {
+                if (field(-1, "groups") == LUA_TSTRING) wheel.groups = lua_tostring(L, -1);
+                lua_pop(L, 1);
+                if (wheel.groups.empty()) error = "OBJ wheels require groups";
+            }
             wheel.mesh = integer(-1, "mesh", 0);
             wheel.x = number(-1, "x");
             wheel.y = number(-1, "y");
@@ -481,14 +500,18 @@ int LuaCarRegisterVehicle(lua_State* L) {
         }
     }
     lua_pop(L, 1);
-    if (!error.empty() || !cars::Register(std::move(def), ctx->dir, error)) {
+    uint32_t number_id = 0;
+    if (!error.empty() || (!def.obj.empty() && !world::LoadCarObj(def, ctx->dir, error)) ||
+        !cars::Register(std::move(def), ctx->dir, error, number_id)) {
         WriteModLog(ctx->dir, Level::Warn, "register_vehicle: " + error);
         lua_pushnil(L);
         lua_pushlstring(L, error.data(), error.size());
         return 2;
     }
     lua_pushboolean(L, 1);
-    return 1;
+    lua_pushnil(L);
+    lua_pushinteger(L, number_id);
+    return 3;
 }
 
 int LuaWorldCityId(lua_State* L) {
@@ -773,6 +796,7 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     // mc3.car
     lua_newtable(L);
     RegisterCarFunctions(L);
+    lua_pushcfunction(L, LuaCurrentVehicleId); lua_setfield(L, -2, "current_vehicle_id");
     PushCtxFn(L, LuaCarRegisterVehicle, ctx); lua_setfield(L, -2, "register_vehicle");
     PushCtxFn(L, LuaCarSetSpecialMult, ctx);     lua_setfield(L, -2, "set_special_recharge_mult");
     PushCtxFn(L, LuaCarSetAiRatioMult, ctx);     lua_setfield(L, -2, "set_ai_ratio_mult");

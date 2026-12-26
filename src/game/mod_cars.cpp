@@ -48,6 +48,7 @@ constexpr uint32_t kTag = kNickname - 6, kMagic = 0xC34D;
 static_assert(kOwned + kCapacity * kStride == kShowroom);
 
 struct Entry {
+    uint32_t number;
     VehicleDef def;
     std::string dir;
 };
@@ -118,7 +119,7 @@ void RemoveSlot(const X86Context& caller, uint8_t* base, uint32_t index) {
 
 }  // namespace
 
-bool Register(VehicleDef def, const std::string& dir, std::string& error) {
+bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32_t& number) {
     for (auto& c : def.physics) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
     if (def.owner.empty() || !ValidText(def.name, 48) || !ValidText(def.id, 48) ||
         def.id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != std::string::npos) {
@@ -140,7 +141,9 @@ bool Register(VehicleDef def, const std::string& dir, std::string& error) {
         else if (std::any_of(registry.begin(), registry.end(), [&](const Car& c) { return c->def.tag == def.tag; })) {
             error = "duplicate vehicle identity";
         } else {
-            registry.push_back(std::make_shared<Entry>(Entry{std::move(def), dir}));
+            number = kModels;
+            while (std::any_of(registry.begin(), registry.end(), [&](const Car& c) { return c->number == number; })) ++number;
+            registry.push_back(std::make_shared<Entry>(Entry{number, std::move(def), dir}));
             active.store(true, std::memory_order_release);
             return true;
         }
@@ -182,6 +185,15 @@ uint32_t GarageData(uint32_t garage) {
     if (!safe_mem::CanAccess(garage, 0x775)) return 0;
     const auto slot = kernel::R32(garage + 0x72C);
     return slot < 2 ? kernel::R32(garage + 0x71C + 4 * slot) : 0;
+}
+
+int CurrentVehicleId() {
+    const auto index = safe_mem::Read8(kCurrent);
+    if (index >= kCapacity || index >= safe_mem::Read8(kCount)) return -1;
+    const auto data = kOwned + index * kStride;
+    if (auto car = Lookup(data)) return static_cast<int>(car->number);
+    const auto native = safe_mem::Read32(data + 4, ~0u);
+    return native < kModels ? static_cast<int>(native) : -1;
 }
 
 void SyncGarage(const X86Context& caller, uint8_t* base) {
@@ -281,7 +293,7 @@ struct Motion {
     uint32_t car = 0;
     Matrix34 last{};
     float travel = 0;
-    bool ready = false;
+    bool ready = false, reported = false;
 
     void Update(const Matrix34& frame) {
         float advance = 0;
@@ -366,7 +378,11 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
         parts.push_back({wheel.mesh, WheelFrame(frame, wheel, driving ? motion.travel : 0.f, steer)});
     }
     for (auto& part : parts) if (!scaling.Transform(part.matrix)) return false;
-    motion.ready = world::DrawCarParts(ctx, base, parts);
+    motion.ready = def.obj.empty() ? world::DrawCarParts(ctx, base, parts) : world::DrawObjParts(parts);
+    if (motion.ready && !motion.reported) {
+        motion.reported = true;
+        WriteModLog(entry->dir, logx::Level::Info, def.id + ": submitted vehicle " + std::to_string(entry->number));
+    }
     return motion.ready;
 }
 

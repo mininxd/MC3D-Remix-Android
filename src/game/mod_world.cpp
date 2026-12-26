@@ -2,6 +2,11 @@
 #include "game/mod_cars.h"
 
 #include <algorithm>
+#include <charconv>
+#include <memory>
+#include <cstdlib>
+#include <string_view>
+#include <unordered_set>
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -33,6 +38,7 @@
 #include "kernel/kernel.h"
 
 namespace d3d {
+bool SubmitModTriangles(gpu::State& state, const void* vertices, uint32_t bytes, const uint16_t* indices, uint32_t count);
 gpu::State& State();
 }  // namespace d3d
 
@@ -76,7 +82,20 @@ struct MaterialDef {
     float power = 96.0f;
 };
 
+struct Vec3 {
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+};
+struct Vertex { Vec3 position, normal; };
+static_assert(sizeof(Vertex) == 24);
+struct Batch {
+    int material;
+    std::vector<Vertex> vertices;
+    std::vector<uint16_t> indices;
+};
+using Geometry = std::vector<Batch>;
+
 struct MeshEntry {
+    std::shared_ptr<const Geometry> geometry;
     uint32_t id = 0;
     std::string mod_dir;
     std::string host_mesh_path;
@@ -148,9 +167,6 @@ uint64_t Fnv1a64(const std::string& s) {
     return h;
 }
 
-struct Vec3 {
-    float x = 0.0f, y = 0.0f, z = 0.0f;
-};
 struct Vec2 {
     float u = 0.0f, v = 0.0f;
 };
@@ -1006,11 +1022,227 @@ bool SpawnCollectibleParticles(X86Context& ctx, uint8_t* base,
     return true;
 }
 
+bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& error) {
+    auto fail = [&](const std::string& why) { error = why; return false; };
+    namespace fs = std::filesystem;
+    const auto path = fs::path(dir) / def.obj;
+    std::error_code ec;
+    if (ToLowerAscii(path.extension().string()) != ".obj" || fs::file_size(path, ec) > (512u << 20) || ec ||
+        !(def.units > 0 && def.units <= 10000) || def.wheels.size() > 8) return fail("invalid OBJ path, size or units");
+    std::ifstream in(path);
+    if (!in) return fail("cannot open " + def.obj);
+    int axes[3], signs[3], mask = 0;
+    std::istringstream mapping(def.axes);
+    std::string word;
+    for (int i = 0; i < 3; ++i) {
+        if (!(mapping >> word)) return fail("expected three axes");
+        signs[i] = word.starts_with('-') ? -1 : 1;
+        if (signs[i] < 0) word.erase(0, 1);
+        if (word.size() != 1 || word[0] < 'x' || word[0] > 'z') return fail("invalid axis");
+        axes[i] = word[0] - 'x';
+        mask |= 1 << axes[i];
+    }
+    if (mask != 7 || mapping >> word) return fail("expected x, y and z once each");
+    std::unordered_map<std::string, size_t> groups;
+    std::unordered_set<std::string> missing;
+    const size_t count = def.wheels.size() + 1;
+    std::vector<Vec3> origins(count);
+    for (size_t i = 1; i < count; ++i) {
+        const auto& wheel = def.wheels[i-1];
+        origins[i] = {wheel.x, wheel.y, wheel.z};
+        std::istringstream names(wheel.groups);
+        while (names >> word) {
+            if (!groups.emplace(word, i).second) return fail("duplicate wheel group: " + word);
+            missing.insert(word);
+        }
+    }
+    struct Builder {
+        Geometry batches;
+        std::unordered_map<uint64_t, uint16_t> lookup;
+    };
+    std::vector<Builder> builders(count);
+    std::vector<Vec3> positions, normals;
+    std::vector<std::string> materials;
+    std::unordered_map<std::string, MaterialDef> library;
+    std::string line, material, group, object;
+    struct Corner { int v, n; };
+    std::vector<Corner> face;
+    size_t faces = 0, triangles = 0, total_vertices = 0;
+    while (std::getline(in, line)) {
+        if (line.size() > 1048576) return fail("OBJ line too long");
+        if (auto comment = line.find('#'); comment != std::string::npos) line.resize(comment);
+        const auto start = line.find_first_not_of(" \t\r");
+        if (start == std::string::npos) continue;
+        const auto delim = line.find_first_of(" \t\r", start);
+        if (delim == std::string::npos) continue;
+        const std::string_view cmd(line.data()+start, delim-start);
+        const char* p = line.c_str()+delim;
+        if (cmd == "v" || cmd == "vn") {
+            float a[3];
+            for (float& v : a) {
+                char* end;
+                v = std::strtof(p, &end);
+                if (p == end || !std::isfinite(v) || std::abs(v) > 1e9f) return fail("invalid OBJ vector");
+                p = end;
+            }
+            auto& pool = cmd == "v" ? positions : normals;
+            if (pool.size() >= 5000000) return fail("OBJ vector limit");
+            const float scale = cmd == "v" ? def.units : 1;
+            pool.push_back({a[axes[0]]*signs[0]*scale, a[axes[1]]*signs[1]*scale, a[axes[2]]*signs[2]*scale});
+        } else if (cmd == "mtllib") {
+            const auto file = Trim(p);
+            if (file.empty() || file.find_first_of("/\\:") != std::string::npos || file == "..") return fail("MTL must be beside OBJ");
+            const auto mtl = path.parent_path()/file;
+            if (fs::file_size(mtl, ec) > (4u<<20) || ec) return fail("missing or oversized MTL: " + file);
+            library.merge(ParseMtlFile(mtl));
+        } else if (cmd == "usemtl") material = Trim(p);
+        else if (cmd == "g") group = Trim(p);
+        else if (cmd == "o") { object = Trim(p); group.clear(); }
+        else if (cmd == "f") {
+            const auto end = line.c_str()+line.size();
+            face.clear();
+            auto index = [&](size_t size) {
+                int raw = 0;
+                auto result = std::from_chars(p, end, raw);
+                if (result.ec != std::errc{}) return -1;
+                p = result.ptr;
+                int i = ResolveObjIdx(raw, size);
+                return i >= 0 && size_t(i) < size ? i : -1;
+            };
+            while (p < end) {
+                while (p < end && *p <= ' ') ++p;
+                if (p == end) break;
+                int v = index(positions.size()), n = -1;
+                if (v < 0 || face.size() >= 65535) return fail("invalid OBJ face");
+                if (*p == '/') {
+                    ++p;
+                    while (p < end && *p > ' ' && *p != '/') ++p;
+                    if (*p == '/') {
+                        ++p;
+                        n = index(normals.size());
+                        if (n < 0) return fail("invalid normal index");
+                    }
+                }
+                if (*p > ' ') return fail("malformed OBJ index");
+                face.push_back({v,n});
+            }
+            if (face.size() < 3 || (triangles += face.size()-2) > 5000000) return fail("invalid face or triangle limit");
+            ++faces;
+            auto it = groups.find(group);
+            if (it == groups.end()) it = groups.find(object);
+            if (it != groups.end()) missing.erase(it->first);
+            const size_t part = it == groups.end() ? 0 : it->second;
+            auto& builder = builders[part];
+            auto& batches = builder.batches;
+            auto mat = std::find(materials.begin(), materials.end(), material);
+            int id = static_cast<int>(mat - materials.begin());
+            if (mat == materials.end()) {
+                if (materials.size() >= 256) return fail("OBJ material limit");
+                materials.push_back(material);
+            }
+            for (size_t i = 2; i < face.size(); ++i) {
+                if (batches.empty() || batches.back().material != id || batches.back().vertices.size() > 60000 ||
+                    batches.back().indices.size() >= 180000) {
+                    if (batches.size() >= 8192) return fail("OBJ batch limit");
+                    batches.push_back(Batch{id, {}, {}});
+                    builder.lookup.clear();
+                }
+                auto& batch = batches.back();
+                Vec3 normal{};
+                if (face[0].n < 0 || face[i-1].n < 0 || face[i].n < 0)
+                    normal = FaceNormal(positions[face[0].v],positions[face[i-1].v],positions[face[i].v]);
+                for (auto c : {face[0], face[i-1], face[i]}) {
+                    uint64_t key = (uint64_t(c.v) << 32) | uint32_t(c.n);
+                    auto idx = static_cast<uint16_t>(batch.vertices.size());
+                    if (c.n >= 0) idx = builder.lookup.emplace(key,idx).first->second;
+                    if (idx == batch.vertices.size()) {
+                        if (++total_vertices > 7000000) return fail("OBJ vertex budget exceeded");
+                        Vec3 pos = positions[c.v], origin = origins[part];
+                        batch.vertices.push_back({{pos.x-origin.x,pos.y-origin.y,pos.z-origin.z},c.n < 0 ? normal : normals[c.n]});
+                    }
+                    batch.indices.push_back(idx);
+                }
+            }
+        }
+    }
+    if (!in.eof() || !faces || !missing.empty()) return fail("incomplete OBJ or missing wheel groups");
+    if (!def.paint_name.empty()) {
+        auto paint = std::find(materials.begin(), materials.end(), def.paint_name);
+        if (paint == materials.end()) return fail("unknown paint material: " + def.paint_name);
+        def.paint_material = static_cast<int>(paint-materials.begin());
+    }
+    std::vector<MaterialDef> mats;
+    for (const auto& name : materials) mats.push_back(library.contains(name) ? library.at(name) : MaterialDef{});
+    for (const auto& b : builders) if (b.batches.empty()) return fail("empty car part");
+    std::lock_guard lock(g_mu);
+    for (size_t i = 0; i < count; ++i) {
+        MeshEntry entry;
+        entry.id = g_next_mesh_id++;
+        entry.mod_dir = dir;
+        entry.host_mesh_path = path.string();
+        entry.materials = mats;
+        entry.geometry = std::make_shared<Geometry>(std::move(builders[i].batches));
+        (i ? def.wheels[i-1].mesh : def.body_mesh) = entry.id;
+        g_meshes.emplace(entry.id, std::move(entry));
+    }
+    WriteModLog(dir, logx::Level::Info, def.obj + ": " + std::to_string(faces) + " faces, " + std::to_string(triangles) + " triangles");
+    return true;
+}
+
+bool DrawObjParts(const std::vector<CarPart>& parts) {
+    struct Draw { std::shared_ptr<const Geometry> geometry; std::vector<MaterialDef> mats; };
+    std::vector<Draw> draws;
+    {
+        std::lock_guard lock(g_mu);
+        for (const auto& part : parts) {
+            auto it = g_meshes.find(part.mesh_id);
+            if (it == g_meshes.end() || !it->second.geometry) return false;
+            draws.push_back({it->second.geometry, it->second.materials});
+        }
+    }
+    // A private state copy avoids changing the guest's shader and material caches.
+    auto state = std::make_unique<gpu::State>(d3d::State());
+    auto& s = *state;
+    s.vs.reset(); s.ps.reset(); s.vs_handle = 0x12; // XYZ, normal
+    s.streams = {}; s.textures = {}; s.palettes = {};
+    s.index_buffer = s.index_data = s.base_vertex = 0;
+    for (auto& stage : s.tss) stage[gpu::kTssColorOp] = stage[gpu::kTssAlphaOp] = 1;
+    for (auto key : {gpu::kRsVertexBlend,gpu::kRsStencilEnable,gpu::kRsFogEnable,gpu::kRsColorVertex,
+                     gpu::kRsDiffuseMaterialSource,gpu::kRsAmbientMaterialSource,gpu::kRsSpecularMaterialSource,
+                     gpu::kRsEmissiveMaterialSource,gpu::kRsPsTextureModes,gpu::kRsZBias}) s.rs[key] = 0;
+    s.rs[gpu::kRsLighting] = s.rs[gpu::kRsNormalizeNormals] = s.rs[gpu::kRsZEnable] = s.rs[gpu::kRsCullMode] = 1;
+    s.rs[gpu::kRsFillMode] = s.rs[gpu::kRsBackFillMode] = 3;
+    s.rs[gpu::kRsAmbient] = 0xff808080;
+    s.simple[gpu::kMBlendEnable>>2] = s.simple[gpu::kMAlphaTestEnable>>2] = 0;
+    s.simple[gpu::kMZWriteEnable>>2] = 1;
+    s.simple[gpu::kMZFunc>>2] = 0x203;
+    s.simple[gpu::kMColorWriteEnable>>2] = 0x01010101;
+    s.light_enable = 1;
+    auto& light = s.lights[0]; light = {}; light[0] = 3;
+    for (int j = 1; j <= 4; ++j) light[j] = FloatBits(0.85f);
+    light[16] = FloatBits(-0.42f); light[17] = FloatBits(-0.76f); light[18] = FloatBits(0.49f);
+    for (size_t i = 0; i < draws.size(); ++i) {
+        const auto& part = parts[i];
+        auto& matrix = s.transforms[256];
+        matrix = {}; matrix[15] = 1;
+        for (int row = 0; row < 4; ++row) std::copy_n(part.matrix.data()+row*3,3,matrix.data()+row*4);
+        for (const auto& batch : *draws[i].geometry) {
+            const auto& mat = draws[i].mats[batch.material];
+            const auto* color = part.paint_material == batch.material ? part.paint.data() : mat.kd;
+            s.material = {color[0],color[1],color[2],1, color[0]*.5f,color[1]*.5f,color[2]*.5f,1,
+                          mat.ks[0],mat.ks[1],mat.ks[2],1, color[0]*.15f,color[1]*.15f,color[2]*.15f,1,mat.power};
+            if (!d3d::SubmitModTriangles(s,batch.vertices.data(),batch.vertices.size()*sizeof(Vertex),
+                                         batch.indices.data(),batch.indices.size())) return false;
+        }
+    }
+    return !draws.empty();
+}
+
 bool ValidCarMesh(uint32_t id, const std::string& dir, int material) {
     std::lock_guard<std::mutex> lock(g_mu);
     auto it = g_meshes.find(id);
     return it != g_meshes.end() && it->second.mod_dir == dir &&
-           it->second.materials.size() <= kMaxBuckets && material >= -1 &&
+           (it->second.geometry || it->second.materials.size() <= kMaxBuckets) && material >= -1 &&
            material < static_cast<int>(it->second.materials.size());
 }
 
