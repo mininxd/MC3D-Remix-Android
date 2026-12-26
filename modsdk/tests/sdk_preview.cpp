@@ -12,6 +12,7 @@
 #include "app/app.h"
 #include "game/guest_mem_safe.h"
 #include "game/mod_log.h"
+#include "game/mod_cars.h"
 #include "game/mod_lua.h"
 #include "game/mod_scale.h"
 #include "game/mod_world.h"
@@ -92,6 +93,29 @@ static void draw(bool scaled) {
     else assert(submitted.back() == wheel);
 }
 
+static std::vector<world::CarPart> parts;
+static bool draw_ready;
+
+bool game::mods::world::DrawCarParts(const X86Context&, uint8_t*, const std::vector<CarPart>& batch) {
+    parts = batch;
+    return draw_ready;
+}
+
+X86_EXTERN_FUNC(__imp__sub_00271E20);
+X86_EXTERN_FUNC(__imp__sub_0026BD10);
+X86_EXTERN_FUNC(sub_00272010);
+X86_FUNC(__imp__sub_0026BB80) {
+    const uint32_t index = kernel::R32(ctx.esp + 4);
+    auto& count = base[ctx.ecx + 0x504];
+    assert(index < count);
+    auto* slot = base + ctx.ecx + 0x508 + index * 0x108;
+    std::memmove(slot, slot + 0x108, (--count - index) * 0x108);
+    base[ctx.ecx + 0x505] = 0;
+    ctx.esp += 8;
+}
+
+X86_EXTERN_FUNC(sub_0026BB80);
+
 static void check_draw() {
     const Matrix34 frame{0,0,-1, 0,1,0, 1,0,0, 10,20,30};
     const auto world = Scale3{2,3,4}.World(1.57079633f, 10,20,30);
@@ -152,7 +176,7 @@ static void check_lua() {
     std::ofstream(mods / "beta/main.lua") << "print('beta only')";
     std::ofstream(mods / "alpha/test.mesh") << "version: 1.10\nverts: 1\nv 0 0 0\n";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.6' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.7' and mc3.car.get_scale().x == 1)
         assert(mc3.car.set_scale(-1, 2, 500))
         local s = mc3.car.get_scale()
         assert(math.abs(s.x - 0.01) < 0.00001 and s.y == 2 and s.z == 100)
@@ -215,12 +239,260 @@ static void check_lua() {
     assert(fs::file_size(beta) < 8300 && read_file(beta).find("[truncated]") != std::string::npos);
 }
 
+X86_EXTERN_FUNC(sub_00139690);
+X86_EXTERN_FUNC(sub_00139540);
+X86_EXTERN_FUNC(sub_0014B9C0);
+static int purchased, cleared;
+static std::string display;
+X86_EXTERN_FUNC(sub_001395E0);
+X86_EXTERN_FUNC(sub_00273300);
+X86_EXTERN_FUNC(sub_00270AE0);
+X86_FUNC(__imp__sub_001395E0) {
+    display = game::safe_mem::ReadSanitizedCString(kernel::R32(ctx.esp + 8));
+    ctx.esp += 12;
+}
+X86_FUNC(__imp__sub_00273300) { kernel::W32(ctx.ecx + 4, 123); ctx.esp += 16; }
+X86_FUNC(__imp__sub_00270AE0) { ctx.eax = kernel::R32(ctx.ecx + 4); ctx.esp += 4; }
+static uint32_t status;
+X86_FUNC(__imp__sub_00139690) {
+    kernel::W32(ctx.esp + 4, 1);
+    ctx.eax = 1;
+    ctx.esp += 8;
+}
+X86_FUNC(__imp__sub_00139520) {
+    assert(kernel::R32(ctx.esp + 4) == 0x72000 && kernel::R32(ctx.esp + 8) == 0);
+    ++cleared;
+    ctx.esp += 12;
+}
+X86_FUNC(__imp__sub_00139540) { status = kernel::R32(ctx.esp + 12); ctx.esp += 16; }
+X86_FUNC(__imp__sub_00139650) {
+    kernel::W32(kernel::R32(ctx.esp + 12), kernel::R32(ctx.esp + 8) == 0 ? 0x71000 : 0x71040);
+    ctx.eax = 1;
+    ctx.esp += 16;
+}
+X86_FUNC(__imp__sub_0014B9C0) { ++purchased; ctx.esp += 4; }
+
+static void check_cars(const fs::path& external = {}) {
+    purchased = cleared = 0;
+    parts.clear();
+    draw_ready = false;
+    constexpr uint32_t owned = 0x53F810, count = owned - 4, stride = 0x108, showroom = 0x541700;
+    constexpr uint32_t garage = 0x62000, data = 0x67000, local = 0x69000, paint = 0x80000;
+    const auto mods = root / "mods";
+    const auto dir = mods / "racer";
+    fs::create_directories(dir);
+    if (external.empty()) {
+        std::ofstream(dir / "metadata.json") << R"({"mod_name":"Two racers"})";
+        std::ofstream(dir / "car.mesh") << "version: 1.10\nverts: 1\nv 1 0 0\nmtl #0 {\ndiffuse: 1 0 0\n}\n";
+        std::ofstream(dir / "main.lua") << R"(
+            local mesh = assert(mc3.world.load_mesh('car.mesh'))
+            local add = mc3.car.register_vehicle
+            local car = {id='a', name='Racer A', class='Exotic', customization='color', paint_material=0,
+                body_mesh=mesh, wheels={{mesh=mesh, x=0.6, y=0.35, z=-1.5, radius=0.35, steer=true}}}
+            assert(add(car))
+            mc3.world.clear_meshes()
+            assert(not add(car))
+            car.id='b'
+            car.name='Racer B'
+            car.physics='vp_test'
+            car.wheels[1].radius=0/0
+            assert(not add(car))
+            car.wheels[1].radius=0.35
+            car.paint_material=1
+            assert(not add(car))
+            car.paint_material=0
+            car.body_mesh=0
+            assert(not add(car))
+            car.body_mesh=mesh
+            assert(add(car))
+        )";
+    } else {
+        fs::copy(external, dir, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+    }
+    Reload();
+    assert(cars::HasVehicles());
+    const int added = external.empty() ? 2 : 1;
+    auto put = [](uint32_t p, const char* value) { std::strcpy(reinterpret_cast<char*>(memory+p), value); };
+    const uint32_t table = 0x55000;
+    kernel::W32(0x557EB0, table);
+    kernel::W16(0x557EB4, 2);
+    for (int i = 0; i < 2; ++i) {
+        kernel::W32(table + 40*i, 0x57000 + i*64);
+        kernel::W32(table + 40*i + 8, i ? 2 : 4);
+        put(0x57000+i*64, i ? "vp_test" : "vp_muscle");
+        put(showroom + i*stride + 0xE3, i ? "vp_test" : "vp_muscle");
+        kernel::W32(showroom + i*stride + 4, i);
+    }
+    std::memcpy(memory+owned, memory+showroom+stride, stride);
+    put(owned + 0xF9, "My car");
+    memory[count+1] = 0;
+    X86Context ctx{};
+    ctx.esp = kStack;
+    ctx.ecx = garage;
+    const auto sync = [&] { cars::SyncGarage(ctx, memory); assert(ctx.esp == kStack && ctx.ecx == garage); };
+    memory[count] = 0;
+    sync();
+    assert(!memory[count]);
+    memory[count] = 30;
+    kernel::W32(showroom, 0xaabbccdd);
+    sync();
+    assert(memory[count] == 30 && kernel::R32(showroom) == 0xaabbccdd);
+    memory[count] = 1;
+    sync(); sync();
+    const auto custom = owned + stride;
+    assert(memory[count] == 1 + added && !memory[count+1] && cars::IsRegisteredCar(custom));
+    assert(!cars::IsRegisteredCar(owned) && !cars::IsRegisteredCar(showroom + stride));
+    assert(kernel::R32(custom + 4) == 1 && memory[custom + 0xE2] == 1);
+    assert(std::strcmp(reinterpret_cast<char*>(memory+custom+0xE3), "vp_test") == 0);
+    assert(!cars::IgnoreOwnershipComparison(owned + 0xE3));
+    assert(cars::IgnoreOwnershipComparison(custom + 0xE3));
+    if (added == 2) assert(kernel::R32(custom+0xF5) != kernel::R32(custom+stride+0xF5));
+    memory[custom + 0x40] = 255;
+    memory[custom + 0x41] = 88;
+    memory[count+1] = 1;
+    auto native_copy = [&](uint32_t dst, uint32_t src, auto fn) {
+        X86Context c{}; c.esp = kStack; c.ecx = dst;
+        kernel::W32(kStack, 0); kernel::W32(kStack+4,src);
+        fn(c,memory); assert(c.esp==kStack+8 && c.eax==dst);
+    };
+    native_copy(0x130000,0x53F308,__imp__sub_0026BD10);
+    std::memset(memory+0x53F308,0,0x18340);
+    native_copy(0x53F308,0x130000,__imp__sub_0026BD10);
+    native_copy(0x200000,custom,sub_00272010);
+    assert(cars::IsRegisteredCar(0x200000) && memory[0x200041]==88 && kernel::R32(0x200004)==1);
+    native_copy(0x200000,owned,sub_00272010);
+    assert(!cars::IsRegisteredCar(0x200000));
+    lua::Shutdown();
+    sync();
+    assert(memory[count] == 1 + added && memory[count+1] == 1);
+    Reload(); sync();
+    assert(memory[custom + 0x41] == 88 && memory[count+1] == 1 && memory[count] == 1 + added);
+    X86Context sale{};
+    sale.esp = kStack; sale.ecx = 0x53F308;
+    kernel::W32(kStack, 0x14E5EE); kernel::W32(kStack+4, 1);
+    sub_0026BB80(sale, memory);
+    assert(sale.esp == kStack + 8 && memory[count] == 1 + added);
+    kernel::W32(0x50F12C, garage);
+    kernel::W32(garage + 0x18, 0x68000);
+    kernel::W32(garage + 0x714, 0x13000);
+    kernel::W32(garage + 0x71C, data);
+    kernel::W32(garage + 0x490, 2);
+    memory[garage + 0x731] = 1;
+    native_copy(data,custom,sub_00272010);
+    X86Context label = ctx;
+    label.ecx = 0x68000;
+    kernel::W32(kStack, 0x14E674);
+    kernel::W32(kStack + 8, custom + 0xF9);
+    sub_001395E0(label, memory);
+    assert(label.esp == kStack + 12);
+    if (external.empty()) assert(display == "Racer A");
+    else assert(!display.empty());
+    for (auto pc : {0x142A91, 0x14390C, 0x1559CC}) {
+        auto lookup = ctx;
+        lookup.ecx = custom;
+        kernel::W32(kStack, pc);
+        sub_00270AE0(lookup, memory);
+        assert(lookup.esp == kStack+4 && lookup.eax == (pc == 0x1559CC ? 1u : ~0u));
+    }
+    auto unlock = ctx;
+    unlock.ecx = 0x5499F8 + 0x1BC;
+    kernel::W32(unlock.ecx + 4, 42);
+    kernel::W32(kStack, 0x14BBB7);
+    sub_00273300(unlock, memory);
+    assert(unlock.esp == kStack+16 && kernel::R32(unlock.ecx+4) == 42);
+    kernel::W32(garage + 0x71C, owned);
+    unlock.esp = kStack;
+    sub_00273300(unlock, memory);
+    assert(kernel::R32(unlock.ecx+4) == 123);
+    kernel::W32(garage + 0x71C, data);
+    auto request = [&](uint32_t pc) {
+        X86Context c{}; c.ecx = 0x68000; c.esp = kStack;
+        kernel::W32(kStack,pc); kernel::W32(kStack+4,0x72000);
+        sub_00139690(c,memory);
+        assert(c.esp == kStack+8);
+        return c.eax;
+    };
+    for (auto pc : {0x14E341, 0x14E417, 0x14E46D, 0x14E4B7}) assert(request(pc)==0);
+    assert(cleared == 4 && request(0x1234) == 1);
+    kernel::W32(garage+0x1B0,0x56); kernel::W32(garage+0x1B4,0x59);
+    assert(request(0x14EBD9)==0);
+    kernel::W32(garage+0x1B4,0x5A);
+    assert(request(0x14EBD9)==1);
+    auto choice = [&](const char* key, uint32_t index) {
+        X86Context c{}; c.ecx = 0x68000; c.esp = kStack;
+        put(0x72000,key); kernel::W32(kStack+4,0x72000);
+        kernel::W32(kStack+8,index); kernel::W32(kStack+12,0x44b600);
+        sub_00139540(c,memory);
+        assert(c.esp == kStack+16);
+        return status;
+    };
+    for (int i=0;i<4;++i) assert(choice("ShopStatus",i)==(i==1 ? 0x44b600 : 0x4582f8));
+    memory[garage+0x774] = 2;
+    put(0x71000,"Paint"); put(0x71040,"Rim color");
+    assert(choice("UpgradeTypesStatus",0)==0x44b600 && choice("UpgradeTypesStatus",1)==0x4582f8);
+    put(garage+0x1C8,"Rim color");
+    auto buy = ctx;
+    sub_0014B9C0(buy,memory);
+    assert(!purchased && buy.esp == kStack+4);
+    put(garage+0x1C8,"Paint");
+    buy = ctx; sub_0014B9C0(buy,memory);
+    assert(purchased == 1 && buy.esp == kStack+4);
+    auto& ui = game::Telemetry().ui_context;
+    ui.store(static_cast<uint8_t>(game::UiContext::Garage));
+    kernel::W32(kModel+0x2E8,paint);
+    float rgb[] = {0.25f,0.1f,0.9f};
+    std::memcpy(memory+paint+0x1254,rgb,sizeof(rgb));
+    const Matrix34 frame{1,0,0, 0,1,0, 0,0,1, 10,20,30};
+    std::memcpy(memory+0x14010,frame.data(),sizeof(frame));
+    kernel::W32(kStack+4,0x100);
+    X86Context render = ctx; render.ecx = kModel;
+    draw_ready = false;
+    draw(false);
+    draw_ready = true;
+    vehicle::DrawCarModel(render,memory);
+    assert(render.esp == kStack + 8 && parts.size()==(external.empty() ? 2 : 5));
+    assert(parts[0].matrix == frame && parts[0].paint_material==(external.empty() ? 0 : 13));
+    assert(parts[0].paint[2] == rgb[2] && parts[1].paint_material == -1);
+    memory[data + 0x40] = 1;
+    kernel::W32(0x509E1C, 0x84000);
+    kernel::W32(0x84048, 0x85000);
+    kernel::W32(0x84060, 2);
+    float palette[] = {0.11f, 0.55f, 0.99f};
+    std::memcpy(memory+0x85048+0x2C, palette, sizeof(palette));
+    render.esp = kStack;
+    assert(cars::Draw(render,memory) && parts.front().paint[1] == palette[1]);
+    memory[data + 0x40] = 255;
+    native_copy(local,data,sub_00272010);
+    kernel::W32(kStack+4,0x100);
+    kernel::W32(0x12010,local);
+    ui.store(static_cast<uint8_t>(game::UiContext::Gameplay));
+    render.esp = kStack;
+    assert(cars::Draw(render,memory));
+    const auto first = parts[1].matrix;
+    float back = 29.5f;
+    std::memcpy(memory + 0x14010 + 44, &back, 4);
+    assert(cars::Draw(render,memory) && parts[1].matrix[4] != first[4]);
+    for (auto flag : {&cruise, &race, &replay}) {
+        *flag = true; assert(!cars::Draw(render,memory)); *flag = false;
+    }
+    kernel::W32(0x12010,owned);
+    assert(!cars::Draw(render,memory));
+    std::ofstream(dir/".disabled") << "1";
+    Reload(); sync();
+    assert(!cars::HasVehicles() && memory[count] == 1 && !memory[count+1]);
+    assert(!std::strcmp(reinterpret_cast<char*>(memory+owned+0xF9),"My car"));
+    fs::remove_all(dir);
+    lua::Shutdown();
+}
+
 int main(int argc, char** argv) {
     auto path = (fs::temp_directory_path() / "mc3-sdk-XXXXXX").string();
     if (!mkdtemp(path.data())) return 1;
     root = path;
     check_draw();
     check_lua();
+    check_cars();
+    if (const auto* external = std::getenv("MC3_TEST_CAR")) check_cars(external);
     for (int i = 1; i < argc; ++i) {
         uint32_t mesh = 0;
         assert(world::LoadMesh(argv[i], mesh) && mesh);

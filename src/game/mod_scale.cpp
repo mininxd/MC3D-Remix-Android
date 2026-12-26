@@ -7,6 +7,7 @@
 #include "common/online_client.h"
 #include "cpu/x86_ops.h"
 #include "game/cheats_hook.h"
+#include "game/mod_cars.h"
 #include "game/guest_mem_safe.h"
 #include "game/touch_context.h"
 
@@ -102,6 +103,10 @@ Scale3 GetScale() {
 }
 
 void DrawCarModel(X86Context& ctx, uint8_t* base) {
+    if (!current_draw && cars::HasVehicles() && cars::Draw(ctx, base)) {
+        ctx.esp += 8; // vehCarModel::Draw returns with ret 4.
+        return;
+    }
     if (!current_draw && !g_enabled.load(std::memory_order_acquire)) {
         __imp__sub_000FDC60(ctx, base);
         return;

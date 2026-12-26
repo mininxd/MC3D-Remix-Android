@@ -2,6 +2,9 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
+
+#include "game/mod_scale.h"
 
 struct X86Context;
 
@@ -15,6 +18,16 @@ bool LoadMesh(const std::string& path, uint32_t& out_mesh_id, const std::string&
 
 // Compatibility alias for LoadMesh (auto-converts .obj + .mtl to native MC3 .mesh).
 bool LoadObj(const std::string& obj_path, uint32_t& out_mesh_id);
+
+struct CarPart {
+    uint32_t mesh_id = 0;
+    Matrix34 matrix{};
+    int paint_material = -1;
+    std::array<float, 3> paint{};
+};
+
+bool ValidCarMesh(uint32_t mesh_id, const std::string& mod_dir, int material = -1);
+bool DrawCarParts(const X86Context& caller, uint8_t* base, const std::vector<CarPart>& parts);
 
 // Spawns an instance of a loaded mesh in the 3D game world.
 // city_id: 0=San Diego, 1=Atlanta, 2=Detroit, 3=Tokyo, -1=all cities.
@@ -30,7 +43,7 @@ bool SetMeshPos(uint32_t inst_id, float x, float y, float z);
 bool SetMeshScale(uint32_t inst_id, float scale_x, float scale_y, float scale_z);
 bool SetMeshVisible(uint32_t inst_id, bool visible);
 bool RemoveMesh(uint32_t inst_id);
-void ClearAll();
+void ClearAll(bool preserve_cars = false);
 
 bool HasVisibleInstances();
 

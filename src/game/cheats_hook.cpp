@@ -13,6 +13,7 @@
 #include "game/city_map_guard.h"
 #include "game/guest_mem_safe.h"
 #include "game/mod_hud.h"
+#include "game/mod_cars.h"
 #include "game/mod_scale.h"
 #include "game/mod_vehicle.h"
 #include "game/mp_spawn_logger.h"
@@ -7075,6 +7076,12 @@ X86_FUNC(sub_002BF920) {
 // so free-shop upgrades never inflate resale prices, and do NOT wrap sub_0014E300 (which handles Sell Car
 // and previously displayed ~100,000,000 when RunWithZeroCost injected 99,999,999 temporary cash).
 X86_FUNC(sub_001422D0) {
+    // This purchase path writes shared performance/parts records, including resale value.
+    if (game::mods::cars::HasVehicles() && game::mods::cars::IsRegisteredCar(game::mods::cars::GarageData(ctx.ecx))) {
+        ctx.eax = 0;
+        ctx.esp += 24;
+        return;
+    }
     const bool zc = game::cheats::g_state.zero_cost.load(std::memory_order_relaxed);
     uint32_t saved_resale[30]{};
     bool saved_ok[30]{};
@@ -7101,14 +7108,22 @@ X86_FUNC(sub_001422D0) {
 // Under ZEROCOST, items cost $0 so skip adding (cur_cash - old_cash) to the car's resale price
 // (previously wrapping this with 99,999,999 inflated car resale prices to ~100 million!).
 X86_FUNC(sub_00144C90) {
-    if (game::cheats::g_state.zero_cost.load(std::memory_order_relaxed)) {
+    if (game::cheats::g_state.zero_cost.load(std::memory_order_relaxed) ||
+        (game::mods::cars::HasVehicles() && game::mods::cars::IsRegisteredCar(game::mods::cars::GarageData(ctx.ecx)))) {
         ctx.esp += 8u;
         return;
     }
     __imp__sub_00144C90(ctx, base);
 }
 
-X86_FUNC(sub_001474A0) { game::cheats::RunWithZeroCost(ctx, base, __imp__sub_001474A0); }
+X86_FUNC(sub_001474A0) {
+    if (game::mods::cars::HasVehicles() && game::mods::cars::IsRegisteredCar(game::mods::cars::GarageData(ctx.ecx))) {
+        ctx.eax = 0;
+        ctx.esp += 12;
+        return;
+    }
+    game::cheats::RunWithZeroCost(ctx, base, __imp__sub_001474A0);
+}
 
 // Track active Garage custom-color brightness/opacity slider (L2/R2) every frame in mcGarage::UpdateCamera.
 // Verified from sub_0014D950 & sub_001519D0:

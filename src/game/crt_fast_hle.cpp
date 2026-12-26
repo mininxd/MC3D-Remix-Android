@@ -1,6 +1,7 @@
 // Native ARM64 HLE replacements for MC3D Remix's hottest unhooked MSVC XBE CRT routines.
 // Every symbol, calling convention, stack adjustment, and return-register contract is
 // verified directly against generated/game/x86_recomp.43.cpp.
+#include "game/mod_cars.h"
 #include "cpu/x86_ops.h"
 
 #include <climits>
@@ -27,6 +28,13 @@ X86_FUNC(sub_002DAE60) {
 // sub_002DB20D: _stricmp (685 call sites, cdecl)
 // ASCII case-insensitive comparison returning <0, 0, >0 in EAX.
 X86_FUNC(sub_002DB20D) {
+    // The showroom compares model names to decide whether a stock car is owned.
+    if ((X86_MEM32(ctx.esp) == 0x145B17u || X86_MEM32(ctx.esp) == 0x145B88u) &&
+        game::mods::cars::IgnoreOwnershipComparison(X86_MEM32(ctx.esp + 8))) {
+        ctx.eax = 1;
+        ctx.esp += 4;
+        return;
+    }
     const auto* s1 = reinterpret_cast<const uint8_t*>(base + X86_MEM32(ctx.esp + 4u));
     const auto* s2 = reinterpret_cast<const uint8_t*>(base + X86_MEM32(ctx.esp + 8u));
     int32_t diff = 0;

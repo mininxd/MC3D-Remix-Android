@@ -1,5 +1,6 @@
 #include "game/mod_lua.h"
 #include "game/mod_lua_bindings.h"
+#include "game/mod_cars.h"
 #include "game/mod_log.h"
 #include "game/mod_scale.h"
 #include "game/mod_world.h"
@@ -45,7 +46,7 @@ namespace {
 namespace fs = std::filesystem;
 using logx::Level;
 
-constexpr char kSdkVersion[] = "0.1.6";
+constexpr char kSdkVersion[] = "0.1.7";
 constexpr int kMaxInstructionsPerCall = 2000000;
 constexpr size_t kMaxButtonsTotal = 16u;
 constexpr size_t kMaxButtonsPerMod = 4u;
@@ -412,6 +413,84 @@ int LuaCarSetRubberbandMult(lua_State* L) {
     return 0;
 }
 
+int LuaCarRegisterVehicle(lua_State* L) {
+    auto* ctx = GetUpvalueContext(L, 1);
+    luaL_checktype(L, 1, LUA_TTABLE);
+    auto field = [&](int table, const char* name) {
+        table = lua_absindex(L, table);
+        lua_pushstring(L, name);
+        return lua_rawget(L, table);
+    };
+    auto text = [&](const char* name, const char* fallback = "") {
+        const int type = field(1, name);
+        size_t size = 0;
+        const char* str = type == LUA_TSTRING ? lua_tolstring(L, -1, &size) : nullptr;
+        std::string value = str ? std::string(str, size) : (type == LUA_TNIL ? fallback : "?");
+        lua_pop(L, 1);
+        return value;
+    };
+    auto integer = [&](int table, const char* name, int fallback) {
+        const int type = field(table, name);
+        auto n = lua_isinteger(L, -1) ? lua_tointeger(L, -1) : -2;
+        lua_pop(L, 1);
+        if (type == LUA_TNIL) return fallback;
+        return n >= 0 && n <= 0x7FFFFFFF ? static_cast<int>(n) : -2;
+    };
+    auto number = [&](int table, const char* name, float fallback = NAN) {
+        const int type = field(table, name);
+        float n = type == LUA_TNUMBER ? static_cast<float>(lua_tonumber(L, -1)) : NAN;
+        lua_pop(L, 1);
+        return type == LUA_TNIL ? fallback : n;
+    };
+    cars::VehicleDef def;
+    def.owner = ctx->folder;
+    def.id = text("id");
+    def.name = text("name");
+    def.physics = text("physics");
+    const std::string cls = text("class");
+    constexpr const char* types[] = {"Tuner", "Luxury", "Exotic", "SUV", "Muscle"};
+    def.type = std::find(std::begin(types), std::end(types), cls) - std::begin(types);
+    def.body_mesh = integer(1, "body_mesh", 0);
+    def.paint_material = integer(1, "paint_material", -1);
+    def.offset_y = number(1, "offset_y", 0);
+    std::string error;
+    if (def.name == "?" || def.name.empty()) error = "expected a display name";
+    if (text("customization", "none") != (def.paint_material >= 0 ? "color" : "none"))
+        error = "use customization='color' with paint_material, or 'none' without it";
+    int type = field(1, "wheels");
+    if (type != LUA_TNIL && (type != LUA_TTABLE || lua_rawlen(L, -1) > 8)) error = "expected up to eight wheels";
+    if (type == LUA_TTABLE && error.empty()) {
+        const size_t total = lua_rawlen(L, -1);
+        for (size_t n = 1; n <= total; ++n) {
+            if (lua_rawgeti(L, -1, n) != LUA_TTABLE) {
+                lua_pop(L, 1);
+                error = "expected a wheel definition";
+                break;
+            }
+            cars::Wheel wheel;
+            wheel.mesh = integer(-1, "mesh", 0);
+            wheel.x = number(-1, "x");
+            wheel.y = number(-1, "y");
+            wheel.z = number(-1, "z");
+            wheel.radius = number(-1, "radius");
+            const auto steer = field(-1, "steer");
+            if (steer != LUA_TNIL && steer != LUA_TBOOLEAN) error = "steer must be boolean";
+            wheel.steer = lua_toboolean(L, -1);
+            lua_pop(L, 2);
+            def.wheels.push_back(wheel);
+        }
+    }
+    lua_pop(L, 1);
+    if (!error.empty() || !cars::Register(std::move(def), ctx->dir, error)) {
+        WriteModLog(ctx->dir, Level::Warn, "register_vehicle: " + error);
+        lua_pushnil(L);
+        lua_pushlstring(L, error.data(), error.size());
+        return 2;
+    }
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 int LuaWorldCityId(lua_State* L) {
 #ifndef MC3DR_MOD_HOST_TEST
     const uint32_t rs = game::safe_mem::Read32(0x0053F2E0u, 0u);
@@ -553,7 +632,7 @@ int LuaWorldRemoveMesh(lua_State* L) {
 
 int LuaWorldClearMeshes(lua_State* L) {
     (void)L;
-    world::ClearAll();
+    world::ClearAll(true);
     return 0;
 }
 
@@ -694,6 +773,7 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     // mc3.car
     lua_newtable(L);
     RegisterCarFunctions(L);
+    PushCtxFn(L, LuaCarRegisterVehicle, ctx); lua_setfield(L, -2, "register_vehicle");
     PushCtxFn(L, LuaCarSetSpecialMult, ctx);     lua_setfield(L, -2, "set_special_recharge_mult");
     PushCtxFn(L, LuaCarSetAiRatioMult, ctx);     lua_setfield(L, -2, "set_ai_ratio_mult");
     PushCtxFn(L, LuaCarSetRubberbandMult, ctx);  lua_setfield(L, -2, "set_rubberband_mult");
@@ -737,7 +817,8 @@ void ShutdownLocked() {
     SyncEventFlagsLocked();
     game::mods::ApplyScriptCarTweaks(1.0f, 1.0f, 1.0f, false);
     vehicle::SetScale({});
-    game::mods::world::ClearAll();
+    cars::Clear();
+    world::ClearAll();
 #ifndef MC3DR_MOD_HOST_TEST
     vehicle::SetBikeNosBonus(0);
     hud::Clear();
@@ -761,6 +842,7 @@ void FireEventLocked(const char* event_name) {
         ClearCallHook(g_L);
         if (rc != LUA_OK) {
             const char* err = lua_tostring(g_L, -1);
+            if (std::strcmp(event_name, "init") == 0) cars::RemoveOwner(e.mod_folder);
             WriteModLogByFolder(e.mod_folder, Level::Error, std::string("error in \"") + event_name + "\" handler: " + (err ? err : "unknown error"));
             lua_pop(g_L, 1);
         }
@@ -854,6 +936,7 @@ void LoadAll(std::vector<ModInfo>& mods) {
         ClearCallHook(g_L);
         if (rc != LUA_OK) {
             const char* err = lua_tostring(g_L, -1);
+            cars::RemoveOwner(m.folder);
             WriteModLog(m.path, Level::Error, "runtime error in " + m.entry + ": " + (err ? err : "?"));
             lua_pop(g_L, 1);
             continue;
@@ -867,6 +950,7 @@ void LoadAll(std::vector<ModInfo>& mods) {
 
     // Update has_car_tweaks flags in case init callbacks set them
     FireEventLocked("init");
+    cars::FinishLoad();
     for (ModInfo& m : mods) {
         for (const auto& ctx : g_contexts) {
             if (ctx.folder == m.folder) {

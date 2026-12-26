@@ -1,0 +1,604 @@
+#include "game/mod_cars.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <utility>
+
+#include "common/online_client.h"
+#include "cpu/x86_ops.h"
+#include "game/cheats_hook.h"
+#include "game/guest_mem_safe.h"
+#include "game/mod_log.h"
+#include "game/mod_world.h"
+#include "game/touch_context.h"
+
+X86_EXTERN_FUNC(__imp__sub_00271E20);
+X86_EXTERN_FUNC(__imp__sub_00270AE0);
+X86_EXTERN_FUNC(__imp__sub_00273300);
+X86_EXTERN_FUNC(__imp__sub_0026BB80);
+X86_EXTERN_FUNC(__imp__sub_00270AC0);
+X86_EXTERN_FUNC(__imp__sub_0026CBB0);
+X86_EXTERN_FUNC(__imp__sub_00150DE0);
+X86_EXTERN_FUNC(__imp__sub_00139540);
+X86_EXTERN_FUNC(__imp__sub_00139590);
+X86_EXTERN_FUNC(__imp__sub_001395E0);
+X86_EXTERN_FUNC(__imp__sub_00139690);
+X86_EXTERN_FUNC(__imp__sub_00139650);
+X86_EXTERN_FUNC(__imp__sub_00139520);
+X86_EXTERN_FUNC(__imp__sub_0014D4F0);
+X86_EXTERN_FUNC(__imp__sub_001519D0);
+X86_EXTERN_FUNC(__imp__sub_0014B9C0);
+
+namespace game::mods::cars {
+namespace {
+
+constexpr uint32_t kProfile = 0x0053F308, kCount = kProfile + 0x504, kCurrent = kCount + 1;
+constexpr uint32_t kOwned = kProfile + 0x508, kShowroom = kProfile + 0x23F8;
+constexpr uint32_t kStride = 0x108, kCapacity = 30, kModels = 102;
+constexpr uint32_t kTable = 0x00557EB0, kModel = 0xE3, kNickname = 0xF9;
+constexpr uint32_t kGarage = 0x0050F12C;
+// Assignment at 271E30 copies all 22 bytes. Keep the native name, its NUL,
+// a two-byte signature and a folder-scoped id in that same field.
+constexpr uint32_t kTag = kNickname - 6, kMagic = 0xC34D;
+static_assert(kOwned + kCapacity * kStride == kShowroom);
+
+struct Entry {
+    VehicleDef def;
+    std::string dir;
+};
+using Car = std::shared_ptr<const Entry>;
+std::mutex registry_lock;
+std::vector<Car> registry;
+std::atomic<bool> active{false};
+bool loaded = false;
+
+uint32_t TagAt(uint32_t data) {
+    if (!safe_mem::CanAccess(data, kStride) || kernel::R16(data + kTag) != kMagic ||
+        (kernel::R32(data + kModel) & 0x00ffffffu) != 0x005f7076u ||
+        !std::memchr(kernel::HostPtr(data + kModel), 0, kTag - kModel)) return 0;
+    return kernel::R32(data + kTag + 2);
+}
+
+Car Lookup(uint32_t data) {
+    const uint32_t tag = TagAt(data);
+    if (!tag) return {};
+    std::lock_guard lock(registry_lock);
+    for (const auto& car : registry) if (car->def.tag == tag) return car;
+    return {};
+}
+
+uint32_t StableId(const std::string& owner, const std::string& id) {
+    uint32_t result = 2166136261u;
+    for (unsigned char c : owner + ":" + id) result = (result ^ c) * 16777619u;
+    return result ? result : 1;
+}
+
+bool ValidText(const std::string& text, size_t limit) {
+    return !text.empty() && text.size() <= limit && text.find_first_not_of(' ') != std::string::npos &&
+           std::all_of(text.begin(), text.end(), [](unsigned char c) { return c >= 32 && c <= 126 && c != '%'; });
+}
+
+// Native arrays are fixed even though the metadata list grows dynamically.
+// Resolve against the loaded list and a matching initialized showroom record.
+uint32_t Donor(const VehicleDef& def, uint32_t table, uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto info = table + 0x28 * i;
+        if (kernel::R32(info + 8) != def.type || kernel::R32(info + 0x18) != 0) continue;
+        const auto name = safe_mem::ReadSanitizedCString(kernel::R32(info), 22);
+        auto key = name;
+        for (auto& c : key) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (!name.starts_with("vp_") || key.size() >= kTag - kModel || key == "vp_nothing" ||
+            key.starts_with("vp_dlslot") || (!def.physics.empty() && key != def.physics)) continue;
+        const auto src = kShowroom + kStride * i;
+        if (std::memcmp(kernel::HostPtr(src + kModel), name.c_str(), name.size() + 1) == 0) return i;
+    }
+    return kModels;
+}
+
+void RemoveSlot(const X86Context& caller, uint8_t* base, uint32_t index) {
+    const uint8_t current = base[kCurrent];
+    const auto selected = safe_mem::Read16(0x0053F2FE);
+    if (!base[0x0053F2FC] && selected >= index && selected < base[kCount]) {
+        kernel::W16(0x0053F2FE, selected == index ? 0 : selected - 1);
+    }
+    X86Context ctx = caller;
+    ctx.esp -= 128;
+    ctx.ecx = kProfile;
+    X86_PUSH32(index);
+    X86_PUSH32(0);
+    __imp__sub_0026BB80(ctx, base);
+    if (current != index && current < base[kCount] + 1u) base[kCurrent] = current - (index < current);
+    std::memset(base + kOwned + base[kCount] * kStride + kTag, 0, 6);
+}
+
+}  // namespace
+
+bool Register(VehicleDef def, const std::string& dir, std::string& error) {
+    for (auto& c : def.physics) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    if (def.owner.empty() || !ValidText(def.name, 48) || !ValidText(def.id, 48) ||
+        def.id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != std::string::npos) {
+        error = "invalid id or display name";
+    } else if (def.type > 4 || (!def.physics.empty() && (!ValidText(def.physics, 15) || !def.physics.starts_with("vp_")))) {
+        error = "expected a car class and optional stock vp_ model (15 characters max)";
+    } else if (!std::isfinite(def.offset_y) || std::abs(def.offset_y) > 5 ||
+               !world::ValidCarMesh(def.body_mesh, dir, def.paint_material)) {
+        error = "invalid body mesh, paint material or vertical offset";
+    } else if (def.wheels.size() > 8 || std::any_of(def.wheels.begin(), def.wheels.end(), [&](const Wheel& w) {
+        return !world::ValidCarMesh(w.mesh, dir) || !(std::abs(w.x) <= 10 && std::abs(w.y) <= 10 &&
+            std::abs(w.z) <= 10 && w.radius >= 0.05f && w.radius <= 3);
+    })) {
+        error = "invalid wheel mesh, position or radius";
+    } else {
+        def.tag = StableId(def.owner, def.id);
+        std::lock_guard lock(registry_lock);
+        if (registry.size() >= kCapacity) error = "registration limit reached";
+        else if (std::any_of(registry.begin(), registry.end(), [&](const Car& c) { return c->def.tag == def.tag; })) {
+            error = "duplicate vehicle identity";
+        } else {
+            registry.push_back(std::make_shared<Entry>(Entry{std::move(def), dir}));
+            active.store(true, std::memory_order_release);
+            return true;
+        }
+    }
+    return false;
+}
+
+void Clear() {
+    std::lock_guard lock(registry_lock);
+    loaded = false;
+    registry.clear();
+    active.store(false, std::memory_order_release);
+}
+
+void FinishLoad() {
+    std::lock_guard lock(registry_lock);
+    loaded = true;
+}
+
+bool UsesMesh(uint32_t id) {
+    std::lock_guard lock(registry_lock);
+    for (const auto& car : registry) {
+        if (car->def.body_mesh == id) return true;
+        for (const auto& wheel : car->def.wheels) if (wheel.mesh == id) return true;
+    }
+    return false;
+}
+
+void RemoveOwner(const std::string& owner) {
+    std::lock_guard lock(registry_lock);
+    std::erase_if(registry, [&](const Car& car) { return car->def.owner == owner; });
+    active.store(!registry.empty(), std::memory_order_release);
+}
+
+bool HasVehicles() { return active.load(std::memory_order_acquire); }
+bool IsRegisteredCar(uint32_t data) { return HasVehicles() && Lookup(data) != nullptr; }
+
+uint32_t GarageData(uint32_t garage) {
+    if (!safe_mem::CanAccess(garage, 0x775)) return 0;
+    const auto slot = kernel::R32(garage + 0x72C);
+    return slot < 2 ? kernel::R32(garage + 0x71C + 4 * slot) : 0;
+}
+
+void SyncGarage(const X86Context& caller, uint8_t* base) {
+    if (!base || !safe_mem::CanAccess(kCount, 4 + kCapacity * kStride) ||
+        !base[kCount] || base[kCount] > kCapacity || base[kCurrent] >= base[kCount] ||
+        caller.esp < 8192 || !safe_mem::CanAccess(caller.esp - 8192, 8192)) return;
+    const uint32_t table = safe_mem::Read32(kTable), count = safe_mem::Read16(kTable + 4);
+    if (!count || count > kModels || !safe_mem::CanAccess(table, count * 0x28) ||
+        !safe_mem::CanAccess(kShowroom, count * kStride)) return;
+    std::vector<Car> cars;
+    {
+        std::lock_guard lock(registry_lock);
+        if (!loaded) return;
+        cars = registry;
+    }
+    for (int i = base[kCount] - 1; i >= 0; --i) {
+        const auto dst = kOwned + i * kStride;
+        const auto tag = TagAt(dst);
+        if (!tag) continue;
+        const auto found = std::find_if(cars.begin(), cars.end(), [tag](const Car& c) { return c->def.tag == tag; });
+        if (found == cars.end()) {
+            if (base[kCount] > 1) RemoveSlot(caller, base, i);
+            else std::memset(base + dst + kTag, 0, 6);
+        }
+    }
+    for (const auto& car : cars) {
+        const auto& def = car->def;
+        const auto donor = Donor(def, table, count);
+        if (donor == kModels) {
+            WriteModLog(car->dir, logx::Level::Warn, def.id + ": no matching stock physics model");
+            continue;
+        }
+        uint32_t i = 0;
+        while (i < base[kCount] && TagAt(kOwned + i * kStride) != def.tag) ++i;
+        if (i == kCapacity) {
+            WriteModLog(car->dir, logx::Level::Warn, def.id + ": garage full (30 cars)");
+            continue;
+        }
+        const auto src = kShowroom + donor * kStride, dst = kOwned + i * kStride;
+        if (i < base[kCount] && !std::strcmp(reinterpret_cast<const char*>(base + src + kModel),
+                                             reinterpret_cast<const char*>(base + dst + kModel))) {
+            kernel::W32(dst + 4, donor);
+            continue;
+        }
+        const bool replacing = i < base[kCount];
+        std::array<uint8_t, 5> paint{};
+        if (replacing) std::memcpy(paint.data(), base + dst + 0x3F, paint.size());
+        X86Context ctx = caller;
+        ctx.esp -= 128;
+        ctx.ecx = dst;
+        X86_PUSH32(src);
+        X86_PUSH32(0);
+        __imp__sub_00271E20(ctx, base);
+        kernel::W32(dst + 4, donor);
+        base[dst + 0xE2] = 1;
+        kernel::W16(dst + kTag, kMagic);
+        kernel::W32(dst + kTag + 2, def.tag);
+        std::memset(base + dst + kNickname, 0, 13);
+        def.name.copy(reinterpret_cast<char*>(base + dst + kNickname), 12);
+        if (replacing) std::memcpy(base + dst + 0x3F, paint.data(), paint.size());
+        else ++base[kCount];
+        WriteModLog(car->dir, logx::Level::Info, def.id + ": garage slot " + std::to_string(i + 1) +
+                    ", physics " + safe_mem::ReadSanitizedCString(src + kModel, 22));
+    }
+}
+
+namespace {
+
+using RGB = std::array<float, 3>;
+
+bool ReadPaint(uint32_t data, uint32_t model, RGB& rgb) {
+    uint32_t color = safe_mem::Read32(model + 0x2E8);
+    if (!safe_mem::CanAccess(color, 0x1270)) return false;
+    const uint32_t finish = safe_mem::Read8(data + 0x3F), index = safe_mem::Read8(data + 0x40);
+    if (finish > 6) return false;
+    uint32_t entry = color + 0x1228;
+    if (index != 255) {
+        // The native paint draw normally resolves a palette entry just before drawing.
+        const auto palette = safe_mem::Read32(0x00509E1C);
+        if (!safe_mem::CanAccess(palette, 0x7C) || index >= kernel::R32(palette + 0x60 + 4 * finish)) return false;
+        const auto colors = kernel::R32(palette + 0x48 + 4 * finish);
+        if (!safe_mem::CanAccess(colors, (index + 1) * 0x48)) return false;
+        entry = colors + index * 0x48;
+    }
+    const float brightness = finish == 1 ? safe_mem::ReadF32(entry + 0x24, 1) : 1;
+    for (int k = 0; k < 3; ++k) {
+        const float value = safe_mem::ReadF32(entry + 0x2C + 4 * k) * brightness;
+        if (!std::isfinite(value)) return false;
+        rgb[k] = std::clamp(value, 0.f, 1.f);
+    }
+    return true;
+}
+
+struct Motion {
+    uint32_t vehicle = 0;
+    bool positioned = false;
+    uint32_t car = 0;
+    Matrix34 last{};
+    float travel = 0;
+    bool ready = false;
+
+    void Update(const Matrix34& frame) {
+        float advance = 0;
+        for (int k = 0; k < 3; ++k) advance += (frame[9+k] - last[9+k]) * frame[6+k];
+        if (positioned && std::abs(advance) < 15) travel += advance;
+        positioned = true;
+        last = frame;
+    }
+};
+thread_local Motion motion;
+
+Matrix34 WheelFrame(const Matrix34& frame, const Wheel& wheel, float travel, float steering) {
+    const float yaw = wheel.steer ? steering : 0;
+    const float sy = std::sin(yaw), cy = std::cos(yaw);
+    const float roll = travel / wheel.radius, sr = std::sin(roll), cr = std::cos(roll);
+    Matrix34 world;
+    for (int k = 0; k < 3; ++k) {
+        const float x = frame[k], y = frame[3+k], z = frame[6+k];
+        const float back = sy * x + cy * z;
+        world[k] = cy * x - sy * z;
+        world[3+k] = cr * y + sr * back;
+        world[6+k] = cr * back - sr * y;
+        world[9+k] = frame[9+k] + x * wheel.x + y * wheel.y + z * wheel.z;
+    }
+    return world;
+}
+
+}  // namespace
+
+bool Draw(const X86Context& ctx, uint8_t* base) {
+    const uint32_t model = ctx.ecx, pass = safe_mem::Read32(ctx.esp + 4);
+    if (!safe_mem::CanAccess(model, 0x2EC) || (pass != 0x100 && pass != 0x80 && pass != 4)) return false;
+    const auto car = safe_mem::Read32(model - 4);
+    if (!safe_mem::CanAccess(car, 0x20)) return false;
+    const auto ui = static_cast<UiContext>(Telemetry().ui_context.load(std::memory_order_relaxed));
+    const bool driving = ui == UiContext::Gameplay;
+    uint32_t data = 0;
+    if (driving) {
+        const uint32_t player = safe_mem::Read32(safe_mem::Read32(0x00558814) + 8);
+        if (safe_mem::Read32(player + 0x14) != car || cheats::IsOnlineCruiseActive() ||
+            online::IsInOnlineRaceSession() || cheats::IsNativeReplayPlaybackActive()) return false;
+        data = safe_mem::Read32(player + 0x10);
+        if (!safe_mem::CanAccess(data, kStride)) data = safe_mem::Read32(safe_mem::Read32(0x0053F2E4) + 0x120);
+    } else if (ui == UiContext::Garage) {
+        const auto garage = safe_mem::Read32(kGarage);
+        if (!safe_mem::CanAccess(garage, 0x730)) return false;
+        for (uint32_t i = 0; i < 2; ++i) {
+            if (car == kernel::R32(garage + 0x714 + 4 * i)) data = kernel::R32(garage + 0x71C + 4 * i);
+        }
+    } else return false;
+    const auto entry = Lookup(data);
+    if (!entry) return false;
+    if (entry->def.tag != motion.vehicle || car != motion.car) {
+        motion = {};
+        motion.vehicle = entry->def.tag;
+        motion.car = car;
+    }
+    if (pass != 0x100) return motion.ready;
+    motion.ready = false;
+    const auto inst = safe_mem::Read32(car + 0x1C);
+    if (!safe_mem::CanAccess(inst, 0x40)) return false;
+    Matrix34 frame;
+    std::memcpy(frame.data(), base + inst + 0x10, sizeof(frame));
+    if (!std::all_of(frame.begin(), frame.end(), [](float f) { return std::isfinite(f); })) return false;
+    for (int i = 0; i < 9; i += 3) {
+        const float norm = frame[i]*frame[i] + frame[i+1]*frame[i+1] + frame[i+2]*frame[i+2];
+        if (norm < 0.98f || norm > 1.02f) return false;
+    }
+    const auto& def = entry->def;
+    if (driving) motion.Update(frame);
+    else motion.positioned = false;
+    const auto steer = driving ? std::clamp(Telemetry().steer_axis.load(), -1.f, 1.f) * -0.55f : 0.f;
+    const vehicle::CarScale scaling{frame, driving ? vehicle::GetScale() : Scale3{}};
+    for (int k = 0; k < 3; ++k) frame[9+k] += def.offset_y * frame[3+k];
+    std::vector<world::CarPart> parts;
+    parts.reserve(1 + def.wheels.size());
+    parts.push_back({def.body_mesh, frame});
+    if (def.paint_material >= 0 && ReadPaint(data, model, parts.front().paint)) {
+        parts.front().paint_material = def.paint_material;
+    }
+    for (const auto& wheel : def.wheels) {
+        parts.push_back({wheel.mesh, WheelFrame(frame, wheel, driving ? motion.travel : 0.f, steer)});
+    }
+    for (auto& part : parts) if (!scaling.Transform(part.matrix)) return false;
+    motion.ready = world::DrawCarParts(ctx, base, parts);
+    return motion.ready;
+}
+
+namespace {
+
+constexpr uint32_t kDisabled = 0x004582F8;  // Native SWF status string "5".
+
+uint32_t OwnedAt(uint32_t index) {
+    if (index >= kCapacity || index >= safe_mem::Read8(kCount)) return 0;
+    return kOwned + kStride * index;
+}
+
+bool GarageMovie(uint32_t garage, uint32_t movie) {
+    return movie && safe_mem::CanAccess(garage, 0x775) && kernel::R32(garage + 0x18) == movie;
+}
+
+// Root entries in the paint movie can vary by model. Read the name at the
+// same index as the status, so a vehicle with a different order stays safe.
+bool IsChoice(const X86Context& caller, uint8_t* base, uint32_t names, uint32_t index, const char* expected) {
+    if (index >= 128 || caller.esp < 0x1100 || !safe_mem::CanAccess(caller.esp - 0x1100, 0x1100)) return false;
+    X86Context ctx = caller;
+    const auto result = (ctx.esp - 128) & ~15u;
+    ctx.esp = result;
+    kernel::W32(result, 0);
+    kernel::W32(result + 4, 7);
+    X86_PUSH32(result);
+    X86_PUSH32(index);
+    X86_PUSH32(names);
+    X86_PUSH32(0);
+    __imp__sub_00139650(ctx, base);
+    return (ctx.eax & 255) && safe_mem::ReadSanitizedCString(kernel::R32(result), 40) == expected;
+}
+
+bool SuppressChoice(const X86Context& ctx, uint8_t* base) {
+    if (!HasVehicles()) return false;
+    const auto garage = safe_mem::Read32(kGarage);
+    if (!GarageMovie(garage, ctx.ecx)) return false;
+    const auto key = safe_mem::ReadSanitizedCString(safe_mem::Read32(ctx.esp + 4), 48);
+    if (key != "ShopStatus" && key != "UpgradeTypesStatus" && key != "PaintTypeStatus") return false;
+    const auto car = Lookup(GarageData(garage));
+    if (!car) return false;
+    const auto index = safe_mem::Read32(ctx.esp + 8);
+    if (key == "ShopStatus") return car->def.paint_material < 0 || index != 1;
+    if (base[garage + 0x774] != 2) return false;
+    if (key == "UpgradeTypesStatus") return !IsChoice(ctx, base, 0x0045967C, index, "Paint");
+    return !IsChoice(ctx, base, 0x004591A8, index, "Gloss");
+}
+
+bool BlockEdit(uint32_t garage) {
+    if (!HasVehicles()) return false;
+    const auto car = Lookup(GarageData(garage));
+    if (!car) return false;
+    const auto shop = safe_mem::Read8(garage + 0x774);
+    if (shop == 5) return false;
+    if (shop != 2 || car->def.paint_material < 0) return true;
+    const auto depth = kernel::R32(garage + 0x448);
+    if (depth > 6) return true;
+    // Before a submenu opens its selected name is available, but its id is not.
+    const auto first = safe_mem::ReadSanitizedCString(garage + 0x1C8, 40);
+    if (first != "Paint" && first != "Gloss") return true;
+    if (first == "Paint" && depth > 0) {
+        const auto finish = safe_mem::ReadSanitizedCString(garage + 0x1F0, 40);
+        if (finish != "Gloss" && finish != "custom") return true;
+    }
+    return false;
+}
+
+bool BlockRequest(const X86Context& ctx) {
+    const uint32_t pc = safe_mem::Read32(ctx.esp);
+    if (pc != 0x14E341 && pc != 0x14E417 && pc != 0x14E46D && pc != 0x14E4B7 &&
+        pc != 0x14EBD9 && pc != 0x1533C9 && pc != 0x153400) return false;
+    const auto garage = safe_mem::Read32(kGarage);
+    if (!GarageMovie(garage, ctx.ecx)) return false;
+    const auto data = GarageData(garage);
+    if (pc == 0x14EBD9) {
+        if (kernel::R32(garage + 0x1B0) != 0x56) return false;
+        const auto car = Lookup(data);
+        return car && (car->def.paint_material < 0 || kernel::R32(garage + 0x490) != 2 ||
+                       kernel::R32(garage + 0x1B4) != 0x5A);
+    }
+    if (pc == 0x1533C9 || pc == 0x153400) return BlockEdit(garage);
+    const auto target = OwnedAt(kernel::R32(garage + 0x490) - 1);
+    const auto current = OwnedAt(safe_mem::Read8(garage + 0x731));
+    if (TagAt(data) || TagAt(target) || TagAt(current)) return true;
+    if (pc == 0x14E341) return safe_mem::Read8(kCount) >= kCapacity;
+    return false;
+}
+
+}  // namespace
+
+bool IgnoreOwnershipComparison(uint32_t name) {
+    if (name < kOwned + kModel || name >= kShowroom || (name - kOwned - kModel) % kStride) return false;
+    return TagAt(name - kModel) != 0;
+}
+
+}  // namespace game::mods::cars
+
+// Only these two comparisons consume the result as equality, never as an
+// array index. A stock purchase must still succeed when a mod uses its model.
+X86_FUNC(sub_00270AE0) {
+    const auto pc = X86_MEM32(ctx.esp);
+    if ((pc == 0x142A91 || pc == 0x14390C) && game::mods::cars::TagAt(ctx.ecx)) {
+        ctx.eax = ~0u;
+        ctx.esp += 4;
+        return;
+    }
+    __imp__sub_00270AE0(ctx, base);
+}
+
+// A custom paint purchase normally sets an unlock bit and the donor's resale
+// price. The native per-car paint coordinates have already been applied here.
+X86_FUNC(sub_00273300) {
+    using namespace game::mods::cars;
+    if (X86_MEM32(ctx.esp) == 0x14BBB7 && TagAt(GarageData(game::safe_mem::Read32(kGarage)))) {
+        ctx.eax = 1;
+        ctx.esp += 16;
+        return;
+    }
+    __imp__sub_00273300(ctx, base);
+}
+
+X86_FUNC(sub_00139520) {
+    using namespace game::mods::cars;
+    const auto pc = X86_MEM32(ctx.esp);
+    if ((pc == 0x14398B || pc == 0x1439AA) && TagAt(GarageData(game::safe_mem::Read32(kGarage)))) {
+        kernel::W32(ctx.esp + 8, 0);
+    }
+    __imp__sub_00139520(ctx, base);
+}
+
+// The garage's Names field is a display string. Keep the model key in
+// Profilename for native logo and class lookups. The SWF setter copies text.
+X86_FUNC(sub_001395E0) {
+    using namespace game::mods::cars;
+    const auto pc = X86_MEM32(ctx.esp);
+    if ((pc == 0x14DDED || pc == 0x14E674) && HasVehicles()) {
+        const auto nickname = X86_MEM32(ctx.esp + 8);
+        const auto offset = nickname - kOwned - kNickname;
+        if (offset < kCapacity * kStride && offset % kStride == 0) {
+            auto car = Lookup(OwnedAt(offset / kStride));
+            if (car && ctx.esp > 0x1100 && game::safe_mem::CanAccess(ctx.esp - 0x1100, 0x1100)) {
+                const auto sp = ctx.esp;
+                const auto name = sp - 64;
+                std::memcpy(base + name, car->def.name.c_str(), car->def.name.size() + 1);
+                ctx.esp = sp - 80;
+                kernel::W32(ctx.esp, pc);
+                kernel::W32(ctx.esp + 4, kernel::R32(sp + 4));
+                kernel::W32(ctx.esp + 8, name);
+                __imp__sub_001395E0(ctx, base);
+                ctx.esp = sp + 12;
+                return;
+            }
+        }
+    }
+    __imp__sub_001395E0(ctx, base);
+}
+
+X86_FUNC(sub_00139540) {
+    using namespace game::mods::cars;
+    if (SuppressChoice(ctx, base)) kernel::W32(ctx.esp + 12, kDisabled);
+    __imp__sub_00139540(ctx, base);
+}
+
+X86_FUNC(sub_00139590) {
+    if (game::mods::cars::SuppressChoice(ctx, base)) kernel::W32(ctx.esp + 12, 5);
+    __imp__sub_00139590(ctx, base);
+}
+
+X86_FUNC(sub_00139690) {
+    const auto pc = game::safe_mem::Read32(ctx.esp);
+    if ((pc < 0x14E341 || pc > 0x14EBD9) && pc != 0x1533C9 && pc != 0x153400) {
+        __imp__sub_00139690(ctx, base);
+        return;
+    }
+    const auto caller = ctx;
+    // The getter uses its argument slot as an output buffer at 1396A0.
+    const auto key = game::safe_mem::Read32(caller.esp + 4);
+    __imp__sub_00139690(ctx, base);
+    if (ctx.eax != 1 || !game::mods::cars::BlockRequest(caller)) return;
+    ctx.eax = 0;
+    if (caller.esp < 0x1100 || !game::safe_mem::CanAccess(caller.esp - 0x1100, 0x1100)) return;
+    X86Context clear = caller;
+    clear.esp -= 140;
+    kernel::W32(clear.esp, 0);
+    kernel::W32(clear.esp + 4, key);
+    kernel::W32(clear.esp + 8, 0);
+    __imp__sub_00139520(clear, base);
+}
+
+X86_FUNC(sub_0014D4F0) {
+    if (game::mods::cars::BlockEdit(ctx.ecx)) { ctx.esp += 4; return; }
+    __imp__sub_0014D4F0(ctx, base);
+}
+
+X86_FUNC(sub_001519D0) {
+    if (game::mods::cars::BlockEdit(ctx.ecx)) { ctx.esp += 4; return; }
+    __imp__sub_001519D0(ctx, base);
+}
+
+X86_FUNC(sub_0014B9C0) {
+    if (game::mods::cars::BlockEdit(ctx.ecx)) { ctx.esp += 4; return; }
+    __imp__sub_0014B9C0(ctx, base);
+}
+
+X86_FUNC(sub_00150DE0) {
+    game::mods::cars::SyncGarage(ctx, base);
+    __imp__sub_00150DE0(ctx, base);
+}
+
+X86_FUNC(sub_0026CBB0) {
+    const auto profile = ctx.ecx;
+    __imp__sub_0026CBB0(ctx, base);
+    if (profile == game::mods::cars::kProfile) game::mods::cars::SyncGarage(ctx, base);
+}
+
+X86_FUNC(sub_00270AC0) {
+    const auto dst = ctx.ecx;
+    const auto old = game::mods::cars::TagAt(dst);
+    __imp__sub_00270AC0(ctx, base);
+    if (old && old == game::mods::cars::TagAt(dst)) {
+        std::memset(base + dst + game::mods::cars::kTag, 0, 6);
+    }
+}
+
+// Native sale iterates backwards deleting every profile with the sold model name.
+X86_FUNC(sub_0026BB80) {
+    using namespace game::mods::cars;
+    const auto index = game::safe_mem::Read32(ctx.esp + 4, ~0u);
+    if (ctx.ecx == kProfile && game::safe_mem::Read32(ctx.esp) == 0x14E5EE && index < kCapacity &&
+        TagAt(kOwned + kStride * index)) {
+        ctx.esp += 8;
+        return;
+    }
+    __imp__sub_0026BB80(ctx, base);
+}

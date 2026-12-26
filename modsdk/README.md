@@ -143,7 +143,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.6"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.7"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -187,6 +187,44 @@ Events:
 | `mc3.ui.collectible_splash(count_or_text, total?)` | `boolean` | Triggers MC3's native `hudSplashManager` collectible splash (pass `(count, total)` for localized format, or a custom message). |
 
 ---
+
+### Add a garage car (`mc3.car.register_vehicle`, SDK 0.1.7)
+
+Load the meshes from your own mod folder in `main.lua`. Call `register_vehicle` once per car. The example reuses one centered wheel mesh at four axle positions. You can also include fixed wheels in the body and omit `wheels`.
+
+```lua
+local body = assert(mc3.world.load_mesh("models/body.mesh"))
+local wheel = assert(mc3.world.load_mesh("models/wheel.mesh"))
+local ok, reason = mc3.car.register_vehicle({
+    id = "roadster",
+    name = "Club Roadster",
+    class = "Exotic",
+    body_mesh = body,
+    customization = "color",
+    paint_material = 0,
+    wheels = {
+        { mesh = wheel, x = -0.7, y = 0.34, z = -1.2, radius = 0.34, steer = true },
+        { mesh = wheel, x =  0.7, y = 0.34, z = -1.2, radius = 0.34, steer = true },
+        { mesh = wheel, x = -0.7, y = 0.34, z =  1.2, radius = 0.34 },
+        { mesh = wheel, x =  0.7, y = 0.34, z =  1.2, radius = 0.34 },
+    },
+})
+if not ok then mc3.error(reason) end
+```
+
+`true` confirms registration. `nil, reason` reports a bad definition, duplicate identity, invalid mesh handle or registration limit. The loader resolves the following fields:
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `name` | Keep the folder name and `id` stable across updates. IDs allow 1–48 ASCII letters, digits, dots, underscores and hyphens. Use 1–48 printable ASCII characters for `name`, excluding `%`. The save nickname holds the first 12 characters. |
+| `class`, `physics` | Choose `Tuner`, `Luxury`, `Exotic`, `SUV` or `Muscle`. The first eligible stock car of that class supplies handling, performance, collision shape and native effects. To pick a specific model, set `physics` to its stock `vp_` key (up to 15 characters). |
+| `body_mesh`, `offset_y` | Pass a mesh handle loaded by this mod. Use meters, X across, Y up and negative Z forward. Optional `offset_y` moves the body and wheels together by up to 5 meters in either direction. |
+| `wheels` | Up to eight entries. Center each mesh on its axle. Give its local `x`, `y`, `z` within ±10 meters and `radius` from 0.05 to 3 meters. Set `steer = true` on the steering axle. Wheel rotation follows vehicle travel. |
+| `customization`, `paint_material` | Default `"none"` disables shops. For body color only, use `"color"` and the zero-based material index from the body mesh. Use ASCII 1.10 meshes for multiple materials (up to 32). |
+
+Enable the mod, restart and open the garage on a profile that owns at least one car. Select the added car from the owned list and exit to drive. Each car uses one of the 30 native slots. A full garage or missing physics model leaves the car pending. Check `mods/<folder>.log` and reenter the garage after freeing space. Up to 30 definitions can register across all mods.
+
+The save stores a valid stock model and a marker after its name. Saving through the game preserves paint. Disabling or removing a mod clears its marked slots on profile load or garage entry. A sole remaining car falls back to its stock model. Sale, duplication, deletion and renaming are blocked for mod cars. Back up a profile before testing new car mods. Custom geometry is local to the garage and offline driving; online play, replays and failed mesh builds use stock rendering.
 
 ### Vehicles, Bikes & Gameplay Multipliers (`mc3.car`)
 

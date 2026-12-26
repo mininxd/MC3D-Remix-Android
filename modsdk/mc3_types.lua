@@ -117,6 +117,32 @@ function mc3.ui.collectible_splash(count_or_text, total) end
 ---@class mc3.car
 mc3.car = {}
 
+---@class mc3.Wheel
+---@field mesh integer Wheel mesh centered at its axle.
+---@field x number Local position in meters.
+---@field y number
+---@field z number
+---@field radius number Rolling radius in meters.
+---@field steer? boolean
+
+---@class mc3.Vehicle
+---@field id string Unique within the mod folder.
+---@field name string Garage label, up to 48 printable ASCII characters.
+---@field class 'Tuner'|'Luxury'|'Exotic'|'SUV'|'Muscle'
+---@field physics? string Stock model key from the same class.
+---@field body_mesh integer Handle returned by mc3.world.load_mesh.
+---@field offset_y? number Vertical offset of the entire car in meters.
+---@field wheels? mc3.Wheel[] Up to eight wheel attachments.
+---@field customization? 'color'|'none'
+---@field paint_material? integer Zero-based body material for customization='color'.
+
+---Register a garage car during mod load. The game resolves physics on garage entry.
+---@param vehicle mc3.Vehicle
+---@return true|nil ok
+---@return string|nil error
+function mc3.car.register_vehicle(vehicle) end
+
+
 --- Reads the latest mapped Weight Transfer input during tick.
 ---@return boolean
 function mc3.car.weight_transfer_held() end
@@ -355,7 +381,7 @@ function mc3.mem.write_f32(va, val) end
 ---| '"race_start"'
 
 ---@class mc3
----@field version string SDK version string (e.g. "0.1.6").
+---@field version string SDK version string (e.g. "0.1.7").
 mc3 = {}
 
 --- Logs an informational message tagged with the mod's folder name.

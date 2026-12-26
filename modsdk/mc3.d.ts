@@ -6,7 +6,7 @@
  */
 
 declare namespace mc3 {
-  /** SDK runtime version string ("0.1.6"). */
+  /** SDK runtime version string ("0.1.7"). */
   const version: string;
 
   /** Log an informational message tagged with this mod's folder name. */
@@ -95,6 +95,29 @@ declare namespace mc3 {
   }
 
   namespace car {
+    interface Wheel {
+      mesh: number;
+      x: number;
+      y: number;
+      z: number;
+      radius: number;
+      steer?: boolean;
+    }
+
+    type Vehicle = {
+      id: string;
+      name: string;
+      class: "Tuner" | "Luxury" | "Exotic" | "SUV" | "Muscle";
+      physics?: string;
+      body_mesh: number;
+      offset_y?: number;
+      wheels?: Wheel[];
+    } & ({ customization: "color"; paint_material: number } |
+         { customization?: "none"; paint_material?: never });
+
+    /** Register an owned garage car during mod load. Mesh handles belong to this mod. */
+    function register_vehicle(vehicle: Vehicle): LuaMultiReturn<[true | undefined, string | undefined]>;
+
     function weight_transfer_held(): boolean;
     /** SDK 1.3: steer for a spin or lean for a flip while holding Weight Transfer. */
     function control_air_rotation(scale: number, minimumDps?: number): "spin" | "flip" | undefined;

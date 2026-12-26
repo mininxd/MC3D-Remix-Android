@@ -4,10 +4,30 @@ cd "$(dirname "$0")/../.."
 sdk=${SDK:-../XboxXBE-Recomp}
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+# Exercise the same record and profile assignments used by the game.
+python3 - "$out/guest.cpp" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+
+source = Path('generated/game/x86_recomp.36.cpp').read_text()
+pending = {'00271E20', '0026BD10', '00272010'}
+seen = set()
+with open(sys.argv[1], 'w') as out:
+    print('#include "x86_recomp_shared.h"', file=out)
+    while pending:
+        addr = pending.pop()
+        seen.add(addr)
+        start = source.index('X86_FUNC(__imp__sub_' + addr + ')')
+        end = source.index('X86_WEAK_FUNC(sub_' + addr, start)
+        body = source[start:source.index('\n', end)]
+        print(body, file=out)
+        pending.update(set(re.findall(r'\bsub_(\w+)\(ctx, base\)', body)) - seen)
+PYTHON
 # Link only the host portions of mod_world. The draw test supplies guest memory and matrix submissions.
 "${CXX:-c++}" -std=c++20 -O1 -DMC3DR_MOD_HOST_TEST -ffunction-sections -fdata-sections \
     -Inative/compat -I"$sdk/harness/compat" -Inative -Isrc -I"$sdk/runtime" -Igenerated/game \
-    -include native/compat/crt.h $(pkg-config --cflags lua5.4) modsdk/tests/sdk_preview.cpp \
-    src/game/mod_{log,scale,sdk,world,lua,lua_car,lua_ui,lua_memory}.cpp \
+    -include native/compat/crt.h $(pkg-config --cflags lua5.4) modsdk/tests/sdk_preview.cpp "$out/guest.cpp" \
+    src/game/mod_{log,cars,scale,sdk,world,lua,lua_car,lua_ui,lua_memory}.cpp \
     -Wl,--gc-sections -pthread $(pkg-config --libs lua5.4) -o "$out/sdk_preview"
 timeout 20 "$out/sdk_preview" "$@"

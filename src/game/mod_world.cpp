@@ -1,4 +1,5 @@
 #include "game/mod_world.h"
+#include "game/mod_cars.h"
 
 #include <algorithm>
 #include <array>
@@ -940,14 +941,15 @@ bool RemoveMesh(uint32_t inst_id) {
     return false;
 }
 
-void ClearAll() {
+void ClearAll(bool preserve_cars) {
     std::lock_guard<std::mutex> lk(g_mu);
-    for (auto& [id, m] : g_meshes) {
-        if (m.guest_model_va) g_pending_free_models.push_back(m.guest_model_va);
-    }
+    std::erase_if(g_meshes, [preserve_cars](const auto& pair) {
+        if (preserve_cars && cars::UsesMesh(pair.first)) return false;
+        if (pair.second.guest_model_va) g_pending_free_models.push_back(pair.second.guest_model_va);
+        return true;
+    });
     g_instances.clear();
-    g_meshes.clear();
-    g_path_to_id.clear();
+    std::erase_if(g_path_to_id, [](const auto& pair) { return !g_meshes.contains(pair.second); });
     g_visible_count.store(0, std::memory_order_relaxed);
 }
 
@@ -1004,7 +1006,15 @@ bool SpawnCollectibleParticles(X86Context& ctx, uint8_t* base,
     return true;
 }
 
-void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
+bool ValidCarMesh(uint32_t id, const std::string& dir, int material) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto it = g_meshes.find(id);
+    return it != g_meshes.end() && it->second.mod_dir == dir &&
+           it->second.materials.size() <= kMaxBuckets && material >= -1 &&
+           material < static_cast<int>(it->second.materials.size());
+}
+
+static bool RenderMeshes(X86Context& ctx, uint8_t* base, const std::vector<CarPart>* car) {
     // Drain pending guest model destructors on the render thread even if no visible instances exist.
     std::vector<uint32_t> to_free;
     std::vector<MeshInstance> active_insts;
@@ -1025,38 +1035,41 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
         std::lock_guard<std::mutex> lk(g_mu);
         to_free.swap(g_pending_free_models);
 
-        if (g_instances.empty() && to_free.empty()) return;
-
-        const auto ui_ctx = static_cast<game::UiContext>(
-            game::Telemetry().ui_context.load(std::memory_order_relaxed));
-        if (ui_ctx != game::UiContext::Gameplay ||
-            game::aspect_fix::ShouldSkipWorldForCityMap()) {
-            // Only drain frees below; skip drawing outside active driving view.
-        } else {
-            const uint32_t rs_ptr = game::safe_mem::Read32(kCityIdPtrGlobal, 0u);
-            const int32_t cur_city = (rs_ptr && game::safe_mem::CanAccess(rs_ptr, 4u))
-                                         ? static_cast<int32_t>(game::safe_mem::Read32(rs_ptr, 0u))
-                                         : -1;
-            for (const auto& inst : g_instances) {
-                if (!inst.visible) continue;
-                if (inst.city_id >= 0 && cur_city >= 0 && inst.city_id != cur_city) continue;
+        if (car) {
+            for (const auto& part : *car) {
+                MeshInstance inst;
+                inst.mesh_id = part.mesh_id;
                 active_insts.push_back(inst);
-                auto mit = g_meshes.find(inst.mesh_id);
-                if (mit != g_meshes.end()) {
-                    if (!mit->second.guest_attempted) {
-                        mit->second.guest_attempted = true;
-                        to_build.push_back({mit->second.id, mit->second.virtual_rel_path, mit->second.host_mesh_path,
-                                            mit->second.mod_dir});
-                    } else if (mit->second.guest_ok && mit->second.guest_model_va) {
-                        ready_meshes.emplace(mit->second.id, ReadyMesh{mit->second.guest_model_va, mit->second.materials});
-                    }
-                }
+            }
+        } else if (!g_instances.empty() &&
+                   static_cast<UiContext>(Telemetry().ui_context.load()) == UiContext::Gameplay &&
+                   !aspect_fix::ShouldSkipWorldForCityMap()) {
+            const auto city = static_cast<int32_t>(safe_mem::Read32(safe_mem::Read32(kCityIdPtrGlobal), ~0u));
+            for (const auto& inst : g_instances) {
+                if (inst.visible && (inst.city_id < 0 || city < 0 || inst.city_id == city)) active_insts.push_back(inst);
+            }
+        }
+        for (const auto& inst : active_insts) {
+            auto it = g_meshes.find(inst.mesh_id);
+            if (it == g_meshes.end()) continue;
+            auto& mesh = it->second;
+            if (!mesh.guest_attempted) {
+                mesh.guest_attempted = true;
+                to_build.push_back({mesh.id, mesh.virtual_rel_path, mesh.host_mesh_path, mesh.mod_dir});
+            } else if (mesh.guest_ok && mesh.guest_model_va) {
+                ready_meshes.try_emplace(mesh.id, ReadyMesh{mesh.guest_model_va, mesh.materials});
             }
         }
     }
 
-    if (to_free.empty() && active_insts.empty()) return;
+    if (to_free.empty() && active_insts.empty()) return false;
 
+    Matrix34 saved_pipeline{};
+    std::array<float, 16> saved_device{};
+    if (car) {
+        std::memcpy(saved_pipeline.data(), base + 0x00507BB0u, sizeof(saved_pipeline));
+        std::memcpy(saved_device.data(), base + 0x005597D8u, sizeof(saved_device));
+    }
     const uint32_t saved_ebx = ctx.ebx;
     const uint32_t saved_esi = ctx.esi;
     const uint32_t saved_edi = ctx.edi;
@@ -1071,7 +1084,7 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
         ctx.esi = saved_esi;
         ctx.edi = saved_edi;
         ctx.ebp = saved_ebp;
-        return;
+        return false;
     }
 
     if (!EnsureGuestRendererCtx(ctx, base)) {
@@ -1088,7 +1101,7 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
         ctx.esi = saved_esi;
         ctx.edi = saved_edi;
         ctx.ebp = saved_ebp;
-        return;
+        return false;
     }
 
     if (!to_build.empty()) {
@@ -1108,12 +1121,14 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
         }
     }
 
-    if (ready_meshes.empty()) {
+    if (ready_meshes.empty() || (car && std::any_of(car->begin(), car->end(), [&](const CarPart& part) {
+            return ready_meshes.find(part.mesh_id) == ready_meshes.end();
+        }))) {
         ctx.ebx = saved_ebx;
         ctx.esi = saved_esi;
         ctx.edi = saved_edi;
         ctx.ebp = saved_ebp;
-        return;
+        return false;
     }
 
     // Snapshot host & guest D3D render states so world/HUD after sub_0021E110 are untouched.
@@ -1196,7 +1211,9 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
         10000.0f);
 
     static bool s_logged_first_draw = false;
-    for (const auto& inst : active_insts) {
+    for (size_t i = 0; i < active_insts.size(); ++i) {
+        const auto& inst = active_insts[i];
+        const CarPart* part = car ? &(*car)[i] : nullptr;
         auto rit = ready_meshes.find(inst.mesh_id);
         if (rit == ready_meshes.end()) continue;
         const uint32_t model_va = rit->second.model_va;
@@ -1212,7 +1229,7 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
         const float bob = (inst.bob_amp > 0.0f)
                               ? (std::sin(time_sec * 2.6f + inst.x * 0.13f + inst.z * 0.17f) * inst.bob_amp)
                               : 0.0f;
-        const auto world = inst.scale.World(angle, inst.x, inst.y + bob, inst.z);
+        const auto world = part ? part->matrix : inst.scale.World(angle, inst.x, inst.y + bob, inst.z);
         std::memcpy(kernel::HostPtr(g_guest.world_mtx_va), world.data(), sizeof(world));
         ctx.esp -= 4u;
         kernel::W32(ctx.esp, g_guest.world_mtx_va);
@@ -1221,12 +1238,18 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
         sub_000E32A0(ctx, base);
         ctx.esp += 4u;  // cdecl
 
-        const float pulse = 0.92f + 0.08f * std::sin(time_sec * 3.5f);
+        const float pulse = part ? 1.0f : 0.92f + 0.08f * std::sin(time_sec * 3.5f);
         const uint32_t num_buckets = std::min<uint32_t>(
             static_cast<uint32_t>(std::max<size_t>(1, mats.size())), kMaxBuckets);
 
         for (uint32_t b = 0; b < num_buckets; ++b) {
-            const MaterialDef& m = (b < mats.size()) ? mats[b] : MaterialDef{};
+            MaterialDef m = (b < mats.size()) ? mats[b] : MaterialDef{};
+            if (part && static_cast<int>(b) == part->paint_material) {
+                for (int c = 0; c < 3; ++c) {
+                    m.kd[c] = part->paint[c];
+                    m.ka[c] = part->paint[c] * 0.3f;
+                }
+            }
             s.material = {
                 m.kd[0] * pulse, m.kd[1] * pulse, m.kd[2] * pulse, 1.0f,  // Diffuse
                 m.ka[0] * 1.5f,  m.ka[1] * 1.5f,  m.ka[2] * 1.5f,  1.0f,  // Ambient
@@ -1248,6 +1271,16 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
         }
     }
 
+    // SetWorldMatrix also updates guest shader constants outside gpu::State.
+    if (car) {
+        std::memcpy(base + g_guest.world_mtx_va, saved_pipeline.data(), sizeof(saved_pipeline));
+        ctx.esp -= 8u;
+        kernel::W32(ctx.esp + 4u, g_guest.world_mtx_va);
+        kernel::W32(ctx.esp, kFakeRetAddr);
+        sub_000E32A0(ctx, base);
+        ctx.esp += 4u;
+        std::memcpy(base + 0x005597D8u, saved_device.data(), sizeof(saved_device));
+    }
     // Restore prior D3D8 state cleanly.
     if (safe_mem::CanAccess(0x00507BA4u, 4u)) kernel::W32(0x00507BA4u, saved_sh_bits);
     if (saved_ps) d3d_sync::LoadPixelShaderIntoState(s, saved_ps);
@@ -1284,7 +1317,22 @@ void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
     ctx.esi = saved_esi;
     ctx.edi = saved_edi;
     ctx.ebp = saved_ebp;
+    return true;
 }
+
+void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
+    RenderMeshes(ctx, base, nullptr);
+}
+
+#ifndef MC3DR_MOD_HOST_TEST
+bool DrawCarParts(const X86Context& caller, uint8_t* base, const std::vector<CarPart>& parts) {
+    if (parts.empty() || caller.esp < 0x4100u || !safe_mem::CanAccess(caller.esp - 0x4100u, 0x4100u) ||
+        !safe_mem::CanAccess(0x00507BB0u, sizeof(Matrix34)) || !safe_mem::CanAccess(0x005597D8u, 64)) return false;
+    X86Context ctx = caller;
+    ctx.esp = (ctx.esp - 128u) & ~15u;
+    return RenderMeshes(ctx, base, &parts);
+}
+#endif
 
 }  // namespace world
 }  // namespace mods

@@ -1,0 +1,39 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+struct X86Context;
+
+namespace game::mods::cars {
+
+struct Wheel {
+    uint32_t mesh = 0;
+    float x = 0, y = 0, z = 0, radius = 0;
+    bool steer = false;
+};
+
+struct VehicleDef {
+    std::string owner, id, name, physics;
+    uint32_t type = 0;
+    uint32_t body_mesh = 0;
+    int paint_material = -1;
+    float offset_y = 0;
+    std::vector<Wheel> wheels;
+    uint32_t tag = 0;
+};
+
+bool Register(VehicleDef def, const std::string& dir, std::string& error);
+void Clear();
+void FinishLoad();
+bool UsesMesh(uint32_t id);
+void RemoveOwner(const std::string& owner);
+bool HasVehicles();
+bool IsRegisteredCar(uint32_t data);
+bool IgnoreOwnershipComparison(uint32_t name);
+uint32_t GarageData(uint32_t garage);
+void SyncGarage(const X86Context& ctx, uint8_t* base);
+bool Draw(const X86Context& ctx, uint8_t* base);
+
+}  // namespace game::mods::cars
