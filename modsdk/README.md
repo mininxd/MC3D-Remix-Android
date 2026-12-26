@@ -143,7 +143,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.10"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.11"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -237,7 +237,7 @@ if not ok then mc3.error(reason) end
 | Field | Meaning |
 | --- | --- |
 | `id`, `name` | Keep the folder name and `id` stable across updates. IDs allow 1–48 ASCII letters, digits, dots, underscores and hyphens. Use 1–48 printable ASCII characters for `name`, excluding `%`. The save nickname holds the first 12 characters. |
-| `class`, `physics` | Choose `Tuner`, `Luxury`, `Exotic`, `SUV` or `Muscle`. The first eligible stock car of that class supplies handling, performance, collision shape and native effects. To pick a specific model, set `physics` to its stock `vp_` key (up to 15 characters). |
+| `class`, `physics` | Choose `Tuner`, `Luxury`, `Exotic`, `SUV` or `Muscle`. The first eligible stock car of that class supplies handling, performance and collision data. During supported offline custom rendering, the SDK suppresses its native model passes and draws the mod geometry. To pick a specific donor, set `physics` to its stock `vp_` key (up to 15 characters). |
 | `body_mesh`, `offset_y` | Pass a mesh handle loaded by this mod. Use meters, X across, Y up and negative Z forward. Optional `offset_y` moves the body and wheels together by up to 5 meters in either direction. |
 | `wheels` | Up to eight entries. Center each mesh on its axle. Give its local `x`, `y`, `z` within ±10 meters and `radius` from 0.05 to 3 meters. Set `steer = true` on the steering axle. Wheel rotation follows vehicle travel. |
 | `customization`, `paint_material` | Default `"none"` disables shops. For body color only, use `"color"` and the zero-based material index from the body mesh. Use ASCII 1.10 meshes for multiple materials (up to 32). |

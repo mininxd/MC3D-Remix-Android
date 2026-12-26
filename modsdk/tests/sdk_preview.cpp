@@ -187,7 +187,7 @@ static void check_lua() {
     std::ofstream(mods / "beta/main.lua") << "print('beta only')";
     std::ofstream(mods / "alpha/test.mesh") << "version: 1.10\nverts: 1\nv 0 0 0\n";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.10' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.11' and mc3.car.get_scale().x == 1)
         assert(mc3.car.set_scale(-1, 2, 500))
         local s = mc3.car.get_scale()
         assert(math.abs(s.x - 0.01) < 0.00001 and s.y == 2 and s.z == 100)
@@ -474,6 +474,15 @@ static void check_cars(const fs::path& external = {}) {
     if (external.empty()) draw(false);
     draw_ready = true;
     triangles = 0;
+    for (const auto pass : {0x80u, 4u, 0x200u}) {
+        kernel::W32(kStack + 4, pass);
+        render.esp = kStack;
+        const auto before = triangles;
+        vehicle::DrawCarModel(render, memory);
+        assert(render.esp == kStack + 8 && triangles == before);
+    }
+    kernel::W32(kStack + 4, 0x100);
+    render.esp = kStack;
     vehicle::DrawCarModel(render,memory);
     assert(render.esp == kStack + 8);
     if (!external.empty()) {
@@ -550,14 +559,22 @@ static void check_cars(const fs::path& external = {}) {
     constexpr uint32_t staged = 0x6B000, settings = 0x6D000;
     kernel::W32(0x53F2E4, settings);
     kernel::W32(settings + 0x120, staged);
+    memory[count + 1] = 0;
     kernel::W32(0x12010, 0);
     native_copy(staged, custom, sub_00272010);
     kernel::W32(kStack + 4, 0x100);
     assert(cars::Draw(render, memory));
-    memory[count + 1] = 0;
+    native_copy(local, custom, sub_00272010);
+    kernel::W32(0x12010, local);
+    kernel::W32(kStack + 4, 0x100);
+    assert(cars::Draw(render, memory));
+    native_copy(staged, owned, sub_00272010);
+    kernel::W32(0x12010, 0);
+    kernel::W32(kStack + 4, 0x100);
     assert(!cars::Draw(render, memory));
     memory[count + 1] = 1;
     kernel::W32(0x12010,owned);
+    kernel::W32(kStack + 4, 0x100);
     assert(cars::Draw(render,memory));
     std::ofstream(dir/".disabled") << "1";
     Reload(); sync();

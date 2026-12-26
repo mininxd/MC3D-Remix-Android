@@ -43,6 +43,7 @@ constexpr uint32_t kStride = 0x108, kCapacity = 30, kModels = 102;
 constexpr uint32_t kTable = 0x00557EB0, kModel = 0xE3, kNickname = 0xF9;
 constexpr uint32_t kGarage = 0x0050F12C;
 constexpr uint32_t kGameMode = 0x0053F2D4, kCareer = 2;
+constexpr uint32_t kRaceSettings = 0x0053F2E0, kRaceSettingsShadow = 0x0053F2E4;
 constexpr uint32_t kApp = 0x00557ED0, kPlayers = 0x00558814;
 // Assignment at 271E30 copies all 22 bytes. Keep the native name, its NUL,
 // a two-byte signature and a folder-scoped id in that same field.
@@ -98,7 +99,16 @@ uint32_t OwnedAt(uint32_t index) {
 }
 
 Car DrivingEntry(uint32_t& data) {
+    if (auto entry = Lookup(data)) return entry;
     if (safe_mem::Read32(kGameMode) != kCareer) return {};
+    for (const auto address : {kRaceSettings, kRaceSettingsShadow}) {
+        const auto settings = safe_mem::Read32(address);
+        const auto staged = safe_mem::Read32(settings + 0x120);
+        if (auto entry = Lookup(staged)) {
+            data = staged;
+            return entry;
+        }
+    }
     const auto selected = OwnedAt(safe_mem::Read8(kCurrent, 0xff));
     auto entry = Lookup(selected);
     if (!entry) return {};
@@ -392,7 +402,6 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
                    ", data_tag=" + std::to_string(TagAt(runtime));
         });
     }
-    if (pass != 0x100 && pass != 0x80 && pass != 4) return false;
     const bool driving = scene == 2;
     uint32_t data = 0;
     Car entry;
@@ -428,12 +437,16 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
     if (driving) TraceDraw(64, entry->dir, [&] {
         return "local vehicle resolved to mod " + entry->def.id + " (" + std::to_string(entry->number) + ")";
     });
+    // Once a car is identified as a mod vehicle, no native pass may draw the
+    // donor model. The custom mesh is submitted only in the main pass below;
+    // this also blocks native glass, lamps and LOD parts when their pass runs
+    // before the main pass or uses a different flag.
+    if (pass != 0x100) return true;
     if (entry->def.tag != motion.vehicle || car != motion.car) {
         motion = {};
         motion.vehicle = entry->def.tag;
         motion.car = car;
     }
-    if (pass != 0x100) return motion.ready;
     motion.ready = false;
     Matrix34 frame;
     // The model update copies the vehicle pose to this field at 0xFEFB2.
