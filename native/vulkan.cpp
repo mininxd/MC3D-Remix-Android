@@ -657,7 +657,7 @@ float4 psmain(O i) : SV_Target {
     float3 b1 = half_a.SampleLevel(ls, uv + float2( off.x, -off.y), 0).rgb;
     float3 b2 = half_a.SampleLevel(ls, uv + float2(-off.x,  off.y), 0).rgb;
     float3 b3 = half_a.SampleLevel(ls, uv + float2( off.x,  off.y), 0).rgb;
-    float3 bloom_src = max((b0 + b1 + b2 + b3) * 0.25 - 0.52, 0.0);
+    float3 bloom_src = max((b0 + b1 + b2 + b3) * 0.25 - 0.70, 0.0);
     float lin_d = 1.0 / max(1.0 - cur.a, 0.0005);
     float haze_w = smoothstep(8.0, 65.0, lin_d) * 0.24 * opts.z;
 
