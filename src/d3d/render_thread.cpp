@@ -21,6 +21,7 @@
 #include "core/diag.h"
 #include "core/log.h"
 #include "d3d/gpu_frame.h"
+#include "game/cheats_hook.h"
 #include "game/object_logger.h"
 #include "game/city_detail.h"
 #include "gpu/backend.h"
@@ -159,6 +160,14 @@ public:
 
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
         if (skip_frame_) return;
+        // Car body passes are rendered once into the reduced-size glow target
+        // and once into the main scene. Drop only the reduced copy so paint
+        // cannot bloom while the car itself remains visible.
+        if (game::cheats::IsCarBodyBloomPass()) {
+            uint32_t w = 0u, h = 0u;
+            SurfaceSize(s.rt, w, h);
+            if (w < 640u && h * 2u <= 480u) return;
+        }
         const bool perf = diag::Perf();
         Clock::time_point t{};
         if (perf) t = Clock::now();

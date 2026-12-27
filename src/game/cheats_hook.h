@@ -23,6 +23,9 @@ bool BetaFeaturesActive();
 void SyncPersistedBetaCheat();
 bool IsOnlineCruiseActive();
 bool ShouldSkipOnlineRemoteGlowDraw();
+// True while a player or racer vehicle body pass is being submitted. The Vulkan
+// backend uses this to keep car paint out of the reduced-resolution bloom target.
+bool IsCarBodyBloomPass();
 void NoteCityMapRendered();
 std::string ActiveSaveName();
 std::string EffectiveOnlineNickname();

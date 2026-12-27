@@ -39,6 +39,7 @@
 #include "common/options.h"
 #include "core/log.h"
 #include "d3d/gpu_frame.h"
+#include "game/cheats_hook.h"
 #include "game/guest_mem_safe.h"
 #include "game/city_detail.h"
 #include "game/object_logger.h"
@@ -647,7 +648,7 @@ float4 psmain(O i) : SV_Target {
         // Keep normally lit foreground surfaces out of the light shafts; bright emitters still qualify.
         // Foreground pixels only contribute when they are genuinely HDR-bright.
         // A low luma cutoff makes ordinary white paint look emissive.
-        float emissive = sky_mask * max(lum - 0.20, 0.0) + max(lum - 1.05, 0.0) * 0.55;
+        float emissive = sky_mask * max(lum - 0.20, 0.0) + max(lum - 0.82, 0.0) * 0.55;
         shafts += sp.rgb * emissive * decay;
         decay *= VOL_DECAY;
         suv += delta;
@@ -660,7 +661,7 @@ float4 psmain(O i) : SV_Target {
     float3 b2 = half_a.SampleLevel(ls, uv + float2(-off.x,  off.y), 0).rgb;
     float3 b3 = half_a.SampleLevel(ls, uv + float2( off.x,  off.y), 0).rgb;
     // Keep normalized car paint out of the broad haze bloom; emissive HDR lights remain.
-    float3 bloom_src = max((b0 + b1 + b2 + b3) * 0.25 - 1.05, 0.0);
+    float3 bloom_src = max((b0 + b1 + b2 + b3) * 0.25 - 0.70, 0.0);
     float lin_d = 1.0 / max(1.0 - cur.a, 0.0005);
     float haze_w = smoothstep(8.0, 65.0, lin_d) * 0.24 * opts.z;
 
@@ -6315,6 +6316,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
     if (rt && ds && (rt->w != ds->w || rt->h != ds->h)) ds = nullptr;
     if (!rt && !ds) return;
+    // The game renders bloom into a reduced-size target before adding it to the
+    // main scene. Keep normal player/racer car body passes out of that target,
+    // while allowing the separate lamp/glow pass to render normally.
+    if (rt && rt->gw < guest_w_ && rt->gh * 2u <= guest_h_ && game::cheats::IsCarBodyBloomPass()) return;
     if (rt && LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
     const bool signed_blend =
         rt && SimpleState(s, kMBlendEnable) && IsSignedBlendOp(SimpleState(s, kMBlendOp));

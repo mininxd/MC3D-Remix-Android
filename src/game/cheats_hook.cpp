@@ -5196,6 +5196,8 @@ thread_local bool g_in_online_remote_car_draw = false;
 thread_local float g_cur_remote_draw_dist = 0.0f;
 thread_local uint32_t g_cur_remote_draw_rank = 0u;
 thread_local bool g_cur_remote_draw_disable_reflections = false;
+thread_local bool g_in_car_model_draw = false;
+thread_local uint32_t g_car_model_pass_flags = 0u;
 
 struct DynamicRemoteLodController {
     using Clock = std::chrono::steady_clock;
@@ -5751,6 +5753,13 @@ bool ShouldSkipRemoteColliderIntegrate(const OnlineExtraSlotInfo* slot) {
 bool ShouldSkipOnlineRemoteGlowDraw() {
     if (!g_in_online_remote_car_draw) return false;
     return (g_cur_remote_draw_dist >= 28.0f || g_cur_remote_draw_rank >= 3u);
+}
+
+bool IsCarBodyBloomPass() {
+    if (!g_in_car_model_draw) return false;
+    // 0x100 is the exterior/body pass and 0x80 is the cabin/driver pass.
+    // 0x04 is the game's explicit glow pass and must remain available for lamps.
+    return g_car_model_pass_flags == 0x100u || g_car_model_pass_flags == 0x80u;
 }
 
 struct ScopedDynamicRemoteCarDraw {
@@ -6617,7 +6626,13 @@ X86_FUNC(sub_000FDC60) {
         ctx.esp += 8u;  // __thiscall ret 0x04
         return;
     }
+    const bool previous_car_draw = game::cheats::g_in_car_model_draw;
+    const uint32_t previous_pass_flags = game::cheats::g_car_model_pass_flags;
+    game::cheats::g_in_car_model_draw = true;
+    game::cheats::g_car_model_pass_flags = pass_flags;
     game::mods::vehicle::DrawCarModel(ctx, base);
+    game::cheats::g_car_model_pass_flags = previous_pass_flags;
+    game::cheats::g_in_car_model_draw = previous_car_draw;
 }
 
 // mcRacerManager::Init (__thiscall void sub_001E43C0(uint32_t arg) [ret 0x04]):
