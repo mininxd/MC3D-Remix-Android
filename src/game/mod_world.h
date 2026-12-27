@@ -25,6 +25,7 @@ struct CarPart {
     Matrix34 matrix{};
     int paint_material = -1;
     std::array<float, 3> paint{};
+    float emission = -1;
 };
 
 struct MeshGroundPoint {

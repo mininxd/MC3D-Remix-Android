@@ -138,8 +138,22 @@ mc3.car = {}
 ---@field body_mesh? integer Handle returned by mc3.world.load_mesh.
 ---@field offset_y? number Vertical offset of the entire car in meters.
 ---@field wheels? mc3.Wheel[] Up to eight wheel attachments.
+---@field rider? mc3.VehicleAttachment Rider mesh or OBJ group and local position.
+---@field details? mc3.VehicleDetail[] Up to sixteen lamps or other state-driven attachments.
 ---@field customization? 'color'|'none'
 ---@field paint_material? integer Zero-based body material for customization='color'.
+
+---@class mc3.VehicleAttachment
+---@field mesh? integer Mesh handle for native-mesh vehicle definitions.
+---@field groups? string Space-separated OBJ group/object names for OBJ vehicle definitions.
+---@field x? number Local position in meters.
+---@field y? number
+---@field z? number
+
+---@class mc3.VehicleDetail: mc3.VehicleAttachment
+---@field id string Unique detail identifier, up to 32 ASCII letters, digits, dots, underscores and hyphens.
+---@field state? 'always'|'headlights'|'tail_lights'|'brake_lights'|'manual'
+---@field emission? number Emissive material intensity from 0 to 4.
 
 ---Register a garage vehicle during mod load. The game resolves physics on garage entry.
 ---@param vehicle mc3.Vehicle
@@ -150,6 +164,33 @@ function mc3.car.register_vehicle(vehicle) end
 
 ---@return integer|nil vehicle_id Selected profile car, for this session.
 function mc3.car.current_vehicle_id() end
+
+---Sets visibility for a manual detail attached to a vehicle owned by this mod.
+---@param vehicle_id string
+---@param detail_id string
+---@param enabled boolean
+---@return boolean
+function mc3.car.set_detail(vehicle_id, detail_id, enabled) end
+
+---Moves a vehicle detail attachment relative to the vehicle origin, in meters.
+---@param vehicle_id string
+---@param detail_id string
+---@param x number
+---@param y number
+---@param z number
+---@return boolean
+function mc3.car.set_detail_position(vehicle_id, detail_id, x, y, z) end
+
+---Moves the detail with id 'exhaust' relative to the vehicle origin, in meters.
+---@param vehicle_id string
+---@param x number
+---@param y number
+---@param z number
+---@return boolean
+function mc3.car.set_exhaust_position(vehicle_id, x, y, z) end
+
+---@return table|nil state `{headlights, tail_lights, brake_lights}` while driving.
+function mc3.car.get_light_state() end
 
 
 --- Reads the latest mapped Weight Transfer input during tick.

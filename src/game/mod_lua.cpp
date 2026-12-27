@@ -46,7 +46,7 @@ namespace {
 namespace fs = std::filesystem;
 using logx::Level;
 
-constexpr char kSdkVersion[] = "0.1.13";
+constexpr char kSdkVersion[] = "0.1.15";
 constexpr int kMaxInstructionsPerCall = 2000000;
 constexpr size_t kMaxButtonsTotal = 16u;
 constexpr size_t kMaxButtonsPerMod = 4u;
@@ -420,6 +420,36 @@ int LuaCurrentVehicleId(lua_State* L) {
     return 1;
 }
 
+int LuaCarSetDetail(lua_State* L) {
+    auto* ctx = GetUpvalueContext(L, 1);
+    const char* vehicle = luaL_checkstring(L, 1);
+    const char* detail = luaL_checkstring(L, 2);
+    const bool enabled = lua_toboolean(L, 3) != 0;
+    lua_pushboolean(L, ctx && cars::SetDetail(ctx->folder, vehicle, detail, enabled));
+    return 1;
+}
+
+int LuaCarSetDetailPosition(lua_State* L) {
+    auto* ctx = GetUpvalueContext(L, 1);
+    const char* vehicle = luaL_checkstring(L, 1);
+    const char* detail = luaL_checkstring(L, 2);
+    const float x = static_cast<float>(luaL_checknumber(L, 3));
+    const float y = static_cast<float>(luaL_checknumber(L, 4));
+    const float z = static_cast<float>(luaL_checknumber(L, 5));
+    lua_pushboolean(L, ctx && cars::SetDetailPosition(ctx->folder, vehicle, detail, x, y, z));
+    return 1;
+}
+
+int LuaCarSetExhaustPosition(lua_State* L) {
+    auto* ctx = GetUpvalueContext(L, 1);
+    const char* vehicle = luaL_checkstring(L, 1);
+    const float x = static_cast<float>(luaL_checknumber(L, 2));
+    const float y = static_cast<float>(luaL_checknumber(L, 3));
+    const float z = static_cast<float>(luaL_checknumber(L, 4));
+    lua_pushboolean(L, ctx && cars::SetExhaustPosition(ctx->folder, vehicle, x, y, z));
+    return 1;
+}
+
 int LuaCarRegisterVehicle(lua_State* L) {
     auto* ctx = GetUpvalueContext(L, 1);
     luaL_checktype(L, 1, LUA_TTABLE);
@@ -450,6 +480,31 @@ int LuaCarRegisterVehicle(lua_State* L) {
         return type == LUA_TNIL ? fallback : n;
     };
     cars::VehicleDef def;
+    std::string error;
+    auto tableText = [&](int table, const char* name, const char* fallback = "") {
+        const int type = field(table, name);
+        size_t size = 0;
+        const char* str = type == LUA_TSTRING ? lua_tolstring(L, -1, &size) : nullptr;
+        std::string value = str ? std::string(str, size) : (type == LUA_TNIL ? fallback : "?");
+        lua_pop(L, 1);
+        return value;
+    };
+    auto parseAttachment = [&](int table, cars::Attachment& part, const char* label) {
+        table = lua_absindex(L, table);
+        part.x = number(table, "x", 0);
+        part.y = number(table, "y", 0);
+        part.z = number(table, "z", 0);
+        if (def.obj.empty()) {
+            part.mesh = integer(table, "mesh", 0);
+            if (field(table, "groups") != LUA_TNIL) error = std::string(label) + " mesh attachment cannot use groups";
+            lua_pop(L, 1);
+        } else {
+            part.groups = tableText(table, "groups");
+            if (part.groups == "?") error = std::string(label) + " groups must be a string";
+            if (field(table, "mesh") != LUA_TNIL) error = std::string(label) + " OBJ attachment must use groups";
+            lua_pop(L, 1);
+        }
+    };
     def.owner = ctx->folder;
     def.id = text("id");
     def.name = text("name");
@@ -464,7 +519,6 @@ int LuaCarRegisterVehicle(lua_State* L) {
     def.body_mesh = integer(1, "body_mesh", 0);
     def.paint_material = integer(1, "paint_material", -1);
     def.offset_y = number(1, "offset_y", 0);
-    std::string error;
     if (def.name == "?" || def.name.empty()) error = "expected a display name";
     if (!def.obj.empty() && (!IsSafeRelativePath(def.obj) || def.body_mesh || def.paint_material != -1))
         error = "use a relative obj path without body_mesh or paint_material";
@@ -497,6 +551,41 @@ int LuaCarRegisterVehicle(lua_State* L) {
             wheel.steer = lua_toboolean(L, -1);
             lua_pop(L, 2);
             def.wheels.push_back(wheel);
+        }
+    }
+    lua_pop(L, 1);
+    type = field(1, "rider");
+    if (type != LUA_TNIL) {
+        if (type != LUA_TTABLE) {
+            error = "rider must be an attachment table";
+        } else {
+            def.has_rider = true;
+            parseAttachment(-1, def.rider, "rider");
+        }
+    }
+    lua_pop(L, 1);
+    type = field(1, "details");
+    if (type != LUA_TNIL && (type != LUA_TTABLE || lua_rawlen(L, -1) > 16)) {
+        error = "expected up to sixteen vehicle details";
+    }
+    if (type == LUA_TTABLE && error.empty()) {
+        const int details_table = lua_absindex(L, -1);
+        const size_t total = lua_rawlen(L, details_table);
+        for (size_t n = 1; n <= total; ++n) {
+            if (lua_rawgeti(L, details_table, n) != LUA_TTABLE) {
+                lua_pop(L, 1);
+                error = "expected a vehicle detail definition";
+                break;
+            }
+            cars::VehicleDetail detail;
+            detail.id = tableText(-1, "id");
+            detail.state = tableText(-1, "state", "always");
+            detail.emission = number(-1, "emission", 0);
+            if (detail.id == "?" || detail.state == "?") error = "detail id and state must be strings";
+            parseAttachment(-1, detail.part, "detail");
+            lua_pop(L, 1);
+            def.details.push_back(std::move(detail));
+            if (!error.empty()) break;
         }
     }
     lua_pop(L, 1);
@@ -797,6 +886,9 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     lua_newtable(L);
     RegisterCarFunctions(L);
     lua_pushcfunction(L, LuaCurrentVehicleId); lua_setfield(L, -2, "current_vehicle_id");
+    PushCtxFn(L, LuaCarSetDetail, ctx); lua_setfield(L, -2, "set_detail");
+    PushCtxFn(L, LuaCarSetDetailPosition, ctx); lua_setfield(L, -2, "set_detail_position");
+    PushCtxFn(L, LuaCarSetExhaustPosition, ctx); lua_setfield(L, -2, "set_exhaust_position");
     PushCtxFn(L, LuaCarRegisterVehicle, ctx); lua_setfield(L, -2, "register_vehicle");
     PushCtxFn(L, LuaCarSetSpecialMult, ctx);     lua_setfield(L, -2, "set_special_recharge_mult");
     PushCtxFn(L, LuaCarSetAiRatioMult, ctx);     lua_setfield(L, -2, "set_ai_ratio_mult");

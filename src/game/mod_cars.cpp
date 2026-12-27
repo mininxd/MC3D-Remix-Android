@@ -54,6 +54,16 @@ struct Entry {
     uint32_t number;
     VehicleDef def;
     std::string dir;
+    mutable std::atomic<uint32_t> manual_details{0};
+    mutable std::mutex detail_lock;
+    mutable std::array<std::array<float, 3>, 16> detail_positions{};
+
+    Entry(uint32_t number, VehicleDef vehicle, std::string path)
+        : number(number), def(std::move(vehicle)), dir(std::move(path)) {
+        for (size_t i = 0; i < def.details.size(); ++i) {
+            detail_positions[i] = {def.details[i].part.x, def.details[i].part.y, def.details[i].part.z};
+        }
+    }
 };
 using Car = std::shared_ptr<const Entry>;
 std::mutex registry_lock;
@@ -130,6 +140,11 @@ bool ValidText(const std::string& text, size_t limit) {
            std::all_of(text.begin(), text.end(), [](unsigned char c) { return c >= 32 && c <= 126 && c != '%'; });
 }
 
+bool ValidDetailId(const std::string& id) {
+    return !id.empty() && id.size() <= 32 &&
+           id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == std::string::npos;
+}
+
 // Native arrays are fixed even though the metadata list grows dynamically.
 // Resolve against the loaded list and a matching initialized showroom record.
 uint32_t Donor(const VehicleDef& def, uint32_t table, uint32_t count) {
@@ -180,7 +195,35 @@ bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32
             std::abs(w.z) <= 10 && w.radius >= 0.05f && w.radius <= 3);
     })) {
         error = "invalid wheel mesh, position or radius";
+    } else if (def.has_rider && (!world::ValidCarMesh(def.rider.mesh, dir) ||
+               !std::isfinite(def.rider.x) || !std::isfinite(def.rider.y) || !std::isfinite(def.rider.z) ||
+               std::abs(def.rider.x) > 10 || std::abs(def.rider.y) > 10 || std::abs(def.rider.z) > 10)) {
+        error = "invalid rider attachment mesh or position";
+    } else if (def.details.size() > 16) {
+        error = "vehicle detail limit is sixteen";
     } else {
+        for (size_t i = 0; i < def.details.size() && error.empty(); ++i) {
+            const auto& detail = def.details[i];
+            if (!ValidDetailId(detail.id)) error = "invalid vehicle detail id";
+            else if (!world::ValidCarMesh(detail.part.mesh, dir)) error = detail.id + ": invalid mesh";
+            else if (!std::isfinite(detail.part.x) || !std::isfinite(detail.part.y) ||
+                     !std::isfinite(detail.part.z) || std::abs(detail.part.x) > 10 ||
+                     std::abs(detail.part.y) > 10 || std::abs(detail.part.z) > 10)
+                error = detail.id + ": invalid position";
+            else if (!std::isfinite(detail.emission) || detail.emission < 0 || detail.emission > 4)
+                error = detail.id + ": emission must be in 0..4";
+            else if (detail.state != "always" && detail.state != "headlights" &&
+                     detail.state != "tail_lights" && detail.state != "brake_lights" &&
+                     detail.state != "manual")
+                error = detail.id + ": unknown state";
+            for (size_t j = 0; j < i && error.empty(); ++j) {
+                if (def.details[j].id == detail.id) error = detail.id + ": duplicate detail id";
+            }
+        }
+        if (!error.empty()) {
+            WriteModLog(dir, logx::Level::Warn, def.id + ": " + error);
+            return false;
+        }
         def.tag = StableId(def.owner, def.id);
         std::lock_guard lock(registry_lock);
         if (registry.size() >= kCapacity) error = "registration limit reached";
@@ -189,12 +232,53 @@ bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32
         } else {
             number = kModels;
             while (std::any_of(registry.begin(), registry.end(), [&](const Car& c) { return c->number == number; })) ++number;
-            registry.push_back(std::make_shared<Entry>(Entry{number, std::move(def), dir}));
+            registry.push_back(std::make_shared<Entry>(number, std::move(def), dir));
             active.store(true, std::memory_order_release);
             return true;
         }
     }
     return false;
+}
+
+bool SetDetail(const std::string& owner, const std::string& vehicle_id,
+               const std::string& detail_id, bool enabled) {
+    std::lock_guard lock(registry_lock);
+    for (const auto& car : registry) {
+        if (car->def.owner != owner || car->def.id != vehicle_id) continue;
+        for (size_t i = 0; i < car->def.details.size(); ++i) {
+            const auto& detail = car->def.details[i];
+            if (detail.id != detail_id || detail.state != "manual") continue;
+            const uint32_t bit = 1u << i;
+            if (enabled) car->manual_details.fetch_or(bit, std::memory_order_relaxed);
+            else car->manual_details.fetch_and(~bit, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool SetDetailPosition(const std::string& owner, const std::string& vehicle_id,
+                       const std::string& detail_id, float x, float y, float z) {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        std::abs(x) > 10 || std::abs(y) > 10 || std::abs(z) > 10) return false;
+    std::lock_guard lock(registry_lock);
+    for (const auto& car : registry) {
+        if (car->def.owner != owner || car->def.id != vehicle_id) continue;
+        for (size_t i = 0; i < car->def.details.size(); ++i) {
+            if (car->def.details[i].id != detail_id) continue;
+            std::lock_guard detail_lock(car->detail_lock);
+            car->detail_positions[i] = {x, y, z};
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool SetExhaustPosition(const std::string& owner, const std::string& vehicle_id,
+                        float x, float y, float z) {
+    return SetDetailPosition(owner, vehicle_id, "exhaust", x, y, z);
 }
 
 void Clear() {
@@ -214,6 +298,8 @@ bool UsesMesh(uint32_t id) {
     for (const auto& car : registry) {
         if (car->def.body_mesh == id) return true;
         for (const auto& wheel : car->def.wheels) if (wheel.mesh == id) return true;
+        if (car->def.has_rider && car->def.rider.mesh == id) return true;
+        for (const auto& detail : car->def.details) if (detail.part.mesh == id) return true;
     }
     return false;
 }
@@ -362,6 +448,15 @@ Matrix34 WheelFrame(const Matrix34& frame, const Wheel& wheel, float travel, flo
         world[3+k] = cr * y + sr * back;
         world[6+k] = cr * back - sr * y;
         world[9+k] = frame[9+k] + x * wheel.x + y * wheel.y + z * wheel.z;
+    }
+    return world;
+}
+
+Matrix34 AttachmentFrame(const Matrix34& frame, const Attachment& attachment) {
+    Matrix34 world = frame;
+    for (int k = 0; k < 3; ++k) {
+        world[9 + k] += frame[k] * attachment.x + frame[3 + k] * attachment.y +
+                        frame[6 + k] * attachment.z;
     }
     return world;
 }
@@ -524,13 +619,42 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
     }
     const vehicle::CarScale scaling{frame, scale};
     std::vector<world::CarPart> parts;
-    parts.reserve(1 + def.wheels.size());
+    parts.reserve(1 + def.wheels.size() + def.has_rider + def.details.size());
     parts.push_back({def.body_mesh, frame});
     if (def.paint_material >= 0 && ReadPaint(data, model, parts.front().paint)) {
         parts.front().paint_material = def.paint_material;
     }
     for (const auto& wheel : def.wheels) {
         parts.push_back({wheel.mesh, WheelFrame(frame, wheel, driving ? motion.travel : 0.f, steer)});
+    }
+    if (def.has_rider) {
+        parts.push_back({def.rider.mesh, AttachmentFrame(frame, def.rider)});
+    }
+    const uint32_t visual_model = safe_mem::Read32(car + 0x0Cu);
+    const uint32_t simulation = safe_mem::Read32(car + 0x08u);
+    const bool headlights = driving && visual_model && safe_mem::Read8(visual_model + 0x132u) != 0;
+    const float brake = driving && simulation
+        ? std::clamp(safe_mem::ReadF32(simulation + 0x74u, 0.0f), 0.0f, 1.0f)
+        : 0.0f;
+    const uint32_t manual = entry->manual_details.load(std::memory_order_relaxed);
+    std::array<std::array<float, 3>, 16> detail_positions;
+    {
+        std::lock_guard lock(entry->detail_lock);
+        detail_positions = entry->detail_positions;
+    }
+    for (size_t i = 0; i < def.details.size(); ++i) {
+        const auto& detail = def.details[i];
+        const bool enabled = detail.state == "always" ||
+                             (detail.state == "headlights" && headlights) ||
+                             (detail.state == "tail_lights" && headlights) ||
+                             (detail.state == "brake_lights" && brake > 0.08f) ||
+                             (detail.state == "manual" && (manual & (1u << i)) != 0);
+        if (!enabled) continue;
+        Attachment positioned = detail.part;
+        positioned.x = detail_positions[i][0];
+        positioned.y = detail_positions[i][1];
+        positioned.z = detail_positions[i][2];
+        parts.push_back({positioned.mesh, AttachmentFrame(frame, positioned), -1, {}, detail.emission});
     }
     for (auto& part : parts) if (!scaling.Transform(part.matrix)) return false;
     motion.ready = def.obj.empty() ? world::DrawCarParts(ctx, base, parts) : world::DrawObjParts(parts);

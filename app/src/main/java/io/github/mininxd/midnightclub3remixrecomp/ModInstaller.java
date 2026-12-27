@@ -125,12 +125,22 @@ final class ModInstaller {
             files = Collections.unmodifiableList(archive.files);
             unpackedBytes = archive.unpackedBytes;
         }
+
+        Preview(String name, String author, String description, String version, String folder,
+                String manifest, List<ArchiveFile> files, long unpackedBytes) {
+            this.name = name;
+            this.author = author;
+            this.description = description;
+            this.version = version;
+            this.folder = folder;
+            this.manifest = manifest;
+            this.files = Collections.unmodifiableList(new ArrayList<>(files));
+            this.unpackedBytes = unpackedBytes;
+        }
     }
 
-    static Preview inspect(InputStream stream, String displayName, boolean automatic,
-                           BooleanSupplier cancelled) throws Exception {
-        long limit = automatic ? MAX_AUTO_PREVIEW_BYTES : MAX_EXTRACT_BYTES;
-        return new Preview(readZip(stream, null, limit, cancelled), displayName);
+    static Preview inspect(InputStream stream, String displayName, BooleanSupplier cancelled) throws Exception {
+        return new Preview(readZip(stream, null, MAX_EXTRACT_BYTES, cancelled), displayName);
     }
 
     static PreparedMod prepare(File modsRoot, InputStream stream, String displayName) throws Exception {
@@ -341,9 +351,7 @@ final class ModInstaller {
                         if (cancelled.getAsBoolean()) throw new IOException("Cancelled");
                         archive.totalBytes += n;
                         if (archive.totalBytes > limit) {
-                            throw new IOException(limit == MAX_EXTRACT_BYTES
-                                    ? "Mod .zip exceeds maximum extracted size (512 MiB)."
-                                    : "Open Details to inspect this larger archive.");
+                            throw new IOException("Mod .zip exceeds maximum extracted size (512 MiB).");
                         }
                         if (capture && archive.metadata != null) {
                             if (archive.totalBytes - start > MAX_MANIFEST_BYTES) archive.metadata = null;

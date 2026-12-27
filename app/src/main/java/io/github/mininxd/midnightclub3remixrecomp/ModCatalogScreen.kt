@@ -101,8 +101,10 @@ internal fun ModCatalogScreen(
     val context = LocalContext.current
     val appContext = remember(context) { context.applicationContext }
     val client = remember { S3GameDownloader() }
+    val libraryCache = remember(appContext) { LibraryCache(appContext) }
     val scope = rememberCoroutineScope()
     var packages by remember { mutableStateOf(emptyList<S3GameDownloader.RemoteObject>()) }
+    var hasListing by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var selected by remember { mutableStateOf<S3GameDownloader.RemoteObject?>(null) }
@@ -111,6 +113,7 @@ internal fun ModCatalogScreen(
     val previewJobs = remember { mutableMapOf<String, Job>() }
     val previewClients = remember { mutableMapOf<String, S3GameDownloader>() }
     val previewTokens = remember { mutableMapOf<String, Any>() }
+    val previewSignatures = remember { mutableMapOf<String, String>() }
     val installedByFolder = remember(installedMods) {
         installedMods.associateBy { it.folder.lowercase() }
     }
@@ -127,7 +130,11 @@ internal fun ModCatalogScreen(
         previewClients.clear()
         previewJobs.clear()
         previewTokens.clear()
-        if (clearStates) previews.clear()
+        if (clearStates) {
+            previews.clear()
+        } else {
+            previews.filterValues { it is LibraryPreviewState.Loading }.keys.forEach { previews.remove(it) }
+        }
     }
 
     fun requestPreview(remote: S3GameDownloader.RemoteObject, automatic: Boolean) {
@@ -140,6 +147,7 @@ internal fun ModCatalogScreen(
         previews[key] = LibraryPreviewState.Loading
         val token = Any()
         previewTokens[key] = token
+        previewSignatures[key] = libraryCache.identity(remote)
         val previewClient = S3GameDownloader()
         previewClients[key] = previewClient
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -149,6 +157,7 @@ internal fun ModCatalogScreen(
                 }
                 if (previewTokens[key] === token) {
                     previews[key] = LibraryPreviewState.Ready(preview)
+                    withContext(Dispatchers.IO) { libraryCache.savePreview(remote, preview) }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -181,13 +190,49 @@ internal fun ModCatalogScreen(
     LaunchedEffect(loading) {
         if (!loading) return@LaunchedEffect
         error = null
-        cancelAllPreviews(clearStates = true)
-        selectedDetailsKey = null
+        cancelAllPreviews(clearStates = false)
         try {
+            if (packages.isEmpty()) {
+                val cached = withContext(Dispatchers.IO) { libraryCache.loadListing() }
+                if (cached != null) {
+                    packages = cached
+                    hasListing = true
+                    val cachedPreviews = withContext(Dispatchers.IO) {
+                        cached.map { remote -> remote to libraryCache.loadPreview(remote) }
+                    }
+                    for ((remote, preview) in cachedPreviews) {
+                        previewSignatures[remote.key] = libraryCache.identity(remote)
+                        if (preview != null) previews[remote.key] = LibraryPreviewState.Ready(preview)
+                    }
+                }
+            }
             val listed = withContext(Dispatchers.IO) { client.listModPackages() }
+            val cachedPreviews = withContext(Dispatchers.IO) {
+                listed.map { remote -> remote to libraryCache.loadPreview(remote) }
+            }
             packages = listed
-            for (remote in listed) {
-                if (remote.size <= ModInstaller.MAX_AUTO_PREVIEW_BYTES) {
+            hasListing = true
+            val listedKeys = listed.map { it.key }.toSet()
+            previews.keys.filter { it !in listedKeys }.forEach { previews.remove(it) }
+            previewSignatures.keys.filter { it !in listedKeys }.forEach { previewSignatures.remove(it) }
+            withContext(Dispatchers.IO) {
+                libraryCache.saveListing(listed)
+                libraryCache.prunePreviews(listed)
+            }
+            for ((remote, cachedPreview) in cachedPreviews) {
+                val identity = libraryCache.identity(remote)
+                val identityChanged = previewSignatures[remote.key] != identity
+                if (identityChanged) {
+                    cancelPreview(remote.key)
+                    previews.remove(remote.key)
+                }
+                previewSignatures[remote.key] = identity
+                if (cachedPreview != null) {
+                    previews[remote.key] = LibraryPreviewState.Ready(cachedPreview)
+                } else if (identityChanged) {
+                    previews.remove(remote.key)
+                }
+                if (cachedPreview == null && remote.size <= ModInstaller.MAX_AUTO_PREVIEW_BYTES) {
                     requestPreview(remote, automatic = true)
                 }
             }
@@ -223,7 +268,7 @@ internal fun ModCatalogScreen(
                     SmallTitle(
                         text = when {
                             loading -> "Loading Library…"
-                            error != null && packages.isEmpty() -> "Library unavailable"
+                            error != null && packages.isEmpty() && !hasListing -> "Library unavailable"
                             else -> "Available mods (${packages.size})"
                         },
                         modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
@@ -248,7 +293,8 @@ internal fun ModCatalogScreen(
                         )
                     }
                 }
-            } else if (!loading && packages.isEmpty()) {
+            }
+            if (!loading && packages.isEmpty() && (error == null || hasListing)) {
                 item {
                     Card(modifier = Modifier.fillMaxWidth()) {
                         BasicComponent(

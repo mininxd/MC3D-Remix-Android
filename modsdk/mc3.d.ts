@@ -104,21 +104,39 @@ declare namespace mc3 {
       steer?: boolean;
     }
 
+    type MeshAttachment = { mesh: number; groups?: never; x?: number; y?: number; z?: number };
+    type ObjAttachment = { groups: string; mesh?: never; x?: number; y?: number; z?: number };
+    type Detail<T> = T & {
+      id: string;
+      state?: "always" | "headlights" | "tail_lights" | "brake_lights" | "manual";
+      emission?: number;
+    };
+
     type Vehicle = {
       id: string;
       name: string;
       class: "Tuner" | "Luxury" | "Exotic" | "SUV" | "Muscle" | "Chopper" | "SportBike";
       physics?: string;
       offset_y?: number;
-    } & (({ body_mesh: number; obj?: never; wheels?: Wheel[] } &
+    } & (({ body_mesh: number; obj?: never; wheels?: Wheel[];
+            rider?: MeshAttachment; details?: Detail<MeshAttachment>[] } &
           ({ customization: "color"; paint_material: number } | { customization?: "none"; paint_material?: never })) |
          ({ obj: string; body_mesh?: never; units?: number; axes?: string;
-            wheels?: (Omit<Wheel, "mesh"> & { groups: string })[] } &
+            wheels?: (Omit<Wheel, "mesh"> & { groups: string })[];
+            rider?: ObjAttachment; details?: Detail<ObjAttachment>[] } &
           ({ customization: "color"; paint_name: string } | { customization?: "none"; paint_name?: never })));
 
     function register_vehicle(vehicle: Vehicle): LuaMultiReturn<[true | undefined, string | undefined, number | undefined]>;
     /** ID of the selected profile car for this SDK session. */
     function current_vehicle_id(): number | undefined;
+    /** Toggle a detail whose registered state is manual. */
+    function set_detail(vehicleId: string, detailId: string, enabled: boolean): boolean;
+    /** Move a registered detail attachment relative to its vehicle origin, in meters. */
+    function set_detail_position(vehicleId: string, detailId: string, x: number, y: number, z: number): boolean;
+    /** Move the detail with id "exhaust", if the vehicle registered one. */
+    function set_exhaust_position(vehicleId: string, x: number, y: number, z: number): boolean;
+    /** Current native vehicle lamp state while driving. */
+    function get_light_state(): { headlights: boolean; tail_lights: boolean; brake_lights: boolean } | undefined;
 
     function weight_transfer_held(): boolean;
     /** SDK 1.3: steer for a spin or lean for a flip while holding Weight Transfer. */

@@ -15,6 +15,19 @@ struct Wheel {
     std::string groups;
 };
 
+struct Attachment {
+    uint32_t mesh = 0;
+    float x = 0, y = 0, z = 0;
+    std::string groups;
+};
+
+struct VehicleDetail {
+    std::string id;
+    std::string state = "always";
+    Attachment part;
+    float emission = 0;
+};
+
 struct VehicleDef {
     std::string owner, id, name, physics;
     std::string obj, axes, paint_name;
@@ -24,10 +37,19 @@ struct VehicleDef {
     int paint_material = -1;
     float offset_y = 0;
     std::vector<Wheel> wheels;
+    bool has_rider = false;
+    Attachment rider;
+    std::vector<VehicleDetail> details;
     uint32_t tag = 0;
 };
 
 bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32_t& number);
+bool SetDetail(const std::string& owner, const std::string& vehicle_id,
+               const std::string& detail_id, bool enabled);
+bool SetDetailPosition(const std::string& owner, const std::string& vehicle_id,
+                       const std::string& detail_id, float x, float y, float z);
+bool SetExhaustPosition(const std::string& owner, const std::string& vehicle_id,
+                        float x, float y, float z);
 int CurrentVehicleId();
 void Clear();
 void FinishLoad();

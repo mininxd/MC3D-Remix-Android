@@ -84,10 +84,18 @@ final class S3GameDownloader {
     static final class RemoteObject {
         final String key;
         final long size;
+        final String etag;
+        final String lastModified;
 
         RemoteObject(String key, long size) {
+            this(key, size, "", "");
+        }
+
+        RemoteObject(String key, long size, String etag, String lastModified) {
             this.key = key;
             this.size = size;
+            this.etag = etag != null ? etag : "";
+            this.lastModified = lastModified != null ? lastModified : "";
         }
     }
 
@@ -158,7 +166,7 @@ final class S3GameDownloader {
             if (cancelled.get()) throw new IOException("Cancelled");
             try (InputStream in = new BufferedInputStream(new FileInputStream(zip), 65536)) {
                 return ModInstaller.inspect(in, obj.key.substring(obj.key.lastIndexOf('/') + 1),
-                        automatic, cancelled::get);
+                        cancelled::get);
             }
         } finally {
             //noinspection ResultOfMethodCallIgnored
@@ -445,6 +453,8 @@ final class S3GameDownloader {
         String nextToken = null;
         String key = null;
         long size = -1L;
+        String etag = "";
+        String lastModified = "";
         String tag = null;
 
         int ev = p.getEventType();
@@ -455,6 +465,8 @@ final class S3GameDownloader {
                     inContents = true;
                     key = null;
                     size = -1L;
+                    etag = "";
+                    lastModified = "";
                 }
             } else if (ev == XmlPullParser.TEXT) {
                 String text = p.getText();
@@ -467,6 +479,10 @@ final class S3GameDownloader {
                                 size = Long.parseLong(text.trim());
                             } catch (NumberFormatException ignored) {
                             }
+                        } else if ("ETag".equals(tag)) {
+                            etag += text;
+                        } else if ("LastModified".equals(tag)) {
+                            lastModified += text;
                         }
                     } else {
                         if ("IsTruncated".equals(tag)) {
@@ -480,7 +496,7 @@ final class S3GameDownloader {
                 String endTag = p.getName();
                 if ("Contents".equals(endTag)) {
                     if (key != null && !key.isEmpty() && !key.endsWith("/") && size >= 0L) {
-                        out.add(new RemoteObject(key, size));
+                        out.add(new RemoteObject(key, size, etag.trim(), lastModified.trim()));
                     }
                     inContents = false;
                 }

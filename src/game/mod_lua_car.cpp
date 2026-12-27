@@ -233,6 +233,29 @@ int LuaCarIsBike(lua_State* L) {
     return 1;
 }
 
+int LuaCarGetLightState(lua_State* L) {
+#ifndef MC3DR_MOD_HOST_TEST
+    const uint32_t player = GetPlayerCarVa();
+    const uint32_t car = player ? game::safe_mem::Read32(player + 0x14u, 0u) : 0u;
+    const uint32_t model = car ? game::safe_mem::Read32(car + 0x0Cu, 0u) : 0u;
+    const uint32_t simulation = car ? game::safe_mem::Read32(car + 0x08u, 0u) : 0u;
+    if (model && simulation && game::safe_mem::CanAccess(model + 0x132u, 1u) &&
+        game::safe_mem::CanAccess(simulation + 0x74u, 4u)) {
+        const bool headlights = game::safe_mem::Read8(model + 0x132u, 0u) != 0u;
+        const float brake = std::clamp(game::safe_mem::ReadF32(simulation + 0x74u, 0.0f), 0.0f, 1.0f);
+        lua_createtable(L, 0, 3);
+        lua_pushboolean(L, headlights); lua_setfield(L, -2, "headlights");
+        lua_pushboolean(L, headlights); lua_setfield(L, -2, "tail_lights");
+        lua_pushboolean(L, brake > 0.08f); lua_setfield(L, -2, "brake_lights");
+        return 1;
+    }
+#else
+    (void)L;
+#endif
+    lua_pushnil(L);
+    return 1;
+}
+
 int LuaCarGetNos(lua_State* L) {
 #ifndef MC3DR_MOD_HOST_TEST
     const uint32_t player = GetPlayerCarVa();
@@ -331,6 +354,7 @@ void RegisterCarFunctions(lua_State* L) {
     lua_pushcfunction(L, LuaCarSetSpecialFill);  lua_setfield(L, -2, "set_special_fill");
     lua_pushcfunction(L, LuaCarRefillNos);       lua_setfield(L, -2, "refill_nos");
     lua_pushcfunction(L, LuaCarIsBike);          lua_setfield(L, -2, "is_bike");
+    lua_pushcfunction(L, LuaCarGetLightState);  lua_setfield(L, -2, "get_light_state");
     lua_pushcfunction(L, LuaCarGetNos);          lua_setfield(L, -2, "get_nos");
     lua_pushcfunction(L, LuaCarSetBikeNosBonus); lua_setfield(L, -2, "set_bike_nos_bonus");
 }

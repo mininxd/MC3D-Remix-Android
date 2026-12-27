@@ -6,7 +6,6 @@
 #include <memory>
 #include <cstdlib>
 #include <string_view>
-#include <unordered_set>
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -1060,23 +1059,52 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
     }
     if (mask != 7 || mapping >> word) return fail("expected x, y and z once each");
     std::unordered_map<std::string, size_t> groups;
-    std::unordered_set<std::string> missing;
-    const size_t count = def.wheels.size() + 1;
-    std::vector<Vec3> origins(count);
-    for (size_t i = 1; i < count; ++i) {
-        const auto& wheel = def.wheels[i-1];
-        origins[i] = {wheel.x, wheel.y, wheel.z};
-        std::istringstream names(wheel.groups);
-        while (names >> word) {
-            if (!groups.emplace(word, i).second) return fail("duplicate wheel group: " + word);
-            missing.insert(word);
-        }
-    }
     struct Builder {
         Geometry batches;
         std::unordered_map<uint64_t, uint16_t> lookup;
     };
-    std::vector<Builder> builders(count);
+    std::vector<Builder> builders(1);
+    std::vector<Vec3> origins(1);
+    std::vector<bool> part_seen(1, false);
+    std::vector<size_t> wheel_parts;
+    std::vector<size_t> detail_parts;
+    size_t rider_part = 0;
+    auto add_part = [&](const std::string& group_names, Vec3 origin, size_t& part) {
+        if (group_names.empty()) {
+            error = "OBJ attachment requires groups";
+            return false;
+        }
+        part = builders.size();
+        builders.emplace_back();
+        origins.push_back(origin);
+        part_seen.push_back(false);
+        std::istringstream names(group_names);
+        size_t count = 0;
+        while (names >> word) {
+            if (!groups.emplace(word, part).second) {
+                error = "duplicate OBJ attachment group: " + word;
+                return false;
+            }
+            ++count;
+        }
+        if (!count) {
+            error = "OBJ attachment requires groups";
+            return false;
+        }
+        return true;
+    };
+    for (const auto& wheel : def.wheels) {
+        size_t part = 0;
+        if (!add_part(wheel.groups, {wheel.x, wheel.y, wheel.z}, part)) return false;
+        wheel_parts.push_back(part);
+    }
+    if (def.has_rider &&
+        !add_part(def.rider.groups, {def.rider.x, def.rider.y, def.rider.z}, rider_part)) return false;
+    for (const auto& detail : def.details) {
+        size_t part = 0;
+        if (!add_part(detail.part.groups, {detail.part.x, detail.part.y, detail.part.z}, part)) return false;
+        detail_parts.push_back(part);
+    }
     std::vector<Vec3> positions, normals;
     std::vector<std::string> materials;
     std::unordered_map<std::string, MaterialDef> library;
@@ -1144,9 +1172,22 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
             }
             if (face.size() < 3 || (triangles += face.size()-2) > 5000000) return fail("invalid face or triangle limit");
             ++faces;
-            auto it = groups.find(group);
-            if (it == groups.end()) it = groups.find(object);
-            if (it != groups.end()) missing.erase(it->first);
+            auto it = groups.end();
+            std::istringstream group_names(group);
+            while (group_names >> word) {
+                auto match = groups.find(word);
+                if (match == groups.end()) continue;
+                if (it != groups.end() && it->second != match->second)
+                    return fail("OBJ face matches groups from different vehicle attachments");
+                it = match;
+                part_seen[match->second] = true;
+            }
+            if (it == groups.end()) {
+                it = groups.find(object);
+                if (it != groups.end()) {
+                    part_seen[it->second] = true;
+                }
+            }
             const size_t part = it == groups.end() ? 0 : it->second;
             auto& builder = builders[part];
             auto& batches = builder.batches;
@@ -1181,7 +1222,10 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
             }
         }
     }
-    if (!in.eof() || !faces || !missing.empty()) return fail("incomplete OBJ or missing wheel groups");
+    if (!in.eof() || !faces) return fail("incomplete OBJ");
+    for (size_t i = 1; i < part_seen.size(); ++i) {
+        if (!part_seen[i]) return fail("OBJ attachment group not found");
+    }
     if (!def.paint_name.empty()) {
         auto paint = std::find(materials.begin(), materials.end(), def.paint_name);
         if (paint == materials.end()) return fail("unknown paint material: " + def.paint_name);
@@ -1191,7 +1235,9 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
     for (const auto& name : materials) mats.push_back(library.contains(name) ? library.at(name) : MaterialDef{});
     for (const auto& b : builders) if (b.batches.empty()) return fail("empty car part");
     std::lock_guard lock(g_mu);
-    for (size_t i = 0; i < count; ++i) {
+    std::vector<uint32_t> loaded_parts;
+    loaded_parts.reserve(builders.size());
+    for (size_t i = 0; i < builders.size(); ++i) {
         MeshEntry entry;
         entry.id = g_next_mesh_id++;
         entry.mod_dir = dir;
@@ -1207,9 +1253,13 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
             }
         }
         entry.geometry = std::make_shared<Geometry>(std::move(builders[i].batches));
-        (i ? def.wheels[i-1].mesh : def.body_mesh) = entry.id;
+        loaded_parts.push_back(entry.id);
         g_meshes.emplace(entry.id, std::move(entry));
     }
+    def.body_mesh = loaded_parts[0];
+    for (size_t i = 0; i < wheel_parts.size(); ++i) def.wheels[i].mesh = loaded_parts[wheel_parts[i]];
+    if (def.has_rider) def.rider.mesh = loaded_parts[rider_part];
+    for (size_t i = 0; i < detail_parts.size(); ++i) def.details[i].part.mesh = loaded_parts[detail_parts[i]];
     WriteModLog(dir, logx::Level::Info, def.obj + ": " + std::to_string(faces) + " faces, " + std::to_string(triangles) + " triangles");
     return true;
 }
@@ -1254,8 +1304,9 @@ bool DrawObjParts(const std::vector<CarPart>& parts) {
         for (const auto& batch : *draws[i].geometry) {
             const auto& mat = draws[i].mats[batch.material];
             const auto* color = part.paint_material == batch.material ? part.paint.data() : mat.kd;
+            const float emission = part.emission >= 0 ? part.emission : 0.15f;
             s.material = {color[0],color[1],color[2],1, color[0]*.5f,color[1]*.5f,color[2]*.5f,1,
-                          mat.ks[0],mat.ks[1],mat.ks[2],1, color[0]*.15f,color[1]*.15f,color[2]*.15f,1,mat.power};
+                          mat.ks[0],mat.ks[1],mat.ks[2],1, color[0]*emission,color[1]*emission,color[2]*emission,1,mat.power};
             if (!d3d::SubmitModTriangles(s,batch.vertices.data(),batch.vertices.size()*sizeof(Vertex),
                                          batch.indices.data(),batch.indices.size())) return false;
         }
@@ -1515,11 +1566,12 @@ static bool RenderMeshes(X86Context& ctx, uint8_t* base, const std::vector<CarPa
                     m.ka[c] = part->paint[c] * 0.3f;
                 }
             }
+            const float emission = part && part->emission >= 0 ? part->emission : 0.35f;
             s.material = {
                 m.kd[0] * pulse, m.kd[1] * pulse, m.kd[2] * pulse, 1.0f,  // Diffuse
                 m.ka[0] * 1.5f,  m.ka[1] * 1.5f,  m.ka[2] * 1.5f,  1.0f,  // Ambient
                 m.ks[0],         m.ks[1],         m.ks[2],         1.0f,  // Specular
-                m.kd[0] * 0.35f, m.kd[1] * 0.35f, m.kd[2] * 0.35f, 1.0f,  // Emissive sheen
+                m.kd[0] * emission, m.kd[1] * emission, m.kd[2] * emission, 1.0f,
                 m.power,
             };
             gpu::MarkStateDirty(gpu::kDirtyLighting);

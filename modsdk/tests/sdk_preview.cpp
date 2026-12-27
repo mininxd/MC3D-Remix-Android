@@ -196,7 +196,7 @@ static void check_lua() {
     std::ofstream(mods / "beta/main.lua") << "print('beta only')";
     std::ofstream(mods / "alpha/test.mesh") << "version: 1.10\nverts: 1\nv 0 0 0\n";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.13' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.15' and mc3.car.get_scale().x == 1)
         assert(mc3.car.set_scale(-1, 2, 500))
         local s = mc3.car.get_scale()
         assert(math.abs(s.x - 0.01) < 0.00001 and s.y == 2 and s.z == 100)
@@ -215,6 +215,28 @@ static void check_lua() {
             assert(mc3.car.register_vehicle({
                 id='test-sport-bike', name='Test Sport Bike', class='SportBike',
                 physics='vp_ninja_03', body_mesh=id
+            }))
+            assert(mc3.car.register_vehicle({
+                id='test-detailed-bike', name='Test Detailed Bike', class='SportBike',
+                physics='vp_ninja_03', body_mesh=id,
+                rider={mesh=id, x=0, y=0.8, z=0},
+                details={
+                    {id='headlamp', state='headlights', mesh=id, x=0, y=0.5, z=-1, emission=1.5},
+                    {id='brake', state='brake_lights', mesh=id, x=0, y=0.5, z=1},
+                    {id='custom', state='manual', mesh=id},
+                    {id='exhaust', state='always', mesh=id, x=0, y=0.2, z=0.8},
+                }
+            }))
+            assert(mc3.car.set_detail('test-detailed-bike', 'custom', true))
+            assert(mc3.car.set_detail_position('test-detailed-bike', 'custom', 0.1, 0.2, 0.3))
+            assert(mc3.car.set_exhaust_position('test-detailed-bike', 0.2, 0.1, 1.1))
+            assert(not mc3.car.set_exhaust_position('missing-bike', 0, 0, 0))
+            assert(not mc3.car.set_detail_position('test-detailed-bike', 'custom', 11, 0, 0))
+            assert(not mc3.car.set_detail('test-detailed-bike', 'headlamp', true))
+            assert(not mc3.car.set_detail('missing-bike', 'custom', true))
+            assert(not mc3.car.register_vehicle({
+                id='test-bad-detail', name='Bad detail', class='SportBike', body_mesh=id,
+                details={{id='bad', state='always', mesh=id, emission=5}}
             }))
             assert(not mc3.car.register_vehicle({
                 id='test-unknown-bike', name='Test Unknown Bike', class='Bike', body_mesh=id
@@ -320,13 +342,27 @@ static void check_cars(const fs::path& external = {}) {
             local mesh = assert(mc3.world.load_mesh('car.mesh'))
             local add = mc3.car.register_vehicle
             local car = {id='a', name='Racer A', class='Exotic', customization='color', paint_material=0,
-                body_mesh=mesh, wheels={{mesh=mesh, x=0.6, y=0.35, z=-1.5, radius=0.35, steer=true}}}
+                body_mesh=mesh, wheels={{mesh=mesh, x=0.6, y=0.35, z=-1.5, radius=0.35, steer=true}},
+                rider={mesh=mesh, x=0, y=0.8, z=0},
+                details={
+            {id='headlamp', state='headlights', mesh=mesh, x=0, y=0.5, z=-1, emission=1.5},
+            {id='brake', state='brake_lights', mesh=mesh, x=0, y=0.5, z=1},
+            {id='custom', state='manual', mesh=mesh},
+            {id='exhaust', state='always', mesh=mesh, x=0, y=0.2, z=0.8}
+        }}
             local ok, err, id = add(car)
             assert(ok and not err and id == 102)
+            assert(mc3.car.set_detail('a', 'custom', true))
+            assert(mc3.car.set_detail_position('a', 'custom', 0.1, 0.2, 0.3))
+            assert(mc3.car.set_exhaust_position('a', 0, 0.1, 1.2))
+            assert(not mc3.car.set_detail('a', 'headlamp', true))
+            assert(not mc3.car.set_detail('missing', 'custom', true))
             mc3.world.clear_meshes()
             assert(not add(car))
             car.id='b'
             car.name='Racer B'
+            car.rider=nil
+            car.details=nil
             car.physics='vp_test'
             car.wheels[1].radius=0/0
             assert(not add(car))
@@ -347,15 +383,27 @@ static void check_cars(const fs::path& external = {}) {
     }
     Reload();
     assert(cars::HasVehicles());
+    const int stock_count = external.empty() ? 3 : 4;
     const int added = external.empty() ? 3 : 1;
+    const bool external_chopper = !external.empty() &&
+        fs::exists(external / "main.lua") &&
+        [&] {
+            std::ifstream main(external / "main.lua");
+            std::string source((std::istreambuf_iterator<char>(main)), std::istreambuf_iterator<char>());
+            return source.find("class='Chopper'") != std::string::npos ||
+                   source.find("class = 'Chopper'") != std::string::npos ||
+                   source.find("class=\"Chopper\"") != std::string::npos ||
+                   source.find("class = \"Chopper\"") != std::string::npos;
+        }();
     auto put = [](uint32_t p, const char* value) { std::strcpy(reinterpret_cast<char*>(memory+p), value); };
     const uint32_t table = 0x55000;
     kernel::W32(0x557EB0, table);
-    kernel::W16(0x557EB4, external.empty() ? 2 : 3);
-    for (int i = 0; i < (external.empty() ? 2 : 3); ++i) {
+    kernel::W16(0x557EB4, stock_count);
+    for (int i = 0; i < stock_count; ++i) {
         kernel::W32(table + 40*i, 0x57000 + i*64);
-        const uint32_t type = i == 0 ? 4 : i == 1 ? 2 : 6;
-        const char* model = i == 0 ? "vp_muscle" : i == 1 ? "vp_test" : "vp_ninja_03";
+        const uint32_t type = i == 0 ? 4 : i == 1 ? 2 : i == 2 ? 6 : 5;
+        const char* model = i == 0 ? "vp_muscle" : i == 1 ? "vp_test" :
+                            i == 2 ? "vp_ninja_03" : "vp_chopper_test";
         kernel::W32(table + 40*i + 8, type);
         put(0x57000+i*64, model);
         put(showroom + i*stride + 0xE3, model);
@@ -380,8 +428,9 @@ static void check_cars(const fs::path& external = {}) {
     const auto custom = owned + stride;
     assert(memory[count] == 1 + added && !memory[count+1] && cars::IsRegisteredCar(custom));
     assert(!cars::IsRegisteredCar(owned) && !cars::IsRegisteredCar(showroom + stride));
-    const uint32_t expected_donor = external.empty() ? 1 : 2;
-    const char* expected_model = external.empty() ? "vp_test" : "vp_ninja_03";
+    const uint32_t expected_donor = external.empty() ? 1 : external_chopper ? 3 : 2;
+    const char* expected_model = external.empty() ? "vp_test" :
+                                 external_chopper ? "vp_chopper_test" : "vp_ninja_03";
     assert(kernel::R32(custom + 4) == expected_donor && memory[custom + 0xE2] == 1);
     assert(std::strcmp(reinterpret_cast<char*>(memory+custom+0xE3), expected_model) == 0);
     assert(!cars::IgnoreOwnershipComparison(owned + 0xE3));
@@ -534,14 +583,34 @@ static void check_cars(const fs::path& external = {}) {
         const auto first_count=triangles;
         assert(cars::Draw(render,memory) && triangles==first_count*2);
     } else {
-        assert(parts.size()==2);
+        assert(parts.size()==5);
         assert(parts[0].matrix == frame && parts[0].paint_material==(0));
         assert(parts[0].paint[2] == rgb[2] && parts[1].paint_material == -1);
+        assert(std::abs(parts[2].matrix[10] - (frame[10] + 0.8f)) < 0.0001f);
+        assert(parts[3].emission == 0.0f);
+        assert(std::abs(parts[3].matrix[9] - 10.1f) < 0.0001f);
+        assert(std::abs(parts[3].matrix[10] - 20.2f) < 0.0001f);
+        assert(std::abs(parts[3].matrix[11] - 30.3f) < 0.0001f);
+        assert(std::abs(parts[4].matrix[9] - 10.0f) < 0.0001f);
+        assert(std::abs(parts[4].matrix[10] - 20.1f) < 0.0001f);
+        assert(std::abs(parts[4].matrix[11] - 31.2f) < 0.0001f);
         native_copy(local, data, sub_00272010);
         kernel::W32(0x12010, local);
         kernel::W32(app + 4, 2);
         kernel::W32(0x53F2D4, 2);
         ui.store(static_cast<uint8_t>(game::UiContext::MainMenu));
+        kernel::W32(0x13008, 0x13200);
+        kernel::W32(0x1300C, 0x13100);
+        memory[0x13100 + 0x132] = 1;
+        float brake_input = 0.5f;
+        std::memcpy(memory + 0x13200 + 0x74, &brake_input, sizeof(brake_input));
+        kernel::W32(kStack + 4, 0x100);
+        render.esp = kStack;
+        assert(cars::Draw(render, memory));
+        assert(parts.size() == 7 && parts[3].emission == 1.5f);
+        memory[0x13100 + 0x132] = 0;
+        brake_input = 0.0f;
+        std::memcpy(memory + 0x13200 + 0x74, &brake_input, sizeof(brake_input));
         ground_probe_enabled = true;
         ground_probe_y = 20.1f;
         ground_probe_calls = 0;
@@ -667,6 +736,7 @@ int main(int argc, char** argv) {
     check_draw();
     check_lua();
     check_cars();
+    check_cars("modsdk/tests/fixtures/vehicle-attachments");
     if (const auto* external = std::getenv("MC3_TEST_CAR")) check_cars(external);
     for (int i = 1; i < argc; ++i) {
         uint32_t mesh = 0;

@@ -155,7 +155,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.13"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.15"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -255,6 +255,28 @@ if not ok then mc3.error(reason) end
 | `body_mesh`, `offset_y` | Pass a mesh handle loaded by this mod. Use meters, X across, Y up and negative Z forward. Optional `offset_y` moves the body and wheels together by up to 5 meters in either direction. |
 | `wheels` | Up to eight entries. Center each mesh on its axle. Give its local `x`, `y`, `z` within ±10 meters and `radius` from 0.05 to 3 meters. Set `steer = true` on the steering axle. Wheel rotation follows vehicle travel. |
 | `customization`, `paint_material` | Default `"none"` disables shops. For body color only, use `"color"` and the zero-based material index from the body mesh. Use ASCII 1.10 meshes for multiple materials (up to 32). |
+| `rider` | Optional rider mesh attachment: `{mesh, x, y, z}` for mesh handles, or `{groups, x, y, z}` for OBJ group/object names. Position is relative to the vehicle origin in meters. |
+| `details` | Up to 16 mesh attachments for lamps or other visible pieces. Each has a unique `id`, a `mesh` or OBJ `groups`, optional local position, `state` (`always`, `headlights`, `tail_lights`, `brake_lights`, or `manual`), and optional emissive intensity from 0 to 4. Headlight and tail-light states follow the native headlight switch; brake lights follow native brake input. |
+
+Call `mc3.car.set_detail(vehicle_id, detail_id, enabled)` from a `tick` handler to change an attachment with `state = "manual"`. Call `mc3.car.set_detail_position(vehicle_id, detail_id, x, y, z)` to move any registered detail in vehicle-local meters. For a conventional exhaust detail named `"exhaust"`, `mc3.car.set_exhaust_position(vehicle_id, x, y, z)` is a shorter equivalent. Both position calls return `false` for another mod's vehicle, an unknown detail, or a coordinate outside ±10 meters.
+`set_exhaust_position` repositions custom exhaust detail geometry. Native NOS flame particles continue to use the selected physics donor's emitter.
+
+```lua
+local ok, reason = mc3.car.register_vehicle({
+    id = "city-bike", name = "City Bike", class = "SportBike",
+    obj = "models/city-bike.obj", units = 1,
+    rider = {groups = "rider", x = 0, y = 0, z = 0},
+    details = {
+        {id = "exhaust", groups = "exhaust", state = "always"},
+        {id = "headlamp", groups = "headlamp", state = "headlights", emission = 1.5},
+        {id = "brake", groups = "brake_lamp", state = "brake_lights", emission = 1},
+    },
+})
+assert(ok, reason)
+assert(mc3.car.set_exhaust_position("city-bike", 0, 0, 1.2))
+```
+
+Each OBJ attachment group is removed from the body and drawn at its configured local offset. Mesh-based definitions use a `mesh` handle in place of `groups`. Rider and detail meshes follow the rendered vehicle pose and visual scale.
 
 Enable the mod, restart and open the garage on a profile that owns at least one car. Select the added car from the owned list and exit to drive. Each car uses one of the 30 native slots. A full garage or missing physics model leaves the car pending. Check `mods/<folder>.log` and reenter the garage after freeing space. Up to 30 definitions can register across all mods.
 
@@ -282,7 +304,11 @@ SDK preview `0.1.6` scales the local player's car and wheels during offline driv
 | `mc3.car.spin_airborne(degrees_per_second)` | `boolean` | Applies one offline airborne tick of yaw, clamped to ±1440°/s. |
 | `mc3.car.add_nos(count)` | `integer` | Offline driving ticks: returns bottles actually granted, raising live capacity as needed up to 10 total. Leaves saved upgrades alone. |
 | `mc3.car.refill_nos()` | `boolean` | Refills player vehicle Nitrous bottles back to equipped max capacity. |
+| `mc3.car.set_detail(vehicle_id, detail_id, enabled)` | `boolean` | Changes a registered `state = "manual"` attachment for a vehicle owned by the calling mod. |
+| `mc3.car.set_detail_position(vehicle_id, detail_id, x, y, z)` | `boolean` | Moves any registered detail in vehicle-local meters, clamped to ±10 meters per axis. |
+| `mc3.car.set_exhaust_position(vehicle_id, x, y, z)` | `boolean` | Moves the registered detail with id `"exhaust"` in vehicle-local meters. |
 | `mc3.car.is_bike()` | `boolean` | Returns `true` if the active player vehicle is a Chopper or Sport Bike. |
+| `mc3.car.get_light_state()` | `table \| nil` | Returns `{headlights, tail_lights, brake_lights}` for the active vehicle during driving. `tail_lights` follows the native headlight state and `brake_lights` follows brake input. |
 | `mc3.car.get_nos()` | `integer \| nil, integer \| nil` | Returns `(current_bottles, max_bottles)`, or `nil, nil` when unavailable. |
 | `mc3.car.set_bike_nos_bonus(bonus)` | `void` | Grants permanent extra Nitro bottles (`0..10`) to all player motorcycles while enabled. |
 | `mc3.car.set_special_recharge_mult(mult)` | `void` | Scales special ability recharge rate (clamped `0.1..5.0`). |
