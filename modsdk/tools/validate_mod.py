@@ -3,12 +3,24 @@
 
 import argparse
 import json
+import math
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
 
 REQUIRED_KEYS = ("mod_name", "description", "author", "version")
+VEHICLE_CLASSES = {"Tuner", "Luxury", "Exotic", "SUV", "Muscle", "Chopper", "SportBike"}
+DETAIL_STATES = {
+    "always",
+    "headlights",
+    "tail_lights",
+    "brake_lights",
+    "manual",
+}
+VEHICLE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
+DETAIL_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_SCRIPT_BYTES = 512 * 1024
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -21,6 +33,228 @@ def is_safe_rel(path_str: str) -> bool:
         return False
     parts = path_str.replace("\\", "/").split("/")
     return ".." not in parts
+
+
+def matching_brace(text: str, opening: int) -> int | None:
+    depth = 0
+    quote = ""
+    escaped = False
+    line_comment = False
+    for index in range(opening, len(text)):
+        char = text[index]
+        if line_comment:
+            if char == "\n":
+                line_comment = False
+            continue
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = ""
+            continue
+        if char in ("'", '"'):
+            quote = char
+        elif char == "-" and index + 1 < len(text) and text[index + 1] == "-":
+            line_comment = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def table_after(text: str, pattern: str, start: int = 0) -> tuple[str, int] | None:
+    match = re.search(pattern + r"\s*\{", text[start:])
+    if not match:
+        return None
+    opening = start + match.end() - 1
+    closing = matching_brace(text, opening)
+    if closing is None:
+        return None
+    return text[opening + 1:closing], closing
+
+
+def top_level_tables(text: str) -> list[str]:
+    tables: list[str] = []
+    depth = 0
+    opening = -1
+    quote = ""
+    escaped = False
+    for index, char in enumerate(text):
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = ""
+            continue
+        if char in ("'", '"'):
+            quote = char
+        elif char == "{":
+            if depth == 0:
+                opening = index
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0 and opening >= 0:
+                tables.append(text[opening + 1:index])
+                opening = -1
+    return tables
+
+
+def literal_field(table: str, name: str) -> str | None:
+    match = re.search(r"\b" + re.escape(name) + r"\s*=\s*([\"'])(.*?)\1", table, re.DOTALL)
+    return match.group(2) if match else None
+
+
+def literal_number(table: str, name: str) -> float | None:
+    match = re.search(
+        r"\b" + re.escape(name) + r"\s*=\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)",
+        table,
+    )
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
+
+
+def obj_names(path: pathlib.Path) -> set[str]:
+    names: set[str] = set()
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        fields = line.strip().split()
+        if fields and fields[0] in {"o", "g"}:
+            names.update(fields[1:])
+    return names
+
+
+def validate_vehicle_scripts(mod_dir: pathlib.Path, scripts: list[pathlib.Path]) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    registered: dict[str, tuple[set[str], set[str], pathlib.Path]] = {}
+    vehicle_ids: set[str] = set()
+    calls = re.compile(r"mc3\s*\.\s*car\s*\.\s*register_vehicle\s*\(\s*\{")
+
+    for script_path in scripts:
+        text = script_path.read_text(encoding="utf-8", errors="replace")
+        for call in calls.finditer(text):
+            opening = text.find("{", call.start())
+            closing = matching_brace(text, opening)
+            if closing is None:
+                errors.append(f"{script_path.relative_to(mod_dir)}: unclosed register_vehicle table")
+                continue
+            table = text[opening + 1:closing]
+            vehicle_id = literal_field(table, "id")
+            vehicle_class = literal_field(table, "class")
+            if vehicle_id:
+                if not VEHICLE_ID_RE.fullmatch(vehicle_id):
+                    errors.append(f"{script_path.relative_to(mod_dir)}: invalid vehicle id {vehicle_id!r}")
+                elif vehicle_id in vehicle_ids:
+                    errors.append(f"{script_path.relative_to(mod_dir)}: duplicate vehicle id {vehicle_id!r}")
+                vehicle_ids.add(vehicle_id)
+            if vehicle_class and vehicle_class not in VEHICLE_CLASSES:
+                errors.append(f"{script_path.relative_to(mod_dir)}: unknown vehicle class {vehicle_class!r}")
+            if not vehicle_id:
+                warnings.append(f"{script_path.relative_to(mod_dir)}: vehicle id is not a literal; attachment checks are limited")
+
+            obj_path: pathlib.Path | None = None
+            names: set[str] = set()
+            obj_name = literal_field(table, "obj")
+            if obj_name:
+                if not is_safe_rel(obj_name):
+                    errors.append(f"{script_path.relative_to(mod_dir)}: unsafe vehicle OBJ path {obj_name!r}")
+                else:
+                    obj_path = mod_dir / obj_name
+                    if not obj_path.is_file():
+                        errors.append(f"{script_path.relative_to(mod_dir)}: vehicle OBJ not found: {obj_name}")
+                    elif obj_path.suffix.lower() != ".obj":
+                        warnings.append(f"{script_path.relative_to(mod_dir)}: vehicle asset is not an OBJ: {obj_name}")
+                    else:
+                        names = obj_names(obj_path)
+
+            referenced: set[str] = set()
+
+            def check_attachment(table_text: str, label: str) -> None:
+                groups = literal_field(table_text, "groups")
+                if not groups or not obj_path:
+                    return
+                for group in groups.split():
+                    referenced.add(group)
+                    if group not in names:
+                        errors.append(
+                            f"{script_path.relative_to(mod_dir)}: {label} references missing OBJ group/object {group!r}"
+                        )
+
+            rider = table_after(table, r"\brider\s*=")
+            if rider:
+                check_attachment(rider[0], "rider")
+                if vehicle_class and vehicle_class not in {"Chopper", "SportBike"}:
+                    warnings.append(
+                        f"{script_path.relative_to(mod_dir)}: rider attachment is intended for Chopper or SportBike vehicles"
+                    )
+
+            details = table_after(table, r"\bdetails\s*=")
+            detail_ids: set[str] = set()
+            if details:
+                detail_tables = top_level_tables(details[0])
+                if len(detail_tables) > 16:
+                    errors.append(f"{script_path.relative_to(mod_dir)}: vehicle has {len(detail_tables)} details; maximum is 16")
+                for detail in detail_tables:
+                    detail_id = literal_field(detail, "id")
+                    state = literal_field(detail, "state") or "always"
+                    if not detail_id:
+                        errors.append(f"{script_path.relative_to(mod_dir)}: vehicle detail is missing a literal id")
+                    elif not DETAIL_ID_RE.fullmatch(detail_id):
+                        errors.append(f"{script_path.relative_to(mod_dir)}: invalid vehicle detail id {detail_id!r}")
+                    elif detail_id in detail_ids:
+                        errors.append(f"{script_path.relative_to(mod_dir)}: duplicate vehicle detail id {detail_id!r}")
+                    else:
+                        detail_ids.add(detail_id)
+                    if state not in DETAIL_STATES:
+                        errors.append(f"{script_path.relative_to(mod_dir)}: unknown detail state {state!r}")
+                    check_attachment(detail, f"detail {detail_id or '?'}")
+                    emission = literal_number(detail, "emission")
+                    if emission is not None and (not math.isfinite(emission) or not 0 <= emission <= 4):
+                        errors.append(f"{script_path.relative_to(mod_dir)}: detail emission must be between 0 and 4")
+
+                registered[vehicle_id or f"{script_path}:{call.start()}"] = (detail_ids, referenced, script_path)
+
+            wheels = table_after(table, r"\bwheels\s*=")
+            if wheels:
+                wheel_tables = top_level_tables(wheels[0])
+                if len(wheel_tables) > 8:
+                    errors.append(f"{script_path.relative_to(mod_dir)}: vehicle has {len(wheel_tables)} wheels; maximum is 8")
+                for number, wheel in enumerate(wheel_tables, 1):
+                    check_attachment(wheel, f"wheel {number}")
+                    radius = literal_number(wheel, "radius")
+                    if radius is not None and (not math.isfinite(radius) or not 0.05 <= radius <= 3):
+                        errors.append(f"{script_path.relative_to(mod_dir)}: wheel {number} radius must be between 0.05 and 3")
+
+    for script_path in scripts:
+        text = script_path.read_text(encoding="utf-8", errors="replace")
+        for match in re.finditer(
+            r"mc3\s*\.\s*car\s*\.(set_detail|set_detail_position|set_exhaust_position)\s*\(\s*"
+            r"([\"'])(.*?)\2\s*(?:,\s*([\"'])(.*?)\4)?",
+            text,
+        ):
+            vehicle_id = match.group(3)
+            detail_id = "exhaust" if match.group(1) == "set_exhaust_position" else match.group(5)
+            if not detail_id:
+                continue
+            candidates = [data for key, data in registered.items() if key == vehicle_id]
+            if not candidates:
+                continue
+            detail_ids = candidates[0][0]
+            if detail_id not in detail_ids:
+                errors.append(f"{script_path.relative_to(mod_dir)}: {match.group(1)} references unknown detail {detail_id!r}")
+
+    return errors, warnings
 
 
 def validate_mod_dir(mod_dir: pathlib.Path) -> tuple[list[str], list[str], dict]:
@@ -83,10 +317,13 @@ def validate_mod_dir(mod_dir: pathlib.Path) -> tuple[list[str], list[str], dict]
         if header != PNG_MAGIC:
             errors.append("icon.png does not have a valid PNG header")
 
+    scripts: list[pathlib.Path] = []
     for p in mod_dir.rglob("*"):
         rel = p.relative_to(mod_dir).as_posix()
         if not is_safe_rel(rel):
             errors.append(f"Unsafe path in mod folder: {rel}")
+        elif p.is_file() and p.suffix.lower() == ".lua":
+            scripts.append(p)
         elif p.is_file() and p.suffix.lower() == ".mesh":
             head = p.read_bytes()[:32].decode("ascii", errors="ignore")
             if not head.startswith("version:"):
@@ -94,6 +331,9 @@ def validate_mod_dir(mod_dir: pathlib.Path) -> tuple[list[str], list[str], dict]
         elif p.is_file() and p.suffix.lower() == ".obj" and not p.with_suffix(".mesh").is_file():
             warnings.append(f"{rel} uses raw OBJ; SDK 0.1.8 supports direct vehicle registration")
 
+    vehicle_errors, vehicle_warnings = validate_vehicle_scripts(mod_dir, scripts)
+    errors.extend(vehicle_errors)
+    warnings.extend(vehicle_warnings)
     return errors, warnings, manifest_data
 
 

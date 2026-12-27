@@ -47,6 +47,13 @@ TypeScript projects need `npm install` in the project folder before packaging. T
 - `--scale <factor>`: Uniform vertex coordinate scale factor (default `1.0`).
 - `--center`: Center vertices around the bounding-box origin.
 
+`mcdk validate` also checks literal `register_vehicle` tables in Lua. For OBJ vehicles it
+checks that rider, wheel, and detail group names exist in the referenced OBJ. It reports
+duplicate detail IDs, unsupported detail states, invalid vehicle classes, oversized detail
+or wheel lists, invalid literal wheel radii, missing OBJ files, and calls that reference
+unknown detail IDs. Dynamic Lua values receive a warning when static inspection cannot
+resolve them.
+
 The command is installed in `~/.local/bin` by default, or `$PREFIX/bin` in Termux. Follow the installer’s PATH instruction if your shell does not already search that directory.
 
 `mcdk sdk-path` prints the installed SDK directory. New installations use `~/.local/share/mcdk` (or `$XDG_DATA_HOME/mcdk`); `MCDK_HOME` overrides it. The directory contains the type definitions and `examples/`; the original checkout is not needed afterward. Existing managed `mc3dr` installations can keep their old directory to preserve private Python paths while upgrading the command names.
@@ -68,7 +75,7 @@ modsdk/
 ├── tools/
 │   ├── mcdk_cli.py                  # CLI dispatcher
 │   ├── obj_to_mesh.py               # Wavefront .obj/.mtl -> native MC3 ASCII .mesh (v1.10) converter
-│   ├── validate_mod.py              # Validates metadata.json, scripts, icon.png, .mesh headers & paths
+│   ├── validate_mod.py              # Validates metadata, scripts, assets & vehicle attachments
 │   └── build_mod.py                 # Compiles TS, converts .obj -> .mesh, validates & builds .zip
 └── examples/
     ├── hello-world/                 # Minimal Main Menu button + dialog example (NOT bundled in APK)
