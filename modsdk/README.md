@@ -54,9 +54,14 @@ or wheel lists, invalid literal wheel radii, missing OBJ files, and calls that r
 unknown detail IDs. Dynamic Lua values receive a warning when static inspection cannot
 resolve them.
 
+Contributors can run the SDK metadata regression tests with
+`python3 -m unittest discover -s modsdk/tests -p 'test_*.py'`.
+
 The command is installed in `~/.local/bin` by default, or `$PREFIX/bin` in Termux. Follow the installer’s PATH instruction if your shell does not already search that directory.
 
-`mcdk sdk-path` prints the installed SDK directory. New installations use `~/.local/share/mcdk` (or `$XDG_DATA_HOME/mcdk`); `MCDK_HOME` overrides it. The directory contains the type definitions and `examples/`; the original checkout is not needed afterward. Existing managed `mc3dr` installations can keep their old directory to preserve private Python paths while upgrading the command names.
+`mcdk sdk-path` prints the installed SDK directory. New installations use `~/.local/share/mcdk` (or `$XDG_DATA_HOME/mcdk`); `MCDK_HOME` overrides it. The directory contains the type definitions, `examples/`, `llm.txt`, and `skills/modsdk/SKILL.md`; the original checkout is not needed afterward. AI tools can read `llm.txt` for a compact reference or load the skill from `skills/modsdk/`. Existing managed `mc3dr` installations can keep their old directory to preserve private Python paths while upgrading the command names.
+
+To make the skill discoverable by an Agent Skills-compatible tool, copy `skills/modsdk/` from the installed SDK into the tool's project or user skills directory as `modsdk/`.
 
 To use a local checkout as the installation source, run `bash install_sdk.sh` from its root. To update from GitHub, rerun the one-line installer. You can append options with `| bash -s -- --ref main`; the installer resolves the requested revision to one commit before downloading its SDK files.
 
@@ -70,8 +75,11 @@ Use `--dir <bin_dir>` and `--sdk-dir <sdk_dir>` for custom locations. Remove the
 modsdk/
 ├── bin/mcdk                         # Primary CLI entrypoint
 ├── bin/mc3dk                        # Alias for mcdk
+├── llm.txt                          # Short reference for AI coding tools
 ├── mc3.d.ts                         # TypeScript definitions for `mc3.*`
 ├── mc3_types.lua                    # LuaLS / VS Code definitions for `mc3.*`
+├── skills/
+│   └── modsdk/SKILL.md              # Installable Agent Skill for MCDK projects
 ├── tools/
 │   ├── mcdk_cli.py                  # CLI dispatcher
 │   ├── obj_to_mesh.py               # Wavefront .obj/.mtl -> native MC3 ASCII .mesh (v1.10) converter
@@ -97,6 +105,7 @@ modsdk/
 
 ```json
 {
+  "mod_id": "hello_world",
   "mod_name": "Hello World",
   "description": "Example Lua 5.4 mod that adds a Hello World button to the Main Menu.",
   "author": "Your Name",
@@ -113,6 +122,7 @@ Required fields:
 - `version` (string): Semantic version string.
 
 Optional fields:
+- `mod_id` (string): Stable metadata identifier, 1–64 lowercase ASCII letters, digits, dots, underscores, or hyphens. `mcdk init` generates it from the project folder name, or from `mod_name` when using `--in-place`. Keep it unchanged across updates and edit it if another mod already uses the same ID. The current Android loader treats it as informational; installed updates still match by folder name. Existing projects without `mod_id` validate with a warning.
 - `entry` (string, default `"main.lua"`): Entry Lua script relative to the mod folder (max `512 KiB`).
 - `load_order` (number, default `100`): Ascending scan order; higher `load_order` wins `override/` file conflicts.
 
@@ -284,6 +294,10 @@ assert(mc3.car.set_exhaust_position("city-bike", 0, 0, 1.2))
 ```
 
 Each OBJ attachment group is removed from the body and drawn at its configured local offset. Mesh-based definitions use a `mesh` handle in place of `groups`. Rider and detail meshes follow the rendered vehicle pose and visual scale.
+
+The `rider` field attaches geometry supplied by the mod to that vehicle. Native named rider selection uses the game's internal `RiderIdx` resource table, and the SDK does not expose a supported name-to-index mapping or setter. Do not guess numeric values for named riders. For a mod-specific rider, include its model in the mod and use the `rider` attachment.
+
+The game asset map contains named rider model families such as CJ, Cop, Enzo, Gomez, Kioshi, Lil, Malik, Mary, Mike, Ron, and Vito, plus generic AI and city starter riders. Those resource families do not establish stable SDK selection IDs.
 
 Enable the mod, restart and open the garage on a profile that owns at least one car. Select the added car from the owned list and exit to drive. Each car uses one of the 30 native slots. A full garage or missing physics model leaves the car pending. Check `mods/<folder>.log` and reenter the garage after freeing space. Up to 30 definitions can register across all mods.
 

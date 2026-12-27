@@ -224,7 +224,7 @@ fi
 
 FILES=(
   bin/mcdk bin/mc3dk tools/mcdk_cli.py tools/build_mod.py tools/validate_mod.py tools/obj_to_mesh.py
-  mc3.d.ts mc3_types.lua README.md
+  mc3.d.ts mc3_types.lua README.md llm.txt skills/modsdk/SKILL.md
   examples/hello-world/main.lua examples/hello-world/metadata.json examples/hello-world/icon.png
   examples/extra-collectibles/main.lua examples/extra-collectibles/metadata.json
   examples/extra-collectibles/icon.png examples/extra-collectibles/collectibles.mesh

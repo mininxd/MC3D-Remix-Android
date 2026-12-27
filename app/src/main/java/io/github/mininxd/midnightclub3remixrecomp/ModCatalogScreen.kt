@@ -44,7 +44,6 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -311,11 +310,7 @@ internal fun ModCatalogScreen(
                     remote = remote,
                     state = previews[remote.key],
                     installedMod = installedMatch,
-                    hasStorage = hasStorage,
-                    isImporting = isImporting,
-                    actionsEnabled = !loading,
                     onOpenDetails = { selectedDetailsKey = remote.key },
-                    onDownload = { selected = remote },
                 )
             }
         }
@@ -323,14 +318,16 @@ internal fun ModCatalogScreen(
 
     val detailsRemote = selectedDetailsKey?.let { key -> packages.find { it.key == key } }
     if (detailsRemote != null) {
+        val detailsPreview = (previews[detailsRemote.key] as? LibraryPreviewState.Ready)?.preview
         key(detailsRemote.key) {
             LibraryDetailsSheet(
                 remote = detailsRemote,
                 state = previews[detailsRemote.key],
+                installedMod = detailsPreview?.let { installedByFolder[it.folder.lowercase()] },
                 hasStorage = hasStorage,
                 isImporting = isImporting,
                 onRequestPreview = { requestPreview(detailsRemote, automatic = false) },
-                onDownload = {
+                onPrimaryAction = {
                     selectedDetailsKey = null
                     selected = detailsRemote
                 },
@@ -351,11 +348,7 @@ private fun LibraryModRow(
     remote: S3GameDownloader.RemoteObject,
     state: LibraryPreviewState?,
     installedMod: InstalledMod?,
-    hasStorage: Boolean,
-    isImporting: Boolean,
-    actionsEnabled: Boolean,
     onOpenDetails: () -> Unit,
-    onDownload: () -> Unit,
 ) {
     val context = LocalContext.current
     val colors = MiuixTheme.colorScheme
@@ -383,12 +376,6 @@ private fun LibraryModRow(
         }
         else -> "ZIP $downloadSize"
     }
-    val actionLabel = when {
-        hasUpdate -> "Update"
-        installedMod != null -> "Reinstall"
-        else -> "Download"
-    }
-
     Card(modifier = Modifier.fillMaxWidth(), onClick = onOpenDetails) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
             Row(
@@ -462,37 +449,13 @@ private fun LibraryModRow(
             HorizontalDivider(modifier = Modifier.fillMaxWidth().alpha(0.55f))
             Spacer(Modifier.height(6.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = footerMeta,
-                    color = colors.onBackgroundVariant,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    text = "Details",
-                    onClick = onOpenDetails,
-                    enabled = actionsEnabled,
-                    minHeight = 40.dp,
-                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    modifier = Modifier.semantics { contentDescription = "Details for ${remote.key}" },
-                )
-                TextButton(
-                    text = actionLabel,
-                    onClick = onDownload,
-                    enabled = actionsEnabled && hasStorage && !isImporting,
-                    minHeight = 40.dp,
-                    colors = ButtonDefaults.textButtonColorsPrimary(),
-                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    modifier = Modifier.semantics { contentDescription = "$actionLabel ${remote.key}" },
-                )
-            }
+            Text(
+                text = footerMeta,
+                color = colors.onBackgroundVariant,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -501,10 +464,11 @@ private fun LibraryModRow(
 private fun LibraryDetailsSheet(
     remote: S3GameDownloader.RemoteObject,
     state: LibraryPreviewState?,
+    installedMod: InstalledMod?,
     hasStorage: Boolean,
     isImporting: Boolean,
     onRequestPreview: () -> Unit,
-    onDownload: () -> Unit,
+    onPrimaryAction: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val show = remember { mutableStateOf(true) }
@@ -515,6 +479,11 @@ private fun LibraryDetailsSheet(
     val preview = (state as? LibraryPreviewState.Ready)?.preview
     val downloadSize = Formatter.formatShortFileSize(context, remote.size)
     val unpackedSize = preview?.let { Formatter.formatShortFileSize(context, it.unpackedBytes) } ?: ""
+    val actionLabel = when {
+        preview == null || installedMod == null -> "Download"
+        installedMod.version.trim() != preview.version.trim() -> "Update"
+        else -> "Reinstall"
+    }
 
     LaunchedEffect(remote.key, state) {
         if (state is LibraryPreviewState.Ready || state is LibraryPreviewState.Loading) return@LaunchedEffect
@@ -671,8 +640,8 @@ private fun LibraryDetailsSheet(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     TextButton(
-                        text = "Download",
-                        onClick = onDownload,
+                        text = actionLabel,
+                        onClick = onPrimaryAction,
                         enabled = hasStorage && !isImporting,
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.textButtonColorsPrimary(),

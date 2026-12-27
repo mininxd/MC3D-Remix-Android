@@ -1,0 +1,49 @@
+# MCDK SDK reference
+
+MC3D Remix Android mods run as sandboxed Lua 5.4. TypeScript projects compile ahead of time to Lua with TypeScriptToLua; the game does not run JavaScript.
+
+## Read these files
+
+- `README.md`: complete SDK, runtime API, vehicle, packaging, and safety reference.
+- `mc3.d.ts`: authoritative TypeScript API declarations.
+- `mc3_types.lua`: LuaLS definitions.
+- `examples/hello-world/`: minimal menu and dialog mod.
+- `examples/extra-collectibles/`: world mesh example.
+- `skills/modsdk/SKILL.md`: step-by-step guidance for AI coding agents.
+
+## Create, check, and package
+
+```sh
+mcdk init
+mcdk validate .
+mcdk build .
+```
+
+Use `mcdk convert-obj model.obj -o model.mesh` for standalone OBJ conversion. TypeScript mods need `npm install` before build. Keep mod projects outside the installed SDK directory.
+
+## Project rules
+
+- Preserve an existing mod's language, folder structure, metadata, assets, and behavior unless the request asks to change them.
+- `metadata.json` requires non-empty string fields `mod_name`, `description`, `author`, and `version`. `mcdk init` generates a lowercase `mod_id` from the project folder, or from `mod_name` with `--in-place`. Keep it stable. Existing mods without it remain valid with a warning. The current Android loader treats `mod_id` as informational and matches installed updates by folder name.
+- `entry` defaults to `main.lua`; TypeScript builds produce that Lua entry. Put game-file replacements under `override/`.
+- Use `mc3.*` APIs documented in `README.md` and declared in the type-definition files. Do not invent APIs or assume standard Lua libraries that the sandbox removes.
+- Do not use `os`, `io`, `package`, `debug`, FFI, absolute paths, or `..` traversal. Use `mc3.mod.read_file`, `save_data`, and `load_data` for mod-scoped files and saves.
+- Keep vehicle IDs and mod folders stable across updates. Custom vehicles use a supported donor class for stock physics and collision. Custom geometry is rendered in the garage and offline driving; online play and replays use stock rendering.
+- `rider` in `mc3.car.register_vehicle` attaches a mod-supplied mesh or OBJ groups to a custom vehicle. Native named rider selection has no supported SDK setter or stable name-to-index map. Never guess `RiderIdx` values.
+- Validate and build after changes. Inspect the resulting ZIP and test it in the Android app before sharing.
+
+## Motorcycle attachment example
+
+```lua
+local ok, reason = mc3.car.register_vehicle({
+    id = "city-bike",
+    name = "City Bike",
+    class = "SportBike",
+    obj = "models/city-bike.obj",
+    units = 1,
+    rider = {groups = "rider", x = 0, y = 0, z = 0},
+})
+assert(ok, reason)
+```
+
+For a mesh handle, load it from the mod with `mc3.world.load_mesh` and pass `{mesh = handle, x = ..., y = ..., z = ...}`. With OBJ registration, list the rider's object or group name in `groups`. Attachment coordinates are in vehicle-local meters.

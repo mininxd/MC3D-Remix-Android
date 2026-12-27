@@ -8,10 +8,20 @@ import re
 import shutil
 import subprocess
 import sys
+import unicodedata
 
 SDK_DIR = pathlib.Path(__file__).resolve().parent.parent
 TOOLS_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS_DIR))
+
+MOD_ID_MAX_LENGTH = 64
+
+
+def generate_mod_id(source: str) -> str:
+    normalized = unicodedata.normalize("NFKD", source).encode("ascii", "ignore").decode("ascii").lower()
+    cleaned = re.sub(r"[^a-z0-9]+", "_", normalized).strip("_")
+    cleaned = cleaned[:MOD_ID_MAX_LENGTH].rstrip("_")
+    return cleaned or "mod"
 
 
 def sanitize_folder(name: str) -> str:
@@ -63,7 +73,9 @@ def cmd_init(args: argparse.Namespace) -> int:
     target.mkdir(parents=True, exist_ok=True)
     (target / "override").mkdir(parents=True, exist_ok=True)
 
+    mod_id_source = name if args.in_place else target.name
     metadata = {
+        "mod_id": generate_mod_id(mod_id_source),
         "mod_name": name,
         "description": description,
         "author": author,

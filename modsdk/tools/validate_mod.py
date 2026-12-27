@@ -21,6 +21,7 @@ DETAIL_STATES = {
 }
 VEHICLE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
 DETAIL_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+MOD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_SCRIPT_BYTES = 512 * 1024
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -285,6 +286,13 @@ def validate_mod_dir(mod_dir: pathlib.Path) -> tuple[list[str], list[str], dict]
         val = manifest_data.get(key)
         if not isinstance(val, str) or not val.strip():
             errors.append(f"Missing or empty string field in metadata.json: {key!r}")
+
+    if "mod_id" in manifest_data:
+        mod_id = manifest_data["mod_id"]
+        if not isinstance(mod_id, str) or not MOD_ID_RE.fullmatch(mod_id):
+            errors.append("metadata.json 'mod_id' must be 1–64 lowercase ASCII letters, digits, dots, underscores, or hyphens, starting with a letter or digit")
+    else:
+        warnings.append("metadata.json has no 'mod_id'; mcdk init generates one for new projects")
 
     if "load_order" in manifest_data and not isinstance(manifest_data["load_order"], (int, float)):
         errors.append("metadata.json 'load_order' must be a number")
