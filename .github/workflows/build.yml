@@ -88,7 +88,7 @@ jobs:
               note = note[:1397] + "..."
 
           content = (
-              "### MC3D Remix Android\n"
+              "### MC3D Remix\n"
               f"- **Commit:** {os.environ['SHORT_SHA'][:7]} ({os.environ['BRANCH']})\n"
               f"- **Note:** {note}\n"
               f"- **Link:** [Download APK]({os.environ['ARTIFACT_URL']})"
