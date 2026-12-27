@@ -56,7 +56,51 @@ jobs:
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
+        id: upload_apk
         with:
           name: MC3D-Remix
           path: MC3D-Remix.apk
           if-no-files-found: error
+
+      - name: Report APK to Discord
+        if: github.event_name != 'pull_request'
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          ARTIFACT_URL: ${{ steps.upload_apk.outputs.artifact-url }}
+          SHORT_SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import urllib.request
+
+          webhook = os.environ["DISCORD_WEBHOOK"]
+          if not webhook:
+              raise SystemExit("DISCORD_WEBHOOK is not configured")
+
+          note = subprocess.check_output(
+              ["git", "show", "-s", "--format=%B", os.environ["SHORT_SHA"]],
+              text=True,
+          ).strip()
+          if len(note) > 1400:
+              note = note[:1397] + "..."
+
+          content = (
+              "### MC3D Remix Android\n"
+              f"- **Commit:** {os.environ['SHORT_SHA'][:7]} ({os.environ['BRANCH']})\n"
+              f"- **Note:** {note}\n"
+              f"- **Link:** [Download APK]({os.environ['ARTIFACT_URL']})"
+          )
+          payload = json.dumps({"content": content}).encode("utf-8")
+          request = urllib.request.Request(
+              webhook,
+              data=payload,
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(request, timeout=20) as response:
+              if response.status not in (200, 204):
+                  raise SystemExit(f"Discord webhook returned HTTP {response.status}")
+          PY
