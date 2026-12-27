@@ -1316,7 +1316,7 @@ bool DrawObjParts(const std::vector<CarPart>& parts) {
         for (const auto& batch : *draws[i].geometry) {
             const auto& mat = draws[i].mats[batch.material];
             const auto* color = part.paint_material == batch.material ? part.paint.data() : mat.kd;
-            const float emission = is_emissive_detail ? part.emission : 0.0f;
+            const float emission = is_emissive_detail ? part.emission : 0.15f;
             s.material = {color[0],color[1],color[2],1, color[0]*.5f,color[1]*.5f,color[2]*.5f,1,
                           mat.ks[0],mat.ks[1],mat.ks[2],1, color[0]*emission,color[1]*emission,color[2]*emission,1,mat.power};
             if (!d3d::SubmitModTriangles(s,batch.vertices.data(),batch.vertices.size()*sizeof(Vertex),
@@ -1579,7 +1579,7 @@ static bool RenderMeshes(X86Context& ctx, uint8_t* base, const std::vector<CarPa
                 }
             }
             const bool is_emissive_detail = (part && part->emission >= 0.0f);
-            const float emission = is_emissive_detail ? part->emission : (car ? 0.0f : 0.35f);
+            const float emission = is_emissive_detail ? part->emission : (car ? 0.15f : 0.35f);
             s.material = {
                 m.kd[0] * pulse, m.kd[1] * pulse, m.kd[2] * pulse, 1.0f,  // Diffuse
                 m.ka[0] * 1.5f,  m.ka[1] * 1.5f,  m.ka[2] * 1.5f,  1.0f,  // Ambient
