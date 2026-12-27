@@ -212,10 +212,10 @@ void Texel(uint32_t fmt, const uint8_t* p, uint8_t* o) {
             o[0] = p[0];
             o[3] = p[1];
             break;
-        case 0x27: case 0x37:
-            o[2] = Expand5(s16 & 31);
+        case 0x27: case 0x37:  // L6V5U5: B=U, G=V, R=L (matches shaders.cpp bump envmap t.bgr.xy and t.r luminance)
+            o[0] = Expand5(s16 & 31);
             o[1] = Expand5((s16 >> 5) & 31);
-            o[0] = Expand6(s16 >> 10);
+            o[2] = Expand6(s16 >> 10);
             o[3] = 255;
             break;
         case 0x32: case 0x35:

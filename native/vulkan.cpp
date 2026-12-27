@@ -1259,6 +1259,7 @@ struct Target {
     uint32_t data = 0, bytes = 0;
     uint64_t epoch = 0, sig = 0;  // last lock seen, guest memory as last matched
     bool drawn = false;           // the GPU wrote it since the last readback
+    uint64_t draw_gen = 0;        // monotonic write generation for dynamic cubemap face sync
     std::vector<uint8_t> read;    // what Sync left in guest memory
     Image fb;                     // copy read by draws that sample the target they render to
 };
@@ -1268,6 +1269,8 @@ struct Tex {
     TextureDesc d;
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     bool decode = false;  // DXT decoded on the CPU
+    bool is_rt_cube = false;
+    std::array<uint64_t, 6> face_gen{};
     uint32_t levels = 1;
     VkDeviceSize mem_bytes = 0;
     uint64_t sig = 0;
@@ -2910,6 +2913,7 @@ private:
     bool GlowComposite(const State& s, const DrawTextures& stages) const;
     VkImageView BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, bool box,
                                   DrawTextures& stages);
+    VkImageView BindTargetCubeTexture(const TextureDesc& d, const FormatInfo& fi, DrawTextures& stages);
     VkImageView BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
                                  DrawTextures& stages);
     bool CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key);
@@ -2963,6 +2967,8 @@ private:
     bool is_powervr_ = false;
     bool is_panvk_ = false;
     bool swap_bgra_to_rgba_ = false;
+    bool vb_bgra_ok_ = true;
+    uint64_t target_draw_gen_ = 1;
     uint32_t acquire_fail_logs_ = 0;
     uint32_t present_fail_logs_ = 0;
 
@@ -3532,9 +3538,9 @@ bool VulkanBackend::CreateDevice() {
     feats_.textureCompressionBC = f2.features.textureCompressionBC;
     bc_ = feats_.textureCompressionBC;
     is_powervr_ = IsPowerVrGpu(props_);
-    // Keep FP16 (RelaxedPrecision) pixel combiners enabled on all GPUs (including PowerVR Rogue,
-    // which gets ~2x USC ALU throughput in FP16 and rendered cleanly in v1.2.3).
-    vkshader::SetRelaxedPrecisionEnabled(true);
+    // Enable FP16 (RelaxedPrecision) pixel combiners on GPUs without PowerVR USC channel-mix bugs.
+    // Normal/bump/reflection shaders are always kept FP32 in vk_shader.cpp across all GPUs.
+    vkshader::SetRelaxedPrecisionEnabled(!is_powervr_);
     {
         VkFormatProperties bgra_fp{};
         vkGetPhysicalDeviceFormatProperties(pd_, kBgra, &bgra_fp);
@@ -3543,6 +3549,7 @@ bool VulkanBackend::CreateDevice() {
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
         const bool bgra_ok = (bgra_fp.optimalTilingFeatures & kColorNeed) == kColorNeed;
+        vb_bgra_ok_ = (bgra_fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0u;
         if (is_panvk_ || !bgra_ok) {
             color_fmt_ = VK_FORMAT_R8G8B8A8_UNORM;
             swap_bgra_to_rgba_ = true;
@@ -3555,10 +3562,11 @@ bool VulkanBackend::CreateDevice() {
         // mipmaps / LUTs where bufferRowLength > imageExtent.width (both Mali Valhall and PowerVR Rogue).
         tex_row_pitch_align_ = 4;
     }
-    LOGR("vulkan: features bc=%d dynamic=%d timeline=%d displayTiming=%d powervr=%d colorFmt=%s copyAlign=%llu rowAlign=%llu",
+    LOGR("vulkan: features bc=%d dynamic=%d timeline=%d displayTiming=%d powervr=%d colorFmt=%s vbBgra=%d copyAlign=%llu rowAlign=%llu",
          bc_ ? 1 : 0, dynamic_ ? 1 : 0, timeline_ok_ ? 1 : 0,
          display_timing_ok_ ? 1 : 0, is_powervr_ ? 1 : 0,
          color_fmt_ == VK_FORMAT_R8G8B8A8_UNORM ? "RGBA8" : "BGRA8",
+         vb_bgra_ok_ ? 1 : 0,
          (unsigned long long)tex_copy_align_, (unsigned long long)tex_row_pitch_align_);
     VkPhysicalDeviceFeatures2 on{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, chain()};
     on.features = feats_;
@@ -5216,7 +5224,9 @@ VkPipeline VulkanBackend::CompileGraphicsPipeline(const PsoKey& k, VkShaderModul
     for (uint32_t r = 0; r < 16; r++) {
         if (!((k.regs >> r) & 1)) continue;
         uint32_t e = k.elements[r];
-        va[na++] = {r, (e >> 8) & 0xFF, VertexFormat(e & 0xFF), e >> 16};
+        VkFormat vf = VertexFormat(e & 0xFF);
+        if (vf == VK_FORMAT_B8G8R8A8_UNORM && !vb_bgra_ok_) vf = VK_FORMAT_R8G8B8A8_UNORM;
+        va[na++] = {r, (e >> 8) & 0xFF, vf, e >> 16};
     }
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vi.vertexBindingDescriptionCount = k.buffers;
@@ -5748,20 +5758,48 @@ bool VulkanBackend::ReadBack(Image& im, uint32_t w, uint32_t h, std::vector<uint
 // ---- draws
 
 void VulkanBackend::EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh) {
-    if (mru_vs_ != VK_NULL_HANDLE && mru_vkey_ == sh.vkey) {
+    uint16_t bgra_mask = 0u;
+    if (!vb_bgra_ok_) {
+        for (int r = 0; r < 16; ++r) {
+            if (((a.regs >> r) & 1u) && a.elements[size_t(r)].format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+                bgra_mask |= uint16_t(1u << r);
+            }
+        }
+    }
+    const uint64_t vkey = bgra_mask ? (sh.vkey ^ (uint64_t(bgra_mask) * 0xBF58476D1CE4E5B9ull)) : sh.vkey;
+    if (mru_vs_ != VK_NULL_HANDLE && mru_vkey_ == vkey) {
         sh.vh = mru_vh_;
         sh.vs = mru_vs_;
         return;
     }
-    if (auto it = shader_src_.find(sh.vkey); it != shader_src_.end()) {
+    if (auto it = shader_src_.find(vkey); it != shader_src_.end()) {
         sh.vh = it->second;
         sh.vs = modules_[sh.vh];
-        mru_vkey_ = sh.vkey;
+        mru_vkey_ = vkey;
         mru_vh_ = sh.vh;
         mru_vs_ = sh.vs;
         return;
     }
     std::string src = VertexHlsl(s, a, sh);
+    if (bgra_mask) {
+        // Fallback for Vulkan drivers without VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT on B8G8R8A8_UNORM.
+        for (int r = 0; r < 16; ++r) {
+            if (!((bgra_mask >> r) & 1u)) continue;
+            const std::string raw_assign = "    i.v" + std::to_string(r) + " = ri.v" + std::to_string(r) + ";";
+            const size_t rpos = src.find(raw_assign);
+            if (rpos != std::string::npos) {
+                src.replace(rpos, raw_assign.size(),
+                            "    i.v" + std::to_string(r) + " = ri.v" + std::to_string(r) + ".zyxw;");
+                continue;
+            }
+            const std::string main_sig = "VOut main(VIn i) {\n";
+            const size_t mpos = src.find(main_sig);
+            if (mpos != std::string::npos) {
+                src.insert(mpos + main_sig.size(),
+                           "    i.v" + std::to_string(r) + " = i.v" + std::to_string(r) + ".zyxw;\n");
+            }
+        }
+    }
     // Screen-space vertex programs draw with w = 1 (XboxXBERecomp a50a366).
     {
         constexpr char kOldW[] = "p.w = magclamp(p.w);";
@@ -5779,7 +5817,7 @@ void VulkanBackend::EnsureVertexShader(const State& s, const Assembled& a, DrawS
         }
     }
     sh.vs = Module(src, entry, vkshader::Stage::Vertex, sh.vh);
-    shader_src_[sh.vkey] = sh.vh;
+    shader_src_[vkey] = sh.vh;
 }
 
 constexpr uint64_t kSignedPixelSalt = 0x5164E5B1E4D00001ull;
@@ -5802,6 +5840,27 @@ void VulkanBackend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool 
         return;
     }
     std::string hlsl = PixelHlsl(pk);
+    auto replace_all = [&](const char* from, const char* to) {
+        const size_t flen = std::strlen(from);
+        const size_t tlen = std::strlen(to);
+        size_t pos = 0;
+        while ((pos = hlsl.find(from, pos)) != std::string::npos) {
+            hlsl.replace(pos, flen, to);
+            pos += tlen;
+        }
+    };
+    // Guard against 0/0 NaN in specular reflection vector (PS_TEXTUREMODES_CUBEMAP/REFLECT_SPECULAR) -> black pixels.
+    replace_all("/ dot(nrm0, nrm0)", "/ max(dot(nrm0, nrm0), 1e-6)");
+    replace_all("/ dot(nrm1, nrm1)", "/ max(dot(nrm1, nrm1), 1e-6)");
+    replace_all("/ dot(nrm2, nrm2)", "/ max(dot(nrm2, nrm2), 1e-6)");
+    replace_all("/ dot(nrm3, nrm3)", "/ max(dot(nrm3, nrm3), 1e-6)");
+    // Clamp v1 and r0 unsigned before V1R0_SUM (NV2A final combiner reads clamped [0,1] registers).
+    replace_all("float4(v1.rgb + r0.rgb, 0)", "float4(saturate(v1.rgb) + saturate(r0.rgb), 0)");
+    replace_all("float4((1 - v1).rgb + r0.rgb, 0)", "float4((1 - saturate(v1.rgb)) + saturate(r0.rgb), 0)");
+    replace_all("float4(v1.rgb + (1 - r0).rgb, 0)", "float4(saturate(v1.rgb) + (1 - saturate(r0.rgb)), 0)");
+    replace_all("float4((1 - v1).rgb + (1 - r0).rgb, 0)", "float4((1 - saturate(v1.rgb)) + (1 - saturate(r0.rgb)), 0)");
+    // Avoid SPIR-V/GLSL UB when negative r0.a is converted to uint in NV2A combiner MUX.
+    replace_all("(uint(r0.a * 255) & 1) == 1", "(uint(saturate(r0.a) * 255.0) & 1u) == 1u");
     // Combiner output clamps before the alpha test (XboxXBERecomp d834100).
     {
         constexpr char kOldComb[] = "float4 outc = float4(lerp(fogin.rgb, r0.rgb, fogin.a), r0.a);";
@@ -6189,6 +6248,161 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     return t.img.view;
 }
 
+VkImageView VulkanBackend::BindTargetCubeTexture(const TextureDesc& d, const FormatInfo& fi,
+                                                  DrawTextures& stages) {
+    if (!d.cube || d.width == 0 || d.width != d.height || fi.depth || fi.compressed) return VK_NULL_HANDLE;
+    const uint32_t face_stride = FaceSize(d);
+    Target* face_targets[6] = {};
+    bool any_found = false;
+    for (uint32_t f = 0; f < 6; ++f) {
+        auto tit = targets_.find(TargetMapKey(d.data + f * face_stride, false));
+        if (tit != targets_.end() && tit->second.drawn && !tit->second.depth &&
+            tit->second.gw == d.width && tit->second.gh == d.height) {
+            face_targets[f] = &tit->second;
+            any_found = true;
+        }
+    }
+    if (!any_found) return VK_NULL_HANDLE;
+
+    const uint64_t key = uint64_t(d.data);
+    const uint32_t tslot = FastCacheIdx(key);
+    Tex* tx_ptr = nullptr;
+    if (tex_mru_[tslot].ptr && tex_mru_[tslot].key == key) {
+        tx_ptr = tex_mru_[tslot].ptr;
+    }
+    if (!tx_ptr) {
+        tx_ptr = &textures_[key];
+        tex_mru_[tslot] = {key, tx_ptr};
+    }
+    Tex& tx = *tx_ptr;
+
+    VkFormatProperties fmt_props{};
+    vkGetPhysicalDeviceFormatProperties(pd_, color_fmt_, &fmt_props);
+    constexpr VkFormatFeatureFlags kMipFeat =
+        VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    const bool mip_blit_ok = (fmt_props.optimalTilingFeatures & kMipFeat) == kMipFeat;
+    const uint32_t want_levels = (d.levels > 1 && mip_blit_ok) ? d.levels : 1u;
+    const bool same = tx.is_rt_cube && tx.img && tx.fmt == color_fmt_ &&
+                      tx.d.width == d.width && tx.d.height == d.height &&
+                      tx.levels == want_levels;
+
+    bool created = false;
+    if (!same) {
+        texture_bytes_ -= std::min<VkDeviceSize>(texture_bytes_, tx.mem_bytes);
+        Retire(tx.img);
+        tx = Tex{};
+        tx.d = d;
+        tx.fmt = color_fmt_;
+        tx.levels = want_levels;
+        tx.is_rt_cube = true;
+        const VkImageUsageFlags usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            (want_levels > 1u ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u);
+        if (!CreateImage(tx.img, tx.fmt, d.width, d.height, 1, 6, tx.levels, usage,
+                         VK_IMAGE_VIEW_TYPE_CUBE, true)) {
+            ClearTexMru();
+            textures_.erase(key);
+            return VK_NULL_HANDLE;
+        }
+        tx.mem_bytes = tx.img.mem.size;
+        texture_bytes_ += tx.mem_bytes;
+        created = true;
+    }
+
+    tx.frame = presents_ + 1;
+    bool need_sync = created;
+    if (!need_sync) {
+        for (uint32_t f = 0; f < 6; ++f) {
+            if (face_targets[f] && face_targets[f] != draw_rt_ &&
+                face_targets[f]->draw_gen != tx.face_gen[f]) {
+                need_sync = true;
+                break;
+            }
+        }
+    }
+
+    if (need_sync) {
+        Transition(tx.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        if (created) {
+            VkClearColorValue zero{};
+            VkImageSubresourceRange clr{VK_IMAGE_ASPECT_COLOR_BIT, 0, tx.levels, 0, 6};
+            vkCmdClearColorImage(Cb(), tx.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &clr);
+        }
+        for (uint32_t f = 0; f < 6; ++f) {
+            Target* ft = face_targets[f];
+            if (!ft || ft == draw_rt_) continue;
+            if (!created && ft->draw_gen == tx.face_gen[f]) continue;
+            Transition(ft->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            if (ft->img.fmt == tx.fmt && ft->w == d.width && ft->h == d.height) {
+                VkImageCopy region{};
+                region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, f, 1};
+                region.extent = {d.width, d.height, 1};
+                vkCmdCopyImage(Cb(), ft->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               tx.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            } else {
+                VkFormatProperties sfp{};
+                vkGetPhysicalDeviceFormatProperties(pd_, ft->img.fmt, &sfp);
+                const bool lin_ok = (sfp.optimalTilingFeatures &
+                                     (VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) ==
+                                    (VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+                VkImageBlit b{};
+                b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                b.srcOffsets[1] = {int32_t(ft->w), int32_t(ft->h), 1};
+                b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, f, 1};
+                b.dstOffsets[1] = {int32_t(d.width), int32_t(d.height), 1};
+                vkCmdBlitImage(Cb(), ft->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               tx.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
+                               lin_ok ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+            }
+            if (tx.levels > 1u) {
+                int32_t mw = int32_t(d.width);
+                int32_t mh = int32_t(d.height);
+                for (uint32_t l = 1u; l < tx.levels; ++l) {
+                    VkImageMemoryBarrier bm{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                    bm.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    bm.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                    bm.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    bm.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                    bm.srcQueueFamilyIndex = bm.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    bm.image = tx.img.image;
+                    bm.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, l - 1u, 1, f, 1};
+                    vkCmdPipelineBarrier(Cb(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         0, 0, nullptr, 0, nullptr, 1, &bm);
+                    const int32_t nw = std::max(1, mw >> 1);
+                    const int32_t nh = std::max(1, mh >> 1);
+                    VkImageBlit mb{};
+                    mb.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l - 1u, f, 1};
+                    mb.srcOffsets[1] = {mw, mh, 1};
+                    mb.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, f, 1};
+                    mb.dstOffsets[1] = {nw, nh, 1};
+                    vkCmdBlitImage(Cb(), tx.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   tx.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &mb, VK_FILTER_LINEAR);
+                    mw = nw;
+                    mh = nh;
+                }
+                // Keep all mip levels uniformly in TRANSFER_DST_OPTIMAL until the single exit Transition.
+                VkImageMemoryBarrier back{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                back.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                back.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                back.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                back.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                back.srcQueueFamilyIndex = back.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                back.image = tx.img.image;
+                back.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, tx.levels - 1u, f, 1};
+                vkCmdPipelineBarrier(Cb(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 1, &back);
+            }
+            tx.face_gen[f] = ft->draw_gen;
+        }
+    }
+    Transition(tx.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    stages.fmt[stage] = tx.fmt;
+    stages.levels[stage] = tx.levels;
+    return tx.img.view;
+}
+
 VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& stages) {
     TexInfo& info = stages.info[stage];
     info = {};
@@ -6209,6 +6423,9 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     auto tit = targets_.find(TargetMapKey(d.data, fi.depth));
     if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed)
         return BindTargetTexture(s, stage, d, tit->second, true, stages);
+    if (d.cube && !fi.depth && !fi.compressed) {
+        if (VkImageView cv = BindTargetCubeTexture(d, fi, stages)) return cv;
+    }
     return BindGuestTexture(s, stage, d, fi, stages);
 }
 
@@ -6746,7 +6963,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         } else {
             ++perf_batch_merged_;
         }
-        if (draw_rt_) draw_rt_->drawn = true;
+        if (draw_rt_) {
+            draw_rt_->drawn = true;
+            draw_rt_->draw_gen = ++target_draw_gen_;
+        }
         if (draw_ds_) draw_ds_->drawn = true;
         if (!scene_postfx_done_ && !a.pretransformed && draw_rt_ && draw_ds_ &&
             draw_rt_->gw >= guest_w_ && draw_rt_->gh >= guest_h_ &&
@@ -6811,7 +7031,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 
     // the rendering (bind companion MSAA 2x/4x attachments + automatic hardware resolve when active)
     BeginRender(rt_att, ds_att, rt_res);
-    if (draw_rt_) draw_rt_->drawn = true;
+    if (draw_rt_) {
+        draw_rt_->drawn = true;
+        draw_rt_->draw_gen = ++target_draw_gen_;
+    }
     if (draw_ds_) draw_ds_->drawn = true;
     if (!scene_postfx_done_ && !a.pretransformed && draw_rt_ && draw_ds_ &&
         draw_rt_->gw >= guest_w_ && draw_rt_->gh >= guest_h_ &&
@@ -6986,6 +7209,7 @@ void VulkanBackend::ClearTarget(Target& t, const State& s, uint32_t count, const
         add(ScaledRect(t, int(v.x), int(v.y), int(v.x + v.w), int(v.y + v.h)));
     }
     t.drawn = true;
+    if (!t.depth) t.draw_gen = ++target_draw_gen_;
     if (rs.empty()) return;
     VkClearAttachment ca{};
     if (t.depth) {
@@ -7097,6 +7321,7 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
                 rt->epoch = DirtyEpoch(rt->data);
                 rt->read.clear();
                 rt->drawn = true;
+                rt->draw_gen = ++target_draw_gen_;
                 if (rt->gw >= guest_w_ && rt->gh >= guest_h_) {
                     scene_rt_ = nullptr;
                     scene_ds_ = nullptr;
@@ -7224,6 +7449,7 @@ void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count,
         }
     }
     dst_t->drawn = true;
+    dst_t->draw_gen = ++target_draw_gen_;
 }
 
 // ---- read-backs

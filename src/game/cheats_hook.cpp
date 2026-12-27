@@ -6599,11 +6599,19 @@ X86_FUNC(sub_0012C6B0) {
 // Turn off car-paint/chrome reflections ([ecx+0x419] = 0) EXCLUSIVELY for remote SUVs (and Chrysler 300C),
 // leaving all other remote cars and the local player's own car following Quality Options cleanly.
 X86_FUNC(sub_00113500) {
-    if (game::cheats::g_cur_remote_draw_disable_reflections && ctx.ecx != 0u &&
-        game::safe_mem::CanAccess(ctx.ecx + 0x41Au, 1u)) {
-        game::cheats::WriteByteFlag(ctx.ecx + 0x419u, 0u);
+    const uint32_t model_va = ctx.ecx;
+    bool restore_refl = false;
+    uint8_t prev_refl = 0u;
+    if (game::cheats::g_cur_remote_draw_disable_reflections && model_va != 0u &&
+        game::safe_mem::CanAccess(model_va + 0x41Au, 1u)) {
+        prev_refl = game::safe_mem::Read8(model_va + 0x419u, 1u);
+        game::cheats::WriteByteFlag(model_va + 0x419u, 0u);
+        restore_refl = true;
     }
     __imp__sub_00113500(ctx, base);
+    if (restore_refl) {
+        game::cheats::WriteByteFlag(model_va + 0x419u, prev_refl);
+    }
 }
 
 // vehCarModel::Draw (__thiscall void sub_000FDC60(uint32_t pass_flags) [ret 0x04]):

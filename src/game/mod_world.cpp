@@ -1505,7 +1505,7 @@ static bool RenderMeshes(X86Context& ctx, uint8_t* base, const std::vector<CarPa
     d3d_sync::ApplyRenderState(s, gpu::kRsAmbientMaterialSource, 0u);
     d3d_sync::ApplyRenderState(s, gpu::kRsSpecularMaterialSource, 0u);
     d3d_sync::ApplyRenderState(s, gpu::kRsEmissiveMaterialSource, 0u);
-    d3d_sync::ApplyRenderState(s, gpu::kRsAmbient, 0xFF707684u);
+    d3d_sync::ApplyRenderState(s, gpu::kRsAmbient, 0xFF808080u);
 
     // Ensure opaque solid Z-buffered draw with RGBA channels enabled (undo sub_0021E110 alpha/overlay states).
     s.simple[gpu::kMBlendEnable >> 2] = 0u;
@@ -1575,14 +1575,14 @@ static bool RenderMeshes(X86Context& ctx, uint8_t* base, const std::vector<CarPa
             if (part && static_cast<int>(b) == part->paint_material) {
                 for (int c = 0; c < 3; ++c) {
                     m.kd[c] = part->paint[c];
-                    m.ka[c] = part->paint[c] * 0.3f;
+                    m.ka[c] = part->paint[c] * 0.5f;
                 }
             }
             const bool is_emissive_detail = (part && part->emission >= 0.0f);
             const float emission = is_emissive_detail ? part->emission : (car ? 0.15f : 0.35f);
             s.material = {
                 m.kd[0] * pulse, m.kd[1] * pulse, m.kd[2] * pulse, 1.0f,  // Diffuse
-                m.ka[0] * 1.5f,  m.ka[1] * 1.5f,  m.ka[2] * 1.5f,  1.0f,  // Ambient
+                m.ka[0],         m.ka[1],         m.ka[2],         1.0f,  // Ambient
                 m.ks[0],         m.ks[1],         m.ks[2],         1.0f,  // Specular
                 m.kd[0] * emission, m.kd[1] * emission, m.kd[2] * emission, 1.0f,
                 m.power,

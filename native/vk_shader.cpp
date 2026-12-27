@@ -48,7 +48,7 @@ bool g_io_flush_req = false;
 std::atomic<bool> g_relaxed_precision{true};
 
 // bumped when the translation below changes, so older cached modules are not used
-constexpr uint32_t kCacheVersion = 5;
+constexpr uint32_t kCacheVersion = 6;
 constexpr uint32_t kPackMagic = 0x53505650u;  // 'SPVP'
 
 struct Param {
@@ -442,7 +442,11 @@ bool Compile(const std::string& hlsl, const char* entry, Stage stage, uint64_t h
         stage == Stage::Pixel &&
         hlsl.find("SV_Depth") == std::string::npos &&
         hlsl.find("step(float4(128.0") == std::string::npos &&
-        hlsl.find("gwh") == std::string::npos) {
+        hlsl.find("gwh") == std::string::npos &&
+        hlsl.find("sbyte(t") == std::string::npos &&
+        hlsl.find("float3 refl") == std::string::npos &&
+        hlsl.find("float dp3n") == std::string::npos &&
+        hlsl.find("float dp2n") == std::string::npos) {
         DecoratePixelCombinerFp16(spirv);
     }
     Store(hash, spirv);
