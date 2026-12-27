@@ -1,6 +1,7 @@
 #include "game/render_accuracy.h"
 #include "game/render_accuracy_internal.h"
 #include "game/aspect_fix.h"
+#include "game/cheats_hook.h"
 #include "game/deferred_tss_guard.h"
 #include "game/guest_mem_safe.h"
 #include "game/object_logger.h"
@@ -127,7 +128,19 @@ SKIP_WORLD_WHEN_MAP(sub_001011D0, 4u)
 SKIP_WORLD_WHEN_MAP(sub_00335430, 4u)
 SKIP_WORLD_WHEN_MAP(sub_00337820, 4u)
 SKIP_WORLD_WHEN_MAP(sub_00336320, 4u)
-SKIP_WORLD_WHEN_MAP(sub_00043520, 4u)
+// mcFbGlow::RenderBloom (__thiscall void sub_00043520() [ret 0]):
+// Preserve the city-map skip while tagging native bloom passes so the Vulkan
+// backend can mask played/racer car bodies out of Pass 0's BackBuffer extract.
+extern "C" void __imp__sub_00043520(X86Context& ctx, uint8_t* base);
+extern "C" void sub_00043520(X86Context& ctx, uint8_t* base) {
+    if (game::aspect_fix::ShouldSkipWorldForCityMap()) {
+        ctx.esp += 4u;
+        return;
+    }
+    const game::cheats::BloomDrawFlagsScope bloom_scope(
+        game::cheats::CurrentBloomDrawFlags() | game::cheats::kBloomFlagInBloomPass);
+    __imp__sub_00043520(ctx, base);
+}
 SKIP_WORLD_WHEN_MAP(sub_00033140, 4u)
 SKIP_WORLD_WHEN_MAP(sub_000337D0, 4u)
 SKIP_WORLD_WHEN_MAP(sub_0003AEB0, 4u)

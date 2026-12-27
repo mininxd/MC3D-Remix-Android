@@ -80,7 +80,6 @@ X86_EXTERN_FUNC(sub_002C84D0);
 X86_EXTERN_FUNC(__imp__sub_000197C0);
 X86_EXTERN_FUNC(__imp__sub_0001EDB0);
 X86_EXTERN_FUNC(__imp__sub_0001F400);
-X86_EXTERN_FUNC(__imp__sub_00043520);
 X86_EXTERN_FUNC(__imp__sub_0006CC90);
 X86_EXTERN_FUNC(__imp__sub_00080C10);
 X86_EXTERN_FUNC(__imp__sub_00080D10);
@@ -6626,15 +6625,6 @@ X86_FUNC(sub_000FDC60) {
     const game::cheats::BloomDrawFlagsScope bloom_scope(
         (game::cheats::CurrentBloomDrawFlags() & ~game::cheats::kBloomFlagCarBody) | car_flag);
     game::mods::vehicle::DrawCarModel(ctx, base);
-}
-
-// mcFbGlow::RenderBloom (__thiscall void sub_00043520() [ret 0]):
-// Tag the native bloom passes so the Vulkan backend can mask played/racer car
-// bodies out of Pass 0's BackBuffer extract without affecting world/lamp bloom.
-X86_FUNC(sub_00043520) {
-    const game::cheats::BloomDrawFlagsScope bloom_scope(
-        game::cheats::CurrentBloomDrawFlags() | game::cheats::kBloomFlagInBloomPass);
-    __imp__sub_00043520(ctx, base);
 }
 
 // mcRacerManager::Init (__thiscall void sub_001E43C0(uint32_t arg) [ret 0x04]):
