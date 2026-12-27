@@ -450,6 +450,84 @@ int LuaCarSetExhaustPosition(lua_State* L) {
     return 1;
 }
 
+bool ParseFlameEntry(lua_State* L, int index, cars::ExhaustFlame& flame, std::string& error) {
+    index = lua_absindex(L, index);
+    auto optNum = [&](const char* key, float fallback) -> float {
+        const int t = lua_getfield(L, index, key);
+        float value = fallback;
+        if (t == LUA_TNUMBER) value = static_cast<float>(lua_tonumber(L, -1));
+        else if (t != LUA_TNIL) error = std::string("nitro flame ") + key + " must be a number";
+        lua_pop(L, 1);
+        return value;
+    };
+    auto reqNum = [&](const char* key) -> float {
+        const int t = lua_getfield(L, index, key);
+        float value = NAN;
+        if (t == LUA_TNUMBER) value = static_cast<float>(lua_tonumber(L, -1));
+        else error = std::string("nitro flame ") + key + " must be a number";
+        lua_pop(L, 1);
+        return value;
+    };
+    flame.x = reqNum("x");
+    flame.y = reqNum("y");
+    flame.z = reqNum("z");
+    flame.dx = optNum("dx", 0.0f);
+    flame.dy = optNum("dy", 0.0f);
+    flame.dz = optNum("dz", 1.0f);
+    return error.empty();
+}
+
+int LuaCarSetNitroFlamePosition(lua_State* L) {
+    auto* ctx = GetUpvalueContext(L, 1);
+    const char* vehicle = luaL_checkstring(L, 1);
+    const float x = static_cast<float>(luaL_checknumber(L, 2));
+    const float y = static_cast<float>(luaL_checknumber(L, 3));
+    const float z = static_cast<float>(luaL_checknumber(L, 4));
+    const float dx = static_cast<float>(luaL_optnumber(L, 5, 0.0));
+    const float dy = static_cast<float>(luaL_optnumber(L, 6, 0.0));
+    const float dz = static_cast<float>(luaL_optnumber(L, 7, 1.0));
+    lua_pushboolean(L, ctx && cars::SetNitroFlamePosition(ctx->folder, vehicle, x, y, z, dx, dy, dz));
+    return 1;
+}
+
+int LuaCarSetNitroFlamePositions(lua_State* L) {
+    auto* ctx = GetUpvalueContext(L, 1);
+    const char* vehicle = luaL_checkstring(L, 1);
+    luaL_checktype(L, 2, LUA_TTABLE);
+    const size_t total = lua_rawlen(L, 2);
+    if (!ctx || total > cars::kMaxExhaustFlames) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    std::vector<cars::ExhaustFlame> flames;
+    flames.reserve(total);
+    std::string error;
+    for (size_t n = 1; n <= total; ++n) {
+        if (lua_rawgeti(L, 2, n) != LUA_TTABLE) {
+            lua_pop(L, 1);
+            lua_pushboolean(L, 0);
+            return 1;
+        }
+        cars::ExhaustFlame flame;
+        const bool ok = ParseFlameEntry(L, -1, flame, error);
+        lua_pop(L, 1);
+        if (!ok) {
+            lua_pushboolean(L, 0);
+            return 1;
+        }
+        flames.push_back(flame);
+    }
+    lua_pushboolean(L, cars::SetNitroFlamePositions(ctx->folder, vehicle, std::move(flames)));
+    return 1;
+}
+
+int LuaCarResetNitroFlames(lua_State* L) {
+    auto* ctx = GetUpvalueContext(L, 1);
+    const char* vehicle = luaL_checkstring(L, 1);
+    lua_pushboolean(L, ctx && cars::ResetNitroFlames(ctx->folder, vehicle));
+    return 1;
+}
+
 int LuaCarRegisterVehicle(lua_State* L) {
     auto* ctx = GetUpvalueContext(L, 1);
     luaL_checktype(L, 1, LUA_TTABLE);
@@ -607,6 +685,29 @@ int LuaCarRegisterVehicle(lua_State* L) {
             lua_pop(L, 1);
             def.details.push_back(std::move(detail));
             if (!error.empty()) break;
+        }
+    }
+    lua_pop(L, 1);
+    type = field(1, "nitro_flames");
+    if (type != LUA_TNIL) {
+        if (type != LUA_TTABLE || lua_rawlen(L, -1) > cars::kMaxExhaustFlames) {
+            error = "expected up to eight nitro flame emitters";
+        } else if (error.empty()) {
+            def.has_nitro_flames = true;
+            const int flames_table = lua_absindex(L, -1);
+            const size_t total = lua_rawlen(L, flames_table);
+            for (size_t n = 1; n <= total; ++n) {
+                if (lua_rawgeti(L, flames_table, n) != LUA_TTABLE) {
+                    lua_pop(L, 1);
+                    error = "expected a nitro flame emitter table";
+                    break;
+                }
+                cars::ExhaustFlame flame;
+                ParseFlameEntry(L, -1, flame, error);
+                lua_pop(L, 1);
+                def.nitro_flames.push_back(flame);
+                if (!error.empty()) break;
+            }
         }
     }
     lua_pop(L, 1);
@@ -910,6 +1011,9 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     PushCtxFn(L, LuaCarSetDetail, ctx); lua_setfield(L, -2, "set_detail");
     PushCtxFn(L, LuaCarSetDetailPosition, ctx); lua_setfield(L, -2, "set_detail_position");
     PushCtxFn(L, LuaCarSetExhaustPosition, ctx); lua_setfield(L, -2, "set_exhaust_position");
+    PushCtxFn(L, LuaCarSetNitroFlamePosition, ctx); lua_setfield(L, -2, "set_nitro_flame_position");
+    PushCtxFn(L, LuaCarSetNitroFlamePositions, ctx); lua_setfield(L, -2, "set_nitro_flame_positions");
+    PushCtxFn(L, LuaCarResetNitroFlames, ctx); lua_setfield(L, -2, "reset_nitro_flames");
     PushCtxFn(L, LuaCarRegisterVehicle, ctx); lua_setfield(L, -2, "register_vehicle");
     PushCtxFn(L, LuaCarSetSpecialMult, ctx);     lua_setfield(L, -2, "set_special_recharge_mult");
     PushCtxFn(L, LuaCarSetAiRatioMult, ctx);     lua_setfield(L, -2, "set_ai_ratio_mult");

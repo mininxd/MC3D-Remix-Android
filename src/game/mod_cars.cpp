@@ -33,6 +33,7 @@ X86_EXTERN_FUNC(__imp__sub_00139520);
 X86_EXTERN_FUNC(__imp__sub_0014D4F0);
 X86_EXTERN_FUNC(__imp__sub_001519D0);
 X86_EXTERN_FUNC(__imp__sub_0014B9C0);
+X86_EXTERN_FUNC(__imp__sub_00113F20);
 
 namespace game::mods::cars {
 namespace {
@@ -57,9 +58,12 @@ struct Entry {
     mutable std::atomic<uint32_t> manual_details{0};
     mutable std::mutex detail_lock;
     mutable std::array<std::array<float, 3>, 16> detail_positions{};
+    mutable bool has_custom_flames = false;
+    mutable std::vector<ExhaustFlame> flame_positions;
 
     Entry(uint32_t number, VehicleDef vehicle, std::string path)
-        : number(number), def(std::move(vehicle)), dir(std::move(path)) {
+        : number(number), def(std::move(vehicle)), dir(std::move(path)),
+          has_custom_flames(def.has_nitro_flames), flame_positions(def.nitro_flames) {
         for (size_t i = 0; i < def.details.size(); ++i) {
             detail_positions[i] = {def.details[i].part.x, def.details[i].part.y, def.details[i].part.z};
         }
@@ -145,6 +149,32 @@ bool ValidDetailId(const std::string& id) {
            id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == std::string::npos;
 }
 
+bool ValidateFlame(ExhaustFlame& flame, std::string& error) {
+    if (!std::isfinite(flame.x) || !std::isfinite(flame.y) || !std::isfinite(flame.z) ||
+        std::abs(flame.x) > 10.0f || std::abs(flame.y) > 10.0f || std::abs(flame.z) > 10.0f) {
+        error = "nitro flame position must be within +/-10 meters";
+        return false;
+    }
+    if (!std::isfinite(flame.dx) || !std::isfinite(flame.dy) || !std::isfinite(flame.dz)) {
+        error = "nitro flame direction must be finite";
+        return false;
+    }
+    const float len = std::sqrt(flame.dx * flame.dx + flame.dy * flame.dy + flame.dz * flame.dz);
+    if (!(len > 1e-4f)) {
+        error = "nitro flame direction cannot be zero";
+        return false;
+    }
+    flame.dx /= len;
+    flame.dy /= len;
+    flame.dz /= len;
+    return true;
+}
+
+bool MatchesVehicle(const Entry& car, const std::string& owner, const std::string& vehicle_id) {
+    if (car.def.owner != owner) return false;
+    return car.def.id == vehicle_id || std::to_string(car.number) == vehicle_id;
+}
+
 // Native arrays are fixed even though the metadata list grows dynamically.
 // Resolve against the loaded list and a matching initialized showroom record.
 uint32_t Donor(const VehicleDef& def, uint32_t table, uint32_t count) {
@@ -201,6 +231,8 @@ bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32
         error = "invalid rider attachment mesh or position";
     } else if (def.details.size() > 16) {
         error = "vehicle detail limit is sixteen";
+    } else if (def.nitro_flames.size() > kMaxExhaustFlames) {
+        error = "nitro flame limit is eight";
     } else {
         for (size_t i = 0; i < def.details.size() && error.empty(); ++i) {
             const auto& detail = def.details[i];
@@ -219,6 +251,9 @@ bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32
             for (size_t j = 0; j < i && error.empty(); ++j) {
                 if (def.details[j].id == detail.id) error = detail.id + ": duplicate detail id";
             }
+        }
+        for (size_t i = 0; i < def.nitro_flames.size() && error.empty(); ++i) {
+            ValidateFlame(def.nitro_flames[i], error);
         }
         if (!error.empty()) {
             WriteModLog(dir, logx::Level::Warn, def.id + ": " + error);
@@ -244,7 +279,7 @@ bool SetDetail(const std::string& owner, const std::string& vehicle_id,
                const std::string& detail_id, bool enabled) {
     std::lock_guard lock(registry_lock);
     for (const auto& car : registry) {
-        if (car->def.owner != owner || car->def.id != vehicle_id) continue;
+        if (!MatchesVehicle(*car, owner, vehicle_id)) continue;
         for (size_t i = 0; i < car->def.details.size(); ++i) {
             const auto& detail = car->def.details[i];
             if (detail.id != detail_id || detail.state != "manual") continue;
@@ -264,7 +299,7 @@ bool SetDetailPosition(const std::string& owner, const std::string& vehicle_id,
         std::abs(x) > 10 || std::abs(y) > 10 || std::abs(z) > 10) return false;
     std::lock_guard lock(registry_lock);
     for (const auto& car : registry) {
-        if (car->def.owner != owner || car->def.id != vehicle_id) continue;
+        if (!MatchesVehicle(*car, owner, vehicle_id)) continue;
         for (size_t i = 0; i < car->def.details.size(); ++i) {
             if (car->def.details[i].id != detail_id) continue;
             std::lock_guard detail_lock(car->detail_lock);
@@ -279,6 +314,41 @@ bool SetDetailPosition(const std::string& owner, const std::string& vehicle_id,
 bool SetExhaustPosition(const std::string& owner, const std::string& vehicle_id,
                         float x, float y, float z) {
     return SetDetailPosition(owner, vehicle_id, "exhaust", x, y, z);
+}
+
+bool SetNitroFlamePositions(const std::string& owner, const std::string& vehicle_id,
+                            std::vector<ExhaustFlame> flames) {
+    if (flames.size() > kMaxExhaustFlames) return false;
+    std::string error;
+    for (auto& flame : flames) {
+        if (!ValidateFlame(flame, error)) return false;
+    }
+    std::lock_guard lock(registry_lock);
+    for (const auto& car : registry) {
+        if (!MatchesVehicle(*car, owner, vehicle_id)) continue;
+        std::lock_guard detail_lock(car->detail_lock);
+        car->has_custom_flames = true;
+        car->flame_positions = std::move(flames);
+        return true;
+    }
+    return false;
+}
+
+bool SetNitroFlamePosition(const std::string& owner, const std::string& vehicle_id,
+                           float x, float y, float z, float dx, float dy, float dz) {
+    return SetNitroFlamePositions(owner, vehicle_id, {{x, y, z, dx, dy, dz}});
+}
+
+bool ResetNitroFlames(const std::string& owner, const std::string& vehicle_id) {
+    std::lock_guard lock(registry_lock);
+    for (const auto& car : registry) {
+        if (!MatchesVehicle(*car, owner, vehicle_id)) continue;
+        std::lock_guard detail_lock(car->detail_lock);
+        car->has_custom_flames = false;
+        car->flame_positions.clear();
+        return true;
+    }
+    return false;
 }
 
 void Clear() {
@@ -424,6 +494,7 @@ struct Motion {
     uint32_t car = 0;
     Matrix34 last{};
     float travel = 0;
+    float ground_raise = 0;
     bool ready = false, reported_garage = false, reported_driving = false;
 
     void Update(const Matrix34& frame) {
@@ -651,6 +722,7 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
     const Scale3 scale = driving ? vehicle::GetScale() : Scale3{};
     if (driving) {
         const float ground_raise = GroundRaise(ctx, base, frame, def, scale);
+        motion.ground_raise = ground_raise;
         if (ground_raise > 0.0f) {
             frame[10] += ground_raise;
             TraceDraw(512, entry->dir, [&] {
@@ -714,6 +786,157 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
                     (driving ? " in driving scene" : " in garage"));
     }
     return motion.ready;
+}
+
+namespace {
+
+Matrix34 FlameMatrix(const Matrix34& frame, const ExhaustFlame& flame, const Scale3& scale) {
+    const float rx = frame[0], ry = frame[1], rz = frame[2];
+    const float ux = frame[3], uy = frame[4], uz = frame[5];
+    const float bx = frame[6], by = frame[7], bz = frame[8];
+
+    auto norm3 = [](float& x, float& y, float& z, float fx, float fy, float fz) {
+        const float len = std::sqrt(x * x + y * y + z * z);
+        if (len > 1e-5f) {
+            x /= len; y /= len; z /= len;
+        } else {
+            x = fx; y = fy; z = fz;
+        }
+    };
+
+    float zx = rx * flame.dx + ux * flame.dy + bx * flame.dz;
+    float zy = ry * flame.dx + uy * flame.dy + by * flame.dz;
+    float zz = rz * flame.dx + uz * flame.dy + bz * flame.dz;
+    norm3(zx, zy, zz, bx, by, bz);
+
+    float ref_x = std::abs(flame.dy) < 0.9f ? ux : (flame.dy > 0.0f ? -bx : bx);
+    float ref_y = std::abs(flame.dy) < 0.9f ? uy : (flame.dy > 0.0f ? -by : by);
+    float ref_z = std::abs(flame.dy) < 0.9f ? uz : (flame.dy > 0.0f ? -bz : bz);
+
+    // right = normalize(ref x back)
+    float xx = ref_y * zz - ref_z * zy;
+    float xy = ref_z * zx - ref_x * zz;
+    float xz = ref_x * zy - ref_y * zx;
+    norm3(xx, xy, xz, rx, ry, rz);
+
+    // up = normalize(back x right)
+    float yx = zy * xz - zz * xy;
+    float yy = zz * xx - zx * xz;
+    float yz = zx * xy - zy * xx;
+    norm3(yx, yy, yz, ux, uy, uz);
+
+    const float lx = flame.x * scale.x;
+    const float ly = flame.y * scale.y;
+    const float lz = flame.z * scale.z;
+    return Matrix34{
+        xx, xy, xz,
+        yx, yy, yz,
+        zx, zy, zz,
+        frame[9] + rx * lx + ux * ly + bx * lz,
+        frame[10] + ry * lx + uy * ly + by * lz,
+        frame[11] + rz * lx + uz * ly + bz * lz,
+    };
+}
+
+}  // namespace
+
+bool UpdateExhaustFlames(X86Context& ctx, uint8_t* base) {
+    if (!base || !HasVehicles()) return false;
+    const uint32_t nos_fx = ctx.ecx;
+    if (!safe_mem::CanAccess(nos_fx, 4u)) return false;
+    const uint32_t model = safe_mem::Read32(nos_fx);
+    if (!safe_mem::CanAccess(model, 0x2F4u)) return false;
+    const auto app = safe_mem::Read32(kApp);
+    if (safe_mem::Read32(app + 4u, ~0u) != 2u) return false;
+    if (cheats::IsOnlineCruiseActive() || online::IsInOnlineRaceSession() ||
+        cheats::IsNativeReplayPlaybackActive()) return false;
+    const auto manager = safe_mem::Read32(kPlayers);
+    const auto player = safe_mem::Read32(manager + 8u);
+    const auto player_car = safe_mem::Read32(player + 0x14u);
+    if (!player_car || safe_mem::Read32(model - 4u) != player_car) return false;
+    uint32_t data = safe_mem::Read32(player + 0x10u);
+    Car entry = DrivingEntry(data);
+    if (!entry) return false;
+
+    bool has_custom = false;
+    std::vector<ExhaustFlame> flames;
+    {
+        std::lock_guard lock(entry->detail_lock);
+        has_custom = entry->has_custom_flames;
+        if (has_custom) flames = entry->flame_positions;
+    }
+    if (!has_custom) return false;
+    if (flames.size() > kMaxExhaustFlames) flames.resize(kMaxExhaustFlames);
+
+    const uint32_t model_data = safe_mem::Read32(model + 0x18u);
+    const uint32_t upgrades = safe_mem::Read32(model + 0x2F0u);
+    const uint32_t skeleton = safe_mem::Read32(model + 0xD0u);
+    const uint32_t count = static_cast<uint32_t>(flames.size());
+    if (!model_data || !safe_mem::CanAccess(model_data + 0x3194u, 4u) ||
+        (count && !safe_mem::CanAccess(model_data + 0x296Cu, count * 4u)) ||
+        !upgrades || !safe_mem::CanAccess(upgrades + 0x11ECu, 4u) ||
+        !skeleton || !safe_mem::CanAccess(skeleton + 0x10u, 4u)) {
+        return false;
+    }
+    if (ctx.esp < 8192u || !safe_mem::CanAccess(ctx.esp - 8192u, 8192u)) return false;
+
+    Matrix34 frame;
+    std::memcpy(frame.data(), base + model + 0x98u, sizeof(frame));
+    if (!std::all_of(frame.begin(), frame.end(), [](float f) { return std::isfinite(f); })) {
+        return false;
+    }
+    for (int i = 0; i < 9; i += 3) {
+        const float norm = frame[i] * frame[i] + frame[i + 1] * frame[i + 1] + frame[i + 2] * frame[i + 2];
+        if (norm < 0.98f || norm > 1.02f) return false;
+    }
+    for (int k = 0; k < 3; ++k) frame[9 + k] += entry->def.offset_y * frame[3 + k];
+    if (entry->def.tag == motion.vehicle && player_car == motion.car && motion.ground_raise > 0.0f) {
+        frame[10] += motion.ground_raise;
+    }
+    const Scale3 scale = vehicle::GetScale();
+
+    const uint32_t saved_esp = ctx.esp;
+    const uint32_t ret_addr = kernel::R32(saved_esp);
+    const uint32_t arg1 = kernel::R32(saved_esp + 4u);
+    const uint32_t scratch = (saved_esp - 512u) & ~15u;
+    for (uint32_t i = 0; i < count; ++i) {
+        const Matrix34 mat = FlameMatrix(frame, flames[i], scale);
+        std::memcpy(base + scratch + i * sizeof(Matrix34), mat.data(), sizeof(Matrix34));
+    }
+
+    const uint32_t saved_count = kernel::R32(model_data + 0x170Cu);
+    const uint32_t saved_flag = kernel::R32(model_data + 0x3190u);
+    const uint32_t saved_upg_idx = kernel::R32(upgrades + 0x11E4u);
+    const uint8_t saved_upg_on = base[upgrades + 0x11E8u];
+    const uint32_t saved_palette = kernel::R32(skeleton + 0x0Cu);
+    std::array<uint32_t, kMaxExhaustFlames> saved_bones{};
+    for (uint32_t i = 0; i < count; ++i) {
+        saved_bones[i] = kernel::R32(model_data + 0x296Cu + i * 4u);
+        kernel::W32(model_data + 0x296Cu + i * 4u, i);
+    }
+
+    // Force sub_00113F20 through its custom-exhaust branch using our scratch Matrix34 palette.
+    kernel::W32(model_data + 0x170Cu, count);
+    kernel::W32(model_data + 0x3190u, count == 0u ? 1u : 0u);
+    kernel::W32(upgrades + 0x11E4u, 0u);
+    base[upgrades + 0x11E8u] = 1u;
+    kernel::W32(skeleton + 0x0Cu, scratch);
+
+    ctx.esp = scratch - 16u;
+    kernel::W32(ctx.esp, ret_addr);
+    kernel::W32(ctx.esp + 4u, arg1);
+    __imp__sub_00113F20(ctx, base);
+    ctx.esp = saved_esp + 8u;
+
+    kernel::W32(skeleton + 0x0Cu, saved_palette);
+    base[upgrades + 0x11E8u] = saved_upg_on;
+    kernel::W32(upgrades + 0x11E4u, saved_upg_idx);
+    for (uint32_t i = 0; i < count; ++i) {
+        kernel::W32(model_data + 0x296Cu + i * 4u, saved_bones[i]);
+    }
+    kernel::W32(model_data + 0x3190u, saved_flag);
+    kernel::W32(model_data + 0x170Cu, saved_count);
+    return true;
 }
 
 namespace {
@@ -942,4 +1165,9 @@ X86_FUNC(sub_0026BB80) {
         return;
     }
     __imp__sub_0026BB80(ctx, base);
+}
+
+X86_FUNC(sub_00113F20) {
+    if (game::mods::cars::UpdateExhaustFlames(ctx, base)) return;
+    __imp__sub_00113F20(ctx, base);
 }

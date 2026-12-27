@@ -122,6 +122,16 @@ declare namespace mc3 {
       state?: "always" | "headlights" | "tail_lights" | "brake_lights" | "manual";
       emission?: number;
     };
+    interface NitroFlame {
+      /** Local emitter position in meters relative to the vehicle origin. */
+      x: number;
+      y: number;
+      z: number;
+      /** Optional local flame direction vector (defaults to rear-facing `{0, 0, 1}`). */
+      dx?: number;
+      dy?: number;
+      dz?: number;
+    }
 
     type Vehicle = {
       id: string;
@@ -129,6 +139,8 @@ declare namespace mc3 {
       class: "Tuner" | "Luxury" | "Exotic" | "SUV" | "Muscle" | "Chopper" | "SportBike";
       physics?: string;
       offset_y?: number;
+      /** Up to eight custom exhaust/NOS/backfire flame emitters in vehicle-local meters. */
+      nitro_flames?: NitroFlame[];
     } & (({ body_mesh: number; obj?: never; wheels?: Wheel[];
             rider?: Rider<MeshAttachment>; details?: Detail<MeshAttachment>[] } &
           ({ customization: "color"; paint_material: number } | { customization?: "none"; paint_material?: never })) |
@@ -142,11 +154,25 @@ declare namespace mc3 {
     /** ID of the selected profile car for this SDK session. */
     function current_vehicle_id(): number | undefined;
     /** Toggle a detail whose registered state is manual. */
-    function set_detail(vehicleId: string, detailId: string, enabled: boolean): boolean;
+    function set_detail(vehicleId: string | number, detailId: string, enabled: boolean): boolean;
     /** Move a registered detail attachment relative to its vehicle origin, in meters. */
-    function set_detail_position(vehicleId: string, detailId: string, x: number, y: number, z: number): boolean;
+    function set_detail_position(vehicleId: string | number, detailId: string, x: number, y: number, z: number): boolean;
     /** Move the detail with id "exhaust", if the vehicle registered one. */
-    function set_exhaust_position(vehicleId: string, x: number, y: number, z: number): boolean;
+    function set_exhaust_position(vehicleId: string | number, x: number, y: number, z: number): boolean;
+    /** Override the native exhaust/NOS/backfire flame emitter with one vehicle-local position (and optional direction). */
+    function set_nitro_flame_position(
+      vehicleId: string | number,
+      x: number,
+      y: number,
+      z: number,
+      dx?: number,
+      dy?: number,
+      dz?: number,
+    ): boolean;
+    /** Override native exhaust/NOS/backfire flame emitters with 0..8 vehicle-local entries (`{}` disables flames). */
+    function set_nitro_flame_positions(vehicleId: string | number, flames: NitroFlame[]): boolean;
+    /** Restore the physics donor's native exhaust/NOS/backfire flame emitters. */
+    function reset_nitro_flames(vehicleId: string | number): boolean;
     /** Current native vehicle lamp state while driving. */
     function get_light_state(): { headlights: boolean; tail_lights: boolean; brake_lights: boolean } | undefined;
 

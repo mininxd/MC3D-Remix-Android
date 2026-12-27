@@ -35,6 +35,13 @@ struct VehicleDetail {
     float emission = 0;
 };
 
+struct ExhaustFlame {
+    float x = 0, y = 0, z = 0;
+    float dx = 0, dy = 0, dz = 1;
+};
+
+constexpr size_t kMaxExhaustFlames = 8;
+
 struct VehicleDef {
     std::string owner, id, name, physics;
     std::string obj, axes, paint_name;
@@ -48,6 +55,8 @@ struct VehicleDef {
     Attachment rider;
     RiderAnimation rider_animation;
     std::vector<VehicleDetail> details;
+    bool has_nitro_flames = false;
+    std::vector<ExhaustFlame> nitro_flames;
     uint32_t tag = 0;
 };
 
@@ -58,6 +67,11 @@ bool SetDetailPosition(const std::string& owner, const std::string& vehicle_id,
                        const std::string& detail_id, float x, float y, float z);
 bool SetExhaustPosition(const std::string& owner, const std::string& vehicle_id,
                         float x, float y, float z);
+bool SetNitroFlamePosition(const std::string& owner, const std::string& vehicle_id,
+                           float x, float y, float z, float dx = 0, float dy = 0, float dz = 1);
+bool SetNitroFlamePositions(const std::string& owner, const std::string& vehicle_id,
+                            std::vector<ExhaustFlame> flames);
+bool ResetNitroFlames(const std::string& owner, const std::string& vehicle_id);
 int CurrentVehicleId();
 void Clear();
 void FinishLoad();
@@ -69,5 +83,6 @@ bool IgnoreOwnershipComparison(uint32_t name);
 uint32_t GarageData(uint32_t garage);
 void SyncGarage(const X86Context& ctx, uint8_t* base);
 bool Draw(const X86Context& ctx, uint8_t* base);
+bool UpdateExhaustFlames(X86Context& ctx, uint8_t* base);
 
 }  // namespace game::mods::cars

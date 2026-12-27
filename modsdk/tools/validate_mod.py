@@ -246,6 +246,31 @@ def validate_vehicle_scripts(mod_dir: pathlib.Path, scripts: list[pathlib.Path])
                     if radius is not None and (not math.isfinite(radius) or not 0.05 <= radius <= 3):
                         errors.append(f"{script_path.relative_to(mod_dir)}: wheel {number} radius must be between 0.05 and 3")
 
+            flames = table_after(table, r"\bnitro_flames\s*=")
+            if flames:
+                flame_tables = top_level_tables(flames[0])
+                if len(flame_tables) > 8:
+                    errors.append(
+                        f"{script_path.relative_to(mod_dir)}: vehicle has {len(flame_tables)} nitro_flames; maximum is 8"
+                    )
+                for number, flame in enumerate(flame_tables, 1):
+                    for axis in ("x", "y", "z"):
+                        value = literal_number(flame, axis)
+                        if value is not None and (not math.isfinite(value) or abs(value) > 10):
+                            errors.append(
+                                f"{script_path.relative_to(mod_dir)}: nitro_flames[{number}].{axis} must be within -10..10"
+                            )
+                    dvals = [literal_number(flame, axis) for axis in ("dx", "dy", "dz")]
+                    if all(v is not None for v in dvals):
+                        if any(not math.isfinite(v) for v in dvals):
+                            errors.append(
+                                f"{script_path.relative_to(mod_dir)}: nitro_flames[{number}] direction must be finite"
+                            )
+                        elif math.sqrt(sum(v * v for v in dvals)) <= 1e-4:
+                            errors.append(
+                                f"{script_path.relative_to(mod_dir)}: nitro_flames[{number}] direction cannot be zero"
+                            )
+
     for script_path in scripts:
         text = script_path.read_text(encoding="utf-8", errors="replace")
         for match in re.finditer(

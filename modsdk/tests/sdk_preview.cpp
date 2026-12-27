@@ -38,6 +38,9 @@ static uint8_t memory[6 << 20];
 static bool cruise, race, replay, reflection;
 static uint32_t caller;
 static std::vector<Matrix34> submitted;
+static std::vector<Matrix34> flame_capture;
+static bool flame_called;
+static uint32_t flame_captured_count;
 static std::string native_log;
 static bool ground_probe_enabled;
 static float ground_probe_y;
@@ -86,6 +89,32 @@ X86_FUNC(__imp__sub_000E32A0) {
     for (int i = 0; i < 4; ++i) std::memcpy(base + kDevice + 16*i, matrix.data() + 3*i, 12);
     ctx.eax = 0;
     ctx.esp += 4;
+}
+
+X86_EXTERN_FUNC(sub_00113F20);
+X86_FUNC(__imp__sub_00113F20) {
+    flame_called = true;
+    flame_capture.clear();
+    const uint32_t nos_fx = ctx.ecx;
+    const uint32_t model = kernel::R32(nos_fx);
+    const uint32_t model_data = kernel::R32(model + 0x18u);
+    const uint32_t upgrades = kernel::R32(model + 0x2F0u);
+    const uint32_t skeleton = kernel::R32(model + 0xD0u);
+    const uint32_t palette = kernel::R32(skeleton + 0x0Cu);
+    if (base[upgrades + 0x11E8u] != 0u) {
+        const uint32_t idx = kernel::R32(upgrades + 0x11E4u);
+        const uint32_t count = kernel::R32(model_data + 0x170Cu + idx * 4u);
+        flame_captured_count = count;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t bone = kernel::R32(model_data + 0x296Cu + idx * 16u + i * 4u);
+            Matrix34 m{};
+            std::memcpy(m.data(), base + palette + bone * sizeof(Matrix34), sizeof(Matrix34));
+            flame_capture.push_back(m);
+        }
+    } else {
+        flame_captured_count = 0xFFFFFFFFu;
+    }
+    ctx.esp += 8u;
 }
 
 X86_FUNC(__imp__sub_000FDC60) {
@@ -234,6 +263,29 @@ static void check_lua() {
             assert(not mc3.car.set_detail_position('test-detailed-bike', 'custom', 11, 0, 0))
             assert(not mc3.car.set_detail('test-detailed-bike', 'headlamp', true))
             assert(not mc3.car.set_detail('missing-bike', 'custom', true))
+            assert(mc3.car.set_nitro_flame_position('test-detailed-bike', -0.02, 0.31, 0.66, 0, 0.25, 1))
+            assert(mc3.car.set_nitro_flame_positions('test-detailed-bike', {
+                {x=-0.1, y=0.2, z=0.8},
+                {x=0.1, y=0.2, z=0.8, dx=0, dy=0, dz=1},
+            }))
+            assert(mc3.car.set_nitro_flame_positions('test-detailed-bike', {}))
+            assert(not mc3.car.set_nitro_flame_position('test-detailed-bike', 11, 0, 0))
+            assert(not mc3.car.set_nitro_flame_position('test-detailed-bike', 0, 0, 0, 0, 0, 0))
+            assert(not mc3.car.set_nitro_flame_position('missing-bike', 0, 0, 0))
+            assert(mc3.car.reset_nitro_flames('test-detailed-bike'))
+            local ok_nf, _, nf_id = mc3.car.register_vehicle({
+                id='test-nitro-bike', name='Test Nitro Bike', class='SportBike',
+                physics='vp_ninja_03', body_mesh=id,
+                nitro_flames={{x=0.0, y=0.35, z=0.9}},
+            })
+            assert(ok_nf and nf_id)
+            assert(mc3.car.set_exhaust_position(nf_id, 0, 0, 0) == false)
+            assert(mc3.car.set_nitro_flame_position(nf_id, -0.017, 0.312, 0.663))
+            assert(mc3.car.reset_nitro_flames(nf_id))
+            assert(not mc3.car.register_vehicle({
+                id='test-bad-flame', name='Bad flame', class='SportBike', body_mesh=id,
+                nitro_flames={{x=0, y=0, z=0, dx=0, dy=0, dz=0}}
+            }))
             assert(not mc3.car.register_vehicle({
                 id='test-bad-detail', name='Bad detail', class='SportBike', body_mesh=id,
                 details={{id='bad', state='always', mesh=id, emission=5}}
@@ -736,6 +788,81 @@ static void check_cars(const fs::path& external = {}) {
     kernel::W32(0x12010,owned);
     kernel::W32(kStack + 4, 0x100);
     assert(cars::Draw(render,memory));
+    if (external.empty()) {
+        constexpr uint32_t kNosFx = 0x70000, kModelData = 0x72000, kUpgrades = 0x78000, kSkeleton = 0x7B000, kOrigPalette = 0x7C000;
+        kernel::W32(kNosFx, kModel);
+        kernel::W32(kModel + 0x18u, kModelData);
+        kernel::W32(kModel + 0x2F0u, kUpgrades);
+        kernel::W32(kModel + 0xD0u, kSkeleton);
+        kernel::W32(kSkeleton + 0x0Cu, kOrigPalette);
+        kernel::W32(kModelData + 0x170Cu, 77u);
+        kernel::W32(kModelData + 0x3190u, 88u);
+        kernel::W32(kModelData + 0x296Cu, 99u);
+        kernel::W32(kModelData + 0x2970u, 100u);
+        kernel::W32(kUpgrades + 0x11E4u, 3u);
+        memory[kUpgrades + 0x11E8u] = 0u;
+        kernel::W32(app + 4u, 2u);
+        kernel::W32(0x12014u, 0x13000u);
+        kernel::W32(kModel - 4u, 0x13000u);
+        native_copy(local, custom, sub_00272010);
+        kernel::W32(0x12010u, local);
+        memory[count + 1] = 0;
+
+        auto call_flames = [&](uint32_t esp = kStack) {
+            flame_called = false;
+            flame_captured_count = 0xEEEEEEEEu;
+            flame_capture.clear();
+            X86Context fc{};
+            fc.ecx = kNosFx;
+            fc.esp = esp;
+            sub_00113F20(fc, memory);
+            assert(flame_called && fc.esp == esp + 8u);
+            assert(kernel::R32(kModelData + 0x170Cu) == 77u);
+            assert(kernel::R32(kModelData + 0x3190u) == 88u);
+            assert(kernel::R32(kModelData + 0x296Cu) == 99u);
+            assert(kernel::R32(kModelData + 0x2970u) == 100u);
+            assert(kernel::R32(kUpgrades + 0x11E4u) == 3u);
+            assert(memory[kUpgrades + 0x11E8u] == 0u);
+            assert(kernel::R32(kSkeleton + 0x0Cu) == kOrigPalette);
+        };
+
+        // Default: falls back to native donor emitter.
+        call_flames();
+        assert(flame_captured_count == 0xFFFFFFFFu);
+
+        std::memcpy(memory + kModel + 0x98u, frame.data(), sizeof(frame));
+        // Two custom emitters with identity pose (10, 20, 30) and zero ground raise.
+        assert(cars::SetNitroFlamePositions("racer", "a", {
+            {-0.5f, 0.25f, 1.5f, 0.0f, 0.0f, 1.0f},
+            {0.5f, 0.35f, 1.6f, 0.0f, 0.2f, 1.0f},
+        }));
+        call_flames();
+        assert(flame_captured_count == 2u && flame_capture.size() == 2u);
+        assert(std::abs(flame_capture[0][9] - 9.5f) < 1e-4f);
+        assert(std::abs(flame_capture[0][10] - 20.25f) < 1e-4f);
+        assert(std::abs(flame_capture[0][11] - 31.5f) < 1e-4f);
+        assert(std::abs(flame_capture[0][8] - 1.0f) < 1e-4f);
+        assert(std::abs(flame_capture[1][9] - 10.5f) < 1e-4f);
+        assert(flame_capture[1][7] > 0.1f && flame_capture[1][8] > 0.9f);
+
+        // Empty list disables emitters cleanly.
+        assert(cars::SetNitroFlamePositions("racer", "a", {}));
+        call_flames();
+        assert(flame_captured_count == 0u && flame_capture.empty());
+
+        // Online/replay/other-car guards leave donor emitter untouched.
+        assert(cars::SetNitroFlamePosition("racer", "a", 0.0f, 0.3f, 1.2f));
+        cruise = true; call_flames(); cruise = false;
+        assert(flame_captured_count == 0xFFFFFFFFu);
+        kernel::W32(kModel - 4u, 0x13100u); call_flames(); kernel::W32(kModel - 4u, 0x13000u);
+        assert(flame_captured_count == 0xFFFFFFFFu);
+
+        // Reset restores donor emitter.
+        assert(cars::ResetNitroFlames("racer", "a"));
+        call_flames();
+        assert(flame_captured_count == 0xFFFFFFFFu);
+        memory[count + 1] = 1;
+    }
     std::ofstream(dir/".disabled") << "1";
     Reload(); sync();
     assert(!cars::HasVehicles() && memory[count] == 1 && !memory[count+1]);

@@ -126,6 +126,14 @@ mc3.car = {}
 ---@field radius number Rolling radius in meters.
 ---@field steer? boolean
 
+---@class mc3.NitroFlame
+---@field x number Local emitter X position in meters.
+---@field y number Local emitter Y position in meters.
+---@field z number Local emitter Z position in meters.
+---@field dx? number Optional local direction X (defaults to 0).
+---@field dy? number Optional local direction Y (defaults to 0).
+---@field dz? number Optional local direction Z (defaults to 1, rear-facing).
+
 ---@class mc3.Vehicle
 ---@field id string Unique within the mod folder.
 ---@field name string Garage label, up to 48 printable ASCII characters.
@@ -140,6 +148,7 @@ mc3.car = {}
 ---@field wheels? mc3.Wheel[] Up to eight wheel attachments.
 ---@field rider? mc3.VehicleRider Rider mesh or OBJ group, local position, and optional procedural motion.
 ---@field details? mc3.VehicleDetail[] Up to sixteen lamps or other state-driven attachments.
+---@field nitro_flames? mc3.NitroFlame[] Up to eight custom exhaust/NOS/backfire flame emitters.
 ---@field customization? 'color'|'none'
 ---@field paint_material? integer Zero-based body material for customization='color'.
 
@@ -175,14 +184,14 @@ function mc3.car.register_vehicle(vehicle) end
 function mc3.car.current_vehicle_id() end
 
 ---Sets visibility for a manual detail attached to a vehicle owned by this mod.
----@param vehicle_id string
+---@param vehicle_id string|integer
 ---@param detail_id string
 ---@param enabled boolean
 ---@return boolean
 function mc3.car.set_detail(vehicle_id, detail_id, enabled) end
 
 ---Moves a vehicle detail attachment relative to the vehicle origin, in meters.
----@param vehicle_id string
+---@param vehicle_id string|integer
 ---@param detail_id string
 ---@param x number
 ---@param y number
@@ -191,12 +200,34 @@ function mc3.car.set_detail(vehicle_id, detail_id, enabled) end
 function mc3.car.set_detail_position(vehicle_id, detail_id, x, y, z) end
 
 ---Moves the detail with id 'exhaust' relative to the vehicle origin, in meters.
----@param vehicle_id string
+---@param vehicle_id string|integer
 ---@param x number
 ---@param y number
 ---@param z number
 ---@return boolean
 function mc3.car.set_exhaust_position(vehicle_id, x, y, z) end
+
+---Overrides native exhaust/NOS/backfire flame emitters with a single vehicle-local position.
+---@param vehicle_id string|integer
+---@param x number
+---@param y number
+---@param z number
+---@param dx? number Optional local direction X (default 0).
+---@param dy? number Optional local direction Y (default 0).
+---@param dz? number Optional local direction Z (default 1, rear-facing).
+---@return boolean
+function mc3.car.set_nitro_flame_position(vehicle_id, x, y, z, dx, dy, dz) end
+
+---Overrides native exhaust/NOS/backfire flame emitters with 0..8 vehicle-local entries (`{}` disables flames).
+---@param vehicle_id string|integer
+---@param flames mc3.NitroFlame[]
+---@return boolean
+function mc3.car.set_nitro_flame_positions(vehicle_id, flames) end
+
+---Restores the physics donor's native exhaust/NOS/backfire flame emitters.
+---@param vehicle_id string|integer
+---@return boolean
+function mc3.car.reset_nitro_flames(vehicle_id) end
 
 ---@return table|nil state `{headlights, tail_lights, brake_lights}` while driving.
 function mc3.car.get_light_state() end
