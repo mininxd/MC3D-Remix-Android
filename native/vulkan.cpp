@@ -2913,7 +2913,7 @@ private:
     bool GlowComposite(const State& s, const DrawTextures& stages) const;
     VkImageView BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, bool box,
                                   DrawTextures& stages);
-    VkImageView BindTargetCubeTexture(const TextureDesc& d, const FormatInfo& fi, DrawTextures& stages);
+    VkImageView BindTargetCubeTexture(int stage, const TextureDesc& d, const FormatInfo& fi, DrawTextures& stages);
     VkImageView BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
                                  DrawTextures& stages);
     bool CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key);
@@ -6248,7 +6248,7 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     return t.img.view;
 }
 
-VkImageView VulkanBackend::BindTargetCubeTexture(const TextureDesc& d, const FormatInfo& fi,
+VkImageView VulkanBackend::BindTargetCubeTexture(int stage, const TextureDesc& d, const FormatInfo& fi,
                                                   DrawTextures& stages) {
     if (!d.cube || d.width == 0 || d.width != d.height || fi.depth || fi.compressed) return VK_NULL_HANDLE;
     const uint32_t face_stride = FaceSize(d);
@@ -6424,7 +6424,7 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed)
         return BindTargetTexture(s, stage, d, tit->second, true, stages);
     if (d.cube && !fi.depth && !fi.compressed) {
-        if (VkImageView cv = BindTargetCubeTexture(d, fi, stages)) return cv;
+        if (VkImageView cv = BindTargetCubeTexture(stage, d, fi, stages)) return cv;
     }
     return BindGuestTexture(s, stage, d, fi, stages);
 }
