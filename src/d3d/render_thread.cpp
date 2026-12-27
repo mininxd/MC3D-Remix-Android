@@ -25,6 +25,7 @@
 #include "game/object_logger.h"
 #include "game/city_detail.h"
 #include "gpu/backend.h"
+#include "gpu/texture.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 #include "surface_sync.h"
@@ -165,7 +166,7 @@ public:
         // cannot bloom while the car itself remains visible.
         if (game::cheats::IsCarBodyBloomPass()) {
             uint32_t w = 0u, h = 0u;
-            SurfaceSize(s.rt, w, h);
+            gpu::SurfaceSize(s.rt, w, h);
             if (w < 640u && h * 2u <= 480u) return;
         }
         const bool perf = diag::Perf();
