@@ -461,6 +461,48 @@ Matrix34 AttachmentFrame(const Matrix34& frame, const Attachment& attachment) {
     return world;
 }
 
+Matrix34 RiderFrame(const Matrix34& frame, const Attachment& rider,
+                    const RiderAnimation& animation, float steering, float speed,
+                    float braking) {
+    const float speed_mix = std::clamp(std::abs(speed) / 120.0f, 0.0f, 1.0f);
+    const float lean = -steering * speed_mix * animation.lean;
+    const float turn = -steering * animation.turn;
+    const float pitch = -braking * animation.brake;
+    const float tucked = speed_mix * animation.tuck;
+
+    const float cy = std::cos(turn), sy = std::sin(turn);
+    const float cr = std::cos(lean), sr = std::sin(lean);
+    const float cp = std::cos(pitch), sp = std::sin(pitch);
+    const float yaw[3][3] = {{cy, 0, sy}, {0, 1, 0}, {-sy, 0, cy}};
+    const float roll[3][3] = {{cr, -sr, 0}, {sr, cr, 0}, {0, 0, 1}};
+    const float tilt[3][3] = {{1, 0, 0}, {0, cp, -sp}, {0, sp, cp}};
+    float rotation[3][3]{};
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            for (int k = 0; k < 3; ++k) {
+                for (int j = 0; j < 3; ++j) {
+                    rotation[row][column] += yaw[row][k] * roll[k][j] * tilt[j][column];
+                }
+            }
+        }
+    }
+
+    Matrix34 world = AttachmentFrame(frame, rider);
+    for (int row = 0; row < 3; ++row) {
+        world[9 + row] -= frame[3 + row] * tucked * 0.35f;
+        world[9 + row] -= frame[6 + row] * tucked;
+    }
+    for (int column = 0; column < 3; ++column) {
+        for (int row = 0; row < 3; ++row) {
+            world[column * 3 + row] = 0;
+            for (int k = 0; k < 3; ++k) {
+                world[column * 3 + row] += frame[k * 3 + row] * rotation[k][column];
+            }
+        }
+    }
+    return world;
+}
+
 constexpr float kMaxGroundRaise = 1.0f;
 
 std::array<float, 3> TransformPoint(const Matrix34& frame, float x, float y, float z,
@@ -627,15 +669,21 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
     for (const auto& wheel : def.wheels) {
         parts.push_back({wheel.mesh, WheelFrame(frame, wheel, driving ? motion.travel : 0.f, steer)});
     }
-    if (def.has_rider) {
-        parts.push_back({def.rider.mesh, AttachmentFrame(frame, def.rider)});
-    }
     const uint32_t visual_model = safe_mem::Read32(car + 0x0Cu);
     const uint32_t simulation = safe_mem::Read32(car + 0x08u);
     const bool headlights = driving && visual_model && safe_mem::Read8(visual_model + 0x132u) != 0;
-    const float brake = driving && simulation
-        ? std::clamp(safe_mem::ReadF32(simulation + 0x74u, 0.0f), 0.0f, 1.0f)
-        : 0.0f;
+    const float brake_value = driving && simulation ? safe_mem::ReadF32(simulation + 0x74u, 0.0f) : 0.0f;
+    const float brake = std::isfinite(brake_value) ? std::clamp(brake_value, 0.0f, 1.0f) : 0.0f;
+    if (def.has_rider) {
+        const float steer_value = driving
+            ? std::clamp(Telemetry().steer_axis.load(std::memory_order_relaxed), -1.0f, 1.0f)
+            : 0.0f;
+        const float speed_value = driving ? Telemetry().speed_kmh.load(std::memory_order_relaxed) : 0.0f;
+        const float rider_steering = std::isfinite(steer_value) ? steer_value : 0.0f;
+        const float speed = std::isfinite(speed_value) ? speed_value : 0.0f;
+        parts.push_back({def.rider.mesh, RiderFrame(frame, def.rider, def.rider_animation,
+                                                   rider_steering, speed, brake)});
+    }
     const uint32_t manual = entry->manual_details.load(std::memory_order_relaxed);
     std::array<std::array<float, 3>, 16> detail_positions;
     {

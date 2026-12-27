@@ -14,6 +14,34 @@ from validate_mod import validate_mod_dir
 
 
 class ModIdTests(unittest.TestCase):
+    def test_validator_rejects_rider_animation_out_of_range(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            mod_dir = pathlib.Path(temp_dir)
+            (mod_dir / "metadata.json").write_text(
+                json.dumps({
+                    "mod_id": "animated-bike",
+                    "mod_name": "Animated Bike",
+                    "description": "Test rider animation validation.",
+                    "author": "Test",
+                    "version": "1.0.0",
+                }),
+                encoding="utf-8",
+            )
+            (mod_dir / "models").mkdir()
+            (mod_dir / "models" / "bike.obj").write_text(
+                "o body\ng body\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+                "o rider\ng rider\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 4 5 6\n",
+                encoding="utf-8",
+            )
+            (mod_dir / "main.lua").write_text(
+                "mc3.car.register_vehicle({id='bike', name='Bike', class='SportBike', "
+                "obj='models/bike.obj', rider={groups='rider', "
+                "animation={lean=0.76}}})\n",
+                encoding="utf-8",
+            )
+            errors, _, _ = validate_mod_dir(mod_dir)
+        self.assertTrue(any("rider animation lean" in error for error in errors))
+
     def test_generate_mod_id_normalizes_project_folder(self):
         self.assertEqual(generate_mod_id("Honda-CB Icikiwir"), "honda_cb_icikiwir")
 

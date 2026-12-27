@@ -21,6 +21,13 @@ struct Attachment {
     std::string groups;
 };
 
+struct RiderAnimation {
+    float lean = 0;
+    float turn = 0;
+    float tuck = 0;
+    float brake = 0;
+};
+
 struct VehicleDetail {
     std::string id;
     std::string state = "always";
@@ -39,6 +46,7 @@ struct VehicleDef {
     std::vector<Wheel> wheels;
     bool has_rider = false;
     Attachment rider;
+    RiderAnimation rider_animation;
     std::vector<VehicleDetail> details;
     uint32_t tag = 0;
 };

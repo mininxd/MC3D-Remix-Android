@@ -106,6 +106,17 @@ declare namespace mc3 {
 
     type MeshAttachment = { mesh: number; groups?: never; x?: number; y?: number; z?: number };
     type ObjAttachment = { groups: string; mesh?: never; x?: number; y?: number; z?: number };
+    type RiderAnimation = {
+      /** Maximum steering lean in radians (0..0.75), scaled by steering and speed. */
+      lean?: number;
+      /** Maximum rider turn toward steering in radians (0..0.75). */
+      turn?: number;
+      /** Forward/down rider shift at 120 km/h, in meters (0..0.5). */
+      tuck?: number;
+      /** Maximum forward pitch under braking, in radians (0..0.75). */
+      brake?: number;
+    };
+    type Rider<T> = T & { animation?: RiderAnimation };
     type Detail<T> = T & {
       id: string;
       state?: "always" | "headlights" | "tail_lights" | "brake_lights" | "manual";
@@ -119,11 +130,12 @@ declare namespace mc3 {
       physics?: string;
       offset_y?: number;
     } & (({ body_mesh: number; obj?: never; wheels?: Wheel[];
-            rider?: MeshAttachment; details?: Detail<MeshAttachment>[] } &
+            rider?: Rider<MeshAttachment>; details?: Detail<MeshAttachment>[] } &
           ({ customization: "color"; paint_material: number } | { customization?: "none"; paint_material?: never })) |
          ({ obj: string; body_mesh?: never; units?: number; axes?: string;
             wheels?: (Omit<Wheel, "mesh"> & { groups: string })[];
-            rider?: ObjAttachment; details?: Detail<ObjAttachment>[] } &
+            rider?: Rider<ObjAttachment>;
+            details?: Detail<ObjAttachment>[] } &
           ({ customization: "color"; paint_name: string } | { customization?: "none"; paint_name?: never })));
 
     function register_vehicle(vehicle: Vehicle): LuaMultiReturn<[true | undefined, string | undefined, number | undefined]>;

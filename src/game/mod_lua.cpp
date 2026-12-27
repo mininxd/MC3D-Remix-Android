@@ -46,7 +46,7 @@ namespace {
 namespace fs = std::filesystem;
 using logx::Level;
 
-constexpr char kSdkVersion[] = "0.1.15";
+constexpr char kSdkVersion[] = "0.1.16";
 constexpr int kMaxInstructionsPerCall = 2000000;
 constexpr size_t kMaxButtonsTotal = 16u;
 constexpr size_t kMaxButtonsPerMod = 4u;
@@ -561,6 +561,27 @@ int LuaCarRegisterVehicle(lua_State* L) {
         } else {
             def.has_rider = true;
             parseAttachment(-1, def.rider, "rider");
+            const int animation_type = field(-1, "animation");
+            if (animation_type != LUA_TNIL) {
+                if (animation_type != LUA_TTABLE) {
+                    error = "rider animation must be a table";
+                } else {
+                    const int animation = lua_absindex(L, -1);
+                    auto amplitude = [&](const char* name, float maximum) {
+                        const float value = number(animation, name, 0);
+                        if (!std::isfinite(value) || value < 0 || value > maximum) {
+                            error = std::string("rider animation ") + name + " is out of range";
+                            return 0.0f;
+                        }
+                        return value;
+                    };
+                    def.rider_animation.lean = amplitude("lean", 0.75f);
+                    def.rider_animation.turn = amplitude("turn", 0.75f);
+                    def.rider_animation.tuck = amplitude("tuck", 0.5f);
+                    def.rider_animation.brake = amplitude("brake", 0.75f);
+                }
+                lua_pop(L, 1);
+            } else lua_pop(L, 1);
         }
     }
     lua_pop(L, 1);

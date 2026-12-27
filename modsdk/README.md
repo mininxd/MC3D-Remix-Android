@@ -172,7 +172,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.15"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.16"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -272,7 +272,7 @@ if not ok then mc3.error(reason) end
 | `body_mesh`, `offset_y` | Pass a mesh handle loaded by this mod. Use meters, X across, Y up and negative Z forward. Optional `offset_y` moves the body and wheels together by up to 5 meters in either direction. |
 | `wheels` | Up to eight entries. Center each mesh on its axle. Give its local `x`, `y`, `z` within ±10 meters and `radius` from 0.05 to 3 meters. Set `steer = true` on the steering axle. Wheel rotation follows vehicle travel. |
 | `customization`, `paint_material` | Default `"none"` disables shops. For body color only, use `"color"` and the zero-based material index from the body mesh. Use ASCII 1.10 meshes for multiple materials (up to 32). |
-| `rider` | Optional rider mesh attachment: `{mesh, x, y, z}` for mesh handles, or `{groups, x, y, z}` for OBJ group/object names. Position is relative to the vehicle origin in meters. |
+| `rider` | Optional rider attachment: `{mesh, x, y, z}` for mesh-backed vehicles, or `{groups, x, y, z}` for an OBJ vehicle's object/group names. Position is relative to the vehicle origin in meters. |
 | `details` | Up to 16 mesh attachments for lamps or other visible pieces. Each has a unique `id`, a `mesh` or OBJ `groups`, optional local position, `state` (`always`, `headlights`, `tail_lights`, `brake_lights`, or `manual`), and optional emissive intensity from 0 to 4. Headlight and tail-light states follow the native headlight switch; brake lights follow native brake input. |
 
 Call `mc3.car.set_detail(vehicle_id, detail_id, enabled)` from a `tick` handler to change an attachment with `state = "manual"`. Call `mc3.car.set_detail_position(vehicle_id, detail_id, x, y, z)` to move any registered detail in vehicle-local meters. For a conventional exhaust detail named `"exhaust"`, `mc3.car.set_exhaust_position(vehicle_id, x, y, z)` is a shorter equivalent. Both position calls return `false` for another mod's vehicle, an unknown detail, or a coordinate outside ±10 meters.
@@ -294,6 +294,17 @@ assert(mc3.car.set_exhaust_position("city-bike", 0, 0, 1.2))
 ```
 
 Each OBJ attachment group is removed from the body and drawn at its configured local offset. Mesh-based definitions use a `mesh` handle in place of `groups`. Rider and detail meshes follow the rendered vehicle pose and visual scale.
+
+Add `animation` inside `rider` for procedural bike-riding motion:
+
+```lua
+rider = {
+    groups = "rider", x = 0, y = 0.6, z = 0.1,
+    animation = { lean = 0.28, turn = 0.12, tuck = 0.10, brake = 0.15 },
+}
+```
+
+`lean`, `turn`, and `brake` are maximum radians. `tuck` is the maximum forward/down shift in meters at 120 km/h. Steering drives lean and turn, speed scales lean and tuck, and the native brake input drives the forward pitch. This is rigid-mesh pose motion; the SDK does not skin or animate individual bones like the game's native rider system.
 
 The `rider` field attaches geometry supplied by the mod to that vehicle. Native named rider selection uses the game's internal `RiderIdx` resource table, and the SDK does not expose a supported name-to-index mapping or setter. Do not guess numeric values for named riders. For a mod-specific rider, include its model in the mod and use the `rider` attachment.
 

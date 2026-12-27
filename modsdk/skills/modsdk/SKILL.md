@@ -29,7 +29,8 @@ Use this skill when creating or changing a mod for MC3D Remix Android.
 - `mc3.car.register_vehicle` uses a supported vehicle class as a donor for physics and collision. Custom meshes change the rendered geometry.
 - Custom geometry is used in the garage and offline driving. Online play and replays use the stock model.
 - For a motorcycle, use `Chopper` or `SportBike` when appropriate. Include custom rider geometry in the mod and attach it with the vehicle's `rider` field.
-- OBJ attachments use an object or group name, for example `rider = {groups = "rider", x = 0, y = 0, z = 0}`. Confirm the name exists in the OBJ. Mesh-handle attachments use `{mesh = handle, x = ..., y = ..., z = ...}`.
+- OBJ attachments use an object or group name, for example `rider = {groups = "rider", x = 0, y = 0, z = 0}`. Confirm the name exists in the OBJ. Mesh-handle attachments use `{mesh = handle, x = ..., y = ..., z = ...}` with a mesh-backed vehicle.
+- Add `rider.animation = {lean = 0.28, turn = 0.12, tuck = 0.10, brake = 0.15}` for procedural rigid-mesh motion driven by steering, speed, and brake input. Angles are radians; tuck is meters. It does not skin or animate individual bones.
 - Attachment positions are vehicle-local meters. Follow the axis and units settings used by the vehicle.
 - Native named rider selection has no supported SDK setter or stable name-to-index mapping. Do not infer indices from asset-page numbers, model names, or `RiderIdx`.
 

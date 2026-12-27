@@ -5,7 +5,8 @@ local ok, reason, vehicle_id = mc3.car.register_vehicle({
     obj = "models/vehicle.obj",
     units = 1,
     axes = "x y z",
-    rider = {groups = "rider", x = 0, y = 0.8, z = 0},
+    rider = {groups = "rider", x = 0, y = 0.8, z = 0,
+             animation = {lean = 0.28, turn = 0.12, tuck = 0.10, brake = 0.15}},
     details = {
         {id = "exhaust", groups = "exhaust", state = "always", x = 0, y = 0.1, z = 0.8},
         {id = "headlamp", groups = "headlamp lamp", state = "headlights", emission = 1.5},

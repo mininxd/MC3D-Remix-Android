@@ -22,6 +22,7 @@ DETAIL_STATES = {
 VEHICLE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
 DETAIL_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 MOD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+RIDER_ANIMATION_LIMITS = {"lean": 0.75, "turn": 0.75, "tuck": 0.5, "brake": 0.75}
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_SCRIPT_BYTES = 512 * 1024
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -195,6 +196,14 @@ def validate_vehicle_scripts(mod_dir: pathlib.Path, scripts: list[pathlib.Path])
             rider = table_after(table, r"\brider\s*=")
             if rider:
                 check_attachment(rider[0], "rider")
+                animation = table_after(rider[0], r"\banimation\s*=")
+                if animation:
+                    for field, maximum in RIDER_ANIMATION_LIMITS.items():
+                        value = literal_number(animation[0], field)
+                        if value is not None and (not math.isfinite(value) or not 0 <= value <= maximum):
+                            errors.append(
+                                f"{script_path.relative_to(mod_dir)}: rider animation {field} must be between 0 and {maximum}"
+                            )
                 if vehicle_class and vehicle_class not in {"Chopper", "SportBike"}:
                     warnings.append(
                         f"{script_path.relative_to(mod_dir)}: rider attachment is intended for Chopper or SportBike vehicles"

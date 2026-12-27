@@ -1,4 +1,7 @@
 {
+  "mod_id": "sdk-attachment-fixture",
   "mod_name": "SDK Attachment Fixture",
+  "description": "Vehicle attachment and rider-motion preview fixture.",
+  "author": "MC3DR SDK tests",
   "version": "1.0.0"
 }

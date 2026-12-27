@@ -138,7 +138,7 @@ mc3.car = {}
 ---@field body_mesh? integer Handle returned by mc3.world.load_mesh.
 ---@field offset_y? number Vertical offset of the entire car in meters.
 ---@field wheels? mc3.Wheel[] Up to eight wheel attachments.
----@field rider? mc3.VehicleAttachment Rider mesh or OBJ group and local position.
+---@field rider? mc3.VehicleRider Rider mesh or OBJ group, local position, and optional procedural motion.
 ---@field details? mc3.VehicleDetail[] Up to sixteen lamps or other state-driven attachments.
 ---@field customization? 'color'|'none'
 ---@field paint_material? integer Zero-based body material for customization='color'.
@@ -149,6 +149,15 @@ mc3.car = {}
 ---@field x? number Local position in meters.
 ---@field y? number
 ---@field z? number
+
+---@class mc3.RiderAnimation
+---@field lean? number Maximum steering lean in radians, scaled by steering and speed (0..0.75).
+---@field turn? number Maximum rider turn toward steering in radians (0..0.75).
+---@field tuck? number Forward/down shift at 120 km/h in meters (0..0.5).
+---@field brake? number Maximum forward pitch under braking in radians (0..0.75).
+
+---@class mc3.VehicleRider: mc3.VehicleAttachment
+---@field animation? mc3.RiderAnimation Procedural rigid-mesh bike-riding motion.
 
 ---@class mc3.VehicleDetail: mc3.VehicleAttachment
 ---@field id string Unique detail identifier, up to 32 ASCII letters, digits, dots, underscores and hyphens.

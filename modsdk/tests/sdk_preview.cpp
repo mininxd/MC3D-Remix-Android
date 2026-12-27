@@ -196,7 +196,7 @@ static void check_lua() {
     std::ofstream(mods / "beta/main.lua") << "print('beta only')";
     std::ofstream(mods / "alpha/test.mesh") << "version: 1.10\nverts: 1\nv 0 0 0\n";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.15' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.16' and mc3.car.get_scale().x == 1)
         assert(mc3.car.set_scale(-1, 2, 500))
         local s = mc3.car.get_scale()
         assert(math.abs(s.x - 0.01) < 0.00001 and s.y == 2 and s.z == 100)
@@ -343,7 +343,8 @@ static void check_cars(const fs::path& external = {}) {
             local add = mc3.car.register_vehicle
             local car = {id='a', name='Racer A', class='Exotic', customization='color', paint_material=0,
                 body_mesh=mesh, wheels={{mesh=mesh, x=0.6, y=0.35, z=-1.5, radius=0.35, steer=true}},
-                rider={mesh=mesh, x=0, y=0.8, z=0},
+                rider={mesh=mesh, x=0, y=0.8, z=0,
+                       animation={lean=0.3, turn=0.1, tuck=0.1, brake=0.12}},
                 details={
             {id='headlamp', state='headlights', mesh=mesh, x=0, y=0.5, z=-1, emission=1.5},
             {id='brake', state='brake_lights', mesh=mesh, x=0, y=0.5, z=1},
@@ -377,6 +378,8 @@ static void check_cars(const fs::path& external = {}) {
             local success, _, second = add(car)
             assert(success and second == 103)
             assert(add({id='c', name='Racer C', class='Exotic', body_mesh=mesh}))
+            assert(not add({id='bad-rider-motion', name='Bad Rider Motion', class='SportBike',
+                body_mesh=mesh, rider={mesh=mesh, animation={lean=0.8}}}))
         )";
     } else {
         fs::copy(external, dir, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
@@ -548,6 +551,10 @@ static void check_cars(const fs::path& external = {}) {
     auto& ui = game::Telemetry().ui_context;
     ui.store(static_cast<uint8_t>(game::UiContext::Garage));
     kernel::W32(app + 4, 5);
+    if (!external.empty()) {
+        kernel::W32(garage + 0x720, data);
+        kernel::W32(garage + 0x72C, 1);
+    }
     kernel::W32(kModel+0x2E8,paint);
     float rgb[] = {0.25f,0.1f,0.9f};
     std::memcpy(memory+paint+0x1254,rgb,sizeof(rgb));
@@ -598,7 +605,7 @@ static void check_cars(const fs::path& external = {}) {
         kernel::W32(0x12010, local);
         kernel::W32(app + 4, 2);
         kernel::W32(0x53F2D4, 2);
-        ui.store(static_cast<uint8_t>(game::UiContext::MainMenu));
+        ui.store(static_cast<uint8_t>(game::UiContext::Gameplay));
         kernel::W32(0x13008, 0x13200);
         kernel::W32(0x1300C, 0x13100);
         memory[0x13100 + 0x132] = 1;
@@ -606,8 +613,16 @@ static void check_cars(const fs::path& external = {}) {
         std::memcpy(memory + 0x13200 + 0x74, &brake_input, sizeof(brake_input));
         kernel::W32(kStack + 4, 0x100);
         render.esp = kStack;
+        game::Telemetry().steer_axis.store(1.0f);
+        game::Telemetry().speed_kmh.store(120.0f);
         assert(cars::Draw(render, memory));
         assert(parts.size() == 7 && parts[3].emission == 1.5f);
+        assert(std::abs(parts[2].matrix[0] - 1.0f) > 0.01f);
+        assert(std::abs(parts[2].matrix[10] - 20.765f) < 0.002f);
+        assert(std::abs(parts[2].matrix[11] - 29.9f) < 0.002f);
+        game::Telemetry().steer_axis.store(0.0f);
+        game::Telemetry().speed_kmh.store(0.0f);
+        ui.store(static_cast<uint8_t>(game::UiContext::MainMenu));
         memory[0x13100 + 0x132] = 0;
         brake_input = 0.0f;
         std::memcpy(memory + 0x13200 + 0x74, &brake_input, sizeof(brake_input));
