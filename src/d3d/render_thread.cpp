@@ -63,6 +63,7 @@ enum class Op : uint8_t { State, Draw, Clear, Copy, Present, Sync, RecordLate, F
 struct Cmd {
     Op op;
     uint8_t city_mode = 1;
+    uint8_t render_flags = 0;
     uint32_t a = 0;
     uint32_t b = 0;
     uint32_t c = 0;
@@ -161,20 +162,13 @@ public:
 
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
         if (skip_frame_) return;
-        // Car body passes are rendered once into the reduced-size glow target
-        // and once into the main scene. Drop only the reduced copy so paint
-        // cannot bloom while the car itself remains visible.
-        if (game::cheats::IsCarBodyBloomPass()) {
-            uint32_t w = 0u, h = 0u;
-            gpu::SurfaceSize(s.rt, w, h);
-            if (w < 640u && h * 2u <= 480u) return;
-        }
         const bool perf = diag::Perf();
         Clock::time_point t{};
         if (perf) t = Clock::now();
         SendState(s);
         Cmd c{Op::Draw};
         c.city_mode = game::city_detail::draw_mode;
+        c.render_flags = game::cheats::CurrentBloomDrawFlags();
         c.a = prim;
         c.b = start;
         c.c = count;
@@ -618,6 +612,7 @@ private:
             }
             case Op::Draw: {
                     const game::city_detail::DrawScope scope(c.city_mode);
+                    const game::cheats::BloomDrawFlagsScope bloom_scope(c.render_flags);
                     inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
                     break;
                 }

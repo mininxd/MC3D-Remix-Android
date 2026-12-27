@@ -27,6 +27,9 @@
 #include "cpu/x86_context.h"
 #include "d3d/gpu_frame.h"
 #include "game/aspect_fix.h"
+#ifndef MC3DR_MOD_HOST_TEST
+#include "game/cheats_hook.h"
+#endif
 #include "game/d3d_guest_sync.h"
 #include "game/guest_mem_safe.h"
 #include "game/mod_log.h"
@@ -1291,20 +1294,29 @@ bool DrawObjParts(const std::vector<CarPart>& parts) {
     s.simple[gpu::kMBlendEnable>>2] = s.simple[gpu::kMAlphaTestEnable>>2] = 0;
     s.simple[gpu::kMZWriteEnable>>2] = 1;
     s.simple[gpu::kMZFunc>>2] = 0x203;
-    s.simple[gpu::kMColorWriteEnable>>2] = 0x01010101;
+    // Match MC3's native vehModel::Render (0x07 -> 0x00010101, RGB only):
+    // writing BackBuffer alpha=1.0 triggers mcFbGlow (m_useFbAlpha=1) across
+    // the entire vehicle body and overblooms white paint.
+    s.simple[gpu::kMColorWriteEnable>>2] = 0x00010101;
     s.light_enable = 1;
     auto& light = s.lights[0]; light = {}; light[0] = 3;
     for (int j = 1; j <= 4; ++j) light[j] = FloatBits(0.85f);
     light[16] = FloatBits(-0.42f); light[17] = FloatBits(-0.76f); light[18] = FloatBits(0.49f);
     for (size_t i = 0; i < draws.size(); ++i) {
         const auto& part = parts[i];
+        const bool is_emissive_detail = (part.emission >= 0.0f);
+#ifndef MC3DR_MOD_HOST_TEST
+        const cheats::BloomDrawFlagsScope bloom_scope(
+            (cheats::CurrentBloomDrawFlags() & ~cheats::kBloomFlagCarBody) |
+            (is_emissive_detail ? 0u : cheats::kBloomFlagCarBody));
+#endif
         auto& matrix = s.transforms[256];
         matrix = {}; matrix[15] = 1;
         for (int row = 0; row < 4; ++row) std::copy_n(part.matrix.data()+row*3,3,matrix.data()+row*4);
         for (const auto& batch : *draws[i].geometry) {
             const auto& mat = draws[i].mats[batch.material];
             const auto* color = part.paint_material == batch.material ? part.paint.data() : mat.kd;
-            const float emission = part.emission >= 0 ? part.emission : 0.15f;
+            const float emission = is_emissive_detail ? part.emission : 0.0f;
             s.material = {color[0],color[1],color[2],1, color[0]*.5f,color[1]*.5f,color[2]*.5f,1,
                           mat.ks[0],mat.ks[1],mat.ks[2],1, color[0]*emission,color[1]*emission,color[2]*emission,1,mat.power};
             if (!d3d::SubmitModTriangles(s,batch.vertices.data(),batch.vertices.size()*sizeof(Vertex),
@@ -1500,7 +1512,7 @@ static bool RenderMeshes(X86Context& ctx, uint8_t* base, const std::vector<CarPa
     s.simple[gpu::kMAlphaTestEnable >> 2] = 0u;
     s.simple[gpu::kMZWriteEnable >> 2] = 1u;
     s.simple[gpu::kMZFunc >> 2] = 0x203u;  // D3DCMP_LESSEQUAL
-    s.simple[gpu::kMColorWriteEnable >> 2] = 0x01010101u;
+    s.simple[gpu::kMColorWriteEnable >> 2] = car ? 0x00010101u : 0x01010101u;
     d3d_sync::ApplyTextureStageState(s, 0u, gpu::kTssColorOp, 1u);  // D3DTOP_DISABLE (use lit material color)
     d3d_sync::ApplyTextureStageState(s, 0u, gpu::kTssAlphaOp, 1u);
     d3d_sync::ApplyTextureStageState(s, 1u, gpu::kTssColorOp, 1u);
@@ -1566,7 +1578,8 @@ static bool RenderMeshes(X86Context& ctx, uint8_t* base, const std::vector<CarPa
                     m.ka[c] = part->paint[c] * 0.3f;
                 }
             }
-            const float emission = part && part->emission >= 0 ? part->emission : 0.35f;
+            const bool is_emissive_detail = (part && part->emission >= 0.0f);
+            const float emission = is_emissive_detail ? part->emission : (car ? 0.0f : 0.35f);
             s.material = {
                 m.kd[0] * pulse, m.kd[1] * pulse, m.kd[2] * pulse, 1.0f,  // Diffuse
                 m.ka[0] * 1.5f,  m.ka[1] * 1.5f,  m.ka[2] * 1.5f,  1.0f,  // Ambient
@@ -1575,6 +1588,12 @@ static bool RenderMeshes(X86Context& ctx, uint8_t* base, const std::vector<CarPa
                 m.power,
             };
             gpu::MarkStateDirty(gpu::kDirtyLighting);
+#ifndef MC3DR_MOD_HOST_TEST
+            const cheats::BloomDrawFlagsScope bloom_scope(
+                car ? ((cheats::CurrentBloomDrawFlags() & ~cheats::kBloomFlagCarBody) |
+                       (is_emissive_detail ? 0u : cheats::kBloomFlagCarBody))
+                    : cheats::CurrentBloomDrawFlags());
+#endif
 
             // modModel::Draw(shader_container, unk0, bucket=b, arg4=0, lod=0) (__thiscall ret 0x14)
             ctx.ecx = model_va;
