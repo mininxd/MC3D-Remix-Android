@@ -282,6 +282,20 @@ static void check_lua() {
             assert(mc3.car.set_exhaust_position(nf_id, 0, 0, 0) == false)
             assert(mc3.car.set_nitro_flame_position(nf_id, -0.017, 0.312, 0.663))
             assert(mc3.car.reset_nitro_flames(nf_id))
+            assert(mc3.car.set_bloom(nf_id, {power=0, threshold=0.8, intensity=0.5}))
+            local bstate = mc3.car.get_bloom(nf_id)
+            assert(bstate and bstate.active and not bstate.enabled and bstate.power == 0)
+            assert(mc3.car.set_bloom(nf_id, {bloom={power=0.5, threshold=0.75, intensity=1.2}}))
+            bstate = mc3.car.get_bloom(nf_id)
+            assert(bstate and bstate.enabled and bstate.power == 0.5)
+            assert(mc3.car.reset_bloom(nf_id))
+            bstate = mc3.car.get_bloom(nf_id)
+            assert(bstate and not bstate.active and bstate.enabled)
+            assert(not mc3.car.get_bloom('missing-bike'))
+            assert(not mc3.car.register_vehicle({
+                id='test-bad-bloom', name='Bad bloom', class='SportBike', body_mesh=id,
+                bloom={power=9}
+            }))
             assert(not mc3.car.register_vehicle({
                 id='test-bad-flame', name='Bad flame', class='SportBike', body_mesh=id,
                 nitro_flames={{x=0, y=0, z=0, dx=0, dy=0, dz=0}}

@@ -271,6 +271,15 @@ def validate_vehicle_scripts(mod_dir: pathlib.Path, scripts: list[pathlib.Path])
                                 f"{script_path.relative_to(mod_dir)}: nitro_flames[{number}] direction cannot be zero"
                             )
 
+            bloom = table_after(table, r"\bbloom\s*=")
+            if bloom:
+                for field, (lo, hi) in (("power", (0.0, 4.0)), ("threshold", (0.0, 1.0)), ("intensity", (0.0, 4.0))):
+                    value = literal_number(bloom[0], field)
+                    if value is not None and (not math.isfinite(value) or not lo <= value <= hi):
+                        errors.append(
+                            f"{script_path.relative_to(mod_dir)}: bloom.{field} must be between {lo} and {hi}"
+                        )
+
     for script_path in scripts:
         text = script_path.read_text(encoding="utf-8", errors="replace")
         for match in re.finditer(

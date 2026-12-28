@@ -340,6 +340,9 @@ SDK preview `0.1.6` scales the local player's car and wheels during offline driv
 | `mc3.car.set_detail(vehicle_id, detail_id, enabled)` | `boolean` | Changes a registered `state = "manual"` attachment for a vehicle owned by the calling mod. |
 | `mc3.car.set_detail_position(vehicle_id, detail_id, x, y, z)` | `boolean` | Moves any registered detail in vehicle-local meters, clamped to ±10 meters per axis. |
 | `mc3.car.set_exhaust_position(vehicle_id, x, y, z)` | `boolean` | Moves the registered detail with id `"exhaust"` in vehicle-local meters. |
+| `mc3.car.set_bloom(vehicle_id, config?)` | `boolean` | Overrides bloom for one registered vehicle without affecting the world. Also configurable as `bloom = { power, threshold, intensity }` or `bloom = false` in `register_vehicle`. Setting `power = 0` disables emission and framebuffer bloom alpha writes for this car (`power` `0..4`, `threshold` `0..1`, `intensity` `0..4`). |
+| `mc3.car.get_bloom(vehicle_id)` | `BloomState \| nil` | Returns `{ enabled, active, power, threshold, intensity }` for one registered vehicle, or `nil` if unknown. |
+| `mc3.car.reset_bloom(vehicle_id)` | `boolean` | Clears any bloom override for one registered vehicle and restores default car rendering. |
 | `mc3.car.is_bike()` | `boolean` | Returns `true` if the active player vehicle is a Chopper or Sport Bike. |
 | `mc3.car.get_light_state()` | `table \| nil` | Returns `{headlights, tail_lights, brake_lights}` for the active vehicle during driving. `tail_lights` follows the native headlight state and `brake_lights` follows brake input. |
 | `mc3.car.get_nos()` | `integer \| nil, integer \| nil` | Returns `(current_bottles, max_bottles)`, or `nil, nil` when unavailable. |
@@ -375,9 +378,6 @@ City ID constants: `0 = "San Diego"`, `1 = "Atlanta"`, `2 = "Detroit"`, `3 = "To
 | `mc3.world.snap_ground(x, z, top_y?, bot_y?)` | `number \| nil` | Raycasts/probes static road collision height between `top_y` (default `50.0`) and `bot_y` (default `-20.0`). Call inside `tick` during gameplay. |
 | `mc3.world.get_flare_positions()` | `Vec3[]` | Returns array of `{x, y, z}` positions for active race flares in the current city. |
 | `mc3.world.spawn_pickup_fx(x, y, z, ground_y?)` | `boolean` | Spawns MC3's native 500-particle collectible pickup burst at `(x, y, z)`. |
-| `mc3.world.set_bloom(config?)` | `boolean` | Overrides bloom at runtime. Accepts `{ power, threshold, intensity }`, `{ bloom = { power, threshold, intensity } }`, `false` (disable), or `nil` (reset). Setting `power = 0` disables bloom completely (native `mcFbGlow::RenderBloom`, `GlowComposite`, and volumetric bloom contribution). `threshold` (`0..1`, default `0.70`) controls volumetric haze/bloom extraction; `power` (`0..4`, default `1.0`) and `intensity` (`0..4`, default `1.0`) scale both native bloom gain and volumetric bloom. |
-| `mc3.world.get_bloom()` | `BloomState` | Returns `{ enabled, active, power, threshold, intensity }`. |
-| `mc3.world.reset_bloom()` | `boolean` | Clears any mod bloom override and restores game/user defaults. |
 
 ---
 

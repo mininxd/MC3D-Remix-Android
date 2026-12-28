@@ -32,14 +32,6 @@ struct CarTweaksState {
     float rubberband_mult = 1.0f;
 };
 
-struct BloomOverride {
-    bool active = false;
-    float power = 1.0f;          // 0 = disabled, 0..4 multiplier
-    bool has_threshold = false;
-    float threshold = 0.70f;     // 0..1 extract threshold (volumetric haze/bloom)
-    float intensity = 1.0f;      // 0..4 multiplier
-};
-
 // Initializes mc3dr/mods/, scans installed mods, indexes override/, and executes enabled Lua scripts.
 void Init();
 void Reload();
@@ -61,11 +53,6 @@ void FireEvent(const char* event_name);
 
 // Called by mod_lua when a script updates car/difficulty tweaks via mc3.car.*.
 void ApplyScriptCarTweaks(float special_mult, float ai_ratio_mult, float rubberband_mult, bool active);
-
-// Runtime bloom override controlled by Lua mods via mc3.world.set_bloom / reset_bloom.
-void SetBloomOverride(const BloomOverride& cfg);
-void ResetBloomOverride();
-BloomOverride GetBloomOverride();
 
 // Fast asset override lookup for src/kernel/files.cpp Resolve().
 std::string ResolveAssetOverride(const std::vector<std::string>& parts);

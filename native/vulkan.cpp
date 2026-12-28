@@ -41,7 +41,6 @@
 #include "d3d/gpu_frame.h"
 #include "game/guest_mem_safe.h"
 #include "game/city_detail.h"
-#include "game/mod_sdk.h"
 #include "game/object_logger.h"
 #include "game/touch_context.h"
 #include "gpu/backend.h"
@@ -604,7 +603,7 @@ const std::string& VolumetricHlsl(bool high) {
     if (auto it = cache.find(key); it != cache.end()) return it->second;
 
     std::string s = R"(
-cbuffer B : register(b1) { float4 uvrect; float4 opts; float4 bloom; };
+cbuffer B : register(b1) { float4 uvrect; float4 opts; };
 Texture2D half_a : register(t0);
 SamplerState ls : register(s0);
 struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
@@ -658,7 +657,7 @@ float4 psmain(O i) : SV_Target {
     float3 b1 = half_a.SampleLevel(ls, uv + float2( off.x, -off.y), 0).rgb;
     float3 b2 = half_a.SampleLevel(ls, uv + float2(-off.x,  off.y), 0).rgb;
     float3 b3 = half_a.SampleLevel(ls, uv + float2( off.x,  off.y), 0).rgb;
-    float3 bloom_src = max((b0 + b1 + b2 + b3) * 0.25 - bloom.x, 0.0) * bloom.y;
+    float3 bloom_src = max((b0 + b1 + b2 + b3) * 0.25 - 0.70, 0.0);
     float lin_d = 1.0 / max(1.0 - cur.a, 0.0005);
     float haze_w = smoothstep(8.0, 65.0, lin_d) * 0.24 * opts.z;
 
@@ -6667,9 +6666,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             std::max(bounds.max_nx - bounds.min_nx, bounds.max_ny - bounds.min_ny));
     }
     if (!BindStageTextures(s, stages) || (!draw_rt_ && !draw_ds_)) return;
-    const auto mod_bloom = game::mods::GetBloomOverride();
-    const bool bloom_disabled = !game::Opt().bloom || (mod_bloom.active && mod_bloom.power <= 0.0f);
-    if (bloom_disabled && GlowComposite(s, stages)) return;
+    if (!game::Opt().bloom && GlowComposite(s, stages)) return;
     if (game::Opt().volumetric > 0u && !scene_postfx_done_ && scene_rt_ &&
         rt == scene_rt_ && scene_3d_draws_ >= 8u) {
         const bool has_rt_stage = stages.rt[0] || stages.rt[1] || stages.rt[2] || stages.rt[3];
@@ -7610,14 +7607,8 @@ void VulkanBackend::ApplyScenePostFx() {
         Transition(fx_half_a_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         const float secs = std::fmod(
             std::chrono::duration<float>(std::chrono::steady_clock::now().time_since_epoch()).count(), 1000.0f);
-        const auto mod_bloom = game::mods::GetBloomOverride();
-        const float bloom_thresh = (mod_bloom.active && mod_bloom.has_threshold) ? mod_bloom.threshold : 0.70f;
-        const float bloom_mul = (!game::Opt().bloom || (mod_bloom.active && mod_bloom.power <= 0.0f))
-                                    ? 0.0f
-                                    : (mod_bloom.active ? (mod_bloom.power * mod_bloom.intensity) : 1.0f);
-        float vc[12] = {0, 0, 1, 1, 1.0f / float(fx_half_a_.w), 1.0f / float(fx_half_a_.h),
-                        high_vol ? 1.00f : 0.72f, secs,
-                        bloom_thresh, bloom_mul, 0.0f, 0.0f};
+        float vc[8] = {0, 0, 1, 1, 1.0f / float(fx_half_a_.w), 1.0f / float(fx_half_a_.h),
+                       high_vol ? 1.00f : 0.72f, secs};
         Alloc cb = Constants(vc, sizeof(vc));
         const std::string& vsrc = VolumetricHlsl(high_vol);
         VkPipeline vpipe = FullScreenPipeline(vsrc.c_str(), "psmain", fx_vol_.fmt, VK_FORMAT_UNDEFINED, 0u);

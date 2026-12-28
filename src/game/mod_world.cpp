@@ -1264,6 +1264,33 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
     return true;
 }
 
+namespace {
+void ResolveCarPartBloom(const float* color, bool is_emissive_detail, float detail_emission,
+                         const cars::BloomConfig& cfg, float& out_emission, float& out_alpha,
+                         bool& out_write_alpha) {
+    if (!cfg.active) {
+        out_emission = is_emissive_detail ? detail_emission : 0.15f;
+        out_alpha = 1.0f;
+        out_write_alpha = false;
+        return;
+    }
+    if (cfg.power <= 0.0f) {
+        out_emission = 0.0f;
+        out_alpha = 1.0f;
+        out_write_alpha = false;
+        return;
+    }
+    const float raw_emission = is_emissive_detail ? detail_emission : 0.15f;
+    const float strength = cfg.power * cfg.intensity;
+    out_emission = std::clamp(raw_emission * strength, 0.0f, 4.0f);
+    const float luma = 0.299f * color[0] + 0.587f * color[1] + 0.114f * color[2] + raw_emission;
+    const float excess = std::max(0.0f, luma - cfg.threshold);
+    const float bloom_alpha = std::clamp(excess * strength, 0.0f, 1.0f);
+    out_write_alpha = (bloom_alpha > 0.001f);
+    out_alpha = out_write_alpha ? bloom_alpha : 1.0f;
+}
+}  // namespace
+
 bool DrawObjParts(const std::vector<CarPart>& parts) {
     struct Draw { std::shared_ptr<const Geometry> geometry; std::vector<MaterialDef> mats; };
     std::vector<Draw> draws;
@@ -1312,8 +1339,13 @@ bool DrawObjParts(const std::vector<CarPart>& parts) {
         for (const auto& batch : *draws[i].geometry) {
             const auto& mat = draws[i].mats[batch.material];
             const auto* color = part.paint_material == batch.material ? part.paint.data() : mat.kd;
-            const float emission = is_emissive_detail ? part.emission : 0.15f;
-            s.material = {color[0],color[1],color[2],1, color[0]*.5f,color[1]*.5f,color[2]*.5f,1,
+            float emission = 0.15f;
+            float diff_alpha = 1.0f;
+            bool write_alpha = false;
+            ResolveCarPartBloom(color, is_emissive_detail, part.emission, part.bloom,
+                                emission, diff_alpha, write_alpha);
+            s.simple[gpu::kMColorWriteEnable>>2] = write_alpha ? 0x01010101u : 0x00010101u;
+            s.material = {color[0],color[1],color[2],diff_alpha, color[0]*.5f,color[1]*.5f,color[2]*.5f,1,
                           mat.ks[0],mat.ks[1],mat.ks[2],1, color[0]*emission,color[1]*emission,color[2]*emission,1,mat.power};
             if (!d3d::SubmitModTriangles(s,batch.vertices.data(),batch.vertices.size()*sizeof(Vertex),
                                          batch.indices.data(),batch.indices.size())) return false;
@@ -1575,15 +1607,24 @@ static bool RenderMeshes(X86Context& ctx, uint8_t* base, const std::vector<CarPa
                 }
             }
             const bool is_emissive_detail = (part && part->emission >= 0.0f);
-            const float emission = is_emissive_detail ? part->emission : (car ? 0.15f : 0.35f);
+            float emission = 0.35f;
+            float diff_alpha = 1.0f;
+            if (part) {
+                bool write_alpha = false;
+                ResolveCarPartBloom(m.kd, is_emissive_detail, part->emission, part->bloom,
+                                    emission, diff_alpha, write_alpha);
+                s.simple[gpu::kMColorWriteEnable >> 2] = write_alpha ? 0x01010101u : 0x00010101u;
+                gpu::MarkStateDirty(gpu::kDirtySimple | gpu::kDirtyLighting);
+            } else {
+                gpu::MarkStateDirty(gpu::kDirtyLighting);
+            }
             s.material = {
-                m.kd[0] * pulse, m.kd[1] * pulse, m.kd[2] * pulse, 1.0f,  // Diffuse
-                m.ka[0],         m.ka[1],         m.ka[2],         1.0f,  // Ambient
-                m.ks[0],         m.ks[1],         m.ks[2],         1.0f,  // Specular
+                m.kd[0] * pulse, m.kd[1] * pulse, m.kd[2] * pulse, diff_alpha,  // Diffuse
+                m.ka[0],         m.ka[1],         m.ka[2],         1.0f,        // Ambient
+                m.ks[0],         m.ks[1],         m.ks[2],         1.0f,        // Specular
                 m.kd[0] * emission, m.kd[1] * emission, m.kd[2] * emission, 1.0f,
                 m.power,
             };
-            gpu::MarkStateDirty(gpu::kDirtyLighting);
 
             // modModel::Draw(shader_container, unk0, bucket=b, arg4=0, lod=0) (__thiscall ret 0x14)
             ctx.ecx = model_va;

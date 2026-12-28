@@ -60,10 +60,12 @@ struct Entry {
     mutable std::array<std::array<float, 3>, 16> detail_positions{};
     mutable bool has_custom_flames = false;
     mutable std::vector<ExhaustFlame> flame_positions;
+    mutable BloomConfig bloom;
 
     Entry(uint32_t number, VehicleDef vehicle, std::string path)
         : number(number), def(std::move(vehicle)), dir(std::move(path)),
-          has_custom_flames(def.has_nitro_flames), flame_positions(def.nitro_flames) {
+          has_custom_flames(def.has_nitro_flames), flame_positions(def.nitro_flames),
+          bloom(def.bloom) {
         for (size_t i = 0; i < def.details.size(); ++i) {
             detail_positions[i] = {def.details[i].part.x, def.details[i].part.y, def.details[i].part.z};
         }
@@ -170,6 +172,26 @@ bool ValidateFlame(ExhaustFlame& flame, std::string& error) {
     return true;
 }
 
+bool ValidateBloom(BloomConfig& bloom, std::string& error) {
+    if (!bloom.active) {
+        bloom = {};
+        return true;
+    }
+    if (!std::isfinite(bloom.power) || bloom.power < 0.0f || bloom.power > 4.0f) {
+        error = "bloom.power must be in 0..4";
+        return false;
+    }
+    if (!std::isfinite(bloom.threshold) || bloom.threshold < 0.0f || bloom.threshold > 1.0f) {
+        error = "bloom.threshold must be in 0..1";
+        return false;
+    }
+    if (!std::isfinite(bloom.intensity) || bloom.intensity < 0.0f || bloom.intensity > 4.0f) {
+        error = "bloom.intensity must be in 0..4";
+        return false;
+    }
+    return true;
+}
+
 bool MatchesVehicle(const Entry& car, const std::string& owner, const std::string& vehicle_id) {
     if (car.def.owner != owner) return false;
     return car.def.id == vehicle_id || std::to_string(car.number) == vehicle_id;
@@ -255,6 +277,7 @@ bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32
         for (size_t i = 0; i < def.nitro_flames.size() && error.empty(); ++i) {
             ValidateFlame(def.nitro_flames[i], error);
         }
+        if (error.empty()) ValidateBloom(def.bloom, error);
         if (!error.empty()) {
             WriteModLog(dir, logx::Level::Warn, def.id + ": " + error);
             return false;
@@ -349,6 +372,34 @@ bool ResetNitroFlames(const std::string& owner, const std::string& vehicle_id) {
         return true;
     }
     return false;
+}
+
+bool SetBloom(const std::string& owner, const std::string& vehicle_id, BloomConfig bloom) {
+    std::string error;
+    if (!ValidateBloom(bloom, error)) return false;
+    std::lock_guard lock(registry_lock);
+    for (const auto& car : registry) {
+        if (!MatchesVehicle(*car, owner, vehicle_id)) continue;
+        std::lock_guard detail_lock(car->detail_lock);
+        car->bloom = bloom;
+        return true;
+    }
+    return false;
+}
+
+bool GetBloom(const std::string& owner, const std::string& vehicle_id, BloomConfig& out) {
+    std::lock_guard lock(registry_lock);
+    for (const auto& car : registry) {
+        if (!MatchesVehicle(*car, owner, vehicle_id)) continue;
+        std::lock_guard detail_lock(car->detail_lock);
+        out = car->bloom;
+        return true;
+    }
+    return false;
+}
+
+bool ResetBloom(const std::string& owner, const std::string& vehicle_id) {
+    return SetBloom(owner, vehicle_id, {});
 }
 
 void Clear() {
@@ -758,9 +809,11 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
     }
     const uint32_t manual = entry->manual_details.load(std::memory_order_relaxed);
     std::array<std::array<float, 3>, 16> detail_positions;
+    BloomConfig bloom;
     {
         std::lock_guard lock(entry->detail_lock);
         detail_positions = entry->detail_positions;
+        bloom = entry->bloom;
     }
     for (size_t i = 0; i < def.details.size(); ++i) {
         const auto& detail = def.details[i];
@@ -776,7 +829,10 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
         positioned.z = detail_positions[i][2];
         parts.push_back({positioned.mesh, AttachmentFrame(frame, positioned), -1, {}, detail.emission});
     }
-    for (auto& part : parts) if (!scaling.Transform(part.matrix)) return false;
+    for (auto& part : parts) {
+        if (!scaling.Transform(part.matrix)) return false;
+        part.bloom = bloom;
+    }
     motion.ready = def.obj.empty() ? world::DrawCarParts(ctx, base, parts) : world::DrawObjParts(parts);
     if (driving && !motion.ready) TraceDraw(256, entry->dir, [] { return "local vehicle OBJ submission failed"; });
     bool& reported = driving ? motion.reported_driving : motion.reported_garage;

@@ -521,6 +521,101 @@ int LuaCarSetNitroFlamePositions(lua_State* L) {
     return 1;
 }
 
+bool ParseBloomConfig(lua_State* L, int idx, cars::BloomConfig& out, std::string& error) {
+    idx = lua_absindex(L, idx);
+    out = {};
+    const int t = lua_type(L, idx);
+    if (t == LUA_TNONE || t == LUA_TNIL) return true;
+    if (t == LUA_TBOOLEAN) {
+        if (!lua_toboolean(L, idx)) {
+            out.active = true;
+            out.power = 0.0f;
+        }
+        return true;
+    }
+    if (t != LUA_TTABLE) {
+        error = "bloom must be a table, boolean, or nil";
+        return false;
+    }
+    int tbl = idx;
+    lua_getfield(L, idx, "bloom");
+    const bool pushed_nested = lua_istable(L, -1);
+    if (pushed_nested) {
+        tbl = lua_gettop(L);
+    } else if (!lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        error = "bloom field must be a table";
+        return false;
+    } else {
+        lua_pop(L, 1);
+    }
+
+    out.active = true;
+    auto readField = [&](const char* name, float& dst, float lo, float hi) -> bool {
+        lua_getfield(L, tbl, name);
+        if (lua_isnil(L, -1)) {
+            lua_pop(L, 1);
+            return true;
+        }
+        if (!lua_isnumber(L, -1)) {
+            lua_pop(L, 1);
+            error = std::string("bloom.") + name + " must be a number";
+            return false;
+        }
+        const double v = lua_tonumber(L, -1);
+        lua_pop(L, 1);
+        if (!std::isfinite(v) || v < lo || v > hi) {
+            error = std::string("bloom.") + name + " is out of range";
+            return false;
+        }
+        dst = static_cast<float>(v);
+        return true;
+    };
+
+    const bool ok = readField("power", out.power, 0.0f, 4.0f) &&
+                    readField("threshold", out.threshold, 0.0f, 1.0f) &&
+                    readField("intensity", out.intensity, 0.0f, 4.0f);
+    if (pushed_nested) lua_pop(L, 1);
+    return ok;
+}
+
+int LuaCarSetBloom(lua_State* L) {
+    auto* ctx = GetUpvalueContext(L, 1);
+    const char* vehicle = luaL_checkstring(L, 1);
+    cars::BloomConfig cfg;
+    std::string error;
+    if (!ParseBloomConfig(L, 2, cfg, error)) {
+        return luaL_error(L, "%s", error.c_str());
+    }
+    lua_pushboolean(L, ctx && cars::SetBloom(ctx->folder, vehicle, cfg));
+    return 1;
+}
+
+int LuaCarGetBloom(lua_State* L) {
+    auto* ctx = GetUpvalueContext(L, 1);
+    const char* vehicle = luaL_checkstring(L, 1);
+    cars::BloomConfig cfg;
+    if (!ctx || !cars::GetBloom(ctx->folder, vehicle, cfg)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    const bool enabled = !cfg.active || cfg.power > 0.0f;
+    lua_createtable(L, 0, 5);
+    lua_pushboolean(L, enabled ? 1 : 0); lua_setfield(L, -2, "enabled");
+    lua_pushboolean(L, cfg.active ? 1 : 0); lua_setfield(L, -2, "active");
+    lua_pushnumber(L, cfg.power); lua_setfield(L, -2, "power");
+    lua_pushnumber(L, cfg.threshold); lua_setfield(L, -2, "threshold");
+    lua_pushnumber(L, cfg.intensity); lua_setfield(L, -2, "intensity");
+    return 1;
+}
+
+int LuaCarResetBloom(lua_State* L) {
+    auto* ctx = GetUpvalueContext(L, 1);
+    const char* vehicle = luaL_checkstring(L, 1);
+    lua_pushboolean(L, ctx && cars::ResetBloom(ctx->folder, vehicle));
+    return 1;
+}
+
 int LuaCarResetNitroFlames(lua_State* L) {
     auto* ctx = GetUpvalueContext(L, 1);
     const char* vehicle = luaL_checkstring(L, 1);
@@ -709,6 +804,11 @@ int LuaCarRegisterVehicle(lua_State* L) {
                 if (!error.empty()) break;
             }
         }
+    }
+    lua_pop(L, 1);
+    type = field(1, "bloom");
+    if (type != LUA_TNIL && error.empty()) {
+        ParseBloomConfig(L, -1, def.bloom, error);
     }
     lua_pop(L, 1);
     uint32_t number_id = 0;
@@ -908,89 +1008,6 @@ int LuaWorldSpawnPickupFx(lua_State* L) {
     return 1;
 }
 
-int LuaWorldSetBloom(lua_State* L) {
-    if (lua_isnoneornil(L, 1)) {
-        game::mods::ResetBloomOverride();
-        lua_pushboolean(L, 1);
-        return 1;
-    }
-    if (lua_isboolean(L, 1)) {
-        if (!lua_toboolean(L, 1)) {
-            game::mods::BloomOverride cfg{};
-            cfg.active = true;
-            cfg.power = 0.0f;
-            game::mods::SetBloomOverride(cfg);
-        } else {
-            game::mods::ResetBloomOverride();
-        }
-        lua_pushboolean(L, 1);
-        return 1;
-    }
-    luaL_checktype(L, 1, LUA_TTABLE);
-    int tbl = 1;
-    lua_getfield(L, 1, "bloom");
-    if (lua_istable(L, -1)) {
-        tbl = lua_gettop(L);
-    } else if (!lua_isnil(L, -1)) {
-        return luaL_error(L, "bloom field must be a table");
-    } else {
-        lua_pop(L, 1);
-    }
-
-    game::mods::BloomOverride cfg{};
-    cfg.active = true;
-
-    lua_getfield(L, tbl, "power");
-    if (!lua_isnil(L, -1)) {
-        if (!lua_isnumber(L, -1)) return luaL_error(L, "bloom.power must be a number");
-        const double v = lua_tonumber(L, -1);
-        if (!std::isfinite(v)) return luaL_error(L, "bloom.power must be finite");
-        cfg.power = static_cast<float>(std::clamp(v, 0.0, 4.0));
-    }
-    lua_pop(L, 1);
-
-    lua_getfield(L, tbl, "threshold");
-    if (!lua_isnil(L, -1)) {
-        if (!lua_isnumber(L, -1)) return luaL_error(L, "bloom.threshold must be a number");
-        const double v = lua_tonumber(L, -1);
-        if (!std::isfinite(v)) return luaL_error(L, "bloom.threshold must be finite");
-        cfg.has_threshold = true;
-        cfg.threshold = static_cast<float>(std::clamp(v, 0.0, 1.0));
-    }
-    lua_pop(L, 1);
-
-    lua_getfield(L, tbl, "intensity");
-    if (!lua_isnil(L, -1)) {
-        if (!lua_isnumber(L, -1)) return luaL_error(L, "bloom.intensity must be a number");
-        const double v = lua_tonumber(L, -1);
-        if (!std::isfinite(v)) return luaL_error(L, "bloom.intensity must be finite");
-        cfg.intensity = static_cast<float>(std::clamp(v, 0.0, 4.0));
-    }
-    lua_pop(L, 1);
-
-    game::mods::SetBloomOverride(cfg);
-    lua_pushboolean(L, 1);
-    return 1;
-}
-
-int LuaWorldGetBloom(lua_State* L) {
-    const auto cfg = game::mods::GetBloomOverride();
-    const bool enabled = !cfg.active || cfg.power > 0.0f;
-    lua_createtable(L, 0, 5);
-    lua_pushboolean(L, enabled ? 1 : 0); lua_setfield(L, -2, "enabled");
-    lua_pushboolean(L, cfg.active ? 1 : 0); lua_setfield(L, -2, "active");
-    lua_pushnumber(L, cfg.power); lua_setfield(L, -2, "power");
-    lua_pushnumber(L, cfg.threshold); lua_setfield(L, -2, "threshold");
-    lua_pushnumber(L, cfg.intensity); lua_setfield(L, -2, "intensity");
-    return 1;
-}
-
-int LuaWorldResetBloom(lua_State* L) {
-    game::mods::ResetBloomOverride();
-    lua_pushboolean(L, 1);
-    return 1;
-}
-
 int LuaWorldGetFlarePositions(lua_State* L) {
     lua_newtable(L);
 #ifndef MC3DR_MOD_HOST_TEST
@@ -1097,6 +1114,9 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     PushCtxFn(L, LuaCarSetNitroFlamePosition, ctx); lua_setfield(L, -2, "set_nitro_flame_position");
     PushCtxFn(L, LuaCarSetNitroFlamePositions, ctx); lua_setfield(L, -2, "set_nitro_flame_positions");
     PushCtxFn(L, LuaCarResetNitroFlames, ctx); lua_setfield(L, -2, "reset_nitro_flames");
+    PushCtxFn(L, LuaCarSetBloom, ctx); lua_setfield(L, -2, "set_bloom");
+    PushCtxFn(L, LuaCarGetBloom, ctx); lua_setfield(L, -2, "get_bloom");
+    PushCtxFn(L, LuaCarResetBloom, ctx); lua_setfield(L, -2, "reset_bloom");
     PushCtxFn(L, LuaCarRegisterVehicle, ctx); lua_setfield(L, -2, "register_vehicle");
     PushCtxFn(L, LuaCarSetSpecialMult, ctx);     lua_setfield(L, -2, "set_special_recharge_mult");
     PushCtxFn(L, LuaCarSetAiRatioMult, ctx);     lua_setfield(L, -2, "set_ai_ratio_mult");
@@ -1120,9 +1140,6 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     lua_pushcfunction(L, LuaWorldSnapGround);        lua_setfield(L, -2, "snap_ground");
     lua_pushcfunction(L, LuaWorldGetFlarePositions); lua_setfield(L, -2, "get_flare_positions");
     lua_pushcfunction(L, LuaWorldSpawnPickupFx);     lua_setfield(L, -2, "spawn_pickup_fx");
-    lua_pushcfunction(L, LuaWorldSetBloom);          lua_setfield(L, -2, "set_bloom");
-    lua_pushcfunction(L, LuaWorldGetBloom);          lua_setfield(L, -2, "get_bloom");
-    lua_pushcfunction(L, LuaWorldResetBloom);        lua_setfield(L, -2, "reset_bloom");
     lua_setfield(L, -2, "world");
 
     // mc3.mem (bounds-checked guest memory access)
@@ -1143,7 +1160,6 @@ void ShutdownLocked() {
     g_contexts.clear();
     SyncEventFlagsLocked();
     game::mods::ApplyScriptCarTweaks(1.0f, 1.0f, 1.0f, false);
-    game::mods::ResetBloomOverride();
     vehicle::SetScale({});
     cars::Clear();
     world::ClearAll();

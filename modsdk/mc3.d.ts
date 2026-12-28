@@ -141,6 +141,8 @@ declare namespace mc3 {
       offset_y?: number;
       /** Up to eight custom exhaust/NOS/backfire flame emitters in vehicle-local meters. */
       nitro_flames?: NitroFlame[];
+      /** Optional per-car bloom override (`{ power, threshold, intensity }`, or `false` to disable). */
+      bloom?: BloomConfig | boolean;
     } & (({ body_mesh: number; obj?: never; wheels?: Wheel[];
             rider?: Rider<MeshAttachment>; details?: Detail<MeshAttachment>[] } &
           ({ customization: "color"; paint_material: number } | { customization?: "none"; paint_material?: never })) |
@@ -173,6 +175,19 @@ declare namespace mc3 {
     function set_nitro_flame_positions(vehicleId: string | number, flames: NitroFlame[]): boolean;
     /** Restore the physics donor's native exhaust/NOS/backfire flame emitters. */
     function reset_nitro_flames(vehicleId: string | number): boolean;
+    /**
+     * Override bloom for one registered vehicle without affecting the world.
+     * Accepts `{ power, threshold, intensity }`, `{ bloom: { power, threshold, intensity } }`,
+     * `false` (disable), or `nil` (reset). Setting `power = 0` disables bloom for this car.
+     */
+    function set_bloom(
+      vehicleId: string | number,
+      config?: BloomConfig | { bloom: BloomConfig } | boolean | null,
+    ): boolean;
+    /** Read current bloom override state for one registered vehicle. */
+    function get_bloom(vehicleId: string | number): BloomState | undefined;
+    /** Clear any bloom override for one registered vehicle. */
+    function reset_bloom(vehicleId: string | number): boolean;
     /** Current native vehicle lamp state while driving. */
     function get_light_state(): { headlights: boolean; tail_lights: boolean; brake_lights: boolean } | undefined;
 
@@ -211,11 +226,11 @@ declare namespace mc3 {
   }
 
   interface BloomConfig {
-    /** 0 disables bloom completely; default 1.0 (0..4). */
+    /** 0 disables bloom completely for this car; default 1.0 (0..4). */
     power?: number;
-    /** Optional extract threshold for volumetric haze/bloom (0..1, default 0.70). */
+    /** Brightness cutoff above which this car blooms (0..1, default 0.70). */
     threshold?: number;
-    /** Bloom strength multiplier (0..4, default 1.0). */
+    /** Bloom strength multiplier for this car (0..4, default 1.0). */
     intensity?: number;
   }
 
@@ -257,16 +272,6 @@ declare namespace mc3 {
     function get_flare_positions(): Vec3[];
     /** Spawns MC3's native 500-particle collectible pickup burst at (x, y, z). */
     function spawn_pickup_fx(x: number, y: number, z: number, groundY?: number): boolean;
-    /**
-     * Override bloom at runtime. Accepts `{ power, threshold, intensity }`,
-     * `{ bloom: { power, threshold, intensity } }`, `false` (disable), or `nil` (reset).
-     * Setting `power = 0` disables bloom completely.
-     */
-    function set_bloom(config?: BloomConfig | { bloom: BloomConfig } | boolean | null): boolean;
-    /** Read current runtime bloom override state. */
-    function get_bloom(): BloomState;
-    /** Clear any mod bloom override and restore game/user defaults. */
-    function reset_bloom(): boolean;
   }
 
   namespace mem {

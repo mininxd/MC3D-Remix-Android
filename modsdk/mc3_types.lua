@@ -149,6 +149,7 @@ mc3.car = {}
 ---@field rider? mc3.VehicleRider Rider mesh or OBJ group, local position, and optional procedural motion.
 ---@field details? mc3.VehicleDetail[] Up to sixteen lamps or other state-driven attachments.
 ---@field nitro_flames? mc3.NitroFlame[] Up to eight custom exhaust/NOS/backfire flame emitters.
+---@field bloom? mc3.BloomConfig|boolean Optional per-car bloom override (`power = 0` or `false` disables car bloom).
 ---@field customization? 'color'|'none'
 ---@field paint_material? integer Zero-based body material for customization='color'.
 
@@ -228,6 +229,24 @@ function mc3.car.set_nitro_flame_positions(vehicle_id, flames) end
 ---@param vehicle_id string|integer
 ---@return boolean
 function mc3.car.reset_nitro_flames(vehicle_id) end
+
+---Overrides bloom for one registered vehicle without affecting world bloom.
+---Accepts `{ power, threshold, intensity }`, `{ bloom = { power, threshold, intensity } }`,
+---`false` (disable), or `nil` (reset). Setting `power = 0` disables bloom for this car.
+---@param vehicle_id string|integer
+---@param config? mc3.BloomConfig|{ bloom: mc3.BloomConfig }|boolean|nil
+---@return boolean ok
+function mc3.car.set_bloom(vehicle_id, config) end
+
+---Reads the current bloom override state for one registered vehicle.
+---@param vehicle_id string|integer
+---@return mc3.BloomState|nil state
+function mc3.car.get_bloom(vehicle_id) end
+
+---Clears any bloom override for one registered vehicle.
+---@param vehicle_id string|integer
+---@return boolean ok
+function mc3.car.reset_bloom(vehicle_id) end
 
 ---@return table|nil state `{headlights, tail_lights, brake_lights}` while driving.
 function mc3.car.get_light_state() end
@@ -421,9 +440,9 @@ function mc3.world.snap_ground(x, z, top_y, bot_y) end
 function mc3.world.get_flare_positions() end
 
 ---@class mc3.BloomConfig
----@field power? number 0 disables bloom completely; default 1.0 (0..4).
----@field threshold? number Optional extract threshold for volumetric haze/bloom (0..1, default 0.70).
----@field intensity? number Bloom strength multiplier (0..4, default 1.0).
+---@field power? number 0 disables bloom completely for this car; default 1.0 (0..4).
+---@field threshold? number Brightness cutoff above which this car blooms (0..1, default 0.70).
+---@field intensity? number Bloom strength multiplier for this car (0..4, default 1.0).
 
 ---@class mc3.BloomState
 ---@field enabled boolean
@@ -439,21 +458,6 @@ function mc3.world.get_flare_positions() end
 ---@param ground_y? number
 ---@return boolean spawned
 function mc3.world.spawn_pickup_fx(x, y, z, ground_y) end
-
---- Overrides bloom at runtime. Accepts `{ power, threshold, intensity }`,
---- `{ bloom = { power, threshold, intensity } }`, `false` (disable), or `nil` (reset).
---- Setting `power = 0` disables bloom completely.
----@param config? mc3.BloomConfig|{ bloom: mc3.BloomConfig }|boolean|nil
----@return boolean ok
-function mc3.world.set_bloom(config) end
-
---- Reads the current runtime bloom override state.
----@return mc3.BloomState
-function mc3.world.get_bloom() end
-
---- Clears any mod bloom override and restores game/user defaults.
----@return boolean ok
-function mc3.world.reset_bloom() end
 
 ---@class mc3.mem
 mc3.mem = {}

@@ -257,11 +257,6 @@ std::atomic<bool> g_has_car_tweaks{false};
 std::atomic<float> g_special_mult{1.0f};
 std::atomic<float> g_ai_ratio_mult{1.0f};
 std::atomic<float> g_rubberband_mult{1.0f};
-std::atomic<bool> g_bloom_active{false};
-std::atomic<float> g_bloom_power{1.0f};
-std::atomic<bool> g_bloom_has_threshold{false};
-std::atomic<float> g_bloom_threshold{0.70f};
-std::atomic<float> g_bloom_intensity{1.0f};
 
 std::string ResolveModsDirLocked() {
     std::error_code ec;
@@ -532,36 +527,6 @@ void ApplyScriptCarTweaks(float special_mult, float ai_ratio_mult, float rubberb
     g_special_mult.store(std::clamp(special_mult, 0.1f, 5.0f), std::memory_order_relaxed);
     g_ai_ratio_mult.store(std::clamp(ai_ratio_mult, 0.1f, 4.0f), std::memory_order_relaxed);
     g_rubberband_mult.store(std::clamp(rubberband_mult, 0.0f, 3.0f), std::memory_order_relaxed);
-}
-
-void SetBloomOverride(const BloomOverride& cfg) {
-    const float power = std::isfinite(cfg.power) ? std::clamp(cfg.power, 0.0f, 4.0f) : 1.0f;
-    const float threshold = std::isfinite(cfg.threshold) ? std::clamp(cfg.threshold, 0.0f, 1.0f) : 0.70f;
-    const float intensity = std::isfinite(cfg.intensity) ? std::clamp(cfg.intensity, 0.0f, 4.0f) : 1.0f;
-    g_bloom_power.store(power, std::memory_order_relaxed);
-    g_bloom_threshold.store(threshold, std::memory_order_relaxed);
-    g_bloom_has_threshold.store(cfg.has_threshold, std::memory_order_relaxed);
-    g_bloom_intensity.store(intensity, std::memory_order_relaxed);
-    g_bloom_active.store(cfg.active, std::memory_order_release);
-}
-
-void ResetBloomOverride() {
-    g_bloom_active.store(false, std::memory_order_release);
-    g_bloom_power.store(1.0f, std::memory_order_relaxed);
-    g_bloom_has_threshold.store(false, std::memory_order_relaxed);
-    g_bloom_threshold.store(0.70f, std::memory_order_relaxed);
-    g_bloom_intensity.store(1.0f, std::memory_order_relaxed);
-}
-
-BloomOverride GetBloomOverride() {
-    BloomOverride out{};
-    out.active = g_bloom_active.load(std::memory_order_acquire);
-    if (!out.active) return out;
-    out.power = g_bloom_power.load(std::memory_order_relaxed);
-    out.has_threshold = g_bloom_has_threshold.load(std::memory_order_relaxed);
-    out.threshold = g_bloom_threshold.load(std::memory_order_relaxed);
-    out.intensity = g_bloom_intensity.load(std::memory_order_relaxed);
-    return out;
 }
 
 std::string ResolveAssetOverride(const std::vector<std::string>& parts) {

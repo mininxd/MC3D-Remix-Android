@@ -26,6 +26,7 @@ struct CarPart {
     int paint_material = -1;
     std::array<float, 3> paint{};
     float emission = -1;
+    cars::BloomConfig bloom;
 };
 
 struct MeshGroundPoint {

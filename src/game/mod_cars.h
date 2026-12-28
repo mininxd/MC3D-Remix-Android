@@ -40,6 +40,13 @@ struct ExhaustFlame {
     float dx = 0, dy = 0, dz = 1;
 };
 
+struct BloomConfig {
+    bool active = false;
+    float power = 1.0f;      // 0 disables bloom completely for this car (0..4)
+    float threshold = 0.70f; // brightness cutoff above which the car blooms (0..1)
+    float intensity = 1.0f;  // bloom strength multiplier (0..4)
+};
+
 constexpr size_t kMaxExhaustFlames = 8;
 
 struct VehicleDef {
@@ -57,6 +64,7 @@ struct VehicleDef {
     std::vector<VehicleDetail> details;
     bool has_nitro_flames = false;
     std::vector<ExhaustFlame> nitro_flames;
+    BloomConfig bloom;
     uint32_t tag = 0;
 };
 
@@ -72,6 +80,9 @@ bool SetNitroFlamePosition(const std::string& owner, const std::string& vehicle_
 bool SetNitroFlamePositions(const std::string& owner, const std::string& vehicle_id,
                             std::vector<ExhaustFlame> flames);
 bool ResetNitroFlames(const std::string& owner, const std::string& vehicle_id);
+bool SetBloom(const std::string& owner, const std::string& vehicle_id, BloomConfig bloom);
+bool GetBloom(const std::string& owner, const std::string& vehicle_id, BloomConfig& out);
+bool ResetBloom(const std::string& owner, const std::string& vehicle_id);
 int CurrentVehicleId();
 void Clear();
 void FinishLoad();
