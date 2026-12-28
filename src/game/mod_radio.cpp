@@ -152,11 +152,13 @@ bool NaturalLess(const std::string& a, const std::string& b) {
 bool IsUiAudioSuppressed() {
 #if !defined(MC3DR_MOD_HOST_TEST) && defined(__ANDROID__)
     if (game::g_focus_paused.load(std::memory_order_relaxed)) return true;
+    const auto& tel = game::Telemetry();
     const auto ctx = static_cast<game::UiContext>(
-        game::Telemetry().ui_context.load(std::memory_order_relaxed));
-    return ctx == game::UiContext::FmvUnskippable ||
-           ctx == game::UiContext::FmvSkippable ||
-           ctx == game::UiContext::Loading;
+        tel.ui_context.load(std::memory_order_relaxed));
+    return ctx != game::UiContext::Gameplay ||
+           tel.in_game_pause.load(std::memory_order_relaxed) ||
+           tel.in_city_map.load(std::memory_order_relaxed) ||
+           tel.in_save_screen.load(std::memory_order_relaxed);
 #else
     return false;
 #endif
@@ -205,6 +207,18 @@ struct UniqueFd {
 
 void DecodeAndStreamTrack(const std::string& path, uint64_t my_gen, bool& out_completed_eof) {
     out_completed_eof = false;
+    // Wait until active gameplay before opening files or spinning up AMediaCodec.
+    while (!g_stop_worker.load(std::memory_order_acquire) &&
+           g_gen.load(std::memory_order_acquire) == my_gen &&
+           (!g_playing.load(std::memory_order_acquire) ||
+            g_paused.load(std::memory_order_acquire) ||
+            IsUiAudioSuppressed())) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    if (g_stop_worker.load(std::memory_order_acquire) ||
+        g_gen.load(std::memory_order_acquire) != my_gen) {
+        return;
+    }
     UniqueFd ufd;
     ufd.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (ufd.fd < 0) {
