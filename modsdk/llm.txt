@@ -24,7 +24,7 @@ Use `mcdk convert-obj model.obj -o model.mesh` for standalone OBJ conversion. Ty
 ## Project rules
 
 - Preserve an existing mod's language, folder structure, metadata, assets, and behavior unless the request asks to change them.
-- `metadata.json` requires non-empty string fields `mod_name`, `description`, `author`, and `version`. `mcdk init` generates a lowercase `mod_id` from the project folder, or from `mod_name` with `--in-place`. Keep it stable. Existing mods without it remain valid with a warning. The current Android loader treats `mod_id` as informational and matches installed updates by folder name.
+- `metadata.json` requires non-empty string fields `mod_name`, `description`, `author`, and `version`. `mcdk init` auto-generates a lowercase UUIDv4 `mod_id` and optionally prompts for `category` (e.g. `vehicle`, `others`) and `sub_category` (e.g. `cars`, `bike`). Keep `mod_id` stable across updates. Existing mods without it remain valid with a warning.
 - `entry` defaults to `main.lua`; TypeScript builds produce that Lua entry. Put game-file replacements under `override/`.
 - Use `mc3.*` APIs documented in `README.md` and declared in the type-definition files. Do not invent APIs or assume standard Lua libraries that the sandbox removes.
 - Do not use `os`, `io`, `package`, `debug`, FFI, absolute paths, or `..` traversal. Use `mc3.mod.read_file`, `save_data`, and `load_data` for mod-scoped files and saves.

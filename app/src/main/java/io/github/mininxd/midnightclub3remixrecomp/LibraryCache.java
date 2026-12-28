@@ -16,42 +16,62 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 final class LibraryCache {
     private static final String TAG = "MC3DLibraryCache";
-    private static final int VERSION = 1;
+    private static final int VERSION = 2;
     private static final int MAX_LISTING_BYTES = 4 * 1024 * 1024;
-    private static final int MAX_PREVIEW_BYTES = 8 * 1024 * 1024;
-    private static final int MAX_CACHED_PACKAGES = 20000;
+    private static final int MAX_MANIFEST_BYTES = 512 * 1024;
+    private static final int MAX_CACHED_MODS = 4096;
     private static final int MAX_CACHED_FILES = 4096;
 
     private final File root;
-    private final File previews;
+    private final File manifests;
+    private final File icons;
+    private final File etags;
 
     LibraryCache(Context context) {
         root = new File(context.getFilesDir(), "library");
-        previews = new File(root, "previews");
+        manifests = new File(root, "manifests");
+        icons = new File(root, "icons");
+        etags = new File(root, "etags");
     }
 
-    List<S3GameDownloader.RemoteObject> loadListing() {
+    List<S3GameDownloader.RemoteMod> loadListing() {
         File file = new File(root, "listing.json");
         try {
             JSONObject data = readObject(file, MAX_LISTING_BYTES);
             if (data.optInt("version", -1) != VERSION) return null;
-            JSONArray values = data.optJSONArray("objects");
-            if (values == null || values.length() > MAX_CACHED_PACKAGES) return null;
-            List<S3GameDownloader.RemoteObject> result = new ArrayList<>(values.length());
-            for (int i = 0; i < values.length(); i++) {
-                JSONObject value = values.optJSONObject(i);
-                if (value == null) return null;
-                String key = value.optString("key", "");
-                long size = value.optLong("size", -1);
-                if (!validKey(key) || size <= 0 || size > ModInstaller.MAX_EXTRACT_BYTES) return null;
-                result.add(new S3GameDownloader.RemoteObject(
-                        key, size, value.optString("etag", ""), value.optString("lastModified", "")));
+            JSONArray modValues = data.optJSONArray("mods");
+            if (modValues == null || modValues.length() > MAX_CACHED_MODS) return null;
+            List<S3GameDownloader.RemoteMod> result = new ArrayList<>(modValues.length());
+            for (int i = 0; i < modValues.length(); i++) {
+                JSONObject modObj = modValues.optJSONObject(i);
+                if (modObj == null) return null;
+                String folder = modObj.optString("folder", "");
+                JSONArray fileValues = modObj.optJSONArray("files");
+                if (!validFolder(folder) || fileValues == null || fileValues.length() > MAX_CACHED_FILES) return null;
+                List<S3GameDownloader.RemoteObject> files = new ArrayList<>(fileValues.length());
+                for (int j = 0; j < fileValues.length(); j++) {
+                    JSONObject fv = fileValues.optJSONObject(j);
+                    if (fv == null) return null;
+                    String key = fv.optString("key", "");
+                    long size = fv.optLong("size", -1);
+                    if (!key.startsWith(folder + "/") || size < 0 || size > ModInstaller.MAX_EXTRACT_BYTES) {
+                        return null;
+                    }
+                    files.add(new S3GameDownloader.RemoteObject(
+                            key, size, fv.optString("etag", ""), fv.optString("lastModified", "")));
+                }
+                S3GameDownloader.RemoteMod mod = new S3GameDownloader.RemoteMod(folder, files);
+                if (mod.metadataObject != null) result.add(mod);
             }
             return result;
         } catch (Exception e) {
@@ -60,125 +80,134 @@ final class LibraryCache {
         }
     }
 
-    void saveListing(List<S3GameDownloader.RemoteObject> objects) {
+    void saveListing(List<S3GameDownloader.RemoteMod> mods) {
         try {
             JSONObject data = new JSONObject();
             data.put("version", VERSION);
-            JSONArray values = new JSONArray();
-            for (S3GameDownloader.RemoteObject object : objects) {
-                JSONObject value = new JSONObject();
-                value.put("key", object.key);
-                value.put("size", object.size);
-                value.put("etag", object.etag);
-                value.put("lastModified", object.lastModified);
-                values.put(value);
+            JSONArray modValues = new JSONArray();
+            for (S3GameDownloader.RemoteMod mod : mods) {
+                JSONObject modObj = new JSONObject();
+                modObj.put("folder", mod.folder);
+                JSONArray files = new JSONArray();
+                for (S3GameDownloader.RemoteObject obj : mod.files) {
+                    JSONObject fv = new JSONObject();
+                    fv.put("key", obj.key);
+                    fv.put("size", obj.size);
+                    fv.put("etag", obj.etag);
+                    fv.put("lastModified", obj.lastModified);
+                    files.put(fv);
+                }
+                modObj.put("files", files);
+                modValues.put(modObj);
             }
-            writeAtomic(new File(root, "listing.json"), data.put("objects", values).toString(),
-                    MAX_LISTING_BYTES);
+            writeAtomic(new File(root, "listing.json"), data.put("mods", modValues).toString(), MAX_LISTING_BYTES);
         } catch (Exception e) {
             Log.w(TAG, "Could not save Library listing: " + e.getMessage());
         }
     }
 
-    ModInstaller.Preview loadPreview(S3GameDownloader.RemoteObject remote) {
-        File file = previewFile(remote);
+    S3GameDownloader.ModManifest loadManifest(S3GameDownloader.RemoteMod mod) {
+        File file = manifestFile(mod);
         try {
-            JSONObject data = readObject(file, MAX_PREVIEW_BYTES);
-            if (data.optInt("version", -1) != VERSION ||
-                    !identity(remote).equals(data.optString("signature", ""))) return null;
-            String name = data.optString("name", "");
-            String author = data.optString("author", "");
-            String description = data.optString("description", "");
-            String version = data.optString("modVersion", "");
-            String folder = data.optString("folder", "");
-            String manifest = data.optString("manifest", "");
-            long unpackedBytes = data.optLong("unpackedBytes", -1);
-            JSONArray fileValues = data.optJSONArray("files");
-            if (name.trim().isEmpty() || folder.trim().isEmpty() ||
-                    version.trim().isEmpty() || manifest.trim().isEmpty()
-                    || manifest.getBytes(StandardCharsets.UTF_8).length > 256 * 1024
-                    || unpackedBytes < 0 || unpackedBytes > ModInstaller.MAX_EXTRACT_BYTES
-                    || fileValues == null || fileValues.length() > MAX_CACHED_FILES) return null;
-            List<ModInstaller.ArchiveFile> files = new ArrayList<>(fileValues.length());
-            long total = 0;
-            Set<String> paths = new HashSet<>();
-            for (int i = 0; i < fileValues.length(); i++) {
-                JSONObject item = fileValues.optJSONObject(i);
-                if (item == null) return null;
-                String path = item.optString("path", "");
-                long size = item.optLong("size", -1);
-                if (!validArchivePath(path) || size < 0 || !paths.add(path)) return null;
-                total += size;
-                if (total > ModInstaller.MAX_EXTRACT_BYTES) return null;
-                files.add(new ModInstaller.ArchiveFile(path, size));
+            JSONObject data = readObject(file, MAX_MANIFEST_BYTES);
+            if (data.optInt("version", -1) != VERSION
+                    || !mod.metadataSignature().equals(data.optString("signature", ""))) {
+                return null;
             }
-            if (total != unpackedBytes) return null;
-            return new ModInstaller.Preview(name, author, description, version, folder,
-                    manifest, files, unpackedBytes);
+            String rawJson = data.optString("rawJson", "");
+            if (rawJson.trim().isEmpty()) return null;
+            return S3GameDownloader.ModManifest.parse(mod.folder, rawJson);
         } catch (Exception e) {
-            Log.w(TAG, "Ignoring invalid cached preview for " + remote.key + ": " + e.getMessage());
             return null;
         }
     }
 
-    void savePreview(S3GameDownloader.RemoteObject remote, ModInstaller.Preview preview) {
+    void saveManifest(S3GameDownloader.RemoteMod mod, S3GameDownloader.ModManifest manifest) {
         try {
             JSONObject data = new JSONObject();
             data.put("version", VERSION);
-            data.put("signature", identity(remote));
-            data.put("name", preview.name);
-            data.put("author", preview.author);
-            data.put("description", preview.description);
-            data.put("modVersion", preview.version);
-            data.put("folder", preview.folder);
-            data.put("manifest", preview.manifest);
-            data.put("unpackedBytes", preview.unpackedBytes);
-            JSONArray files = new JSONArray();
-            for (ModInstaller.ArchiveFile entry : preview.files) {
-                JSONObject item = new JSONObject();
-                item.put("path", entry.path);
-                item.put("size", entry.size);
-                files.put(item);
-            }
-            data.put("files", files);
-            writeAtomic(previewFile(remote), data.toString(), MAX_PREVIEW_BYTES);
+            data.put("signature", mod.metadataSignature());
+            data.put("rawJson", manifest.rawJson);
+            writeAtomic(manifestFile(mod), data.toString(), MAX_MANIFEST_BYTES);
         } catch (Exception e) {
-            Log.w(TAG, "Could not save preview for " + remote.key + ": " + e.getMessage());
+            Log.w(TAG, "Could not save manifest for " + mod.folder + ": " + e.getMessage());
         }
     }
 
-    void prunePreviews(List<S3GameDownloader.RemoteObject> objects) {
-        if (!previews.isDirectory()) return;
-        Set<String> keep = new HashSet<>();
-        for (S3GameDownloader.RemoteObject object : objects) keep.add(previewFile(object).getName());
-        File[] files = previews.listFiles();
+    File iconFile(S3GameDownloader.RemoteMod mod) {
+        String sig = mod.iconSignature();
+        if (sig.isEmpty()) return null;
+        return new File(icons, digest(sig) + ".png");
+    }
+
+    Map<String, String> loadInstalledEtags(String folder) {
+        Map<String, String> out = new HashMap<>();
+        File file = etagFile(folder);
+        try {
+            JSONObject data = readObject(file, MAX_LISTING_BYTES);
+            JSONObject map = data.optJSONObject("files");
+            if (map == null) return out;
+            Iterator<String> keys = map.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                String v = map.optString(k, "");
+                if (!v.isEmpty()) out.put(k, v);
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    void saveInstalledEtags(String folder, Map<String, String> files) {
+        try {
+            JSONObject map = new JSONObject();
+            for (Map.Entry<String, String> e : files.entrySet()) {
+                if (!e.getValue().isEmpty()) map.put(e.getKey(), e.getValue());
+            }
+            JSONObject data = new JSONObject();
+            data.put("version", VERSION);
+            data.put("files", map);
+            writeAtomic(etagFile(folder), data.toString(), MAX_LISTING_BYTES);
+        } catch (Exception e) {
+            Log.w(TAG, "Could not save ETag map for " + folder + ": " + e.getMessage());
+        }
+    }
+
+    void prune(List<S3GameDownloader.RemoteMod> mods) {
+        Set<String> keepManifests = new HashSet<>();
+        Set<String> keepIcons = new HashSet<>();
+        for (S3GameDownloader.RemoteMod mod : mods) {
+            keepManifests.add(manifestFile(mod).getName());
+            File ic = iconFile(mod);
+            if (ic != null) keepIcons.add(ic.getName());
+        }
+        pruneDir(manifests, keepManifests);
+        pruneDir(icons, keepIcons);
+    }
+
+    private static void pruneDir(File dir, Set<String> keep) {
+        if (!dir.isDirectory()) return;
+        File[] files = dir.listFiles();
         if (files == null) return;
-        for (File file : files) {
-            if (file.isFile() && !keep.contains(file.getName())) {
+        for (File f : files) {
+            if (f.isFile() && !keep.contains(f.getName())) {
                 //noinspection ResultOfMethodCallIgnored
-                file.delete();
+                f.delete();
             }
         }
     }
 
-    private File previewFile(S3GameDownloader.RemoteObject remote) {
-        return new File(previews, digest(identity(remote)) + ".json");
+    private File manifestFile(S3GameDownloader.RemoteMod mod) {
+        return new File(manifests, digest(mod.metadataSignature()) + ".json");
     }
 
-    String identity(S3GameDownloader.RemoteObject remote) {
-        return remote.key + "\u0000" + remote.size + "\u0000" + remote.etag + "\u0000" + remote.lastModified;
+    private File etagFile(String folder) {
+        return new File(etags, digest(folder.toLowerCase(Locale.ROOT)) + ".json");
     }
 
-    private static boolean validKey(String key) {
-        if (key.isEmpty() || key.startsWith("/") || key.indexOf('\\') >= 0 || key.contains("..")) return false;
-        for (String part : key.split("/", -1)) if (part.isEmpty()) return false;
-        return key.toLowerCase(java.util.Locale.ROOT).endsWith(".zip");
-    }
-
-    private static boolean validArchivePath(String path) {
-        if (path.isEmpty() || path.startsWith("/") || path.indexOf('\\') >= 0 ||
-                path.indexOf('\0') >= 0 || path.contains("../") || path.equals("..")) return false;
-        return !path.endsWith("/..");
+    private static boolean validFolder(String folder) {
+        return !folder.isEmpty() && !folder.startsWith(".") && folder.indexOf('/') < 0
+                && folder.indexOf('\\') < 0 && !folder.equals("..");
     }
 
     private static JSONObject readObject(File file, int maxBytes) throws Exception {
@@ -206,7 +235,9 @@ final class LibraryCache {
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
         if (bytes.length > maxBytes) throw new IOException("cache record is too large");
         File parent = destination.getParentFile();
-        if (!parent.isDirectory() && !parent.mkdirs()) throw new IOException("cache folder is unavailable");
+        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+            throw new IOException("cache folder is unavailable");
+        }
         File temporary = File.createTempFile(destination.getName(), ".tmp", parent);
         boolean moved = false;
         try {
@@ -234,7 +265,7 @@ final class LibraryCache {
         try {
             byte[] hash = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
             StringBuilder result = new StringBuilder(hash.length * 2);
-            for (byte b : hash) result.append(String.format(java.util.Locale.ROOT, "%02x", b & 0xff));
+            for (byte b : hash) result.append(String.format(Locale.ROOT, "%02x", b & 0xff));
             return result.toString();
         } catch (java.security.NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);

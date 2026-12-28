@@ -122,7 +122,9 @@ Required fields:
 - `version` (string): Semantic version string.
 
 Optional fields:
-- `mod_id` (string): Stable metadata identifier, 1–64 lowercase ASCII letters, digits, dots, underscores, or hyphens. `mcdk init` generates it from the project folder name, or from `mod_name` when using `--in-place`. Keep it unchanged across updates and edit it if another mod already uses the same ID. The current Android loader treats it as informational; installed updates still match by folder name. Existing projects without `mod_id` validate with a warning.
+- `mod_id` (string): Stable metadata identifier, 1–64 lowercase ASCII letters, digits, dots, underscores, or hyphens. `mcdk init` automatically generates a UUIDv4. Keep it unchanged across updates and edit it if another mod already uses the same ID. Existing projects without `mod_id` validate with a warning.
+- `category` (string, optional): Lowercase category slug (e.g. `"vehicle"`, `"others"`), 1–32 ASCII letters, digits, underscores, or hyphens. Prompted optionally during `mcdk init` (or passed with `--category`).
+- `sub_category` (string, optional): Lowercase sub-category slug (e.g. `"cars"`, `"bike"`), 1–32 ASCII letters, digits, underscores, or hyphens. Prompted optionally during `mcdk init` (or passed with `--sub-category`).
 - `entry` (string, default `"main.lua"`): Entry Lua script relative to the mod folder (max `512 KiB`).
 - `load_order` (number, default `100`): Ascending scan order; higher `load_order` wins `override/` file conflicts.
 

@@ -53,9 +53,8 @@ class ModsActivity : ComponentActivity() {
                     pendingChanges = pendingChanges.value,
                     onGrantStorage = { openStorageSettings() },
                     onOptions = { startActivity(Intent(this, ModsOptionsActivity::class.java)) },
-                    onInstalled = { message ->
+                    onInstalled = {
                         pendingChanges.value = true
-                        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
                         refresh()
                     },
                     onImportZip = {

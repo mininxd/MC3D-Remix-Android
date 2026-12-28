@@ -122,4 +122,24 @@ internal object ModsIcons {
             }
         }.build()
     }
+
+    val Close: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "Close",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2.0f,
+                strokeLineCap = StrokeCap.Round,
+            ) {
+                moveTo(7f, 7f); lineTo(17f, 17f)
+                moveTo(17f, 7f); lineTo(7f, 17f)
+            }
+        }.build()
+    }
 }

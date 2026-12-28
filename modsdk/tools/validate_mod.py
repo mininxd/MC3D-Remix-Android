@@ -22,6 +22,7 @@ DETAIL_STATES = {
 VEHICLE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
 DETAIL_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 MOD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+CATEGORY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 RIDER_ANIMATION_LIMITS = {"lean": 0.75, "turn": 0.75, "tuck": 0.5, "brake": 0.75}
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_SCRIPT_BYTES = 512 * 1024
@@ -335,7 +336,15 @@ def validate_mod_dir(mod_dir: pathlib.Path) -> tuple[list[str], list[str], dict]
         if not isinstance(mod_id, str) or not MOD_ID_RE.fullmatch(mod_id):
             errors.append("metadata.json 'mod_id' must be 1–64 lowercase ASCII letters, digits, dots, underscores, or hyphens, starting with a letter or digit")
     else:
-        warnings.append("metadata.json has no 'mod_id'; mcdk init generates one for new projects")
+        warnings.append("metadata.json has no 'mod_id'; mcdk init generates a UUIDv4 for new projects")
+
+    for cat_key in ("category", "sub_category"):
+        if cat_key in manifest_data:
+            cat_val = manifest_data[cat_key]
+            if not isinstance(cat_val, str) or not CATEGORY_RE.fullmatch(cat_val):
+                errors.append(
+                    f"metadata.json {cat_key!r} must be 1–32 lowercase ASCII letters, digits, underscores, or hyphens, starting with a letter or digit"
+                )
 
     if "load_order" in manifest_data and not isinstance(manifest_data["load_order"], (int, float)):
         errors.append("metadata.json 'load_order' must be a number")

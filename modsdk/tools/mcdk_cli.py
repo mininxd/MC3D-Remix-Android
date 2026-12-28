@@ -8,20 +8,15 @@ import re
 import shutil
 import subprocess
 import sys
-import unicodedata
+import uuid
 
 SDK_DIR = pathlib.Path(__file__).resolve().parent.parent
 TOOLS_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS_DIR))
 
-MOD_ID_MAX_LENGTH = 64
 
-
-def generate_mod_id(source: str) -> str:
-    normalized = unicodedata.normalize("NFKD", source).encode("ascii", "ignore").decode("ascii").lower()
-    cleaned = re.sub(r"[^a-z0-9]+", "_", normalized).strip("_")
-    cleaned = cleaned[:MOD_ID_MAX_LENGTH].rstrip("_")
-    return cleaned or "mod"
+def generate_mod_id() -> str:
+    return str(uuid.uuid4())
 
 
 def sanitize_folder(name: str) -> str:
@@ -50,6 +45,10 @@ def cmd_init(args: argparse.Namespace) -> int:
     version = prompt_value("Version", args.version, args.yes)
     description = prompt_value("Description", args.description, args.yes)
     author = prompt_value("Author", args.author, args.yes)
+    category = prompt_value("Category (optional, e.g. vehicle, others)", args.category, args.yes).lower()
+    sub_category = ""
+    if category or args.sub_category:
+        sub_category = prompt_value("Sub-category (optional, e.g. cars, bike)", args.sub_category, args.yes).lower()
 
     lang = args.lang
     if args.ts:
@@ -73,15 +72,18 @@ def cmd_init(args: argparse.Namespace) -> int:
     target.mkdir(parents=True, exist_ok=True)
     (target / "override").mkdir(parents=True, exist_ok=True)
 
-    mod_id_source = name if args.in_place else target.name
     metadata = {
-        "mod_id": generate_mod_id(mod_id_source),
+        "mod_id": generate_mod_id(),
         "mod_name": name,
         "description": description,
         "author": author,
         "version": version,
         "entry": "main.lua",
     }
+    if category:
+        metadata["category"] = category
+    if sub_category:
+        metadata["sub_category"] = sub_category
     (target / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 
     created_files = ["metadata.json", "override/"]
@@ -239,6 +241,8 @@ def main() -> int:
     p_init.add_argument("--author", default="-", help="Author name")
     p_init.add_argument("--version", default="1.0.0", help="Mod version")
     p_init.add_argument("--description", default="A custom mod for MC3D Remix Android.", help="Short description")
+    p_init.add_argument("--category", default="", help="Optional mod category (e.g. vehicle, others)")
+    p_init.add_argument("--sub-category", default="", help="Optional mod sub-category (e.g. cars, bike)")
     p_init.add_argument("--lang", choices=["lua", "ts"], default="", help="Language: lua or ts")
     p_init.add_argument("--ts", action="store_true", help="Scaffold a TypeScript mod (compiles to Lua 5.4)")
     p_init.add_argument("--lua", action="store_true", help="Scaffold a Lua 5.4 mod")

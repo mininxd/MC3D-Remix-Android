@@ -174,40 +174,7 @@ final class ModInstaller {
         }
 
         void install() throws IOException {
-            synchronized (ModInstaller.class) {
-                if (destination.exists() != replacing || Files.isSymbolicLink(destination.toPath())
-                        || (replacing && !new File(destination, "metadata.json").isFile())) {
-                    throw new IOException("Cannot replace the contents of mods/" + folder + ". Check the folder and retry.");
-                }
-                // The switch belongs to the player, even if a ZIP includes its own .disabled file.
-                File marker = new File(root, ".disabled");
-                if (marker.exists() && !marker.delete()) throw new IOException("Invalid .disabled marker.");
-                if (new File(destination, ".disabled").exists() && !marker.createNewFile()) {
-                    throw new IOException("Could not preserve the disabled setting.");
-                }
-                File save = new File(destination, "save.dat");
-                if (save.exists()) {
-                    if (!save.isFile() || Files.isSymbolicLink(save.toPath())) {
-                        throw new IOException("Cannot preserve mods/" + folder + "/save.dat.");
-                    }
-                    Files.copy(save.toPath(), new File(root, "save.dat").toPath(), StandardCopyOption.REPLACE_EXISTING);
-                }
-                File backup = new File(staging.getParentFile(), ".backup_" + UUID.randomUUID());
-                if (replacing && !destination.renameTo(backup)) throw new IOException("Cannot back up mods/" + folder);
-                if (!root.renameTo(destination)) {
-                    if (replacing && !backup.renameTo(destination)) {
-                        throw new IOException("Could not restore the previous mod. Backup: " + backup.getAbsolutePath());
-                    }
-                    throw new IOException("Cannot install mods/" + folder);
-                }
-                if (replacing) deleteRecursive(backup);
-            }
-            try {
-                MC3DActivity.nativeReloadMods();
-                MC3DActivity.nativeMarkModsPendingRestart();
-            } catch (Throwable t) {
-                Log.w(TAG, "Native mod reload warning: " + t);
-            }
+            installPreparedDirectory(staging, root, folder, replacing);
         }
 
         String successMessage() {
@@ -216,6 +183,45 @@ final class ModInstaller {
 
         @Override public void close() {
             deleteRecursive(staging);
+        }
+    }
+
+    static void installPreparedDirectory(File staging, File root, String folder, boolean replacing)
+            throws IOException {
+        File destination = new File(staging.getParentFile(), folder);
+        synchronized (ModInstaller.class) {
+            if (destination.exists() != replacing || Files.isSymbolicLink(destination.toPath())
+                    || (replacing && !new File(destination, "metadata.json").isFile())) {
+                throw new IOException("Cannot replace the contents of mods/" + folder + ". Check the folder and retry.");
+            }
+            // The switch belongs to the player, even if a package includes its own .disabled file.
+            File marker = new File(root, ".disabled");
+            if (marker.exists() && !marker.delete()) throw new IOException("Invalid .disabled marker.");
+            if (new File(destination, ".disabled").exists() && !marker.createNewFile()) {
+                throw new IOException("Could not preserve the disabled setting.");
+            }
+            File save = new File(destination, "save.dat");
+            if (save.exists()) {
+                if (!save.isFile() || Files.isSymbolicLink(save.toPath())) {
+                    throw new IOException("Cannot preserve mods/" + folder + "/save.dat.");
+                }
+                Files.copy(save.toPath(), new File(root, "save.dat").toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+            File backup = new File(staging.getParentFile(), ".backup_" + UUID.randomUUID());
+            if (replacing && !destination.renameTo(backup)) throw new IOException("Cannot back up mods/" + folder);
+            if (!root.renameTo(destination)) {
+                if (replacing && !backup.renameTo(destination)) {
+                    throw new IOException("Could not restore the previous mod. Backup: " + backup.getAbsolutePath());
+                }
+                throw new IOException("Cannot install mods/" + folder);
+            }
+            if (replacing) deleteRecursive(backup);
+        }
+        try {
+            MC3DActivity.nativeReloadMods();
+            MC3DActivity.nativeMarkModsPendingRestart();
+        } catch (Throwable t) {
+            Log.w(TAG, "Native mod reload warning: " + t);
         }
     }
 
@@ -381,7 +387,7 @@ final class ModInstaller {
         return baseLower.equals(".ds_store") || baseLower.equals("thumbs.db");
     }
 
-    private static String sanitizeFolderName(String name) {
+    static String sanitizeFolderName(String name) {
         if (name == null) return "";
         String cleaned = name.replaceAll("[/\\\\:*?\"<>|\\x00-\\x1F]", " ").trim();
         cleaned = cleaned.replaceFirst("^[.\\s]+", "");
@@ -416,7 +422,7 @@ final class ModInstaller {
         return last != null ? last : "mod.zip";
     }
 
-    private static void deleteRecursive(File f) {
+    static void deleteRecursive(File f) {
         if (f == null || !f.exists()) return;
         if (f.isDirectory() && !Files.isSymbolicLink(f.toPath())) {
             File[] children = f.listFiles();

@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 
 SDK_DIR = pathlib.Path(__file__).resolve().parents[1]
 TOOLS_DIR = SDK_DIR / "tools"
@@ -42,14 +43,49 @@ class ModIdTests(unittest.TestCase):
             errors, _, _ = validate_mod_dir(mod_dir)
         self.assertTrue(any("rider animation lean" in error for error in errors))
 
-    def test_generate_mod_id_normalizes_project_folder(self):
-        self.assertEqual(generate_mod_id("Honda-CB Icikiwir"), "honda_cb_icikiwir")
+    def test_generate_mod_id_returns_lowercase_uuid4(self):
+        value = generate_mod_id()
+        parsed = uuid.UUID(value)
+        self.assertEqual(parsed.version, 4)
+        self.assertEqual(value, str(parsed))
+        self.assertNotEqual(value, generate_mod_id())
 
-    def test_generate_mod_id_truncates_to_supported_length(self):
-        self.assertEqual(len(generate_mod_id("a" * 80)), 64)
+    def test_validator_accepts_uuid4_and_optional_categories(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            mod_dir = pathlib.Path(temp_dir)
+            (mod_dir / "metadata.json").write_text(
+                json.dumps({
+                    "mod_id": str(uuid.uuid4()),
+                    "mod_name": "Honda CB",
+                    "description": "Motorcycle mod",
+                    "author": "Test",
+                    "version": "1.0.0",
+                    "category": "vehicle",
+                    "sub_category": "bike",
+                }),
+                encoding="utf-8",
+            )
+            errors, _, _ = validate_mod_dir(mod_dir)
+        self.assertEqual(errors, [])
 
-    def test_generate_mod_id_falls_back_for_non_ascii_input(self):
-        self.assertEqual(generate_mod_id("東京"), "mod")
+    def test_validator_rejects_invalid_category_fields(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            mod_dir = pathlib.Path(temp_dir)
+            (mod_dir / "metadata.json").write_text(
+                json.dumps({
+                    "mod_id": str(uuid.uuid4()),
+                    "mod_name": "Honda CB",
+                    "description": "Motorcycle mod",
+                    "author": "Test",
+                    "version": "1.0.0",
+                    "category": "Vehicle",
+                    "sub_category": "",
+                }),
+                encoding="utf-8",
+            )
+            errors, _, _ = validate_mod_dir(mod_dir)
+        self.assertTrue(any("'category'" in error for error in errors))
+        self.assertTrue(any("'sub_category'" in error for error in errors))
 
     def test_validator_accepts_generated_identifier(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -99,7 +135,7 @@ class ModIdTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertTrue(any("no 'mod_id'" in warning for warning in warnings))
 
-    def test_init_generates_mod_id_from_project_folder(self):
+    def test_init_generates_uuid4_mod_id_and_omits_empty_categories(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             result = subprocess.run(
                 [
@@ -117,10 +153,14 @@ class ModIdTests(unittest.TestCase):
             )
             metadata_path = pathlib.Path(temp_dir) / "Honda-CB Icikiwir" / "metadata.json"
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        self.assertEqual(metadata["mod_id"], "honda_cb_icikiwir")
+        parsed = uuid.UUID(metadata["mod_id"])
+        self.assertEqual(parsed.version, 4)
+        self.assertEqual(metadata["mod_id"], str(parsed))
+        self.assertNotIn("category", metadata)
+        self.assertNotIn("sub_category", metadata)
         self.assertIn("Initialized MCDK", result.stdout)
 
-    def test_init_generates_mod_id_from_name_in_place(self):
+    def test_init_accepts_optional_categories_and_in_place_uuid4(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             result = subprocess.run(
                 [
@@ -129,6 +169,10 @@ class ModIdTests(unittest.TestCase):
                     "Honda CB Icikiwir",
                     "--yes",
                     "--in-place",
+                    "--category",
+                    "Vehicle",
+                    "--sub-category",
+                    "Bike",
                     "--out",
                     temp_dir,
                 ],
@@ -137,7 +181,11 @@ class ModIdTests(unittest.TestCase):
                 text=True,
             )
             metadata = json.loads((pathlib.Path(temp_dir) / "metadata.json").read_text(encoding="utf-8"))
-        self.assertEqual(metadata["mod_id"], "honda_cb_icikiwir")
+        parsed = uuid.UUID(metadata["mod_id"])
+        self.assertEqual(parsed.version, 4)
+        self.assertEqual(metadata["mod_id"], str(parsed))
+        self.assertEqual(metadata["category"], "vehicle")
+        self.assertEqual(metadata["sub_category"], "bike")
         self.assertIn("Initialized MCDK", result.stdout)
 
 

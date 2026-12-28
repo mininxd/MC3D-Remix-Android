@@ -5,7 +5,10 @@ import android.util.Xml;
 
 import org.xmlpull.v1.XmlPullParser;
 
+import org.json.JSONObject;
+
 import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -15,12 +18,15 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -121,57 +127,228 @@ final class S3GameDownloader {
                 && !isEmpty(bucket);
     }
 
-    List<RemoteObject> listModPackages() throws Exception {
+    static final class RemoteMod {
+        final String folder;
+        final List<RemoteObject> files;
+        final long totalSize;
+        final RemoteObject metadataObject;
+        final RemoteObject iconObject;
+
+        RemoteMod(String folder, List<RemoteObject> files) {
+            this.folder = folder;
+            List<RemoteObject> sorted = new ArrayList<>(files);
+            sorted.sort(Comparator.comparing(obj -> obj.key, String.CASE_INSENSITIVE_ORDER));
+            this.files = Collections.unmodifiableList(sorted);
+            long total = 0L;
+            RemoteObject meta = null;
+            RemoteObject icon = null;
+            String prefix = folder + "/";
+            for (RemoteObject obj : sorted) {
+                total += obj.size;
+                String rel = obj.key.substring(prefix.length());
+                if (rel.equals("metadata.json")) meta = obj;
+                else if (rel.equalsIgnoreCase("icon.png")) icon = obj;
+            }
+            this.totalSize = total;
+            this.metadataObject = meta;
+            this.iconObject = icon;
+        }
+
+        String relativePath(RemoteObject obj) {
+            return obj.key.substring(folder.length() + 1);
+        }
+
+        String metadataSignature() {
+            if (metadataObject == null) return folder;
+            return metadataObject.key + "\u0000" + metadataObject.size + "\u0000"
+                    + metadataObject.etag + "\u0000" + metadataObject.lastModified;
+        }
+
+        String iconSignature() {
+            if (iconObject == null) return "";
+            return iconObject.key + "\u0000" + iconObject.size + "\u0000"
+                    + iconObject.etag + "\u0000" + iconObject.lastModified;
+        }
+    }
+
+    static final class ModManifest {
+        final String modId;
+        final String name;
+        final String author;
+        final String description;
+        final String version;
+        final String entry;
+        final String category;
+        final String subCategory;
+        final String rawJson;
+
+        ModManifest(String modId, String name, String author, String description, String version,
+                    String entry, String category, String subCategory, String rawJson) {
+            this.modId = modId != null ? modId : "";
+            this.name = name != null ? name : "";
+            this.author = author != null ? author : "";
+            this.description = description != null ? description : "";
+            this.version = version != null ? version : "1.0.0";
+            this.entry = entry != null ? entry : "main.lua";
+            this.category = category != null ? category : "";
+            this.subCategory = subCategory != null ? subCategory : "";
+            this.rawJson = rawJson != null ? rawJson : "";
+        }
+
+        static ModManifest parse(String folder, String rawJson) throws Exception {
+            JSONObject json = new JSONObject(rawJson);
+            String entry = json.optString("entry", "main.lua").trim();
+            if (entry.isEmpty()) entry = "main.lua";
+            if (entry.startsWith("/") || entry.startsWith("\\") || entry.contains("..")
+                    || entry.indexOf(':') >= 0 || entry.indexOf('\0') >= 0) {
+                throw new IOException("Invalid entry path in metadata.json.");
+            }
+            String name = json.optString("mod_name", folder).trim();
+            if (name.isEmpty()) name = folder;
+            String version = json.optString("version", "1.0.0").trim();
+            if (version.isEmpty()) version = "1.0.0";
+            String modId = json.optString("mod_id", "").trim();
+            String author = json.optString("author", "").trim();
+            String description = json.optString("description", "").trim();
+            String category = json.optString("category", "").trim().toLowerCase(Locale.ROOT);
+            String subCategory = json.optString("sub_category", "").trim().toLowerCase(Locale.ROOT);
+            return new ModManifest(modId, name, author, description, version, entry, category, subCategory, rawJson);
+        }
+    }
+
+    interface ModProgressCallback {
+        void onProgress(long bytesDone, long bytesTotal, String currentFile);
+    }
+
+    List<RemoteMod> listRemoteMods() throws Exception {
         if (!isConfigured(MOD_BUCKET)) {
             throw new IOException("The mod Library is not configured in this build.");
         }
-        List<RemoteObject> packages = listAllObjects(MOD_BUCKET);
-        packages.removeIf(obj -> !isModPackage(obj));
-        packages.sort(Comparator.comparing(obj -> obj.key, String.CASE_INSENSITIVE_ORDER));
-        return packages;
+        List<RemoteObject> objects = listAllObjects(MOD_BUCKET);
+        Map<String, List<RemoteObject>> grouped = new LinkedHashMap<>();
+        for (RemoteObject obj : objects) {
+            if (!isSafeModObject(obj)) continue;
+            int slash = obj.key.indexOf('/');
+            if (slash <= 0) continue;
+            String folder = obj.key.substring(0, slash);
+            String rel = obj.key.substring(slash + 1);
+            if (rel.equals(".disabled") || rel.equals("save.dat")) continue;
+            grouped.computeIfAbsent(folder, k -> new ArrayList<>()).add(obj);
+        }
+        List<RemoteMod> mods = new ArrayList<>();
+        for (Map.Entry<String, List<RemoteObject>> entry : grouped.entrySet()) {
+            RemoteMod mod = new RemoteMod(entry.getKey(), entry.getValue());
+            if (mod.metadataObject != null
+                    && mod.metadataObject.size > 0
+                    && mod.metadataObject.size <= 256L * 1024L
+                    && mod.totalSize <= ModInstaller.MAX_EXTRACT_BYTES) {
+                mods.add(mod);
+            }
+        }
+        mods.sort(Comparator.comparing(m -> m.folder, String.CASE_INSENSITIVE_ORDER));
+        return mods;
     }
 
-    private static boolean isModPackage(RemoteObject obj) {
-        if (obj.size <= 0 || obj.size > ModInstaller.MAX_EXTRACT_BYTES
-                || !obj.key.toLowerCase(Locale.ROOT).endsWith(".zip")
-                || obj.key.indexOf('\\') >= 0) return false;
-        for (String part : obj.key.split("/")) {
-            if (part.isEmpty() || part.startsWith(".") || part.equalsIgnoreCase("__MACOSX")) return false;
+    private static boolean isSafeModObject(RemoteObject obj) {
+        if (obj == null || obj.key == null || obj.size < 0 || obj.size > ModInstaller.MAX_EXTRACT_BYTES) {
+            return false;
+        }
+        if (obj.key.isEmpty() || obj.key.endsWith("/") || obj.key.indexOf('\\') >= 0
+                || obj.key.indexOf('\0') >= 0 || obj.key.startsWith("/")) {
+            return false;
+        }
+        String[] parts = obj.key.split("/", -1);
+        if (parts.length < 2) return false;
+        for (String part : parts) {
+            if (part.isEmpty() || part.equals(".") || part.equals("..")
+                    || part.startsWith(".") || part.equalsIgnoreCase("__MACOSX")
+                    || part.equalsIgnoreCase(".ds_store") || part.equalsIgnoreCase("thumbs.db")) {
+                return false;
+            }
         }
         return true;
     }
 
-    void downloadModPackage(RemoteObject obj, File destination, BytesCallback progress) throws Exception {
-        if (!isConfigured(MOD_BUCKET) || !isModPackage(obj)) throw new IOException("Invalid mod package.");
-        downloadObjectWithRetry(MOD_BUCKET, obj, destination, new byte[IO_BUFFER_BYTES], progress);
+    ModManifest fetchModManifest(RemoteMod mod) throws Exception {
+        if (!isConfigured(MOD_BUCKET) || mod.metadataObject == null) {
+            throw new IOException("Missing metadata.json for " + mod.folder);
+        }
+        final int maxBytes = 256 * 1024;
+        HttpURLConnection conn = openSignedGet(MOD_BUCKET, mod.metadataObject.key, Collections.emptyMap());
+        try {
+            int code = conn.getResponseCode();
+            if (code != HttpURLConnection.HTTP_OK) {
+                throw new IOException("HTTP " + code + " reading metadata for " + mod.folder);
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            try (InputStream in = new BufferedInputStream(conn.getInputStream(), 16384)) {
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    if (cancelled.get()) throw new IOException("Cancelled");
+                    if (out.size() + n > maxBytes) {
+                        throw new IOException("metadata.json is too large for " + mod.folder);
+                    }
+                    out.write(buf, 0, n);
+                }
+            }
+            return ModManifest.parse(mod.folder, new String(out.toByteArray(), StandardCharsets.UTF_8));
+        } finally {
+            conn.disconnect();
+        }
     }
 
-    // Download into a disposable cache file and inspect it without touching the mods folder.
-    ModInstaller.Preview previewModPackage(RemoteObject obj, File tempDir, boolean automatic,
-                                           BytesCallback progress) throws Exception {
-        if (!isConfigured(MOD_BUCKET) || !isModPackage(obj)) throw new IOException("Invalid mod package.");
-        long maxBytes = automatic ? ModInstaller.MAX_AUTO_PREVIEW_BYTES : ModInstaller.MAX_EXTRACT_BYTES;
-        if (obj.size > maxBytes) {
-            throw new IOException(automatic
-                    ? "Package is too large for an automatic preview."
-                    : "Mod package is too large to preview.");
+    boolean downloadModIcon(RemoteMod mod, File destination) throws Exception {
+        if (!isConfigured(MOD_BUCKET) || mod.iconObject == null) return false;
+        if (mod.iconObject.size <= 0 || mod.iconObject.size > 8L * 1024L * 1024L) return false;
+        File parent = destination.getParentFile();
+        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) return false;
+        downloadObjectWithRetry(MOD_BUCKET, mod.iconObject, destination, new byte[64 * 1024], bytes -> {});
+        return destination.isFile() && destination.length() > 0;
+    }
+
+    Map<String, String> downloadRemoteMod(RemoteMod mod, File destRoot,
+                                          Map<String, String> existingEtags, File existingModDir,
+                                          ModProgressCallback cb) throws Exception {
+        if (!isConfigured(MOD_BUCKET)) {
+            throw new IOException("The mod Library is not configured in this build.");
         }
-        if (tempDir == null || (!tempDir.isDirectory() && !tempDir.mkdirs())) {
-            throw new IOException("Preview cache is unavailable.");
-        }
-        File zip = File.createTempFile("library-preview-", ".zip", tempDir);
-        try {
-            downloadObjectWithRetry(MOD_BUCKET, obj, zip, new byte[IO_BUFFER_BYTES],
-                    progress != null ? progress : bytes -> {});
+        String rootCanonical = destRoot.getCanonicalPath() + File.separator;
+        byte[] buf = new byte[IO_BUFFER_BYTES];
+        long completedBytes = 0L;
+        Map<String, String> newEtags = new LinkedHashMap<>();
+
+        for (RemoteObject obj : mod.files) {
             if (cancelled.get()) throw new IOException("Cancelled");
-            try (InputStream in = new BufferedInputStream(new FileInputStream(zip), 65536)) {
-                return ModInstaller.inspect(in, obj.key.substring(obj.key.lastIndexOf('/') + 1),
-                        cancelled::get);
+            String rel = mod.relativePath(obj);
+            File target = new File(destRoot, rel);
+            if (!target.getCanonicalPath().startsWith(rootCanonical)) {
+                throw new IOException("Blocked unsafe path: " + rel);
             }
-        } finally {
-            //noinspection ResultOfMethodCallIgnored
-            zip.delete();
+            File parent = target.getParentFile();
+            if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+                throw new IOException("Cannot create folder for " + rel);
+            }
+
+            boolean reused = false;
+            if (existingModDir != null && existingEtags != null && !obj.etag.isEmpty()
+                    && obj.etag.equals(existingEtags.get(rel))) {
+                File prev = new File(existingModDir, rel);
+                if (prev.isFile() && !Files.isSymbolicLink(prev.toPath()) && prev.length() == obj.size) {
+                    Files.copy(prev.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    reused = true;
+                }
+            }
+            if (!reused) {
+                final long baseBytes = completedBytes;
+                downloadObjectWithRetry(MOD_BUCKET, obj, target, buf,
+                        bytes -> cb.onProgress(baseBytes + bytes, mod.totalSize, rel));
+            }
+            completedBytes += obj.size;
+            if (!obj.etag.isEmpty()) newEtags.put(rel, obj.etag);
+            cb.onProgress(completedBytes, mod.totalSize, rel);
         }
+        return newEtags;
     }
 
     boolean isRunning() {

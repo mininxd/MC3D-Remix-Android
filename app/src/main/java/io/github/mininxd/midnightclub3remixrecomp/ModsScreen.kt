@@ -96,10 +96,10 @@ import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.icons.useful.Settings
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
-private val DestructiveRed = Color(0xFFB32624)
-private val DestructiveTintDark = Color(0xFF3A1A1C)
-private val DestructiveTintLight = Color(0xFFFDECEC)
-private val DestructiveTextDark = Color(0xFFFF7A76)
+internal val DestructiveRed = Color(0xFFB32624)
+internal val DestructiveTintDark = Color(0xFF3A1A1C)
+internal val DestructiveTintLight = Color(0xFFFDECEC)
+internal val DestructiveTextDark = Color(0xFFFF7A76)
 
 internal val ModsRefreshInset = 16.dp
 
@@ -190,9 +190,26 @@ internal fun ModsMiuixScreen(
             )
         },
         bottomBar = {
-            ModsNavigation(showLibrary) {
-                focus.clearFocus()
-                showLibrary = it
+            Column(modifier = Modifier.fillMaxWidth()) {
+                val activeNotice = LibraryDownloadManager.notice.value
+                if (activeNotice != null) {
+                    LaunchedEffect(activeNotice.id) {
+                        delay(4500)
+                        LibraryDownloadManager.dismissNotice(activeNotice.id)
+                    }
+                    LibraryNoticeBanner(
+                        notice = activeNotice,
+                        onLaunch = {
+                            LibraryDownloadManager.dismissNotice(activeNotice.id)
+                            onLaunchGame()
+                        },
+                        onDismiss = { LibraryDownloadManager.dismissNotice(activeNotice.id) },
+                    )
+                }
+                ModsNavigation(showLibrary) {
+                    focus.clearFocus()
+                    showLibrary = it
+                }
             }
         },
         floatingActionButton = {
@@ -222,11 +239,10 @@ internal fun ModsMiuixScreen(
                 hasStorage = hasStorage,
                 isImporting = isImporting,
                 onGrantStorage = onGrantStorage,
-                onInstalled = {
-                    filterIndex = 0
-                    query = ""
-                    showLibrary = false
-                    onInstalled(it)
+                onInstalled = { onInstalled(it) },
+                onRequestRemove = { modToDelete ->
+                    selectedModFolder = modToDelete.folder
+                    showDeleteDialog.value = true
                 },
             )
             return@Scaffold
@@ -279,7 +295,7 @@ internal fun ModsMiuixScreen(
                 } else {
                     if (snapshot.mods.size >= 2) {
                         item(key = "search") {
-                            InstalledSearch(query) { query = it }
+                            ModSearchBar(query, "Search by mod or author") { query = it }
                         }
                         item(key = "filter") {
                             TabRowWithContour(
@@ -358,7 +374,7 @@ internal fun ModsMiuixScreen(
 }
 
 @Composable
-private fun InstalledSearch(query: String, onChange: (String) -> Unit) {
+internal fun ModSearchBar(query: String, placeholder: String, onChange: (String) -> Unit) {
     val colors = MiuixTheme.colorScheme
     val focus = LocalFocusManager.current
     Row(
@@ -368,7 +384,7 @@ private fun InstalledSearch(query: String, onChange: (String) -> Unit) {
         BasicTextField(
             value = query,
             onValueChange = onChange,
-            modifier = Modifier.weight(1f).semantics { contentDescription = "Search installed mods" },
+            modifier = Modifier.weight(1f).semantics { contentDescription = placeholder },
             textStyle = MiuixTheme.textStyles.body2.copy(color = colors.onSurface),
             cursorBrush = SolidColor(colors.primary),
             singleLine = true,
@@ -377,7 +393,7 @@ private fun InstalledSearch(query: String, onChange: (String) -> Unit) {
             decorationBox = { input ->
                 Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 16.dp),
                     contentAlignment = Alignment.CenterStart) {
-                    if (query.isEmpty()) Text("Search by mod or author", color = colors.onBackgroundVariant,
+                    if (query.isEmpty()) Text(placeholder, color = colors.onBackgroundVariant,
                         fontSize = MiuixTheme.textStyles.body2.fontSize, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     input()
                 }
@@ -385,6 +401,54 @@ private fun InstalledSearch(query: String, onChange: (String) -> Unit) {
         )
         if (query.isNotEmpty()) {
             TextButton("Clear", onClick = { onChange("") }, minHeight = 48.dp)
+        }
+    }
+}
+
+@Composable
+private fun LibraryNoticeBanner(
+    notice: LibraryNotice,
+    onLaunch: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = notice.message,
+                color = MiuixTheme.colorScheme.onSurface,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (notice.showLaunch) {
+                Spacer(Modifier.width(8.dp))
+                TextButton(
+                    text = "Launch",
+                    onClick = onLaunch,
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                    minHeight = 36.dp,
+                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                )
+            }
+            IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+                Icon(
+                    imageVector = ModsIcons.Close,
+                    contentDescription = "Dismiss",
+                    tint = MiuixTheme.colorScheme.onBackgroundVariant,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
         }
     }
 }
@@ -669,6 +733,10 @@ private fun ModListItem(
                         text = if (mod.hasScript) "Lua" else "Assets",
                         highlighted = mod.enabled && mod.hasScript,
                     )
+                    val catBadge = formatCategoryBadge(mod.category, mod.subCategory)
+                    if (catBadge.isNotEmpty()) {
+                        ModBadgeTag(text = catBadge)
+                    }
                 }
             }
 
@@ -724,7 +792,7 @@ private fun ModListItem(
 }
 
 @Composable
-private fun ModSquircleIcon(
+internal fun ModSquircleIcon(
     iconPath: String,
     contentDescription: String,
     size: Dp,
