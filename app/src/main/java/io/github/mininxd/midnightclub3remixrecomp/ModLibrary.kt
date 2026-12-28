@@ -13,13 +13,16 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
 @Immutable
-internal data class SettingFieldSchema(
-    val label: String = "",
-    val description: String = "",
+internal data class SettingEntry(
+    val key: String,
+    val label: String,
+    val value: Long,
     val min: Long = 0L,
     val max: Long = 999_999_999L,
     val currency: Boolean = false,
-    val presets: List<Long> = emptyList(),
+    val description: String = "",
+    val templates: Map<String, Long> = emptyMap(),
+    val structured: Boolean = false,
 )
 
 @Immutable
@@ -41,7 +44,8 @@ internal data class InstalledMod(
     val iconPath: String,
     val hasSettings: Boolean,
     val settingsValues: Map<String, Long>,
-    val settingsSchema: Map<String, SettingFieldSchema> = emptyMap(),
+    val settingsEntries: List<SettingEntry> = emptyList(),
+    val settingsButton: String = "",
     val settingsError: String?,
 )
 
@@ -110,8 +114,9 @@ internal object ModLibrary {
                     overrideCount = countFiles(File(dir, "override")),
                     iconPath = if (icon.isFile) icon.absolutePath else "",
                     hasSettings = settings.present,
-                    settingsValues = settings.values,
-                    settingsSchema = settings.schema,
+                    settingsValues = settings.entries.associate { it.key to it.value },
+                    settingsEntries = settings.entries,
+                    settingsButton = settings.button,
                     settingsError = settings.error,
                 ),
             )
@@ -155,21 +160,28 @@ internal object ModLibrary {
         val current = readSettings(dir)
         if (!current.present) return "This mod has no settings.json file."
         current.error?.let { return it }
-        if (values.keys != current.values.keys) return "The settings changed. Close and reopen this editor."
+        val currentEntries = current.entries.associateBy { it.key }
+        if (values.keys != currentEntries.keys) return "The settings changed. Close and reopen this editor."
         for ((key, value) in values) {
-            val schema = current.schema[key]
-            val min = schema?.min ?: 0L
-            val max = schema?.max ?: MAX_SETTING_VALUE
-            if (value < min || value > max) {
-                val label = schema?.label?.ifBlank { key } ?: key
-                return "$label must be between $min and $max."
+            val entry = currentEntries.getValue(key)
+            if (value < entry.min || value > entry.max) {
+                return "${entry.label} must be between ${entry.min} and ${entry.max}."
             }
         }
 
         val content = try {
-            JSONObject().apply {
-                for (key in current.values.keys.sorted()) put(key, values.getValue(key))
-            }.toString(2) + "\n"
+            val existing = JSONObject(File(dir, "settings.json").readText(StandardCharsets.UTF_8))
+            for ((key, value) in values) {
+                val entry = currentEntries.getValue(key)
+                if (entry.structured) {
+                    val obj = existing.optJSONObject(key)
+                        ?: return "The settings changed. Close and reopen this editor."
+                    obj.put("value", value)
+                } else {
+                    existing.put(key, value)
+                }
+            }
+            existing.toString(2) + "\n"
         } catch (t: Throwable) {
             return t.message ?: "Could not encode settings.json."
         }
@@ -231,47 +243,29 @@ internal object ModLibrary {
 
     private data class SettingsRead(
         val present: Boolean,
-        val values: Map<String, Long> = emptyMap(),
-        val schema: Map<String, SettingFieldSchema> = emptyMap(),
+        val entries: List<SettingEntry> = emptyList(),
+        val button: String = "",
         val error: String? = null,
     )
 
-    private fun readSettingsSchema(dir: File): Map<String, SettingFieldSchema> {
-        val schemaFile = File(dir, "settings.schema.json")
-        if (!schemaFile.isFile || schemaFile.length() <= 0L || schemaFile.length() > 64 * 1024L) {
-            return emptyMap()
-        }
-        return try {
-            val root = JSONObject(schemaFile.readText(StandardCharsets.UTF_8))
-            val out = linkedMapOf<String, SettingFieldSchema>()
-            val keys = root.keys()
-            while (keys.hasNext()) {
-                val key = keys.next()
-                val obj = root.optJSONObject(key) ?: continue
-                val min = obj.optLong("min", 0L).coerceIn(0L, MAX_SETTING_VALUE)
-                val max = obj.optLong("max", MAX_SETTING_VALUE).coerceIn(min, MAX_SETTING_VALUE)
-                val presetsArr = obj.optJSONArray("presets")
-                val presets = ArrayList<Long>()
-                if (presetsArr != null) {
-                    for (i in 0 until minOf(presetsArr.length(), 8)) {
-                        val pv = presetsArr.optLong(i, -1L)
-                        if (pv in min..max) presets.add(pv)
-                    }
+    private fun parseTemplatesMap(tplObj: JSONObject?, min: Long, max: Long): Map<String, Long> {
+        val out = linkedMapOf<String, Long>()
+        if (tplObj == null) return out
+        val tkeys = tplObj.keys()
+        var count = 0
+        while (tkeys.hasNext() && count < 12) {
+            val label = tkeys.next().trim()
+            val rawVal = tplObj.opt(label)
+            if (label.isNotEmpty() && label.length <= 32 && rawVal is Number) {
+                val num = rawVal.toDouble()
+                val lv = rawVal.toLong()
+                if (num.isFinite() && num == lv.toDouble() && lv in min..max) {
+                    out[label] = lv
+                    count++
                 }
-                val fmt = obj.optString("format", "").trim().lowercase()
-                out[key] = SettingFieldSchema(
-                    label = obj.optString("label", "").trim(),
-                    description = obj.optString("description", "").trim(),
-                    min = min,
-                    max = max,
-                    currency = fmt == "currency",
-                    presets = presets,
-                )
             }
-            out
-        } catch (_: Throwable) {
-            emptyMap()
         }
+        return out
     }
 
     private fun readSettings(dir: File): SettingsRead {
@@ -280,29 +274,79 @@ internal object ModLibrary {
         if (!file.isFile || file.length() <= 0L || file.length() > 64 * 1024L) {
             return SettingsRead(true, error = "settings.json is empty or larger than 64 KiB.")
         }
-        val schema = readSettingsSchema(dir)
         return try {
             val json = JSONObject(file.readText(StandardCharsets.UTF_8))
-            if (json.length() == 0) return SettingsRead(true, error = "settings.json has no numeric settings.")
+            if (json.length() == 0) return SettingsRead(true, error = "settings.json has no editable settings.")
             if (json.length() > 32) return SettingsRead(true, error = "settings.json has more than 32 settings.")
 
-            val values = linkedMapOf<String, Long>()
+            val entries = ArrayList<SettingEntry>()
+            var button = ""
+            val sharedTemplates = parseTemplatesMap(json.optJSONObject("templates"), 0L, MAX_SETTING_VALUE)
             val keys = json.keys()
             while (keys.hasNext()) {
                 val key = keys.next()
+                if (key == "button") {
+                    val rawBtn = json.opt(key)
+                    if (rawBtn is String) button = rawBtn.trim().take(48)
+                    continue
+                }
+                if (key == "templates") continue
                 if (!key.matches(Regex("[A-Za-z][A-Za-z0-9_]{0,39}"))) {
                     return SettingsRead(true, error = "Setting names must use letters, numbers, and underscores.")
                 }
                 val raw = json.get(key)
-                if (raw !is Number) return SettingsRead(true, error = "Only integer settings can be edited.")
-                val number = raw.toDouble()
-                val value = raw.toLong()
-                if (!number.isFinite() || number != value.toDouble() || value < 0L || value > MAX_SETTING_VALUE) {
-                    return SettingsRead(true, error = "Settings must be whole numbers from 0 to 999999999.")
+                if (raw is JSONObject) {
+                    val rawVal = raw.opt("value")
+                    if (rawVal !is Number) {
+                        return SettingsRead(true, error = "Setting '$key' must contain a numeric 'value'.")
+                    }
+                    val number = rawVal.toDouble()
+                    val value = rawVal.toLong()
+                    val min = raw.optLong("min", 0L).coerceIn(0L, MAX_SETTING_VALUE)
+                    val max = raw.optLong("max", MAX_SETTING_VALUE).coerceIn(min, MAX_SETTING_VALUE)
+                    if (!number.isFinite() || number != value.toDouble() || value < min || value > max) {
+                        return SettingsRead(true, error = "Setting '$key' value must be a whole number from $min to $max.")
+                    }
+                    val name = raw.optString("name", "").trim().take(48)
+                    val desc = raw.optString("description", "").trim().take(160)
+                    val currency = raw.optString("format", "").trim().equals("currency", ignoreCase = true)
+                    val ownTemplates = parseTemplatesMap(raw.optJSONObject("templates"), min, max)
+                    entries.add(
+                        SettingEntry(
+                            key = key,
+                            label = name.ifBlank { settingLabel(key) },
+                            value = value,
+                            min = min,
+                            max = max,
+                            currency = currency,
+                            description = desc,
+                            templates = if (ownTemplates.isNotEmpty()) ownTemplates else sharedTemplates.filterValues { it in min..max },
+                            structured = true,
+                        ),
+                    )
+                } else if (raw is Number) {
+                    val number = raw.toDouble()
+                    val value = raw.toLong()
+                    if (!number.isFinite() || number != value.toDouble() || value < 0L || value > MAX_SETTING_VALUE) {
+                        return SettingsRead(true, error = "Settings must be whole numbers from 0 to 999999999.")
+                    }
+                    entries.add(
+                        SettingEntry(
+                            key = key,
+                            label = settingLabel(key),
+                            value = value,
+                            templates = sharedTemplates,
+                            structured = false,
+                        ),
+                    )
+                } else {
+                    return SettingsRead(true, error = "Only integer or object settings can be edited.")
                 }
-                values[key] = value
             }
-            SettingsRead(true, values, schema)
+            if (entries.isEmpty()) {
+                return SettingsRead(true, error = "settings.json has no editable numeric settings.")
+            }
+            SettingsRead(true, entries, button)
         } catch (_: Throwable) {
             SettingsRead(true, error = "settings.json is not a valid JSON object.")
         }

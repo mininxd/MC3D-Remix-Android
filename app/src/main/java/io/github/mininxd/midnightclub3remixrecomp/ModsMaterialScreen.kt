@@ -750,6 +750,42 @@ private fun M3InstalledDetailsSheet(
             if (mod.description.isNotBlank()) {
                 Text(mod.description, style = MaterialTheme.typography.bodyMedium, color = cs.onSurface)
             }
+            if (mod.hasSettings) {
+                val single = mod.settingsEntries.singleOrNull()
+                val actionLabel = when {
+                    mod.settingsButton.isNotBlank() -> mod.settingsButton
+                    single != null && single.structured -> single.label
+                    else -> "Adjust Mod"
+                }
+                val actionSummary = when {
+                    single != null -> "Current: ${formatSettingValue(single.value, single.currency)}"
+                    mod.settingsEntries.isNotEmpty() -> "${mod.settingsEntries.size} options available"
+                    else -> mod.settingsError ?: "Customize mod"
+                }
+                Card(
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).clickable(onClick = onEditSettings),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = cs.primaryContainer),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier.size(38.dp).clip(RoundedCornerShape(12.dp)).background(cs.primary.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(ModsIcons.Tune, contentDescription = null, tint = cs.onPrimaryContainer, modifier = Modifier.size(20.dp))
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(actionLabel, fontWeight = FontWeight.SemiBold, color = cs.onPrimaryContainer)
+                            Text(actionSummary, style = MaterialTheme.typography.bodySmall, color = cs.onPrimaryContainer.copy(alpha = 0.8f))
+                        }
+                        Icon(ModsIcons.ChevronRight, contentDescription = null, tint = cs.onPrimaryContainer, modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(20.dp),
@@ -760,19 +796,6 @@ private fun M3InstalledDetailsSheet(
                 M3InfoRow("Entry Script", if (mod.hasScript) mod.entry else "None")
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = cs.outlineVariant)
                 M3InfoRow("Load Order", "#${mod.loadOrder}")
-                if (mod.hasSettings) {
-                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = cs.outlineVariant)
-                    Row(
-                        modifier = Modifier.fillMaxWidth().clickable(onClick = onEditSettings).padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Settings", fontWeight = FontWeight.Medium)
-                            Text("Edit settings.json", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
-                        }
-                        Icon(ModsIcons.ChevronRight, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
-                    }
-                }
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedButton(
@@ -966,20 +989,27 @@ private fun M3SettingsSheet(
     onDismiss: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
-    val fields = mod.settingsValues.toSortedMap()
-    val schemas = mod.settingsSchema
-    var drafts by remember(mod.folder, mod.settingsValues) { mutableStateOf(fields.mapValues { it.value.toString() }) }
+    val entries = mod.settingsEntries
+    val single = entries.singleOrNull()
+    var drafts by remember(mod.folder, mod.settingsEntries) {
+        mutableStateOf(entries.associate { it.key to it.value.toString() })
+    }
     var saving by remember(mod.folder) { mutableStateOf(false) }
     var saveError by remember(mod.folder) { mutableStateOf<String?>(null) }
 
-    val parsed = fields.mapValues { (k, _) -> drafts[k]?.toLongOrNull() }
-    val allValid = fields.isNotEmpty() && fields.all { (k, _) ->
-        val v = parsed[k]
-        val s = schemas[k]
-        v != null && v in (s?.min ?: 0L)..(s?.max ?: 999_999_999L)
+    val parsed = entries.associate { it.key to drafts[it.key]?.toLongOrNull() }
+    val allValid = entries.isNotEmpty() && entries.all { entry ->
+        val v = parsed[entry.key]
+        v != null && v in entry.min..entry.max
     }
-    val hasChanges = fields.any { (k, orig) -> parsed[k] != orig }
+    val hasChanges = entries.any { entry -> parsed[entry.key] != entry.value }
     val canSave = !saving && allValid && hasChanges
+
+    val sheetTitle = when {
+        mod.settingsButton.isNotBlank() -> mod.settingsButton
+        single != null && single.structured -> single.label
+        else -> "Adjust ${mod.name}"
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -990,72 +1020,70 @@ private fun M3SettingsSheet(
             modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("${mod.name} Settings", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text(sheetTitle, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             if (mod.settingsError != null) {
                 Text(mod.settingsError, color = cs.error)
             } else {
-                fields.forEach { (key, _) ->
-                    val schema = schemas[key]
-                    val min = schema?.min ?: 0L
-                    val max = schema?.max ?: 999_999_999L
-                    val isCurrency = schema?.currency == true || key.equals("cash", ignoreCase = true)
-                    val label = schema?.label?.ifBlank { settingLabel(key) } ?: settingLabel(key)
-                    val text = drafts[key].orEmpty()
+                entries.forEach { entry ->
+                    val text = drafts[entry.key].orEmpty()
                     val numVal = text.toLongOrNull()
-                    val isInvalid = text.isEmpty() || numVal == null || numVal !in min..max
-                    val presets = settingsPresetsFor(key, schema, min, max)
+                    val isInvalid = text.isEmpty() || numVal == null || numVal !in entry.min..entry.max
 
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = text,
                             onValueChange = { raw ->
-                                drafts = drafts + (key to raw.filter(Char::isDigit).take(12))
+                                drafts = drafts + (entry.key to raw.filter(Char::isDigit).take(12))
                                 saveError = null
                             },
-                            label = { Text(label) },
+                            label = { Text(entry.label) },
                             isError = isInvalid,
                             singleLine = true,
                             shape = RoundedCornerShape(16.dp),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
                             trailingIcon = if (text.isNotEmpty()) {
                                 {
-                                    IconButton(onClick = { drafts = drafts + (key to "") }) {
+                                    IconButton(onClick = { drafts = drafts + (entry.key to "") }) {
                                         Icon(ModsIcons.Close, contentDescription = "Clear", modifier = Modifier.size(18.dp))
                                     }
                                 }
                             } else null,
                             supportingText = {
                                 Text(
-                                    if (isInvalid) "Enter ${formatSettingValue(min, isCurrency)} – ${formatSettingValue(max, isCurrency)}"
-                                    else "${formatSettingValue(numVal!!, isCurrency)}  ·  Max ${formatSettingValue(max, false)}",
+                                    if (isInvalid) "Enter ${formatSettingValue(entry.min, entry.currency)} – ${formatSettingValue(entry.max, entry.currency)}"
+                                    else "${formatSettingValue(numVal!!, entry.currency)}  ·  Max ${formatSettingValue(entry.max, false)}",
                                 )
                             },
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        if (presets.isNotEmpty()) {
+                        if (entry.description.isNotBlank()) {
+                            Text(entry.description, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                        }
+                        if (entry.templates.isNotEmpty()) {
                             Row(
                                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                presets.forEach { preset ->
+                                entry.templates.forEach { (tplLabel, tplValue) ->
                                     FilterChip(
-                                        selected = numVal == preset,
+                                        selected = numVal == tplValue,
                                         onClick = {
-                                            drafts = drafts + (key to preset.toString())
+                                            drafts = drafts + (entry.key to tplValue.toString())
                                             saveError = null
                                         },
-                                        label = { Text(formatPresetChip(preset, isCurrency)) },
+                                        label = { Text(tplLabel) },
                                     )
                                 }
                             }
                         }
                     }
                 }
+                Text("Changes apply next time you launch the game.", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                 saveError?.let { Text(it, color = cs.error, style = MaterialTheme.typography.bodySmall) }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedButton(
                         onClick = {
-                            drafts = fields.mapValues { it.value.toString() }
+                            drafts = entries.associate { it.key to it.value.toString() }
                             saveError = null
                         },
                         enabled = hasChanges && !saving,

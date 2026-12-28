@@ -950,6 +950,49 @@ private fun ModDetailsSheet(
                     }
                 }
 
+                if (mod.hasSettings) {
+                    val single = mod.settingsEntries.singleOrNull()
+                    val actionLabel = when {
+                        mod.settingsButton.isNotBlank() -> mod.settingsButton
+                        single != null && single.structured -> single.label
+                        else -> "Adjust Mod"
+                    }
+                    val actionSummary = when {
+                        single != null -> "Current: ${formatSettingValue(single.value, single.currency)}"
+                        mod.settingsEntries.isNotEmpty() -> "${mod.settingsEntries.size} options available"
+                        else -> mod.settingsError ?: "Customize mod"
+                    }
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = top.yukonga.miuix.kmp.basic.CardDefaults.defaultColors(
+                            color = MiuixTheme.colorScheme.primary.copy(alpha = if (isDark) 0.18f else 0.10f),
+                        ),
+                    ) {
+                        SuperArrow(
+                            title = actionLabel,
+                            summary = actionSummary,
+                            leftAction = {
+                                Box(
+                                    modifier = Modifier
+                                        .padding(end = 12.dp)
+                                        .size(36.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(MiuixTheme.colorScheme.primary.copy(alpha = 0.18f)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = ModsIcons.Tune,
+                                        contentDescription = null,
+                                        tint = MiuixTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            },
+                            onClick = onEditSettings,
+                        )
+                    }
+                }
+
                 Card(modifier = Modifier.fillMaxWidth()) {
                     DetailInfoRow(label = "Folder", value = mod.folder)
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
@@ -964,20 +1007,6 @@ private fun ModDetailsSheet(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     DetailInfoRow(label = "Load Order", value = "#${mod.loadOrder}")
-                    if (mod.hasSettings) {
-                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                        SuperArrow(
-                            title = "Settings",
-                            summary = if (mod.settingsValues.size == 1) {
-                                val (k, v) = mod.settingsValues.entries.first()
-                                val schema = mod.settingsSchema[k]
-                                "${settingLabel(k)}: ${formatSettingValue(v, schema?.currency == true || k.equals("cash", true))}"
-                            } else {
-                                "Edit mod settings"
-                            },
-                            onClick = onEditSettings,
-                        )
-                    }
                 }
 
                 Spacer(modifier = Modifier.height(4.dp))
@@ -1014,28 +1043,32 @@ private fun ModSettingsSheet(
     show: androidx.compose.runtime.MutableState<Boolean>,
     onSaveSettings: (String, Map<String, Long>, (String?) -> Unit) -> Unit,
 ) {
-    val fields = mod?.settingsValues.orEmpty().toSortedMap()
-    val schemas = mod?.settingsSchema.orEmpty()
-    var drafts by remember(mod?.folder, mod?.settingsValues) {
-        mutableStateOf(fields.mapValues { it.value.toString() })
+    val entries = mod?.settingsEntries.orEmpty()
+    val single = entries.singleOrNull()
+    var drafts by remember(mod?.folder, mod?.settingsEntries) {
+        mutableStateOf(entries.associate { it.key to it.value.toString() })
     }
     var saving by remember(mod?.folder) { mutableStateOf(false) }
     var saveError by remember(mod?.folder) { mutableStateOf<String?>(null) }
 
-    val parsed = fields.mapValues { (key, _) -> drafts[key]?.toLongOrNull() }
-    val allValid = fields.isNotEmpty() && fields.all { (key, _) ->
-        val v = parsed[key]
-        val s = schemas[key]
-        val min = s?.min ?: 0L
-        val max = s?.max ?: 999_999_999L
-        v != null && v in min..max
+    val parsed = entries.associate { it.key to drafts[it.key]?.toLongOrNull() }
+    val allValid = entries.isNotEmpty() && entries.all { entry ->
+        val v = parsed[entry.key]
+        v != null && v in entry.min..entry.max
     }
-    val hasChanges = fields.any { (key, orig) -> parsed[key] != orig }
+    val hasChanges = entries.any { entry -> parsed[entry.key] != entry.value }
     val canSave = !saving && allValid && hasChanges
+
+    val sheetTitle = when {
+        mod == null -> "Adjust Mod"
+        mod.settingsButton.isNotBlank() -> mod.settingsButton
+        single != null && single.structured -> single.label
+        else -> "Adjust ${mod.name}"
+    }
 
     SuperBottomSheet(
         show = show,
-        title = mod?.let { "${it.name} Settings" } ?: "Mod Settings",
+        title = sheetTitle,
         onDismissRequest = { show.value = false },
     ) {
         Column(
@@ -1044,7 +1077,7 @@ private fun ModSettingsSheet(
         ) {
             when {
                 mod == null -> Text(
-                    text = "Select a mod to edit its settings.",
+                    text = "Select a mod to adjust.",
                     color = MiuixTheme.colorScheme.onSurfaceVariantActions,
                     fontSize = 14.sp,
                 )
@@ -1054,35 +1087,29 @@ private fun ModSettingsSheet(
                     fontSize = 14.sp,
                     lineHeight = 20.sp,
                 )
-                fields.isEmpty() -> Text(
-                    text = "settings.json has no editable integer settings.",
+                entries.isEmpty() -> Text(
+                    text = "No editable options found.",
                     color = MiuixTheme.colorScheme.onSurfaceVariantActions,
                     fontSize = 14.sp,
                     lineHeight = 20.sp,
                 )
                 else -> {
-                    fields.forEach { (key, _) ->
-                        val schema = schemas[key]
-                        val min = schema?.min ?: 0L
-                        val max = schema?.max ?: 999_999_999L
-                        val isCurrency = schema?.currency == true || key.equals("cash", ignoreCase = true)
-                        val label = schema?.label?.ifBlank { settingLabel(key) } ?: settingLabel(key)
-                        val text = drafts[key].orEmpty()
+                    entries.forEach { entry ->
+                        val text = drafts[entry.key].orEmpty()
                         val numericVal = text.toLongOrNull()
-                        val isInvalid = text.isEmpty() || numericVal == null || numericVal !in min..max
-                        val presets = settingsPresetsFor(key, schema, min, max)
+                        val isInvalid = text.isEmpty() || numericVal == null || numericVal !in entry.min..entry.max
 
                         Card(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text(
-                                    text = label,
+                                    text = entry.label,
                                     color = MiuixTheme.colorScheme.onSurface,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
-                                if (schema != null && schema.description.isNotBlank()) {
+                                if (entry.description.isNotBlank()) {
                                     Text(
-                                        text = schema.description,
+                                        text = entry.description,
                                         color = MiuixTheme.colorScheme.onBackgroundVariant,
                                         fontSize = 13.sp,
                                     )
@@ -1099,13 +1126,13 @@ private fun ModSettingsSheet(
                                         value = text,
                                         onValueChange = { raw ->
                                             val digits = raw.filter(Char::isDigit).take(12)
-                                            drafts = drafts + (key to digits)
+                                            drafts = drafts + (entry.key to digits)
                                             saveError = null
                                         },
                                         modifier = Modifier
                                             .weight(1f)
                                             .padding(vertical = 13.dp)
-                                            .semantics { contentDescription = "$label value" },
+                                            .semantics { contentDescription = "${entry.label} value" },
                                         textStyle = MiuixTheme.textStyles.body2.copy(
                                             color = MiuixTheme.colorScheme.onSurface,
                                             fontWeight = FontWeight.Medium,
@@ -1120,14 +1147,14 @@ private fun ModSettingsSheet(
                                     if (text.isNotEmpty()) {
                                         IconButton(
                                             onClick = {
-                                                drafts = drafts + (key to "")
+                                                drafts = drafts + (entry.key to "")
                                                 saveError = null
                                             },
                                             modifier = Modifier.size(36.dp),
                                         ) {
                                             Icon(
                                                 imageVector = ModsIcons.Close,
-                                                contentDescription = "Clear $label",
+                                                contentDescription = "Clear ${entry.label}",
                                                 tint = MiuixTheme.colorScheme.onBackgroundVariant,
                                                 modifier = Modifier.size(16.dp),
                                             )
@@ -1136,20 +1163,20 @@ private fun ModSettingsSheet(
                                 }
                                 Text(
                                     text = if (isInvalid) {
-                                        "Enter ${formatSettingValue(min, isCurrency)} – ${formatSettingValue(max, isCurrency)}"
+                                        "Enter ${formatSettingValue(entry.min, entry.currency)} – ${formatSettingValue(entry.max, entry.currency)}"
                                     } else {
-                                        "${formatSettingValue(numericVal!!, isCurrency)}  ·  Range ${formatSettingValue(min, false)} – ${formatSettingValue(max, false)}"
+                                        "${formatSettingValue(numericVal!!, entry.currency)}  ·  Range ${formatSettingValue(entry.min, false)} – ${formatSettingValue(entry.max, false)}"
                                     },
                                     color = if (isInvalid) DestructiveRed else MiuixTheme.colorScheme.onBackgroundVariant,
                                     fontSize = 12.sp,
                                 )
-                                if (presets.isNotEmpty()) {
+                                if (entry.templates.isNotEmpty()) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
-                                        presets.forEach { preset ->
-                                            val selected = numericVal == preset
+                                        entry.templates.forEach { (tplLabel, tplValue) ->
+                                            val selected = numericVal == tplValue
                                             Box(
                                                 modifier = Modifier
                                                     .clip(RoundedCornerShape(50))
@@ -1158,13 +1185,13 @@ private fun ModSettingsSheet(
                                                         else MiuixTheme.colorScheme.surfaceContainerHigh,
                                                     )
                                                     .clickable {
-                                                        drafts = drafts + (key to preset.toString())
+                                                        drafts = drafts + (entry.key to tplValue.toString())
                                                         saveError = null
                                                     }
                                                     .padding(horizontal = 12.dp, vertical = 7.dp),
                                             ) {
                                                 Text(
-                                                    text = formatPresetChip(preset, isCurrency),
+                                                    text = tplLabel,
                                                     color = if (selected) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurface,
                                                     fontSize = 12.sp,
                                                     fontWeight = FontWeight.SemiBold,
@@ -1176,6 +1203,11 @@ private fun ModSettingsSheet(
                             }
                         }
                     }
+                    Text(
+                        text = "Changes apply next time you launch the game.",
+                        color = MiuixTheme.colorScheme.onBackgroundVariant,
+                        fontSize = 12.sp,
+                    )
                     saveError?.let { message ->
                         Text(text = message, color = DestructiveRed, fontSize = 13.sp)
                     }
@@ -1186,7 +1218,7 @@ private fun ModSettingsSheet(
                         TextButton(
                             text = "Reset",
                             onClick = {
-                                drafts = fields.mapValues { it.value.toString() }
+                                drafts = entries.associate { it.key to it.value.toString() }
                                 saveError = null
                             },
                             enabled = hasChanges && !saving,
@@ -1226,23 +1258,6 @@ internal fun settingLabel(key: String): String {
 internal fun formatSettingValue(value: Long, currency: Boolean): String {
     val formatted = NumberFormat.getIntegerInstance().format(value)
     return if (currency) "$$formatted" else formatted
-}
-
-internal fun formatPresetChip(value: Long, currency: Boolean): String {
-    val prefix = if (currency) "$" else ""
-    return when {
-        value >= 1_000_000L && value % 1_000_000L == 0L -> "${prefix}${value / 1_000_000L}M"
-        value >= 1_000L && value % 1_000L == 0L -> "${prefix}${value / 1_000L}K"
-        else -> "$prefix$value"
-    }
-}
-
-internal fun settingsPresetsFor(key: String, schema: SettingFieldSchema?, min: Long, max: Long): List<Long> {
-    if (schema != null && schema.presets.isNotEmpty()) return schema.presets
-    if (key.equals("cash", ignoreCase = true)) {
-        return listOf(100_000L, 1_000_000L, 10_000_000L, 50_000_000L, 99_999_999L).filter { it in min..max }
-    }
-    return emptyList()
 }
 
 @Composable

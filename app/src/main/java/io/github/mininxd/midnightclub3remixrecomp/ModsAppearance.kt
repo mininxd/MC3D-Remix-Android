@@ -257,7 +257,7 @@ internal fun ComponentActivity.ModsAppearanceProvider(
         ModsThemeMode.entries.firstOrNull { it.name == prefs.getString("theme", null) } ?: ModsThemeMode.SYSTEM
 
     fun readUiStyle(): ModsUiStyle =
-        ModsUiStyle.entries.firstOrNull { it.name == prefs.getString("ui_style", null) } ?: ModsUiStyle.MIUIX
+        ModsUiStyle.entries.firstOrNull { it.name == prefs.getString("ui_style", null) } ?: ModsUiStyle.MATERIAL3
 
     fun readPalette(): ModsM3Palette {
         val default = if (supportsDynamicColor()) ModsM3Palette.DYNAMIC else ModsM3Palette.BLUE

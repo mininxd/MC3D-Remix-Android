@@ -172,6 +172,7 @@ internal object ModsIcons {
             viewportWidth = 24f,
             viewportHeight = 24f,
         ).apply {
+            // Proper outlined gear/cog silhouette with center hole.
             path(
                 fill = null,
                 stroke = SolidColor(Color.Black),
@@ -179,20 +180,25 @@ internal object ModsIcons {
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round,
             ) {
-                moveTo(12f, 8.5f)
-                curveTo(13.93f, 8.5f, 15.5f, 10.07f, 15.5f, 12f)
-                curveTo(15.5f, 13.93f, 13.93f, 15.5f, 12f, 15.5f)
-                curveTo(10.07f, 15.5f, 8.5f, 13.93f, 8.5f, 12f)
-                curveTo(8.5f, 10.07f, 10.07f, 8.5f, 12f, 8.5f)
+                // Outer gear tooth profile (8-tooth symmetric cog).
+                moveTo(10.3f, 3.0f); lineTo(13.7f, 3.0f); lineTo(14.1f, 5.1f)
+                lineTo(15.6f, 5.7f); lineTo(17.4f, 4.5f); lineTo(19.8f, 6.9f)
+                lineTo(18.6f, 8.7f); lineTo(19.2f, 10.2f); lineTo(21.3f, 10.6f)
+                lineTo(21.3f, 14.0f); lineTo(19.2f, 14.4f); lineTo(18.6f, 15.9f)
+                lineTo(19.8f, 17.7f); lineTo(17.4f, 20.1f); lineTo(15.6f, 18.9f)
+                lineTo(14.1f, 19.5f); lineTo(13.7f, 21.6f); lineTo(10.3f, 21.6f)
+                lineTo(9.9f, 19.5f); lineTo(8.4f, 18.9f); lineTo(6.6f, 20.1f)
+                lineTo(4.2f, 17.7f); lineTo(5.4f, 15.9f); lineTo(4.8f, 14.4f)
+                lineTo(2.7f, 14.0f); lineTo(2.7f, 10.6f); lineTo(4.8f, 10.2f)
+                lineTo(5.4f, 8.7f); lineTo(4.2f, 6.9f); lineTo(6.6f, 4.5f)
+                lineTo(8.4f, 5.7f); lineTo(9.9f, 5.1f); close()
+                // Inner center hole.
+                moveTo(12.0f, 9.0f)
+                curveTo(13.66f, 9.0f, 15.0f, 10.34f, 15.0f, 12.0f)
+                curveTo(15.0f, 13.66f, 13.66f, 15.0f, 12.0f, 15.0f)
+                curveTo(10.34f, 15.0f, 9.0f, 13.66f, 9.0f, 12.0f)
+                curveTo(9.0f, 10.34f, 10.34f, 9.0f, 12.0f, 9.0f)
                 close()
-                moveTo(12f, 3f); lineTo(12f, 5.2f)
-                moveTo(12f, 18.8f); lineTo(12f, 21f)
-                moveTo(3f, 12f); lineTo(5.2f, 12f)
-                moveTo(18.8f, 12f); lineTo(21f, 12f)
-                moveTo(5.6f, 5.6f); lineTo(7.2f, 7.2f)
-                moveTo(16.8f, 16.8f); lineTo(18.4f, 18.4f)
-                moveTo(18.4f, 5.6f); lineTo(16.8f, 7.2f)
-                moveTo(7.2f, 16.8f); lineTo(5.6f, 18.4f)
             }
         }.build()
     }
@@ -258,6 +264,34 @@ internal object ModsIcons {
                 strokeLineJoin = StrokeJoin.Round,
             ) {
                 moveTo(5f, 12.5f); lineTo(10f, 17.5f); lineTo(19f, 7f)
+            }
+        }.build()
+    }
+
+    val Tune: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "Tune",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(4f, 7f); lineTo(10f, 7f)
+                moveTo(14f, 7f); lineTo(20f, 7f)
+                moveTo(12f, 5f); lineTo(12f, 9f)
+                moveTo(4f, 12f); lineTo(15f, 12f)
+                moveTo(19f, 12f); lineTo(20f, 12f)
+                moveTo(17f, 10f); lineTo(17f, 14f)
+                moveTo(4f, 17f); lineTo(7f, 17f)
+                moveTo(11f, 17f); lineTo(20f, 17f)
+                moveTo(9f, 15f); lineTo(9f, 19f)
             }
         }.build()
     }
