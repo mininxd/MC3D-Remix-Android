@@ -1979,10 +1979,7 @@ X86_FUNC(sub_0020B6F0) {
     UpdateSpecialRechargeForDifficulty(base);
     game::UpdateTouchTelemetry();
     game::mods::vehicle::BeginAirRotationTick();
-    if (game::mods::HasEventListeners("tick")) {
-        game::mods::lua::ScopedGuestTickCtx tick_ctx(&ctx, base);
-        game::mods::FireEvent("tick");
-    }
+    game::mods::OnFrameTick(ctx, base);
     game::cheats::OnFrameTick();
     game::cheats::SyncPromptVisibility(ctx, base);
 }

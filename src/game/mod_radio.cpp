@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "common/options.h"
+#include "cpu/x86_ops.h"
 #include "game/mod_hud.h"
 #include "game/touch_context.h"
 #include "host.h"
@@ -757,17 +758,43 @@ void Shutdown() {
     }
 }
 
-bool ConsumeTrackChangedForHudAndEvent() {
+bool ConsumeTrackChangedForHudAndEvent(X86Context* guest_ctx, uint8_t* guest_base) {
 #if !defined(MC3DR_MOD_HOST_TEST) && defined(__ANDROID__)
-    if (g_hud_pending.exchange(false, std::memory_order_acq_rel)) {
-        const auto s = GetState();
-        if (s.active && !s.track_title.empty() &&
-            static_cast<game::UiContext>(game::Telemetry().ui_context.load(std::memory_order_relaxed)) ==
-                game::UiContext::Gameplay) {
-            hud::ShowNativeBanner(s.station_name, s.track_title, 2.8f, 0xFFF6C84Cu, 0xFFFFFFFFu,
-                                  hud::Position::Right);
+    static bool s_need_initial_banner = true;
+    const auto& tel = game::Telemetry();
+    const auto ui_ctx = static_cast<game::UiContext>(tel.ui_context.load(std::memory_order_relaxed));
+    const bool in_gameplay = (ui_ctx == game::UiContext::Gameplay);
+    if (!in_gameplay) {
+        s_need_initial_banner = true;
+        g_hud_pending.store(false, std::memory_order_release);
+    } else if (guest_ctx && guest_base &&
+               !game::g_focus_paused.load(std::memory_order_relaxed) &&
+               !tel.in_game_pause.load(std::memory_order_relaxed) &&
+               !tel.in_city_map.load(std::memory_order_relaxed) &&
+               !tel.in_save_screen.load(std::memory_order_relaxed)) {
+        const bool pending = g_hud_pending.load(std::memory_order_acquire);
+        const bool initial = s_need_initial_banner &&
+                             g_active.load(std::memory_order_acquire) &&
+                             g_playing.load(std::memory_order_acquire) &&
+                             !g_paused.load(std::memory_order_acquire);
+        if (pending || initial) {
+            const auto s = GetState();
+            if (s.active && !s.track_title.empty()) {
+                if (!s.hud_banner) {
+                    g_hud_pending.store(false, std::memory_order_release);
+                    s_need_initial_banner = false;
+                } else if (hud::TriggerMusicSplash(*guest_ctx, guest_base, s.track_title)) {
+                    g_hud_pending.store(false, std::memory_order_release);
+                    s_need_initial_banner = false;
+                }
+            } else {
+                g_hud_pending.store(false, std::memory_order_release);
+            }
         }
     }
+#else
+    (void)guest_ctx;
+    (void)guest_base;
 #endif
     return g_track_event_pending.exchange(false, std::memory_order_acq_rel);
 }
@@ -800,3 +827,15 @@ bool ShouldInterceptControls() {
 }
 
 }  // namespace game::mods::radio
+
+#if !defined(MC3DR_MOD_HOST_TEST) && defined(__ANDROID__)
+// Suppress MC3's stock splash_music popup (0x0001BDF0 __thiscall ret 4) while Custom Radio mutes stock music.
+X86_EXTERN_FUNC(__imp__sub_0001BDF0);
+X86_FUNC(sub_0001BDF0) {
+    if (game::mods::radio::ShouldMuteNativeMusic()) {
+        ctx.esp += 8u;
+        return;
+    }
+    __imp__sub_0001BDF0(ctx, base);
+}
+#endif

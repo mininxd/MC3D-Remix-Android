@@ -30,4 +30,7 @@ bool TriggerCollectibleSplash(X86Context& ctx, uint8_t* base,
                               int32_t count, int32_t total,
                               const std::string& custom_text);
 
+// Triggers MC3's authentic hudSplashManager Slot 0x18 (splash_music) with the current track title.
+bool TriggerMusicSplash(X86Context& ctx, uint8_t* base, const std::string& track_text);
+
 }  // namespace game::mods::hud

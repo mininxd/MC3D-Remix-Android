@@ -529,6 +529,17 @@ void FireEvent(const char* event_name) {
     lua::FireEvent(event_name);
 }
 
+void OnFrameTick(X86Context& ctx, uint8_t* base) {
+    if (radio::ConsumeTrackChangedForHudAndEvent(&ctx, base)) {
+        lua::ScopedGuestTickCtx tick_ctx(&ctx, base);
+        lua::FireEvent("radio_track");
+    }
+    if (lua::HasListeners("tick")) {
+        lua::ScopedGuestTickCtx tick_ctx(&ctx, base);
+        lua::FireEvent("tick");
+    }
+}
+
 void ApplyScriptCarTweaks(float special_mult, float ai_ratio_mult, float rubberband_mult, bool active) {
     g_has_car_tweaks.store(active, std::memory_order_relaxed);
     g_special_mult.store(std::clamp(special_mult, 0.1f, 5.0f), std::memory_order_relaxed);

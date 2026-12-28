@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+struct X86Context;
+
 namespace game::mods::radio {
 
 struct TrackInfo {
@@ -71,8 +73,8 @@ std::vector<TrackInfo> GetTracks();
 // Called on mod unload/reload.
 void Shutdown();
 
-// Called on main tick to show HUD Now-Playing banner and check for Lua radio_track listeners.
-bool ConsumeTrackChangedForHudAndEvent();
+// Called on main tick to show native MC3 splash_music HUD banner and check for Lua radio_track listeners.
+bool ConsumeTrackChangedForHudAndEvent(X86Context* guest_ctx = nullptr, uint8_t* guest_base = nullptr);
 
 // Audio/mixer thread hooks (lock-free / wait-free on audio RT path).
 bool ShouldMuteNativeMusic();

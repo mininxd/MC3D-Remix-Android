@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+struct X86Context;
+
 namespace game::mods {
 
 struct ModInfo {
@@ -50,6 +52,7 @@ void TriggerMainMenuButton(size_t index);
 // Supported events: "init", "main_menu", "tick", "race_start".
 bool HasEventListeners(const char* event_name);
 void FireEvent(const char* event_name);
+void OnFrameTick(X86Context& ctx, uint8_t* base);
 
 // Called by mod_lua when a script updates car/difficulty tweaks via mc3.car.*.
 void ApplyScriptCarTweaks(float special_mult, float ai_ratio_mult, float rubberband_mult, bool active);
