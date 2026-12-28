@@ -24,6 +24,7 @@
 #include <media/NdkMediaFormat.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "common/options.h"
 #include "game/mod_hud.h"
 #include "game/touch_context.h"
 #include "host.h"
