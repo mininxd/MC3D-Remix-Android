@@ -118,7 +118,8 @@ internal fun ModsMiuixScreen(
     onImportZip: () -> Unit,
     onRefresh: () -> Unit,
     onToggleMod: (String, Boolean) -> Unit,
-    onSaveSettings: (String, Map<String, Long>, (String?) -> Unit) -> Unit,
+    onSaveSettings: (String, SettingSavePayload, (String?) -> Unit) -> Unit,
+    onPickFolder: ((String) -> Unit) -> Unit = {},
     onDeleteMod: (InstalledMod) -> Unit,
     onLaunchGame: () -> Unit,
 ) {
@@ -135,6 +136,7 @@ internal fun ModsMiuixScreen(
             onRefresh = onRefresh,
             onToggleMod = onToggleMod,
             onSaveSettings = onSaveSettings,
+            onPickFolder = onPickFolder,
             onDeleteMod = onDeleteMod,
             onLaunchGame = onLaunchGame,
         )
@@ -377,6 +379,9 @@ internal fun ModsMiuixScreen(
     ModSettingsSheet(
         mod = selectedMod,
         show = showSettingsSheet,
+        hasStorage = hasStorage,
+        onGrantStorage = onGrantStorage,
+        onPickFolder = onPickFolder,
         onSaveSettings = onSaveSettings,
     )
 
@@ -958,7 +963,7 @@ private fun ModDetailsSheet(
                         else -> "Adjust Mod"
                     }
                     val actionSummary = when {
-                        single != null -> "Current: ${formatSettingValue(single.value, single.currency)}"
+                        single != null -> ModLibrary.summarizeSingleSetting(single)
                         mod.settingsEntries.isNotEmpty() -> "${mod.settingsEntries.size} options available"
                         else -> mod.settingsError ?: "Customize mod"
                     }
@@ -1041,22 +1046,46 @@ private fun ModDetailsSheet(
 private fun ModSettingsSheet(
     mod: InstalledMod?,
     show: androidx.compose.runtime.MutableState<Boolean>,
-    onSaveSettings: (String, Map<String, Long>, (String?) -> Unit) -> Unit,
+    hasStorage: Boolean,
+    onGrantStorage: () -> Unit,
+    onPickFolder: ((String) -> Unit) -> Unit,
+    onSaveSettings: (String, SettingSavePayload, (String?) -> Unit) -> Unit,
 ) {
     val entries = mod?.settingsEntries.orEmpty()
     val single = entries.singleOrNull()
-    var drafts by remember(mod?.folder, mod?.settingsEntries) {
-        mutableStateOf(entries.associate { it.key to it.value.toString() })
+    var intDrafts by remember(mod?.folder, mod?.settingsEntries) {
+        mutableStateOf(entries.filter { it.type == SettingType.INT }.associate { it.key to it.value.toString() })
+    }
+    var boolDrafts by remember(mod?.folder, mod?.settingsEntries) {
+        mutableStateOf(entries.filter { it.type == SettingType.BOOL }.associate { it.key to it.boolValue })
+    }
+    var stringDrafts by remember(mod?.folder, mod?.settingsEntries) {
+        mutableStateOf(entries.filter { it.type == SettingType.FOLDER }.associate { it.key to it.stringValue })
     }
     var saving by remember(mod?.folder) { mutableStateOf(false) }
     var saveError by remember(mod?.folder) { mutableStateOf<String?>(null) }
 
-    val parsed = entries.associate { it.key to drafts[it.key]?.toLongOrNull() }
+    val parsedInts = entries.filter { it.type == SettingType.INT }.associate { it.key to intDrafts[it.key]?.toLongOrNull() }
     val allValid = entries.isNotEmpty() && entries.all { entry ->
-        val v = parsed[entry.key]
-        v != null && v in entry.min..entry.max
+        when (entry.type) {
+            SettingType.INT -> {
+                val v = parsedInts[entry.key]
+                v != null && v in entry.min..entry.max
+            }
+            SettingType.BOOL -> true
+            SettingType.FOLDER -> {
+                val p = stringDrafts[entry.key].orEmpty()
+                !p.contains("..")
+            }
+        }
     }
-    val hasChanges = entries.any { entry -> parsed[entry.key] != entry.value }
+    val hasChanges = entries.any { entry ->
+        when (entry.type) {
+            SettingType.INT -> parsedInts[entry.key] != entry.value
+            SettingType.BOOL -> boolDrafts[entry.key] != entry.boolValue
+            SettingType.FOLDER -> (stringDrafts[entry.key] ?: "") != entry.stringValue
+        }
+    }
     val canSave = !saving && allValid && hasChanges
 
     val sheetTitle = when {
@@ -1095,107 +1124,238 @@ private fun ModSettingsSheet(
                 )
                 else -> {
                     entries.forEach { entry ->
-                        val text = drafts[entry.key].orEmpty()
-                        val numericVal = text.toLongOrNull()
-                        val isInvalid = text.isEmpty() || numericVal == null || numericVal !in entry.min..entry.max
-
-                        Card(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(
-                                    text = entry.label,
-                                    color = MiuixTheme.colorScheme.onSurface,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                if (entry.description.isNotBlank()) {
-                                    Text(
-                                        text = entry.description,
-                                        color = MiuixTheme.colorScheme.onBackgroundVariant,
-                                        fontSize = 13.sp,
-                                    )
-                                }
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(MiuixTheme.colorScheme.surfaceContainerHigh)
-                                        .padding(start = 14.dp, end = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    BasicTextField(
-                                        value = text,
-                                        onValueChange = { raw ->
-                                            val digits = raw.filter(Char::isDigit).take(12)
-                                            drafts = drafts + (entry.key to digits)
-                                            saveError = null
-                                        },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .padding(vertical = 13.dp)
-                                            .semantics { contentDescription = "${entry.label} value" },
-                                        textStyle = MiuixTheme.textStyles.body2.copy(
-                                            color = MiuixTheme.colorScheme.onSurface,
-                                            fontWeight = FontWeight.Medium,
-                                        ),
-                                        cursorBrush = SolidColor(MiuixTheme.colorScheme.primary),
-                                        singleLine = true,
-                                        keyboardOptions = KeyboardOptions(
-                                            keyboardType = KeyboardType.Number,
-                                            imeAction = ImeAction.Done,
-                                        ),
-                                    )
-                                    if (text.isNotEmpty()) {
-                                        IconButton(
-                                            onClick = {
-                                                drafts = drafts + (entry.key to "")
-                                                saveError = null
-                                            },
-                                            modifier = Modifier.size(36.dp),
+                        when (entry.type) {
+                            SettingType.FOLDER -> {
+                                val folderPath = stringDrafts[entry.key].orEmpty()
+                                val trackCount = remember(folderPath) { ModLibrary.countAudioFiles(folderPath) }
+                                Card(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         ) {
                                             Icon(
-                                                imageVector = ModsIcons.Close,
-                                                contentDescription = "Clear ${entry.label}",
-                                                tint = MiuixTheme.colorScheme.onBackgroundVariant,
-                                                modifier = Modifier.size(16.dp),
+                                                imageVector = ModsIcons.Folder,
+                                                contentDescription = null,
+                                                tint = MiuixTheme.colorScheme.primary,
+                                                modifier = Modifier.size(20.dp),
                                             )
+                                            Text(
+                                                text = entry.label,
+                                                color = MiuixTheme.colorScheme.onSurface,
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                        if (entry.description.isNotBlank()) {
+                                            Text(
+                                                text = entry.description,
+                                                color = MiuixTheme.colorScheme.onBackgroundVariant,
+                                                fontSize = 13.sp,
+                                            )
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(MiuixTheme.colorScheme.surfaceContainerHigh)
+                                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        ) {
+                                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                Text(
+                                                    text = if (folderPath.isBlank()) "No folder selected" else folderPath,
+                                                    color = if (folderPath.isBlank()) MiuixTheme.colorScheme.onBackgroundVariant else MiuixTheme.colorScheme.onSurface,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = if (folderPath.isBlank()) FontWeight.Normal else FontWeight.Medium,
+                                                )
+                                                if (folderPath.isNotBlank()) {
+                                                    Text(
+                                                        text = if (trackCount > 0) {
+                                                            "$trackCount audio track${if (trackCount == 1) "" else "s"} ready (.mp3, .m4a, .aac, .ogg, .opus, .flac, .wav)"
+                                                        } else {
+                                                            "No supported audio files found in this folder."
+                                                        },
+                                                        color = if (trackCount > 0) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onBackgroundVariant,
+                                                        fontSize = 12.sp,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            TextButton(
+                                                text = when {
+                                                    !hasStorage -> "Grant File Access"
+                                                    folderPath.isBlank() -> "Choose Folder"
+                                                    else -> "Change Folder"
+                                                },
+                                                onClick = {
+                                                    if (!hasStorage) {
+                                                        onGrantStorage()
+                                                    } else {
+                                                        onPickFolder { picked ->
+                                                            stringDrafts = stringDrafts + (entry.key to picked)
+                                                            saveError = null
+                                                        }
+                                                    }
+                                                },
+                                                modifier = Modifier.weight(1f),
+                                                colors = ButtonDefaults.textButtonColorsPrimary(),
+                                                minHeight = 44.dp,
+                                            )
+                                            if (folderPath.isNotBlank()) {
+                                                TextButton(
+                                                    text = "Clear",
+                                                    onClick = {
+                                                        stringDrafts = stringDrafts + (entry.key to "")
+                                                        saveError = null
+                                                    },
+                                                    minHeight = 44.dp,
+                                                )
+                                            }
                                         }
                                     }
                                 }
-                                Text(
-                                    text = if (isInvalid) {
-                                        "Enter ${formatSettingValue(entry.min, entry.currency)} – ${formatSettingValue(entry.max, entry.currency)}"
-                                    } else {
-                                        "${formatSettingValue(numericVal!!, entry.currency)}  ·  Range ${formatSettingValue(entry.min, false)} – ${formatSettingValue(entry.max, false)}"
-                                    },
-                                    color = if (isInvalid) DestructiveRed else MiuixTheme.colorScheme.onBackgroundVariant,
-                                    fontSize = 12.sp,
-                                )
-                                if (entry.templates.isNotEmpty()) {
+                            }
+                            SettingType.BOOL -> {
+                                val checked = boolDrafts[entry.key] ?: entry.boolValue
+                                Card(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
                                     Row(
-                                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                                     ) {
-                                        entry.templates.forEach { (tplLabel, tplValue) ->
-                                            val selected = numericVal == tplValue
-                                            Box(
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(50))
-                                                    .background(
-                                                        if (selected) MiuixTheme.colorScheme.primary.copy(alpha = 0.16f)
-                                                        else MiuixTheme.colorScheme.surfaceContainerHigh,
-                                                    )
-                                                    .clickable {
-                                                        drafts = drafts + (entry.key to tplValue.toString())
-                                                        saveError = null
-                                                    }
-                                                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                                            ) {
+                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text(
+                                                text = entry.label,
+                                                color = MiuixTheme.colorScheme.onSurface,
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            if (entry.description.isNotBlank()) {
                                                 Text(
-                                                    text = tplLabel,
-                                                    color = if (selected) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurface,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.SemiBold,
+                                                    text = entry.description,
+                                                    color = MiuixTheme.colorScheme.onBackgroundVariant,
+                                                    fontSize = 13.sp,
                                                 )
+                                            }
+                                        }
+                                        Switch(
+                                            checked = checked,
+                                            onCheckedChange = { on ->
+                                                boolDrafts = boolDrafts + (entry.key to on)
+                                                saveError = null
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            SettingType.INT -> {
+                                val text = intDrafts[entry.key].orEmpty()
+                                val numericVal = text.toLongOrNull()
+                                val isInvalid = text.isEmpty() || numericVal == null || numericVal !in entry.min..entry.max
+
+                                Card(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text(
+                                            text = entry.label,
+                                            color = MiuixTheme.colorScheme.onSurface,
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        if (entry.description.isNotBlank()) {
+                                            Text(
+                                                text = entry.description,
+                                                color = MiuixTheme.colorScheme.onBackgroundVariant,
+                                                fontSize = 13.sp,
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(MiuixTheme.colorScheme.surfaceContainerHigh)
+                                                .padding(start = 14.dp, end = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            BasicTextField(
+                                                value = text,
+                                                onValueChange = { raw ->
+                                                    val digits = raw.filter(Char::isDigit).take(12)
+                                                    intDrafts = intDrafts + (entry.key to digits)
+                                                    saveError = null
+                                                },
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .padding(vertical = 13.dp)
+                                                    .semantics { contentDescription = "${entry.label} value" },
+                                                textStyle = MiuixTheme.textStyles.body2.copy(
+                                                    color = MiuixTheme.colorScheme.onSurface,
+                                                    fontWeight = FontWeight.Medium,
+                                                ),
+                                                cursorBrush = SolidColor(MiuixTheme.colorScheme.primary),
+                                                singleLine = true,
+                                                keyboardOptions = KeyboardOptions(
+                                                    keyboardType = KeyboardType.Number,
+                                                    imeAction = ImeAction.Done,
+                                                ),
+                                            )
+                                            if (text.isNotEmpty()) {
+                                                IconButton(
+                                                    onClick = {
+                                                        intDrafts = intDrafts + (entry.key to "")
+                                                        saveError = null
+                                                    },
+                                                    modifier = Modifier.size(36.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = ModsIcons.Close,
+                                                        contentDescription = "Clear ${entry.label}",
+                                                        tint = MiuixTheme.colorScheme.onBackgroundVariant,
+                                                        modifier = Modifier.size(16.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = if (isInvalid) {
+                                                "Enter ${formatSettingValue(entry.min, entry.currency)} – ${formatSettingValue(entry.max, entry.currency)}"
+                                            } else {
+                                                "${formatSettingValue(numericVal!!, entry.currency)}  ·  Range ${formatSettingValue(entry.min, false)} – ${formatSettingValue(entry.max, false)}"
+                                            },
+                                            color = if (isInvalid) DestructiveRed else MiuixTheme.colorScheme.onBackgroundVariant,
+                                            fontSize = 12.sp,
+                                        )
+                                        if (entry.templates.isNotEmpty()) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                entry.templates.forEach { (tplLabel, tplValue) ->
+                                                    val selected = numericVal == tplValue
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(50))
+                                                            .background(
+                                                                if (selected) MiuixTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                                                else MiuixTheme.colorScheme.surfaceContainerHigh,
+                                                            )
+                                                            .clickable {
+                                                                intDrafts = intDrafts + (entry.key to tplValue.toString())
+                                                                saveError = null
+                                                            }
+                                                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                                                    ) {
+                                                        Text(
+                                                            text = tplLabel,
+                                                            color = if (selected) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurface,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1218,7 +1378,9 @@ private fun ModSettingsSheet(
                         TextButton(
                             text = "Reset",
                             onClick = {
-                                drafts = entries.associate { it.key to it.value.toString() }
+                                intDrafts = entries.filter { it.type == SettingType.INT }.associate { it.key to it.value.toString() }
+                                boolDrafts = entries.filter { it.type == SettingType.BOOL }.associate { it.key to it.boolValue }
+                                stringDrafts = entries.filter { it.type == SettingType.FOLDER }.associate { it.key to it.stringValue }
                                 saveError = null
                             },
                             enabled = hasChanges && !saving,
@@ -1229,10 +1391,14 @@ private fun ModSettingsSheet(
                             text = if (saving) "Saving…" else "Save",
                             onClick = {
                                 if (!canSave) return@TextButton
-                                val values = parsed.mapValues { it.value!! }
+                                val payload = SettingSavePayload(
+                                    intValues = parsedInts.mapValues { it.value!! },
+                                    boolValues = boolDrafts,
+                                    stringValues = stringDrafts,
+                                )
                                 saving = true
                                 saveError = null
-                                onSaveSettings(mod.folder, values) { error ->
+                                onSaveSettings(mod.folder, payload) { error ->
                                     saving = false
                                     if (error == null) show.value = false else saveError = error
                                 }

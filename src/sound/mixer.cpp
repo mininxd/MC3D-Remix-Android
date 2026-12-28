@@ -3,6 +3,7 @@
 #include <cstdio>
 
 #include "common/options.h"
+#include "game/mod_radio.h"
 #include "game/object_logger.h"
 #include "sound/car_audio_fix.h"
 #include "sound/sound.h"
@@ -530,6 +531,11 @@ bool BufferFrameFast(Voice& v, const Region& region, BufferCursor& cur, float s[
 void MixVoice(Voice& v, float* out, float* send, uint32_t frames) {
     Place at = Locate(v);
     Gains g = Levels(v, at);
+    // Custom radio mutes stock 44.1 kHz stereo mx.xwb radio streams smoothly via UpdateRamp + SkipStreamBlock.
+    if (v.stream && !v.is3d && v.channels == 2 && v.rate == 44100u &&
+        game::mods::radio::ShouldMuteNativeMusic()) {
+        g = {};
+    }
     bool ears = at.on && v.channels == 1;
     float itd = Itd(at.azimuth, audio::IsSurround());
     if (!v.has_gain) v.itd = itd;
@@ -631,6 +637,7 @@ void Render(float* out, uint32_t frames) {
         std::lock_guard<std::mutex> rev_lock(g_reverb_lock);
         rev_peak = g_reverb.Run(send.data(), out, frames);
     }
+    game::mods::radio::MixInto(out, frames, kOuts);
     g_active_streams.store(active_streams, std::memory_order_relaxed);
     g_active_buffers.store(active_buffers, std::memory_order_relaxed);
     g_last_reverb_peak.store(rev_peak, std::memory_order_relaxed);

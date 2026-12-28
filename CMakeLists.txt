@@ -134,6 +134,6 @@ set_source_files_properties(${GEN_SOURCES} PROPERTIES
     COMPILE_OPTIONS "-O3;-ffp-contract=fast;-fno-math-errno;-fno-trapping-math;-flto=thin;-w;-fno-strict-aliasing;-fsigned-char")
 set_source_files_properties(${NATIVE}/vk_shader.cpp PROPERTIES COMPILE_DEFINITIONS ENABLE_HLSL)
 target_link_libraries(main PRIVATE SDL3::SDL3 tomlplusplus::tomlplusplus glslang glslang-default-resource-limits
-                      lunasvg lua_static OpenSLES aaudio volk::volk adrenotools android log)
+                      lunasvg lua_static OpenSLES aaudio mediandk volk::volk adrenotools android log)
 # 16 KB pages, as Android 15 devices may have
 target_link_options(main PRIVATE -flto=thin -Wl,-z,max-page-size=16384)

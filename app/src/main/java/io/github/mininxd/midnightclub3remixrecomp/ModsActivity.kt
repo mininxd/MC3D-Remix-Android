@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -15,6 +16,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.mutableStateOf
+import java.io.File
 import java.util.concurrent.Executors
 
 // Standalone "MC3DR Mods" launcher app (same APK, separate icon & taskAffinity).
@@ -25,6 +27,7 @@ class ModsActivity : ComponentActivity() {
     private val isImporting = mutableStateOf(false)
     private val pendingChanges = mutableStateOf(false)
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private var pendingFolderCallback: ((String) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -44,6 +47,23 @@ class ModsActivity : ComponentActivity() {
                         if (ok) pendingChanges.value = true
                         refresh()
                     }
+                }
+                val folderPicker = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocumentTree(),
+                ) { uri: Uri? ->
+                    val callback = pendingFolderCallback
+                    pendingFolderCallback = null
+                    if (uri == null || callback == null) return@rememberLauncherForActivityResult
+                    val resolved = resolveTreeUriPath(uri)
+                    if (resolved == null) {
+                        Toast.makeText(
+                            this,
+                            "Select a local device or SD card folder (not a virtual drive).",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        return@rememberLauncherForActivityResult
+                    }
+                    callback(resolved)
                 }
 
                 ModsMiuixScreen(
@@ -88,10 +108,10 @@ class ModsActivity : ComponentActivity() {
                             }
                         }
                     },
-                    onSaveSettings = { folder, values, complete ->
+                    onSaveSettings = { folder, payload, complete ->
                         val modsDir = library.value.modsDir
                         ioExecutor.execute {
-                            val error = ModLibrary.writeSettings(modsDir, folder, values)
+                            val error = ModLibrary.writeSettings(modsDir, folder, payload)
                             runOnUiThread {
                                 if (error == null) {
                                     pendingChanges.value = true
@@ -100,6 +120,19 @@ class ModsActivity : ComponentActivity() {
                                 }
                                 complete(error)
                             }
+                        }
+                    },
+                    onPickFolder = { callback ->
+                        pendingFolderCallback = callback
+                        try {
+                            folderPicker.launch(null)
+                        } catch (t: Throwable) {
+                            pendingFolderCallback = null
+                            Toast.makeText(
+                                this,
+                                "Could not open folder picker: ${t.message}",
+                                Toast.LENGTH_LONG,
+                            ).show()
                         }
                     },
                     onDeleteMod = { mod ->
@@ -138,6 +171,28 @@ class ModsActivity : ComponentActivity() {
     override fun onDestroy() {
         ioExecutor.shutdown()
         super.onDestroy()
+    }
+
+    private fun resolveTreeUriPath(uri: Uri): String? {
+        return try {
+            val docId = DocumentsContract.getTreeDocumentId(uri) ?: return null
+            val parts = docId.split(":", limit = 2)
+            val volume = parts[0]
+            val rel = parts.getOrElse(1) { "" }.trimStart('/')
+            val base = when {
+                volume.equals("primary", ignoreCase = true) ->
+                    Environment.getExternalStorageDirectory().absolutePath.trimEnd('/')
+                volume.equals("home", ignoreCase = true) ->
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS).absolutePath.trimEnd('/')
+                volume.isNotBlank() && !volume.contains('/') && !volume.contains("..") ->
+                    "/storage/$volume"
+                else -> return null
+            }
+            val resolved = if (rel.isEmpty()) base else "$base/$rel"
+            resolved.takeIf { File(it).isDirectory }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun checkStorage(): Boolean {

@@ -14,6 +14,7 @@
 #include "game/mod_log.h"
 #include "game/mod_cars.h"
 #include "game/mod_lua.h"
+#include "game/mod_radio.h"
 #include "game/mod_scale.h"
 #include "game/mod_world.h"
 #include "game/touch_context.h"
@@ -224,6 +225,10 @@ static void check_lua() {
     std::ofstream(mods / "runtime/main.lua") << "error('bad entry')";
     std::ofstream(mods / "beta/main.lua") << "print('beta only')";
     std::ofstream(mods / "alpha/test.mesh") << "version: 1.10\nverts: 1\nv 0 0 0\n";
+    fs::create_directories(mods / "alpha/music");
+    std::ofstream(mods / "alpha/music/01_track_one.mp3") << "fake";
+    std::ofstream(mods / "alpha/music/02_track_two.flac") << "fake";
+    std::ofstream(mods / "alpha/music/ignore_me.txt") << "note";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
         assert(mc3.version == '0.1.16' and mc3.car.get_scale().x == 1)
         assert(mc3.car.set_scale(-1, 2, 500))
@@ -316,6 +321,38 @@ static void check_lua() {
             assert(not mc3.world.set_mesh_scale(inst, 1, 1, 0/0))
             assert(not mc3.world.set_mesh_scale(old, 1, 1, 1))
             assert(mc3.car.set_scale(2, 3, 4))
+            local track_events = 0
+            mc3.on('radio_track', function() track_events = track_events + 1 end)
+            local r_nil, r_err = mc3.radio.set_folder('../music')
+            assert(r_nil == nil and type(r_err) == 'string')
+            local r_count = assert(mc3.radio.set_folder('music', {
+                station = 'Midnight FM', shuffle = false, volume = 0.8,
+                mute_native = true, hud_banner = false, intercept_controls = true
+            }))
+            assert(r_count == 2)
+            local tracks = mc3.radio.tracks()
+            assert(#tracks == 2 and tracks[1].title == '01 track one' and tracks[2].title == '02 track two')
+            local rst = mc3.radio.state()
+            assert(rst.active and rst.playing and not rst.paused)
+            assert(rst.station_name == 'Midnight FM' and rst.track_count == 2 and rst.track_index == 1)
+            assert(mc3.radio.next())
+            assert(mc3.radio.state().track_index == 2)
+            assert(mc3.radio.prev())
+            assert(mc3.radio.state().track_index == 1)
+            mc3.radio.pause()
+            assert(mc3.radio.state().paused)
+            mc3.radio.resume()
+            assert(not mc3.radio.state().paused)
+            mc3.radio.set_volume(1.25)
+            mc3.radio.set_station_name('Tokyo Bay FM')
+            assert(mc3.radio.state().station_name == 'Tokyo Bay FM')
+            mc3.radio.stop()
+            assert(not mc3.radio.state().playing)
+            assert(mc3.radio.play(2) and mc3.radio.state().track_index == 2)
+            mc3.radio.clear_tracks()
+            assert(mc3.radio.state().track_count == 0 and not mc3.radio.state().active)
+            assert(mc3.radio.add_track('music/01_track_one.mp3', 'Custom Song'))
+            assert(mc3.radio.play(1) and mc3.radio.state().track_title == 'Custom Song')
             mc3.log('ready')
         end)
         mc3.menu.add_button('Check', function()
@@ -327,6 +364,8 @@ static void check_lua() {
     Init();
     TriggerMainMenuButton(0);
     FireEvent("tick");
+    assert(game::mods::radio::ShouldMuteNativeMusic());
+    assert(game::mods::radio::ShouldInterceptControls());
     const auto alpha = read_file(mods / "alpha.log");
     for (auto message : {"[WARN] warning 23", "[ERROR] custom error", "mesh file not found",
                          "invalid relative path", "[INFO] ready", "button failure", "tick failure", "button clicked"}) {
@@ -348,6 +387,8 @@ static void check_lua() {
     assert(read_file(mods / "alpha.log") == alpha);
     assert(vehicle::SetScale({3,2,1}));
     lua::Shutdown();
+    assert(!game::mods::radio::ShouldMuteNativeMusic());
+    assert(!game::mods::radio::ShouldInterceptControls());
     assert(vehicle::GetScale().x == 1);
     const auto beta = mods / "beta.log";
     fs::resize_file(beta, 1 << 20);

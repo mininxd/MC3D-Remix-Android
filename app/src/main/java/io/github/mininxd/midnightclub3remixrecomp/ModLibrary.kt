@@ -12,17 +12,33 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
+internal enum class SettingType {
+    INT,
+    BOOL,
+    FOLDER,
+}
+
 @Immutable
 internal data class SettingEntry(
     val key: String,
     val label: String,
-    val value: Long,
+    val type: SettingType = SettingType.INT,
+    val value: Long = 0L,
     val min: Long = 0L,
     val max: Long = 999_999_999L,
     val currency: Boolean = false,
+    val boolValue: Boolean = false,
+    val stringValue: String = "",
     val description: String = "",
     val templates: Map<String, Long> = emptyMap(),
     val structured: Boolean = false,
+)
+
+@Immutable
+internal data class SettingSavePayload(
+    val intValues: Map<String, Long> = emptyMap(),
+    val boolValues: Map<String, Boolean> = emptyMap(),
+    val stringValues: Map<String, String> = emptyMap(),
 )
 
 @Immutable
@@ -57,6 +73,8 @@ internal data class ModLibrarySnapshot(
 
 internal object ModLibrary {
     private const val MAX_SETTING_VALUE = 999_999_999L
+    private const val MAX_FOLDER_PATH_LEN = 512
+    private val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "aac", "ogg", "opus", "flac", "wav")
 
     fun resolveModsDir(context: Context): File {
         val ext = File(Environment.getExternalStorageDirectory(), "${MC3DActivity.SHARED}/mods")
@@ -153,7 +171,7 @@ internal object ModLibrary {
         return changed
     }
 
-    fun writeSettings(modsDir: String, folder: String, values: Map<String, Long>): String? {
+    fun writeSettings(modsDir: String, folder: String, payload: SettingSavePayload): String? {
         if (!isSafeFolder(folder)) return "Invalid mod folder."
         val dir = File(modsDir, folder)
         if (!dir.isDirectory) return "Mod folder was not found."
@@ -161,24 +179,47 @@ internal object ModLibrary {
         if (!current.present) return "This mod has no settings.json file."
         current.error?.let { return it }
         val currentEntries = current.entries.associateBy { it.key }
-        if (values.keys != currentEntries.keys) return "The settings changed. Close and reopen this editor."
-        for ((key, value) in values) {
-            val entry = currentEntries.getValue(key)
-            if (value < entry.min || value > entry.max) {
-                return "${entry.label} must be between ${entry.min} and ${entry.max}."
+        val providedKeys = payload.intValues.keys + payload.boolValues.keys + payload.stringValues.keys
+        if (providedKeys != currentEntries.keys) return "The settings changed. Close and reopen this editor."
+
+        for (entry in current.entries) {
+            when (entry.type) {
+                SettingType.INT -> {
+                    val value = payload.intValues[entry.key]
+                        ?: return "Missing numeric value for ${entry.label}."
+                    if (value < entry.min || value > entry.max) {
+                        return "${entry.label} must be between ${entry.min} and ${entry.max}."
+                    }
+                }
+                SettingType.BOOL -> {
+                    if (!payload.boolValues.containsKey(entry.key)) {
+                        return "Missing toggle value for ${entry.label}."
+                    }
+                }
+                SettingType.FOLDER -> {
+                    val path = payload.stringValues[entry.key]
+                        ?: return "Missing folder path for ${entry.label}."
+                    if (path.length > MAX_FOLDER_PATH_LEN || path.contains("..") || path.contains('\u0000')) {
+                        return "${entry.label} path is invalid."
+                    }
+                }
             }
         }
 
         val content = try {
             val existing = JSONObject(File(dir, "settings.json").readText(StandardCharsets.UTF_8))
-            for ((key, value) in values) {
-                val entry = currentEntries.getValue(key)
+            for (entry in current.entries) {
+                val updatedVal: Any = when (entry.type) {
+                    SettingType.INT -> payload.intValues.getValue(entry.key)
+                    SettingType.BOOL -> payload.boolValues.getValue(entry.key)
+                    SettingType.FOLDER -> payload.stringValues.getValue(entry.key).trim()
+                }
                 if (entry.structured) {
-                    val obj = existing.optJSONObject(key)
+                    val obj = existing.optJSONObject(entry.key)
                         ?: return "The settings changed. Close and reopen this editor."
-                    obj.put("value", value)
+                    obj.put("value", updatedVal)
                 } else {
-                    existing.put(key, value)
+                    existing.put(entry.key, updatedVal)
                 }
             }
             existing.toString(2) + "\n"
@@ -231,6 +272,38 @@ internal object ModLibrary {
             BitmapFactory.decodeFile(file.absolutePath, opts)?.asImageBitmap()
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    fun countAudioFiles(folderPath: String): Int {
+        if (folderPath.isBlank()) return 0
+        return try {
+            val dir = File(folderPath)
+            if (!dir.isDirectory || !dir.canRead()) return 0
+            dir.listFiles()?.count { file ->
+                file.isFile && file.extension.lowercase() in AUDIO_EXTENSIONS
+            } ?: 0
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
+    fun summarizeSingleSetting(entry: SettingEntry): String = when (entry.type) {
+        SettingType.INT -> "Current: ${formatSettingValue(entry.value, entry.currency)}"
+        SettingType.BOOL -> if (entry.boolValue) "Enabled" else "Disabled"
+        SettingType.FOLDER -> {
+            if (entry.stringValue.isBlank()) {
+                "Tap to choose folder"
+            } else {
+                val dir = File(entry.stringValue)
+                val folderName = dir.name.ifBlank { entry.stringValue }
+                if (!dir.isDirectory) {
+                    "$folderName · Not found"
+                } else {
+                    val count = countAudioFiles(entry.stringValue)
+                    "$folderName · $count track${if (count == 1) "" else "s"}"
+                }
+            }
         }
     }
 
@@ -296,32 +369,85 @@ internal object ModLibrary {
                 }
                 val raw = json.get(key)
                 if (raw is JSONObject) {
-                    val rawVal = raw.opt("value")
-                    if (rawVal !is Number) {
-                        return SettingsRead(true, error = "Setting '$key' must contain a numeric 'value'.")
-                    }
-                    val number = rawVal.toDouble()
-                    val value = rawVal.toLong()
-                    val min = raw.optLong("min", 0L).coerceIn(0L, MAX_SETTING_VALUE)
-                    val max = raw.optLong("max", MAX_SETTING_VALUE).coerceIn(min, MAX_SETTING_VALUE)
-                    if (!number.isFinite() || number != value.toDouble() || value < min || value > max) {
-                        return SettingsRead(true, error = "Setting '$key' value must be a whole number from $min to $max.")
-                    }
                     val name = raw.optString("name", "").trim().take(48)
                     val desc = raw.optString("description", "").trim().take(160)
-                    val currency = raw.optString("format", "").trim().equals("currency", ignoreCase = true)
-                    val ownTemplates = parseTemplatesMap(raw.optJSONObject("templates"), min, max)
+                    val rawType = raw.optString("type", "").trim().lowercase()
+                    val rawVal = raw.opt("value")
+
+                    when {
+                        rawType == "folder" -> {
+                            val folderPath = when (rawVal) {
+                                null, JSONObject.NULL -> ""
+                                is String -> rawVal.trim().take(MAX_FOLDER_PATH_LEN)
+                                else -> return SettingsRead(true, error = "Setting '$key' folder value must be a path string.")
+                            }
+                            if (folderPath.contains("..") || folderPath.contains('\u0000')) {
+                                return SettingsRead(true, error = "Setting '$key' contains an unsafe folder path.")
+                            }
+                            entries.add(
+                                SettingEntry(
+                                    key = key,
+                                    label = name.ifBlank { settingLabel(key) },
+                                    type = SettingType.FOLDER,
+                                    stringValue = folderPath,
+                                    description = desc,
+                                    structured = true,
+                                ),
+                            )
+                        }
+                        rawType == "bool" || rawType == "boolean" || (rawType.isEmpty() && rawVal is Boolean) -> {
+                            if (rawVal !is Boolean) {
+                                return SettingsRead(true, error = "Setting '$key' must contain a boolean 'value'.")
+                            }
+                            entries.add(
+                                SettingEntry(
+                                    key = key,
+                                    label = name.ifBlank { settingLabel(key) },
+                                    type = SettingType.BOOL,
+                                    boolValue = rawVal,
+                                    description = desc,
+                                    structured = true,
+                                ),
+                            )
+                        }
+                        rawType == "" || rawType == "int" || rawType == "integer" -> {
+                            if (rawVal !is Number) {
+                                return SettingsRead(true, error = "Setting '$key' must contain a numeric 'value'.")
+                            }
+                            val number = rawVal.toDouble()
+                            val value = rawVal.toLong()
+                            val min = raw.optLong("min", 0L).coerceIn(0L, MAX_SETTING_VALUE)
+                            val max = raw.optLong("max", MAX_SETTING_VALUE).coerceIn(min, MAX_SETTING_VALUE)
+                            if (!number.isFinite() || number != value.toDouble() || value < min || value > max) {
+                                return SettingsRead(true, error = "Setting '$key' value must be a whole number from $min to $max.")
+                            }
+                            val currency = raw.optString("format", "").trim().equals("currency", ignoreCase = true)
+                            val ownTemplates = parseTemplatesMap(raw.optJSONObject("templates"), min, max)
+                            entries.add(
+                                SettingEntry(
+                                    key = key,
+                                    label = name.ifBlank { settingLabel(key) },
+                                    type = SettingType.INT,
+                                    value = value,
+                                    min = min,
+                                    max = max,
+                                    currency = currency,
+                                    description = desc,
+                                    templates = if (ownTemplates.isNotEmpty()) ownTemplates else sharedTemplates.filterValues { it in min..max },
+                                    structured = true,
+                                ),
+                            )
+                        }
+                        else -> return SettingsRead(true, error = "Unsupported setting type '$rawType' on '$key'.")
+                    }
+                } else if (raw is Boolean) {
                     entries.add(
                         SettingEntry(
                             key = key,
-                            label = name.ifBlank { settingLabel(key) },
-                            value = value,
-                            min = min,
-                            max = max,
-                            currency = currency,
-                            description = desc,
-                            templates = if (ownTemplates.isNotEmpty()) ownTemplates else sharedTemplates.filterValues { it in min..max },
-                            structured = true,
+                            label = settingLabel(key),
+                            type = SettingType.BOOL,
+                            boolValue = raw,
+                            structured = false,
                         ),
                     )
                 } else if (raw is Number) {
@@ -334,17 +460,18 @@ internal object ModLibrary {
                         SettingEntry(
                             key = key,
                             label = settingLabel(key),
+                            type = SettingType.INT,
                             value = value,
                             templates = sharedTemplates,
                             structured = false,
                         ),
                     )
                 } else {
-                    return SettingsRead(true, error = "Only integer or object settings can be edited.")
+                    return SettingsRead(true, error = "Only integer, boolean, folder, or object settings can be edited.")
                 }
             }
             if (entries.isEmpty()) {
-                return SettingsRead(true, error = "settings.json has no editable numeric settings.")
+                return SettingsRead(true, error = "settings.json has no editable settings.")
             }
             SettingsRead(true, entries, button)
         } catch (_: Throwable) {

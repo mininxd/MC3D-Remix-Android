@@ -96,7 +96,8 @@ internal fun ModsMaterialScreen(
     onImportZip: () -> Unit,
     onRefresh: () -> Unit,
     onToggleMod: (String, Boolean) -> Unit,
-    onSaveSettings: (String, Map<String, Long>, (String?) -> Unit) -> Unit,
+    onSaveSettings: (String, SettingSavePayload, (String?) -> Unit) -> Unit,
+    onPickFolder: ((String) -> Unit) -> Unit = {},
     onDeleteMod: (InstalledMod) -> Unit,
     onLaunchGame: () -> Unit,
 ) {
@@ -373,6 +374,9 @@ internal fun ModsMaterialScreen(
     if (showSettingsSheet && selectedMod != null) {
         M3SettingsSheet(
             mod = selectedMod,
+            hasStorage = hasStorage,
+            onGrantStorage = onGrantStorage,
+            onPickFolder = onPickFolder,
             onSaveSettings = onSaveSettings,
             onDismiss = { showSettingsSheet = false },
         )
@@ -758,7 +762,7 @@ private fun M3InstalledDetailsSheet(
                     else -> "Adjust Mod"
                 }
                 val actionSummary = when {
-                    single != null -> "Current: ${formatSettingValue(single.value, single.currency)}"
+                    single != null -> ModLibrary.summarizeSingleSetting(single)
                     mod.settingsEntries.isNotEmpty() -> "${mod.settingsEntries.size} options available"
                     else -> mod.settingsError ?: "Customize mod"
                 }
@@ -985,24 +989,48 @@ private fun M3LibraryDetailsSheet(
 @Composable
 private fun M3SettingsSheet(
     mod: InstalledMod,
-    onSaveSettings: (String, Map<String, Long>, (String?) -> Unit) -> Unit,
+    hasStorage: Boolean,
+    onGrantStorage: () -> Unit,
+    onPickFolder: ((String) -> Unit) -> Unit,
+    onSaveSettings: (String, SettingSavePayload, (String?) -> Unit) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
     val entries = mod.settingsEntries
     val single = entries.singleOrNull()
-    var drafts by remember(mod.folder, mod.settingsEntries) {
-        mutableStateOf(entries.associate { it.key to it.value.toString() })
+    var intDrafts by remember(mod.folder, mod.settingsEntries) {
+        mutableStateOf(entries.filter { it.type == SettingType.INT }.associate { it.key to it.value.toString() })
+    }
+    var boolDrafts by remember(mod.folder, mod.settingsEntries) {
+        mutableStateOf(entries.filter { it.type == SettingType.BOOL }.associate { it.key to it.boolValue })
+    }
+    var stringDrafts by remember(mod.folder, mod.settingsEntries) {
+        mutableStateOf(entries.filter { it.type == SettingType.FOLDER }.associate { it.key to it.stringValue })
     }
     var saving by remember(mod.folder) { mutableStateOf(false) }
     var saveError by remember(mod.folder) { mutableStateOf<String?>(null) }
 
-    val parsed = entries.associate { it.key to drafts[it.key]?.toLongOrNull() }
+    val parsedInts = entries.filter { it.type == SettingType.INT }.associate { it.key to intDrafts[it.key]?.toLongOrNull() }
     val allValid = entries.isNotEmpty() && entries.all { entry ->
-        val v = parsed[entry.key]
-        v != null && v in entry.min..entry.max
+        when (entry.type) {
+            SettingType.INT -> {
+                val v = parsedInts[entry.key]
+                v != null && v in entry.min..entry.max
+            }
+            SettingType.BOOL -> true
+            SettingType.FOLDER -> {
+                val p = stringDrafts[entry.key].orEmpty()
+                !p.contains("..")
+            }
+        }
     }
-    val hasChanges = entries.any { entry -> parsed[entry.key] != entry.value }
+    val hasChanges = entries.any { entry ->
+        when (entry.type) {
+            SettingType.INT -> parsedInts[entry.key] != entry.value
+            SettingType.BOOL -> boolDrafts[entry.key] != entry.boolValue
+            SettingType.FOLDER -> (stringDrafts[entry.key] ?: "") != entry.stringValue
+        }
+    }
     val canSave = !saving && allValid && hasChanges
 
     val sheetTitle = when {
@@ -1025,54 +1053,173 @@ private fun M3SettingsSheet(
                 Text(mod.settingsError, color = cs.error)
             } else {
                 entries.forEach { entry ->
-                    val text = drafts[entry.key].orEmpty()
-                    val numVal = text.toLongOrNull()
-                    val isInvalid = text.isEmpty() || numVal == null || numVal !in entry.min..entry.max
-
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = text,
-                            onValueChange = { raw ->
-                                drafts = drafts + (entry.key to raw.filter(Char::isDigit).take(12))
-                                saveError = null
-                            },
-                            label = { Text(entry.label) },
-                            isError = isInvalid,
-                            singleLine = true,
-                            shape = RoundedCornerShape(16.dp),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
-                            trailingIcon = if (text.isNotEmpty()) {
-                                {
-                                    IconButton(onClick = { drafts = drafts + (entry.key to "") }) {
-                                        Icon(ModsIcons.Close, contentDescription = "Clear", modifier = Modifier.size(18.dp))
+                    when (entry.type) {
+                        SettingType.FOLDER -> {
+                            val folderPath = stringDrafts[entry.key].orEmpty()
+                            val trackCount = remember(folderPath) { ModLibrary.countAudioFiles(folderPath) }
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(20.dp),
+                                color = cs.surfaceContainerHigh,
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Icon(ModsIcons.Folder, contentDescription = null, tint = cs.primary, modifier = Modifier.size(20.dp))
+                                        Text(entry.label, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    }
+                                    if (entry.description.isNotBlank()) {
+                                        Text(entry.description, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                                    }
+                                    Surface(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = cs.surface,
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text(
+                                                text = if (folderPath.isBlank()) "No folder selected" else folderPath,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = if (folderPath.isBlank()) cs.onSurfaceVariant else cs.onSurface,
+                                                fontWeight = if (folderPath.isBlank()) FontWeight.Normal else FontWeight.Medium,
+                                            )
+                                            if (folderPath.isNotBlank()) {
+                                                Text(
+                                                    text = if (trackCount > 0) {
+                                                        "$trackCount audio track${if (trackCount == 1) "" else "s"} ready (.mp3, .m4a, .aac, .ogg, .opus, .flac, .wav)"
+                                                    } else {
+                                                        "No supported audio files found in this folder."
+                                                    },
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = if (trackCount > 0) cs.primary else cs.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        FilledTonalButton(
+                                            onClick = {
+                                                if (!hasStorage) {
+                                                    onGrantStorage()
+                                                } else {
+                                                    onPickFolder { picked ->
+                                                        stringDrafts = stringDrafts + (entry.key to picked)
+                                                        saveError = null
+                                                    }
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Text(
+                                                when {
+                                                    !hasStorage -> "Grant File Access"
+                                                    folderPath.isBlank() -> "Choose Folder"
+                                                    else -> "Change Folder"
+                                                },
+                                            )
+                                        }
+                                        if (folderPath.isNotBlank()) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    stringDrafts = stringDrafts + (entry.key to "")
+                                                    saveError = null
+                                                },
+                                            ) { Text("Clear") }
+                                        }
                                     }
                                 }
-                            } else null,
-                            supportingText = {
-                                Text(
-                                    if (isInvalid) "Enter ${formatSettingValue(entry.min, entry.currency)} – ${formatSettingValue(entry.max, entry.currency)}"
-                                    else "${formatSettingValue(numVal!!, entry.currency)}  ·  Max ${formatSettingValue(entry.max, false)}",
-                                )
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        if (entry.description.isNotBlank()) {
-                            Text(entry.description, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                            }
                         }
-                        if (entry.templates.isNotEmpty()) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        SettingType.BOOL -> {
+                            val checked = boolDrafts[entry.key] ?: entry.boolValue
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(18.dp),
+                                color = cs.surfaceContainerHigh,
                             ) {
-                                entry.templates.forEach { (tplLabel, tplValue) ->
-                                    FilterChip(
-                                        selected = numVal == tplValue,
-                                        onClick = {
-                                            drafts = drafts + (entry.key to tplValue.toString())
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(entry.label, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                        if (entry.description.isNotBlank()) {
+                                            Text(entry.description, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                                        }
+                                    }
+                                    Switch(
+                                        checked = checked,
+                                        onCheckedChange = { on ->
+                                            boolDrafts = boolDrafts + (entry.key to on)
                                             saveError = null
                                         },
-                                        label = { Text(tplLabel) },
                                     )
+                                }
+                            }
+                        }
+                        SettingType.INT -> {
+                            val text = intDrafts[entry.key].orEmpty()
+                            val numVal = text.toLongOrNull()
+                            val isInvalid = text.isEmpty() || numVal == null || numVal !in entry.min..entry.max
+
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = text,
+                                    onValueChange = { raw ->
+                                        intDrafts = intDrafts + (entry.key to raw.filter(Char::isDigit).take(12))
+                                        saveError = null
+                                    },
+                                    label = { Text(entry.label) },
+                                    isError = isInvalid,
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(16.dp),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                                    trailingIcon = if (text.isNotEmpty()) {
+                                        {
+                                            IconButton(onClick = { intDrafts = intDrafts + (entry.key to "") }) {
+                                                Icon(ModsIcons.Close, contentDescription = "Clear", modifier = Modifier.size(18.dp))
+                                            }
+                                        }
+                                    } else null,
+                                    supportingText = {
+                                        Text(
+                                            if (isInvalid) "Enter ${formatSettingValue(entry.min, entry.currency)} – ${formatSettingValue(entry.max, entry.currency)}"
+                                            else "${formatSettingValue(numVal!!, entry.currency)}  ·  Max ${formatSettingValue(entry.max, false)}",
+                                        )
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                if (entry.description.isNotBlank()) {
+                                    Text(entry.description, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                                }
+                                if (entry.templates.isNotEmpty()) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        entry.templates.forEach { (tplLabel, tplValue) ->
+                                            FilterChip(
+                                                selected = numVal == tplValue,
+                                                onClick = {
+                                                    intDrafts = intDrafts + (entry.key to tplValue.toString())
+                                                    saveError = null
+                                                },
+                                                label = { Text(tplLabel) },
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1083,7 +1230,9 @@ private fun M3SettingsSheet(
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedButton(
                         onClick = {
-                            drafts = entries.associate { it.key to it.value.toString() }
+                            intDrafts = entries.filter { it.type == SettingType.INT }.associate { it.key to it.value.toString() }
+                            boolDrafts = entries.filter { it.type == SettingType.BOOL }.associate { it.key to it.boolValue }
+                            stringDrafts = entries.filter { it.type == SettingType.FOLDER }.associate { it.key to it.stringValue }
                             saveError = null
                         },
                         enabled = hasChanges && !saving,
@@ -1092,9 +1241,14 @@ private fun M3SettingsSheet(
                     Button(
                         onClick = {
                             if (!canSave) return@Button
+                            val payload = SettingSavePayload(
+                                intValues = parsedInts.mapValues { it.value!! },
+                                boolValues = boolDrafts,
+                                stringValues = stringDrafts,
+                            )
                             saving = true
                             saveError = null
-                            onSaveSettings(mod.folder, parsed.mapValues { it.value!! }) { error ->
+                            onSaveSettings(mod.folder, payload) { error ->
                                 saving = false
                                 if (error == null) onDismiss() else saveError = error
                             }

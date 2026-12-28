@@ -130,15 +130,33 @@ Optional fields:
 
 ### Modloader settings (`settings.json`)
 
-Mods may include a root-level `settings.json` containing an object of up to 32 named integer values. The Android modloader shows an **Edit Settings** control in that mod's details and saves changes back to this file. Keys use letters, numbers, and underscores; values must be from `0` to `999999999`. For example:
+Mods may include a root-level `settings.json` containing up to 32 editable options. The Android modloader lets players edit integers (`0..999999999`), booleans, and folder paths via a built-in folder picker, then saves updates cleanly back to `settings.json`:
 
 ```json
 {
-  "cash": 5000
+  "button": "Custom Radio",
+  "radio_folder": {
+    "name": "Custom Radio",
+    "type": "folder",
+    "value": "",
+    "description": "Folder containing .mp3, .m4a, .ogg, .flac, or .wav tracks"
+  },
+  "shuffle": {
+    "name": "Shuffle",
+    "type": "bool",
+    "value": false
+  },
+  "volume_pct": {
+    "name": "Volume (%)",
+    "value": 100,
+    "min": 0,
+    "max": 200,
+    "templates": { "50%": 50, "100%": 100, "150%": 150 }
+  }
 }
 ```
 
-Read the file from the mod script with `mc3.mod.read_file("settings.json")`. The modloader editor handles integer values; other JSON value types are not editable there.
+Flat integer (`"cash": 5000`) or flat boolean (`"shuffle": true`) keys are also supported. Read `settings.json` from Lua via `mc3.mod.read_file("settings.json")`. Note: `"type": "folder"` lets the user pick any local/SD folder with **MC3DR Mods**' Android folder picker and stores its device path string directly in `value`.
 
 ---
 
@@ -180,7 +198,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
 | Log file | `mods/<folder>.log` | Appends load status, log calls, mesh diagnostics and Lua errors. A new line that would exceed 1 MiB starts a fresh file. |
 | `print` | `print(...args)` | Redirected safely to `mc3.log(...)`. |
-| `mc3.on` | `mc3.on(event, callback)` | Registers a listener for `"init"`, `"main_menu"`, `"tick"`, or `"race_start"`. |
+| `mc3.on` | `mc3.on(event, callback)` | Registers a listener for `"init"`, `"main_menu"`, `"tick"`, `"race_start"`, or `"radio_track"`. |
 | `require` | `require(modulePath)` | Sandboxed module loader scoped strictly inside the mod folder. |
 
 Events:
@@ -188,6 +206,7 @@ Events:
 - `"main_menu"`: Fired when entering the Main Menu.
 - `"tick"`: Fired per rendered frame during the active update tick (guard gameplay logic with `mc3.world.in_gameplay()`).
 - `"race_start"`: Fired when an event/race session starts.
+- `"radio_track"`: Fired when Custom Radio starts or advances to a track.
 
 ---
 
@@ -395,6 +414,29 @@ Every read/write verifies committed Xbox virtual address bounds (`canAccess`) an
 | `mc3.mem.write_u8(va, val)` | `boolean` | Writes a `0..255` byte to `va`. |
 | `mc3.mem.write_u32(va, val)` | `boolean` | Writes a 32-bit unsigned integer to `va`. |
 | `mc3.mem.write_f32(va, val)` | `boolean` | Writes a finite 32-bit float to `va`. |
+
+---
+
+### Custom Radio (`mc3.radio`)
+
+Stream your own soundtrack folders (`.mp3`, `.m4a`, `.aac`, `.ogg`, `.opus`, `.flac`, `.wav`) mixed directly into the game's audio engine, with optional native soundtrack muting, HUD Now-Playing banners, and in-game track-skip interception (`RadioNext` / `RadioPrev`).
+
+| Method | Return Type | Description |
+| :--- | :--- | :--- |
+| `mc3.radio.set_folder(path, opts?)` | `integer \| nil, string \| nil` | Loads tracks from a mod-relative or absolute folder path; `opts` accepts `station`, `shuffle`, `volume` (`0..2`), `mute_native`, `hud_banner`, `intercept_controls`, `autoplay`, `recursive`. |
+| `mc3.radio.clear_tracks()` | `void` | Stops playback and clears the current playlist. |
+| `mc3.radio.add_track(path, title?)` | `boolean, string \| nil` | Appends a single audio file (mod-relative or absolute path). |
+| `mc3.radio.play(index?)` | `boolean` | Plays track `index` (1-based) or resumes/starts track 1. |
+| `mc3.radio.pause()` / `resume()` / `stop()` | `void` | Pauses, resumes, or stops playback. |
+| `mc3.radio.next()` / `prev()` | `boolean` | Advances to the next (or shuffled) / previous track. |
+| `mc3.radio.set_station_name(name)` | `void` | Updates the station title displayed in HUD banners. |
+| `mc3.radio.set_shuffle(enabled)` | `void` | Toggles shuffled advance order. |
+| `mc3.radio.set_volume(volume)` | `void` | Sets playback gain (`0.0` to `2.0`). |
+| `mc3.radio.set_mute_native(enabled)` | `void` | Mutes or unmutes MC3's stock radio soundtrack while Custom Radio plays. |
+| `mc3.radio.set_hud_banner(enabled)` | `void` | Enables/disables the HUD Now-Playing banner on track changes. |
+| `mc3.radio.set_intercept_controls(enabled)` | `void` | Intercepts in-game radio next/previous touch swipes & controller bindings during gameplay. |
+| `mc3.radio.state()` | `RadioState` | Returns playback state, active station, current track title/index/elapsed seconds, and options. |
+| `mc3.radio.tracks()` | `RadioTrackInfo[]` | Returns loaded `{ index, title, path }` entries. |
 
 ---
 

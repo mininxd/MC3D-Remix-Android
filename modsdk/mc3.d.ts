@@ -18,7 +18,7 @@ declare namespace mc3 {
   /** Log an error message tagged with this mod's folder name. */
   function error(...args: unknown[]): void;
 
-  type EventName = "init" | "main_menu" | "tick" | "race_start";
+  type EventName = "init" | "main_menu" | "tick" | "race_start" | "radio_track";
 
   /** Register a lifecycle event callback. */
   function on(event: EventName, callback: () => void): void;
@@ -281,6 +281,72 @@ declare namespace mc3 {
     function write_u8(va: number, val: number): boolean;
     function write_u32(va: number, val: number): boolean;
     function write_f32(va: number, val: number): boolean;
+  }
+
+  interface RadioFolderOptions {
+    /** Display station name shown on the HUD banner. */
+    station?: string;
+    station_name?: string;
+    /** Randomize track order when advancing (default false). */
+    shuffle?: boolean;
+    /** Playback gain from 0.0 to 2.0 (default 1.0). */
+    volume?: number;
+    /** Mute MC3's native soundtrack while playing (default true). */
+    mute_native?: boolean;
+    /** Show a brief HUD Now-Playing banner on track changes (default true). */
+    hud_banner?: boolean;
+    /** Map in-game Radio Next / Prev controls to custom radio (default true). */
+    intercept_controls?: boolean;
+    /** Start playing track 1 automatically (default true). */
+    autoplay?: boolean;
+    /** Scan subfolders recursively (default false). */
+    recursive?: boolean;
+  }
+
+  interface RadioState {
+    active: boolean;
+    playing: boolean;
+    paused: boolean;
+    station_name: string;
+    folder: string;
+    track_title: string;
+    track_path: string;
+    track_index: number;
+    track_count: number;
+    shuffle: boolean;
+    volume: number;
+    mute_native: boolean;
+    hud_banner: boolean;
+    intercept_controls: boolean;
+    elapsed_sec: number;
+    duration_sec: number;
+  }
+
+  interface RadioTrackInfo {
+    index: number;
+    title: string;
+    path: string;
+  }
+
+  namespace radio {
+    /** Scans a folder (mod-relative or absolute) for audio tracks and optionally starts playback. */
+    function set_folder(path: string, opts?: RadioFolderOptions): LuaMultiReturn<[number] | [undefined, string]>;
+    function clear_tracks(): void;
+    function add_track(path: string, title?: string): LuaMultiReturn<[boolean, string?]>;
+    function play(index?: number): boolean;
+    function pause(): void;
+    function resume(): void;
+    function stop(): void;
+    function next(): boolean;
+    function prev(): boolean;
+    function set_station_name(name: string): void;
+    function set_shuffle(enabled: boolean): void;
+    function set_volume(volume: number): void;
+    function set_mute_native(enabled: boolean): void;
+    function set_hud_banner(enabled: boolean): void;
+    function set_intercept_controls(enabled: boolean): void;
+    function state(): RadioState;
+    function tracks(): RadioTrackInfo[];
   }
 }
 

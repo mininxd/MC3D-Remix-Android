@@ -13,5 +13,6 @@ extern thread_local uint8_t* tl_guest_base;
 void RegisterCarFunctions(lua_State* L);
 void RegisterUiFunctions(lua_State* L);
 void RegisterMemoryFunctions(lua_State* L);
+void RegisterRadioFunctions(lua_State* L, const char* mod_dir);
 
 }  // namespace game::mods::lua

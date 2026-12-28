@@ -2,6 +2,7 @@
 #include "game/mod_lua_bindings.h"
 #include "game/mod_cars.h"
 #include "game/mod_log.h"
+#include "game/mod_radio.h"
 #include "game/mod_scale.h"
 #include "game/mod_world.h"
 
@@ -86,6 +87,7 @@ std::unordered_map<std::string, std::vector<EventEntry>> g_events;
 std::atomic<bool> g_has_tick{false};
 std::atomic<bool> g_has_main_menu{false};
 std::atomic<bool> g_has_race_start{false};
+std::atomic<bool> g_has_radio_track{false};
 
 void WriteModLogByFolder(const std::string& folder, Level level, const std::string& msg) {
     for (const auto& ctx : g_contexts) {
@@ -116,6 +118,7 @@ void SyncEventFlagsLocked() {
     g_has_tick.store(g_events.count("tick") > 0u, std::memory_order_relaxed);
     g_has_main_menu.store(g_events.count("main_menu") > 0u, std::memory_order_relaxed);
     g_has_race_start.store(g_events.count("race_start") > 0u, std::memory_order_relaxed);
+    g_has_radio_track.store(g_events.count("radio_track") > 0u, std::memory_order_relaxed);
 }
 
 void RecalcCarTweaksLocked() {
@@ -1147,6 +1150,11 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     RegisterMemoryFunctions(L);
     lua_setfield(L, -2, "mem");
 
+    // mc3.radio (folder-based custom radio playback)
+    lua_newtable(L);
+    RegisterRadioFunctions(L, ctx ? ctx->dir.c_str() : "");
+    lua_setfield(L, -2, "radio");
+
     lua_setfield(L, env, "mc3");
 }
 
@@ -1163,6 +1171,7 @@ void ShutdownLocked() {
     vehicle::SetScale({});
     cars::Clear();
     world::ClearAll();
+    radio::Shutdown();
 #ifndef MC3DR_MOD_HOST_TEST
     vehicle::SetBikeNosBonus(0);
     hud::Clear();
@@ -1344,6 +1353,7 @@ bool HasListeners(const char* event_name) {
     if (std::strcmp(event_name, "tick") == 0) return g_has_tick.load(std::memory_order_relaxed);
     if (std::strcmp(event_name, "main_menu") == 0) return g_has_main_menu.load(std::memory_order_relaxed);
     if (std::strcmp(event_name, "race_start") == 0) return g_has_race_start.load(std::memory_order_relaxed);
+    if (std::strcmp(event_name, "radio_track") == 0) return g_has_radio_track.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(g_lua_mu);
     return g_events.count(event_name) > 0u;
 }

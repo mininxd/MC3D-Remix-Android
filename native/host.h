@@ -140,6 +140,7 @@ bool OnEvent(const SDL_Event& e);
 // the touch controls' buttons and stick onto port 0's pad, before the game reads it
 void Apply(int port, input::Pad& pad);
 bool WeightTransferHeld(const input::Pad& pad);
+bool RadioControlHeld(input::Pad& pad, bool next, bool strip_from_pad);
 // render thread: emit all visible touch controls / custom editor quads (zero ImGui)
 void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h);
 // any touch on the screen active / fading in

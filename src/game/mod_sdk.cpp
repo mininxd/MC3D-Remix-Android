@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -19,6 +20,7 @@
 #include "core/log.h"
 #include "game/mod_log.h"
 #include "game/mod_lua.h"
+#include "game/mod_radio.h"
 
 namespace game::mods {
 namespace {
@@ -518,6 +520,11 @@ bool HasEventListeners(const char* event_name) {
 }
 
 void FireEvent(const char* event_name) {
+    if (event_name && std::strcmp(event_name, "tick") == 0) {
+        if (radio::ConsumeTrackChangedForHudAndEvent()) {
+            lua::FireEvent("radio_track");
+        }
+    }
     if (!lua::HasListeners(event_name)) return;
     lua::FireEvent(event_name);
 }

@@ -295,4 +295,30 @@ internal object ModsIcons {
             }
         }.build()
     }
+
+    val Folder: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "Folder",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(3f, 6.5f)
+                lineTo(9f, 6.5f)
+                lineTo(11f, 9f)
+                lineTo(20.5f, 9f)
+                lineTo(20.5f, 19f)
+                lineTo(3f, 19f)
+                close()
+            }
+        }.build()
+    }
 }

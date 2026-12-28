@@ -20,6 +20,7 @@
 #include "common/options.h"
 #include "core/log.h"
 #include "game/cheats_hook.h"
+#include "game/mod_radio.h"
 #include "game/touch_context.h"
 #include "host.h"
 
@@ -322,6 +323,29 @@ Pad Poll(int port) {
             }
         }
         auto& tel = game::Telemetry();
+        static bool s_prev_radio_next = false;
+        static bool s_prev_radio_prev = false;
+        const bool allow_radio_controls =
+            !host::IsAdvancedOptionsOpen() &&
+            game::mods::radio::ShouldInterceptControls() &&
+            static_cast<game::UiContext>(tel.ui_context.load(std::memory_order_relaxed)) == game::UiContext::Gameplay &&
+            !tel.in_game_pause.load(std::memory_order_relaxed) &&
+            !tel.in_city_map.load(std::memory_order_relaxed) &&
+            !tel.in_save_screen.load(std::memory_order_relaxed);
+        if (allow_radio_controls) {
+            const bool next_held = touch::RadioControlHeld(p, true, true);
+            const bool prev_held = touch::RadioControlHeld(p, false, true);
+            if (next_held && !s_prev_radio_next) {
+                game::mods::radio::NextTrack();
+            } else if (prev_held && !s_prev_radio_prev) {
+                game::mods::radio::PrevTrack();
+            }
+            s_prev_radio_next = next_held;
+            s_prev_radio_prev = prev_held;
+        } else {
+            s_prev_radio_next = false;
+            s_prev_radio_prev = false;
+        }
         // Read the same steering channel as touch::ApplyRemappedSteer after overlay suppression.
         const auto& slot = tel.bindings[static_cast<size_t>(game::GameAction::SteerAxis)];
         const auto key = slot.dev.load(std::memory_order_relaxed) == 0x09u ? slot.key.load(std::memory_order_relaxed) : 0u;

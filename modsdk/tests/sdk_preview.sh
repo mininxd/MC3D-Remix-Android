@@ -28,6 +28,6 @@ PYTHON
 "${CXX:-c++}" -std=c++20 -O1 -DMC3DR_MOD_HOST_TEST -ffunction-sections -fdata-sections \
     -Inative/compat -I"$sdk/harness/compat" -Inative -Isrc -I"$sdk/runtime" -Igenerated/game \
     -include native/compat/crt.h $(pkg-config --cflags lua5.4) modsdk/tests/sdk_preview.cpp "$out/guest.cpp" \
-    src/game/mod_{log,cars,scale,sdk,world,lua,lua_car,lua_ui,lua_memory}.cpp \
+    src/game/mod_{log,cars,scale,sdk,world,radio,lua,lua_car,lua_ui,lua_memory,lua_radio}.cpp \
     -Wl,--gc-sections -pthread $(pkg-config --libs lua5.4) -o "$out/sdk_preview"
 timeout 120 "$out/sdk_preview" "$@"

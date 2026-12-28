@@ -3225,10 +3225,7 @@ void ApplyRemappedAction(input::Pad& pad, game::GameAction act, int dir_sign, in
     ApplyFallbackPress(pad, fallback_press);
 }
 
-bool WeightTransferHeld(const input::Pad& pad) {
-    // Build the same button/chord or stick direction that a touch press would send.
-    input::Pad binding{};
-    ApplyRemappedAction(binding, game::GameAction::WeightTransfer, 0, kAnalogB);
+bool PadMatchesBinding(const input::Pad& pad, const input::Pad& binding) {
     if ((pad.buttons & binding.buttons) != binding.buttons) return false;
     bool matched = binding.buttons != 0;
     for (int i = 0; i < 8; ++i) {
@@ -3241,6 +3238,32 @@ bool WeightTransferHeld(const input::Pad& pad) {
     };
     return matched || held(pad.lx, binding.lx) || held(pad.ly, binding.ly) ||
            held(pad.rx, binding.rx) || held(pad.ry, binding.ry);
+}
+
+bool WeightTransferHeld(const input::Pad& pad) {
+    // Build the same button/chord or stick direction that a touch press would send.
+    input::Pad binding{};
+    ApplyRemappedAction(binding, game::GameAction::WeightTransfer, 0, kAnalogB);
+    return PadMatchesBinding(pad, binding);
+}
+
+bool RadioControlHeld(input::Pad& pad, bool next, bool strip_from_pad) {
+    input::Pad binding{};
+    ApplyRemappedAction(binding,
+                        next ? game::GameAction::RadioNext : game::GameAction::RadioPrev,
+                        0, next ? (kBit + 3) : (kBit + 2));
+    if (!PadMatchesBinding(pad, binding)) return false;
+    if (strip_from_pad) {
+        pad.buttons &= static_cast<uint16_t>(~binding.buttons);
+        for (int i = 0; i < 8; ++i) {
+            if (binding.analog[i]) pad.analog[i] = 0;
+        }
+        if (binding.lx != 0) pad.lx = 0;
+        if (binding.ly != 0) pad.ly = 0;
+        if (binding.rx != 0) pad.rx = 0;
+        if (binding.ry != 0) pad.ry = 0;
+    }
+    return true;
 }
 
 void ApplyRemappedSteer(input::Pad& pad, float steer_f) {

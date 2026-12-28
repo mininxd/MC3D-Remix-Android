@@ -495,11 +495,100 @@ function mc3.mem.write_u32(va, val) end
 ---@return boolean ok
 function mc3.mem.write_f32(va, val) end
 
+---@class mc3.RadioFolderOptions
+---@field station? string Display station name shown on the HUD banner.
+---@field station_name? string Alias of station.
+---@field shuffle? boolean Randomize track advance order (default false).
+---@field volume? number Playback volume from 0.0 to 2.0 (default 1.0).
+---@field mute_native? boolean Mute MC3 native radio music (default true).
+---@field hud_banner? boolean Show HUD Now-Playing banner on track changes (default true).
+---@field intercept_controls? boolean Intercept RadioNext / RadioPrev controls (default true).
+---@field autoplay? boolean Start playback immediately (default true).
+---@field recursive? boolean Scan subfolders recursively (default false).
+
+---@class mc3.RadioState
+---@field active boolean
+---@field playing boolean
+---@field paused boolean
+---@field station_name string
+---@field folder string
+---@field track_title string
+---@field track_path string
+---@field track_index integer
+---@field track_count integer
+---@field shuffle boolean
+---@field volume number
+---@field mute_native boolean
+---@field hud_banner boolean
+---@field intercept_controls boolean
+---@field elapsed_sec number
+---@field duration_sec number
+
+---@class mc3.RadioTrackInfo
+---@field index integer
+---@field title string
+---@field path string
+
+---@class mc3.radio
+mc3.radio = {}
+
+--- Loads all supported audio files (.mp3, .m4a, .aac, .ogg, .opus, .flac, .wav) from a folder.
+---@param path string Mod-relative folder or absolute device path.
+---@param opts? mc3.RadioFolderOptions
+---@return integer|nil count, string|nil err
+function mc3.radio.set_folder(path, opts) end
+
+function mc3.radio.clear_tracks() end
+
+---@param path string Mod-relative or absolute audio file path.
+---@param title? string Optional display title.
+---@return boolean ok, string|nil err
+function mc3.radio.add_track(path, title) end
+
+---@param index? integer 1-based track index (optional).
+---@return boolean ok
+function mc3.radio.play(index) end
+
+function mc3.radio.pause() end
+function mc3.radio.resume() end
+function mc3.radio.stop() end
+
+---@return boolean ok
+function mc3.radio.next() end
+
+---@return boolean ok
+function mc3.radio.prev() end
+
+---@param name string
+function mc3.radio.set_station_name(name) end
+
+---@param enabled boolean
+function mc3.radio.set_shuffle(enabled) end
+
+---@param volume number 0.0 to 2.0
+function mc3.radio.set_volume(volume) end
+
+---@param enabled boolean
+function mc3.radio.set_mute_native(enabled) end
+
+---@param enabled boolean
+function mc3.radio.set_hud_banner(enabled) end
+
+---@param enabled boolean
+function mc3.radio.set_intercept_controls(enabled) end
+
+---@return mc3.RadioState
+function mc3.radio.state() end
+
+---@return mc3.RadioTrackInfo[]
+function mc3.radio.tracks() end
+
 ---@alias mc3.EventName
 ---| '"init"'
 ---| '"main_menu"'
 ---| '"tick"'
 ---| '"race_start"'
+---| '"radio_track"'
 
 ---@class mc3
 ---@field version string SDK runtime version string.
@@ -518,6 +607,6 @@ function mc3.warn(...) end
 function mc3.error(...) end
 
 --- Registers a callback for a game/SDK lifecycle event.
----@param event mc3.EventName Event name ("init", "main_menu", "tick", "race_start").
+---@param event mc3.EventName Event name ("init", "main_menu", "tick", "race_start", "radio_track").
 ---@param callback fun() Handler function.
 function mc3.on(event, callback) end
