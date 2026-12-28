@@ -908,6 +908,89 @@ int LuaWorldSpawnPickupFx(lua_State* L) {
     return 1;
 }
 
+int LuaWorldSetBloom(lua_State* L) {
+    if (lua_isnoneornil(L, 1)) {
+        game::mods::ResetBloomOverride();
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    if (lua_isboolean(L, 1)) {
+        if (!lua_toboolean(L, 1)) {
+            game::mods::BloomOverride cfg{};
+            cfg.active = true;
+            cfg.power = 0.0f;
+            game::mods::SetBloomOverride(cfg);
+        } else {
+            game::mods::ResetBloomOverride();
+        }
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    luaL_checktype(L, 1, LUA_TTABLE);
+    int tbl = 1;
+    lua_getfield(L, 1, "bloom");
+    if (lua_istable(L, -1)) {
+        tbl = lua_gettop(L);
+    } else if (!lua_isnil(L, -1)) {
+        return luaL_error(L, "bloom field must be a table");
+    } else {
+        lua_pop(L, 1);
+    }
+
+    game::mods::BloomOverride cfg{};
+    cfg.active = true;
+
+    lua_getfield(L, tbl, "power");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_isnumber(L, -1)) return luaL_error(L, "bloom.power must be a number");
+        const double v = lua_tonumber(L, -1);
+        if (!std::isfinite(v)) return luaL_error(L, "bloom.power must be finite");
+        cfg.power = static_cast<float>(std::clamp(v, 0.0, 4.0));
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, tbl, "threshold");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_isnumber(L, -1)) return luaL_error(L, "bloom.threshold must be a number");
+        const double v = lua_tonumber(L, -1);
+        if (!std::isfinite(v)) return luaL_error(L, "bloom.threshold must be finite");
+        cfg.has_threshold = true;
+        cfg.threshold = static_cast<float>(std::clamp(v, 0.0, 1.0));
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, tbl, "intensity");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_isnumber(L, -1)) return luaL_error(L, "bloom.intensity must be a number");
+        const double v = lua_tonumber(L, -1);
+        if (!std::isfinite(v)) return luaL_error(L, "bloom.intensity must be finite");
+        cfg.intensity = static_cast<float>(std::clamp(v, 0.0, 4.0));
+    }
+    lua_pop(L, 1);
+
+    game::mods::SetBloomOverride(cfg);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+int LuaWorldGetBloom(lua_State* L) {
+    const auto cfg = game::mods::GetBloomOverride();
+    const bool enabled = !cfg.active || cfg.power > 0.0f;
+    lua_createtable(L, 0, 5);
+    lua_pushboolean(L, enabled ? 1 : 0); lua_setfield(L, -2, "enabled");
+    lua_pushboolean(L, cfg.active ? 1 : 0); lua_setfield(L, -2, "active");
+    lua_pushnumber(L, cfg.power); lua_setfield(L, -2, "power");
+    lua_pushnumber(L, cfg.threshold); lua_setfield(L, -2, "threshold");
+    lua_pushnumber(L, cfg.intensity); lua_setfield(L, -2, "intensity");
+    return 1;
+}
+
+int LuaWorldResetBloom(lua_State* L) {
+    game::mods::ResetBloomOverride();
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 int LuaWorldGetFlarePositions(lua_State* L) {
     lua_newtable(L);
 #ifndef MC3DR_MOD_HOST_TEST
@@ -1037,6 +1120,9 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     lua_pushcfunction(L, LuaWorldSnapGround);        lua_setfield(L, -2, "snap_ground");
     lua_pushcfunction(L, LuaWorldGetFlarePositions); lua_setfield(L, -2, "get_flare_positions");
     lua_pushcfunction(L, LuaWorldSpawnPickupFx);     lua_setfield(L, -2, "spawn_pickup_fx");
+    lua_pushcfunction(L, LuaWorldSetBloom);          lua_setfield(L, -2, "set_bloom");
+    lua_pushcfunction(L, LuaWorldGetBloom);          lua_setfield(L, -2, "get_bloom");
+    lua_pushcfunction(L, LuaWorldResetBloom);        lua_setfield(L, -2, "reset_bloom");
     lua_setfield(L, -2, "world");
 
     // mc3.mem (bounds-checked guest memory access)
@@ -1057,6 +1143,7 @@ void ShutdownLocked() {
     g_contexts.clear();
     SyncEventFlagsLocked();
     game::mods::ApplyScriptCarTweaks(1.0f, 1.0f, 1.0f, false);
+    game::mods::ResetBloomOverride();
     vehicle::SetScale({});
     cars::Clear();
     world::ClearAll();

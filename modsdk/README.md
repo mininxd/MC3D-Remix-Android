@@ -375,6 +375,9 @@ City ID constants: `0 = "San Diego"`, `1 = "Atlanta"`, `2 = "Detroit"`, `3 = "To
 | `mc3.world.snap_ground(x, z, top_y?, bot_y?)` | `number \| nil` | Raycasts/probes static road collision height between `top_y` (default `50.0`) and `bot_y` (default `-20.0`). Call inside `tick` during gameplay. |
 | `mc3.world.get_flare_positions()` | `Vec3[]` | Returns array of `{x, y, z}` positions for active race flares in the current city. |
 | `mc3.world.spawn_pickup_fx(x, y, z, ground_y?)` | `boolean` | Spawns MC3's native 500-particle collectible pickup burst at `(x, y, z)`. |
+| `mc3.world.set_bloom(config?)` | `boolean` | Overrides bloom at runtime. Accepts `{ power, threshold, intensity }`, `{ bloom = { power, threshold, intensity } }`, `false` (disable), or `nil` (reset). Setting `power = 0` disables bloom completely (native `mcFbGlow::RenderBloom`, `GlowComposite`, and volumetric bloom contribution). `threshold` (`0..1`, default `0.70`) controls volumetric haze/bloom extraction; `power` (`0..4`, default `1.0`) and `intensity` (`0..4`, default `1.0`) scale both native bloom gain and volumetric bloom. |
+| `mc3.world.get_bloom()` | `BloomState` | Returns `{ enabled, active, power, threshold, intensity }`. |
+| `mc3.world.reset_bloom()` | `boolean` | Clears any mod bloom override and restores game/user defaults. |
 
 ---
 

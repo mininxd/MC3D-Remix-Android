@@ -3,17 +3,20 @@
 #include "game/aspect_fix.h"
 #include "game/deferred_tss_guard.h"
 #include "game/guest_mem_safe.h"
+#include "game/mod_sdk.h"
 #include "game/object_logger.h"
 #include "game/push_hle.h"
 #include "game/rt_tracker.h"
 #include "game/stateblock_hle.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
 
 #include "cpu/x86_context.h"
 #include "cpu/x86_ops.h"
+#include "kernel/kernel.h"
 #include "xdk/d3d8.h"
 #include "xdk/hle.h"
 
@@ -127,7 +130,49 @@ SKIP_WORLD_WHEN_MAP(sub_001011D0, 4u)
 SKIP_WORLD_WHEN_MAP(sub_00335430, 4u)
 SKIP_WORLD_WHEN_MAP(sub_00337820, 4u)
 SKIP_WORLD_WHEN_MAP(sub_00336320, 4u)
-SKIP_WORLD_WHEN_MAP(sub_00043520, 4u)
+// mcFbGlow::RenderBloom (__thiscall void sub_00043520() [ret 0]):
+// Preserve city-map skip and apply optional modsdk bloom override (power=0 disables bloom).
+extern "C" void __imp__sub_00043520(X86Context& ctx, uint8_t* base);
+extern "C" void sub_00043520(X86Context& ctx, uint8_t* base) {
+    if (game::aspect_fix::ShouldSkipWorldForCityMap()) {
+        ctx.esp += 4u;
+        return;
+    }
+    const auto bloom = game::mods::GetBloomOverride();
+    if (bloom.active && bloom.power <= 0.0f) {
+        ctx.esp += 4u;
+        return;
+    }
+    bool restore = false;
+    uint32_t preset_va = 0u;
+    uint32_t saved_bits[3] = {};
+    if (bloom.active && ctx.ecx != 0u && game::safe_mem::CanAccess(ctx.ecx + 0x244u, 4u)) {
+        const float gain = std::clamp(bloom.power * bloom.intensity, 0.0f, 4.0f);
+        const uint32_t preset_idx = game::safe_mem::Read32(ctx.ecx + 0x244u, 0u);
+        if (gain != 1.0f && preset_idx == 0u) {
+            preset_va = ctx.ecx + 0x14u;
+            if (game::safe_mem::CanAccess(preset_va + 0x0Cu, 12u)) {
+                for (uint32_t i = 0; i < 3u; ++i) {
+                    const uint32_t ea = preset_va + 0x0Cu + i * 4u;
+                    saved_bits[i] = kernel::R32(ea);
+                    float v = 0.0f;
+                    std::memcpy(&v, &saved_bits[i], sizeof(v));
+                    v *= gain;
+                    uint32_t out_bits = 0u;
+                    std::memcpy(&out_bits, &v, sizeof(out_bits));
+                    kernel::W32(ea, out_bits);
+                }
+                restore = true;
+            }
+        }
+    }
+    __imp__sub_00043520(ctx, base);
+    if (restore) {
+        for (uint32_t i = 0; i < 3u; ++i) {
+            kernel::W32(preset_va + 0x0Cu + i * 4u, saved_bits[i]);
+        }
+    }
+}
 SKIP_WORLD_WHEN_MAP(sub_00033140, 4u)
 SKIP_WORLD_WHEN_MAP(sub_000337D0, 4u)
 SKIP_WORLD_WHEN_MAP(sub_0003AEB0, 4u)

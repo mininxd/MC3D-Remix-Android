@@ -420,6 +420,18 @@ function mc3.world.snap_ground(x, z, top_y, bot_y) end
 ---@return mc3.Vec3[]
 function mc3.world.get_flare_positions() end
 
+---@class mc3.BloomConfig
+---@field power? number 0 disables bloom completely; default 1.0 (0..4).
+---@field threshold? number Optional extract threshold for volumetric haze/bloom (0..1, default 0.70).
+---@field intensity? number Bloom strength multiplier (0..4, default 1.0).
+
+---@class mc3.BloomState
+---@field enabled boolean
+---@field active boolean
+---@field power number
+---@field threshold number
+---@field intensity number
+
 --- Spawns MC3's native 500-particle collectible pickup burst at `(x, y, z)`.
 ---@param x number
 ---@param y number
@@ -427,6 +439,21 @@ function mc3.world.get_flare_positions() end
 ---@param ground_y? number
 ---@return boolean spawned
 function mc3.world.spawn_pickup_fx(x, y, z, ground_y) end
+
+--- Overrides bloom at runtime. Accepts `{ power, threshold, intensity }`,
+--- `{ bloom = { power, threshold, intensity } }`, `false` (disable), or `nil` (reset).
+--- Setting `power = 0` disables bloom completely.
+---@param config? mc3.BloomConfig|{ bloom: mc3.BloomConfig }|boolean|nil
+---@return boolean ok
+function mc3.world.set_bloom(config) end
+
+--- Reads the current runtime bloom override state.
+---@return mc3.BloomState
+function mc3.world.get_bloom() end
+
+--- Clears any mod bloom override and restores game/user defaults.
+---@return boolean ok
+function mc3.world.reset_bloom() end
 
 ---@class mc3.mem
 mc3.mem = {}

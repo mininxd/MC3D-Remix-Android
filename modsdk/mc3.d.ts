@@ -210,6 +210,23 @@ declare namespace mc3 {
     function set_bike_nos_bonus(bonus: number): void;
   }
 
+  interface BloomConfig {
+    /** 0 disables bloom completely; default 1.0 (0..4). */
+    power?: number;
+    /** Optional extract threshold for volumetric haze/bloom (0..1, default 0.70). */
+    threshold?: number;
+    /** Bloom strength multiplier (0..4, default 1.0). */
+    intensity?: number;
+  }
+
+  interface BloomState {
+    enabled: boolean;
+    active: boolean;
+    power: number;
+    threshold: number;
+    intensity: number;
+  }
+
   namespace world {
     function city_id(): number | undefined;
     function city_name(): string;
@@ -240,6 +257,16 @@ declare namespace mc3 {
     function get_flare_positions(): Vec3[];
     /** Spawns MC3's native 500-particle collectible pickup burst at (x, y, z). */
     function spawn_pickup_fx(x: number, y: number, z: number, groundY?: number): boolean;
+    /**
+     * Override bloom at runtime. Accepts `{ power, threshold, intensity }`,
+     * `{ bloom: { power, threshold, intensity } }`, `false` (disable), or `nil` (reset).
+     * Setting `power = 0` disables bloom completely.
+     */
+    function set_bloom(config?: BloomConfig | { bloom: BloomConfig } | boolean | null): boolean;
+    /** Read current runtime bloom override state. */
+    function get_bloom(): BloomState;
+    /** Clear any mod bloom override and restore game/user defaults. */
+    function reset_bloom(): boolean;
   }
 
   namespace mem {
