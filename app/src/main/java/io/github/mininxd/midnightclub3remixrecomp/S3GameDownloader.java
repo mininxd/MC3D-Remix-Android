@@ -26,10 +26,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TimeZone;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -107,6 +110,93 @@ final class S3GameDownloader {
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
+
+    private static final Object INDEX_LOCK = new Object();
+    private static volatile Map<String, RemoteObject> cachedGameIndex;
+    private static volatile long indexRetryAfterMs = 0L;
+    private static final Set<String> SILENT_NEGATIVE_CACHE = Collections.synchronizedSet(new HashSet<>());
+
+    private static String normalizeAssetKey(String raw) {
+        if (raw == null) return "";
+        String s = raw.replace('\\', '/').trim();
+        while (s.startsWith("/")) {
+            s = s.substring(1);
+        }
+        return s.toLowerCase(Locale.US);
+    }
+
+    private static void updateCachedIndex(List<RemoteObject> objects) {
+        Map<String, RemoteObject> map = new HashMap<>(objects.size() * 2);
+        for (RemoteObject obj : objects) {
+            if (!isExcludedUserFile(obj.key)) {
+                map.put(normalizeAssetKey(obj.key), obj);
+            }
+        }
+        cachedGameIndex = Collections.unmodifiableMap(map);
+        indexRetryAfterMs = 0L;
+    }
+
+    boolean downloadSingleMissingFile(File targetDir, String relativePath) {
+        if (!isConfigured() || targetDir == null || relativePath == null) return false;
+        if (relativePath.contains("..") || relativePath.indexOf('\0') >= 0 || relativePath.indexOf(':') >= 0) {
+            return false;
+        }
+        if (isExcludedUserFile(relativePath)) return false;
+
+        final String normKey = normalizeAssetKey(relativePath);
+        if (normKey.isEmpty() || SILENT_NEGATIVE_CACHE.contains(normKey)) return false;
+
+        Map<String, RemoteObject> index = cachedGameIndex;
+        if (index == null) {
+            synchronized (INDEX_LOCK) {
+                index = cachedGameIndex;
+                if (index == null) {
+                    long now = System.currentTimeMillis();
+                    if (now < indexRetryAfterMs) return false;
+                    try {
+                        List<RemoteObject> listed = listAllObjects(BuildConfig.S3_BUCKET);
+                        updateCachedIndex(listed);
+                        index = cachedGameIndex;
+                    } catch (Throwable t) {
+                        indexRetryAfterMs = now + 30_000L;
+                        Log.w(TAG, "Silent asset index fetch failed: " + t.getMessage());
+                        return false;
+                    }
+                }
+            }
+        }
+
+        RemoteObject obj = index != null ? index.get(normKey) : null;
+        if (obj == null) {
+            SILENT_NEGATIVE_CACHE.add(normKey);
+            return false;
+        }
+
+        File dst = safeResolve(targetDir, obj.key);
+        if (dst == null) {
+            SILENT_NEGATIVE_CACHE.add(normKey);
+            return false;
+        }
+        if (dst.isFile() && dst.length() == obj.size) {
+            return true;
+        }
+
+        File parent = dst.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            SILENT_NEGATIVE_CACHE.add(normKey);
+            return false;
+        }
+
+        try {
+            downloadObjectWithRetry(BuildConfig.S3_BUCKET, obj, dst, new byte[64 * 1024], bytes -> {});
+            Log.i(TAG, "Silently downloaded missing asset: " + obj.key);
+            return dst.isFile() && dst.length() == obj.size;
+        } catch (Throwable t) {
+            SILENT_NEGATIVE_CACHE.add(normKey);
+            Log.w(TAG, "Silent asset download failed for " + obj.key + ": " + t.getMessage());
+            return false;
+        }
+    }
 
     static boolean isConfigured() {
         return isConfigured(BuildConfig.S3_BUCKET);
@@ -405,6 +495,7 @@ final class S3GameDownloader {
             emit(listener, new Progress(STATE_ERROR, 0, rawObjects.size(), 0, 0, 0L, 0L, 0f, "", "CANCELLED"));
             return;
         }
+        updateCachedIndex(rawObjects);
         List<RemoteObject> objects = new ArrayList<>(rawObjects.size());
         for (RemoteObject obj : rawObjects) {
             if (!isExcludedUserFile(obj.key)) {

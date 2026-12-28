@@ -604,11 +604,31 @@ X86_FUNC(sub_003C2933) {
 // so crash_log.txt records the real guest message instead of SIGSEGVing inside host strlen().
 X86_FUNC(sub_00019070) {
     const uint32_t fmt_ptr = game::safe_mem::Read32(ctx.esp + 4u, 0u);
+    const uint32_t caller_ret = game::safe_mem::Read32(ctx.esp, 0u);
     char buf[512];
     if (game::guest_fmt::FormatGuestPrintf(base, ctx.esp, fmt_ptr, 8u, buf, sizeof(buf))) {
         LOGE("FATAL ERROR from guest: %s", buf);
     } else {
         LOGE("FATAL ERROR from guest (no format string, fmt_ptr=0x%08X)", fmt_ptr);
+    }
+    LOGE("FATAL regs: ret=0x%08X eax=0x%08X ebx=0x%08X ecx=0x%08X edx=0x%08X esi=0x%08X edi=0x%08X esp=0x%08X",
+         caller_ret, ctx.eax, ctx.ebx, ctx.ecx, ctx.edx, ctx.esi, ctx.edi, ctx.esp);
+    if (game::safe_mem::CanAccess(ctx.esi, 16u)) {
+        const uint32_t prev_raw = game::safe_mem::Read32(ctx.esi, 0u);
+        const uint32_t prev = prev_raw & ~7u;
+        LOGE("FATAL heap chk@0x%08X: [0]=0x%08X [4]=0x%08X [8]=0x%08X [C]=0x%08X",
+             ctx.esi, prev_raw,
+             game::safe_mem::Read32(ctx.esi + 4u, 0u),
+             game::safe_mem::Read32(ctx.esi + 8u, 0u),
+             game::safe_mem::Read32(ctx.esi + 12u, 0u));
+        if (game::safe_mem::CanAccess(prev, 16u)) {
+            LOGE("FATAL heap prev@0x%08X: [0]=0x%08X [4]=0x%08X [8]=0x%08X [C]=0x%08X",
+                 prev,
+                 game::safe_mem::Read32(prev, 0u),
+                 game::safe_mem::Read32(prev + 4u, 0u),
+                 game::safe_mem::Read32(prev + 8u, 0u),
+                 game::safe_mem::Read32(prev + 12u, 0u));
+        }
     }
     std::abort();
 }

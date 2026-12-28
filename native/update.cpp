@@ -132,6 +132,19 @@ void CancelVerifyFiles() {
     WithActivity("cancelVerifyGameFiles", "()V", [](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m); });
 }
 
+bool DownloadMissingGameFile(const std::string& rel_path) {
+    if (rel_path.empty()) return false;
+    bool ok = false;
+    WithActivity("downloadMissingGameFile", "(Ljava/lang/String;)Z",
+                 [&](JNIEnv* env, jobject a, jmethodID m) {
+                     jstring jp = env->NewStringUTF(rel_path.c_str());
+                     if (!jp) return;
+                     ok = env->CallBooleanMethod(a, m, jp) != JNI_FALSE;
+                     env->DeleteLocalRef(jp);
+                 });
+    return ok;
+}
+
 void SetVerifyScreenOpen(bool open) {
     g_verify_screen_open.store(open, std::memory_order_relaxed);
 }

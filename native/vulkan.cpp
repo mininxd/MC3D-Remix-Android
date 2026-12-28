@@ -2780,6 +2780,7 @@ private:
     void InitCacheBudgets();
     bool CreateInstance();
     bool CreateSurface();
+    bool RecreateSurface();
     bool PickDevice();
     bool CreateDevice();
     bool CreateSwapchain();
@@ -3269,7 +3270,19 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     if (!vkdrv::InitLoader()) return false;
     if (!CreateInstance() || !CreateSurface() || !PickDevice() || !CreateDevice()) return false;
     alloc_.Init(pd_, dev_);
-    if (!CreateLayouts() || !CreateFrames() || !CreateSwapchain() || !CreateFixedImages()) return false;
+    if (!CreateLayouts() || !CreateFrames()) return false;
+    bool swap_ok = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (CreateSwapchain()) {
+            swap_ok = true;
+            break;
+        }
+        if (!surface_lost_ || attempt == 2) break;
+        LOGW("vulkan: surface lost during startup swapchain creation, retrying (%d/3)", attempt + 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        RecreateSurface();
+    }
+    if (!swap_ok || !CreateFixedImages()) return false;
     vkdrv::MarkBootHealthy();
     Begin();
     scale_ = app::RenderScale(guest_h_);
@@ -7462,17 +7475,22 @@ void VulkanBackend::PollDisplayTiming() {
     }
 }
 
+bool VulkanBackend::RecreateSurface() {
+    if (surface_) LOGI("vulkan: new surface (%s)", surface_lost_ ? "lost" : "new window");
+    DestroySwapchain();
+    if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
+    surface_ = VK_NULL_HANDLE;
+    current_anw_ = nullptr;
+    swap_logical_w_ = swap_logical_h_ = 0u;
+    if (!CreateSurface()) return false;
+    swap_stale_ = true;
+    return true;
+}
+
 bool VulkanBackend::AcquireImage(uint32_t& index) {
     if (!host::Foreground()) return false;
     if (!surface_ || surface_lost_ || host::SurfaceEpoch() != surface_epoch_) {
-        if (surface_) LOGI("vulkan: new surface (%s)", surface_lost_ ? "lost" : "new window");
-        DestroySwapchain();
-        if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
-        surface_ = VK_NULL_HANDLE;
-        current_anw_ = nullptr;
-        swap_logical_w_ = swap_logical_h_ = 0u;
-        if (!CreateSurface()) return false;
-        swap_stale_ = true;
+        if (!RecreateSurface()) return false;
     }
     int w, h;
     host::WindowPixels(w, h);

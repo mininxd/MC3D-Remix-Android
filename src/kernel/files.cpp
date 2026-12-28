@@ -2,12 +2,15 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "game/mod_sdk.h"
+#include "host.h"
 #include "kernel/disc.h"
 #include "kernel/kernel.h"
 #include "kernel/exports.h"
@@ -45,8 +48,13 @@ std::unordered_map<std::string, std::unordered_map<std::string, std::string>> g_
 
 void InvalidateDirCache(const fs::path& p) {
     std::lock_guard<std::mutex> lock(g_case_cache_lock);
-    g_dir_case_cache.erase(p.string());
-    if (p.has_parent_path()) g_dir_case_cache.erase(p.parent_path().string());
+    fs::path cur = p;
+    for (int depth = 0; depth < 4 && !cur.empty(); ++depth) {
+        g_dir_case_cache.erase(cur.string());
+        fs::path parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = std::move(parent);
+    }
 }
 
 // host lookup that ignores case on file systems that do not
@@ -285,9 +293,46 @@ namespace {
 
 struct Target {
     std::string host;                    // empty on the disc image or unmapped
+    std::string cdrom_rel;               // normalized forward-slash relative path under D:\ / CdRom0
     bool disc = false;                   // on the mounted disc image
     const Disc::Entry* entry = nullptr;  // there: the file or folder, null when missing
 };
+
+std::mutex g_silent_dl_mu;
+std::unordered_set<std::string> g_silent_dl_attempted;
+
+bool IsEligibleSilentAsset(const std::string& rel_slash) {
+    if (rel_slash.empty() || rel_slash.size() > 260u) return false;
+    if (rel_slash.find(':') != std::string::npos || rel_slash.find("..") != std::string::npos) return false;
+    std::string low = rel_slash;
+    for (char& c : low) c = char(std::tolower(uint8_t(c)));
+    if (low.rfind("assets_x.dat_", 0) == 0) return false;
+    auto ends_with = [&](const char* suf) {
+        const size_t n = std::strlen(suf);
+        return low.size() >= n && low.compare(low.size() - n, n, suf) == 0;
+    };
+    if (ends_with(".cfg") || ends_with(".ini") || ends_with(".toml") ||
+        ends_with(".log") || ends_with(".db") || ends_with(".bin") ||
+        ends_with(".flag") || ends_with(".part") || ends_with(".tmp") || ends_with(".bak")) {
+        return false;
+    }
+    return true;
+}
+
+bool TrySilentDownloadMissing(const std::string& raw_rel) {
+    std::string rel = raw_rel;
+    std::replace(rel.begin(), rel.end(), '\\', '/');
+    while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
+    if (!IsEligibleSilentAsset(rel)) return false;
+
+    std::string key = rel;
+    for (char& c : key) c = char(std::tolower(uint8_t(c)));
+    {
+        std::lock_guard<std::mutex> lock(g_silent_dl_mu);
+        if (!g_silent_dl_attempted.insert(key).second) return false;
+    }
+    return host::DownloadMissingGameFile(rel);
+}
 
 Target Resolve(const std::string& xbox_path, uint32_t root_handle) {
     std::string p = Normalize(xbox_path);
@@ -329,11 +374,17 @@ Target Resolve(const std::string& xbox_path, uint32_t root_handle) {
     if (best->first == kCdRom) {
         const std::string mod_override = game::mods::ResolveAssetOverride(parts);
         if (!mod_override.empty()) {
-            return {mod_override, false, nullptr};
+            return {mod_override, {}, false, nullptr};
         }
-        if (const Disc* disc = MountedDisc()) return {{}, true, disc->Find(parts)};
+        if (const Disc* disc = MountedDisc()) return {{}, {}, true, disc->Find(parts)};
+        std::string cdrom_rel;
+        for (size_t i = 0; i < parts.size(); ++i) {
+            if (i > 0) cdrom_rel.push_back('/');
+            cdrom_rel += parts[i];
+        }
+        return {MatchCase(best->second, parts).string(), std::move(cdrom_rel), false, nullptr};
     }
-    return {MatchCase(best->second, parts).string()};
+    return {MatchCase(best->second, parts).string(), {}, false, nullptr};
 }
 
 // the disc image is read only: nothing on it is created, replaced or written
@@ -388,14 +439,39 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
     std::string name = ObjectName(attrs, &root);
     Target t = Resolve(name, root);
     if (t.disc) return OpenOnDisc(t.entry, name, handle_out, iosb, disposition, options);
-    const std::string& host = t.host;
-    if (host.empty()) {
+    // Relative asset paths without a drive prefix (e.g. resources\vehicle\...) map against D:\.
+    if (t.host.empty() && root == 0 && !name.empty() &&
+        name.front() != '\\' && name.front() != '/' && name.find(':') == std::string::npos) {
+        Target rel_t = Resolve("\\Device\\CdRom0\\" + name, 0);
+        if (!rel_t.host.empty()) {
+            std::error_code rec;
+            if (fs::exists(rel_t.host, rec)) {
+                t = std::move(rel_t);
+            } else if ((disposition == 1 || disposition == 3 || disposition == 4) &&
+                       !rel_t.cdrom_rel.empty() && TrySilentDownloadMissing(rel_t.cdrom_rel)) {
+                InvalidateDirCache(rel_t.host);
+                t = Resolve("\\Device\\CdRom0\\" + name, 0);
+            }
+        }
+    }
+    if (t.host.empty()) {
         LOGW("NtCreateFile: no mapping for %s", name.c_str());
         IoStatus(iosb, kObjectPathNotFound, 0);
         return kObjectPathNotFound;
     }
     std::error_code ec;
-    bool exists = fs::exists(host, ec);
+    bool exists = fs::exists(t.host, ec);
+    if (!exists && !t.cdrom_rel.empty() && !(options & 1) &&
+        (disposition == 1 || disposition == 3 || disposition == 4)) {
+        const std::string saved_rel = t.cdrom_rel;
+        if (TrySilentDownloadMissing(saved_rel)) {
+            InvalidateDirCache(t.host);
+            t = Resolve(name, root);
+            if (t.host.empty()) t = Resolve("\\Device\\CdRom0\\" + saved_rel, 0);
+            exists = !t.host.empty() && fs::exists(t.host, ec);
+        }
+    }
+    const std::string& host = t.host;
     bool is_dir = exists && fs::is_directory(host, ec);
     bool want_dir = options & 1;
     uint32_t info = 1;  // FILE_OPENED

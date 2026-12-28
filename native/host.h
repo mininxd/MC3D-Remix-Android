@@ -89,6 +89,7 @@ struct VerifyStatusSnapshot {
 };
 void StartVerifyFiles();
 void CancelVerifyFiles();
+bool DownloadMissingGameFile(const std::string& rel_path);
 void SetVerifyScreenOpen(bool open);
 bool IsVerifyScreenOpen();
 VerifyStatusSnapshot GetVerifyStatus();

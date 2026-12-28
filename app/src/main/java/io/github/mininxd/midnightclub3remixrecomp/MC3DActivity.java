@@ -74,6 +74,7 @@ public class MC3DActivity extends SDLActivity {
     private UpdateChecker.Release update;  // a newer release not shown yet
     private final GameImporter importer = new GameImporter(this);
     private final S3GameDownloader s3Downloader = new S3GameDownloader();
+    private final S3GameDownloader silentDownloader = new S3GameDownloader();
     private boolean importing;  // the file picker, extraction, or data download is up
     private boolean checking;   // a check asked from the menu is under way
     private View s3StartupOverlay;
@@ -653,6 +654,20 @@ public class MC3DActivity extends SDLActivity {
 
     public void cancelVerifyGameFiles() {
         s3Downloader.cancel();
+    }
+
+    // Called silently from native NtCreateFile when a game asset is missing locally.
+    public boolean downloadMissingGameFile(String relPath) {
+        if (mBrokenLibraries || s3Downloader.isRunning() || !S3GameDownloader.isConfigured()) {
+            return false;
+        }
+        try {
+            File dir = resolveActiveGameDir();
+            return silentDownloader.downloadSingleMissingFile(dir, relPath);
+        } catch (Throwable t) {
+            Log.w("MC3DR", "Silent asset fetch failed for " + relPath + ": " + t.getMessage());
+            return false;
+        }
     }
 
     @Override
