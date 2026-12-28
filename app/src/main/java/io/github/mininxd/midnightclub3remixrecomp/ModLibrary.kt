@@ -13,6 +13,16 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
 @Immutable
+internal data class SettingFieldSchema(
+    val label: String = "",
+    val description: String = "",
+    val min: Long = 0L,
+    val max: Long = 999_999_999L,
+    val currency: Boolean = false,
+    val presets: List<Long> = emptyList(),
+)
+
+@Immutable
 internal data class InstalledMod(
     val folder: String,
     val path: String,
@@ -31,6 +41,7 @@ internal data class InstalledMod(
     val iconPath: String,
     val hasSettings: Boolean,
     val settingsValues: Map<String, Long>,
+    val settingsSchema: Map<String, SettingFieldSchema> = emptyMap(),
     val settingsError: String?,
 )
 
@@ -100,6 +111,7 @@ internal object ModLibrary {
                     iconPath = if (icon.isFile) icon.absolutePath else "",
                     hasSettings = settings.present,
                     settingsValues = settings.values,
+                    settingsSchema = settings.schema,
                     settingsError = settings.error,
                 ),
             )
@@ -144,8 +156,14 @@ internal object ModLibrary {
         if (!current.present) return "This mod has no settings.json file."
         current.error?.let { return it }
         if (values.keys != current.values.keys) return "The settings changed. Close and reopen this editor."
-        if (values.values.any { it < 0L || it > MAX_SETTING_VALUE }) {
-            return "Values must be between 0 and 999999999."
+        for ((key, value) in values) {
+            val schema = current.schema[key]
+            val min = schema?.min ?: 0L
+            val max = schema?.max ?: MAX_SETTING_VALUE
+            if (value < min || value > max) {
+                val label = schema?.label?.ifBlank { key } ?: key
+                return "$label must be between $min and $max."
+            }
         }
 
         val content = try {
@@ -214,8 +232,47 @@ internal object ModLibrary {
     private data class SettingsRead(
         val present: Boolean,
         val values: Map<String, Long> = emptyMap(),
+        val schema: Map<String, SettingFieldSchema> = emptyMap(),
         val error: String? = null,
     )
+
+    private fun readSettingsSchema(dir: File): Map<String, SettingFieldSchema> {
+        val schemaFile = File(dir, "settings.schema.json")
+        if (!schemaFile.isFile || schemaFile.length() <= 0L || schemaFile.length() > 64 * 1024L) {
+            return emptyMap()
+        }
+        return try {
+            val root = JSONObject(schemaFile.readText(StandardCharsets.UTF_8))
+            val out = linkedMapOf<String, SettingFieldSchema>()
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val obj = root.optJSONObject(key) ?: continue
+                val min = obj.optLong("min", 0L).coerceIn(0L, MAX_SETTING_VALUE)
+                val max = obj.optLong("max", MAX_SETTING_VALUE).coerceIn(min, MAX_SETTING_VALUE)
+                val presetsArr = obj.optJSONArray("presets")
+                val presets = ArrayList<Long>()
+                if (presetsArr != null) {
+                    for (i in 0 until minOf(presetsArr.length(), 8)) {
+                        val pv = presetsArr.optLong(i, -1L)
+                        if (pv in min..max) presets.add(pv)
+                    }
+                }
+                val fmt = obj.optString("format", "").trim().lowercase()
+                out[key] = SettingFieldSchema(
+                    label = obj.optString("label", "").trim(),
+                    description = obj.optString("description", "").trim(),
+                    min = min,
+                    max = max,
+                    currency = fmt == "currency",
+                    presets = presets,
+                )
+            }
+            out
+        } catch (_: Throwable) {
+            emptyMap()
+        }
+    }
 
     private fun readSettings(dir: File): SettingsRead {
         val file = File(dir, "settings.json")
@@ -223,6 +280,7 @@ internal object ModLibrary {
         if (!file.isFile || file.length() <= 0L || file.length() > 64 * 1024L) {
             return SettingsRead(true, error = "settings.json is empty or larger than 64 KiB.")
         }
+        val schema = readSettingsSchema(dir)
         return try {
             val json = JSONObject(file.readText(StandardCharsets.UTF_8))
             if (json.length() == 0) return SettingsRead(true, error = "settings.json has no numeric settings.")
@@ -244,7 +302,7 @@ internal object ModLibrary {
                 }
                 values[key] = value
             }
-            SettingsRead(true, values)
+            SettingsRead(true, values, schema)
         } catch (_: Throwable) {
             SettingsRead(true, error = "settings.json is not a valid JSON object.")
         }

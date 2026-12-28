@@ -30,7 +30,7 @@ class ModsActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            ModsTheme { _, _ ->
+            ModsAppearanceProvider { appearance, _ ->
                 val zipPicker = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.OpenDocument(),
                 ) { uri: Uri? ->
@@ -47,6 +47,7 @@ class ModsActivity : ComponentActivity() {
                 }
 
                 ModsMiuixScreen(
+                    uiStyle = appearance.uiStyle,
                     snapshot = library.value,
                     hasStorage = hasStorage.value,
                     isImporting = isImporting.value,

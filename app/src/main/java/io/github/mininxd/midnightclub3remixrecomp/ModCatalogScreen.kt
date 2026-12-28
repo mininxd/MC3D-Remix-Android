@@ -69,7 +69,7 @@ import top.yukonga.miuix.kmp.extra.SuperBottomSheet
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.icons.useful.Refresh
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import java.io.File
+import java.text.NumberFormat
 
 internal fun formatCategoryLabel(raw: String): String = when (raw.lowercase()) {
     "vehicle" -> "Vehicles"
@@ -89,19 +89,35 @@ internal fun formatCategoryBadge(category: String, subCategory: String): String 
     else -> ""
 }
 
+internal class LibraryState(
+    val remoteMods: List<S3GameDownloader.RemoteMod>,
+    val hasListing: Boolean,
+    val loading: Boolean,
+    val error: String?,
+    val query: String,
+    val selectedCategory: String,
+    val selectedSubCategory: String,
+    val categories: List<String>,
+    val subCategories: List<String>,
+    val filteredMods: List<S3GameDownloader.RemoteMod>,
+    val manifests: Map<String, S3GameDownloader.ModManifest>,
+    val iconPaths: Map<String, String>,
+    val onQueryChange: (String) -> Unit,
+    val onSelectCategory: (String) -> Unit,
+    val onSelectSubCategory: (String) -> Unit,
+    val onRefresh: () -> Unit,
+    val matchInstalled: (S3GameDownloader.RemoteMod) -> InstalledMod?,
+    val startDownload: (S3GameDownloader.RemoteMod) -> Unit,
+)
+
 @Composable
-internal fun ModCatalogScreen(
-    listState: androidx.compose.foundation.lazy.LazyListState,
+internal fun rememberLibraryState(
     installedMods: List<InstalledMod>,
-    modifier: Modifier,
-    contentPadding: PaddingValues,
-    scrollBehavior: ScrollBehavior,
     hasStorage: Boolean,
     isImporting: Boolean,
     onGrantStorage: () -> Unit,
     onInstalled: (String) -> Unit,
-    onRequestRemove: (InstalledMod) -> Unit,
-) {
+): LibraryState {
     val context = LocalContext.current
     val appContext = remember(context) { context.applicationContext }
     val client = remember { S3GameDownloader() }
@@ -113,7 +129,6 @@ internal fun ModCatalogScreen(
     var hasListing by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
-    var selectedFolder by remember { mutableStateOf<String?>(null) }
 
     var query by rememberSaveable { mutableStateOf("") }
     var selectedCategory by rememberSaveable { mutableStateOf("") }
@@ -247,12 +262,12 @@ internal fun ModCatalogScreen(
         }
     }
 
-    val categories = remember(remoteMods, manifests.toMap()) {
-        val discovered = remoteMods
-            .mapNotNull { manifests[it.folder]?.category?.takeIf { c -> c.isNotBlank() } }
+    val manifestMap = manifests.toMap()
+    val categories = remember(remoteMods, manifestMap) {
+        remoteMods
+            .mapNotNull { manifestMap[it.folder]?.category?.takeIf { c -> c.isNotBlank() } }
             .distinct()
             .sortedWith(compareBy<String> { if (it == "vehicle") 0 else if (it == "others") 2 else 1 }.thenBy { it })
-        discovered
     }
 
     LaunchedEffect(categories) {
@@ -262,11 +277,11 @@ internal fun ModCatalogScreen(
         }
     }
 
-    val subCategories = remember(remoteMods, manifests.toMap(), selectedCategory) {
+    val subCategories = remember(remoteMods, manifestMap, selectedCategory) {
         if (selectedCategory.isEmpty()) emptyList()
         else remoteMods
             .mapNotNull { mod ->
-                val m = manifests[mod.folder]
+                val m = manifestMap[mod.folder]
                 if (m?.category == selectedCategory) m.subCategory.takeIf { it.isNotBlank() } else null
             }
             .distinct()
@@ -279,10 +294,10 @@ internal fun ModCatalogScreen(
         }
     }
 
-    val filteredMods = remember(remoteMods, manifests.toMap(), query, selectedCategory, selectedSubCategory) {
+    val filteredMods = remember(remoteMods, manifestMap, query, selectedCategory, selectedSubCategory) {
         val term = query.trim()
         remoteMods.filter { mod ->
-            val m = manifests[mod.folder]
+            val m = manifestMap[mod.folder]
             val matchesCat = selectedCategory.isEmpty() || m?.category == selectedCategory
             val matchesSub = selectedSubCategory.isEmpty() || m?.subCategory == selectedSubCategory
             val matchesQuery = term.isEmpty() ||
@@ -312,10 +327,50 @@ internal fun ModCatalogScreen(
         )
     }
 
+    return LibraryState(
+        remoteMods = remoteMods,
+        hasListing = hasListing,
+        loading = loading,
+        error = error,
+        query = query,
+        selectedCategory = selectedCategory,
+        selectedSubCategory = selectedSubCategory,
+        categories = categories,
+        subCategories = subCategories,
+        filteredMods = filteredMods,
+        manifests = manifestMap,
+        iconPaths = iconPaths.toMap(),
+        onQueryChange = { query = it },
+        onSelectCategory = {
+            selectedCategory = it
+            selectedSubCategory = ""
+        },
+        onSelectSubCategory = { selectedSubCategory = it },
+        onRefresh = { loading = true },
+        matchInstalled = ::matchInstalled,
+        startDownload = ::startDownload,
+    )
+}
+
+@Composable
+internal fun ModCatalogScreen(
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    installedMods: List<InstalledMod>,
+    modifier: Modifier,
+    contentPadding: PaddingValues,
+    scrollBehavior: ScrollBehavior,
+    hasStorage: Boolean,
+    isImporting: Boolean,
+    onGrantStorage: () -> Unit,
+    onInstalled: (String) -> Unit,
+) {
+    val lib = rememberLibraryState(installedMods, hasStorage, isImporting, onGrantStorage, onInstalled)
+    var selectedFolder by remember { mutableStateOf<String?>(null) }
+
     PullToRefresh(
         modifier = modifier,
-        isRefreshing = loading,
-        onRefresh = { loading = true },
+        isRefreshing = lib.loading,
+        onRefresh = lib.onRefresh,
         contentPadding = PaddingValues(top = contentPadding.calculateTopPadding() + ModsRefreshInset),
         topAppBarScrollBehavior = scrollBehavior,
     ) {
@@ -334,37 +389,36 @@ internal fun ModCatalogScreen(
                 item(key = "storage_perm") { StoragePermissionCard(onGrantStorage) }
             }
 
-            if (remoteMods.size >= 2 || query.isNotEmpty()) {
+            if (lib.remoteMods.size >= 2 || lib.query.isNotEmpty()) {
                 item(key = "search") {
-                    ModSearchBar(query, "Search library mods") { query = it }
+                    ModSearchBar(lib.query, "Search library mods", lib.onQueryChange)
                 }
             }
 
-            if (categories.size >= 2) {
+            if (lib.categories.size >= 2) {
                 item(key = "categories") {
-                    val tabs = listOf("All") + categories.map(::formatCategoryLabel)
-                    val idx = if (selectedCategory.isEmpty()) 0 else (categories.indexOf(selectedCategory) + 1).coerceAtLeast(0)
+                    val tabs = listOf("All") + lib.categories.map(::formatCategoryLabel)
+                    val idx = if (lib.selectedCategory.isEmpty()) 0 else (lib.categories.indexOf(lib.selectedCategory) + 1).coerceAtLeast(0)
                     TabRowWithContour(
                         tabs = tabs,
                         selectedTabIndex = idx,
                         onTabSelected = { newIdx ->
-                            selectedCategory = if (newIdx == 0) "" else categories[newIdx - 1]
-                            selectedSubCategory = ""
+                            lib.onSelectCategory(if (newIdx == 0) "" else lib.categories[newIdx - 1])
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
             }
 
-            if (subCategories.size >= 2) {
+            if (lib.subCategories.size >= 2) {
                 item(key = "sub_categories") {
-                    val tabs = listOf("All") + subCategories.map(::formatCategoryLabel)
-                    val idx = if (selectedSubCategory.isEmpty()) 0 else (subCategories.indexOf(selectedSubCategory) + 1).coerceAtLeast(0)
+                    val tabs = listOf("All") + lib.subCategories.map(::formatCategoryLabel)
+                    val idx = if (lib.selectedSubCategory.isEmpty()) 0 else (lib.subCategories.indexOf(lib.selectedSubCategory) + 1).coerceAtLeast(0)
                     TabRowWithContour(
                         tabs = tabs,
                         selectedTabIndex = idx,
                         onTabSelected = { newIdx ->
-                            selectedSubCategory = if (newIdx == 0) "" else subCategories[newIdx - 1]
+                            lib.onSelectSubCategory(if (newIdx == 0) "" else lib.subCategories[newIdx - 1])
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -375,41 +429,41 @@ internal fun ModCatalogScreen(
                 Row(modifier = Modifier.heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
                     SmallTitle(
                         text = when {
-                            loading && remoteMods.isEmpty() -> "Loading Library…"
-                            error != null && remoteMods.isEmpty() && !hasListing -> "Library unavailable"
-                            else -> "Available mods (${filteredMods.size})"
+                            lib.loading && lib.remoteMods.isEmpty() -> "Loading Library…"
+                            lib.error != null && lib.remoteMods.isEmpty() && !lib.hasListing -> "Library unavailable"
+                            else -> "Available mods (${lib.filteredMods.size})"
                         },
                         modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
                         insideMargin = PaddingValues(horizontal = 12.dp),
                     )
-                    if (!loading) {
-                        IconButton(onClick = { loading = true }, modifier = Modifier.size(44.dp)) {
+                    if (!lib.loading) {
+                        IconButton(onClick = lib.onRefresh, modifier = Modifier.size(44.dp)) {
                             Icon(MiuixIcons.Useful.Refresh, "Refresh Library", tint = MiuixTheme.colorScheme.onSurface)
                         }
                     }
                 }
             }
 
-            if (error != null) {
+            if (lib.error != null) {
                 item(key = "error") {
                     Card(modifier = Modifier.fillMaxWidth()) {
                         BasicComponent(
                             title = "Couldn’t refresh Library",
-                            summary = error,
+                            summary = lib.error,
                             bottomAction = {
-                                TextButton("Retry", onClick = { loading = true }, minHeight = 44.dp)
+                                TextButton("Retry", onClick = lib.onRefresh, minHeight = 44.dp)
                             },
                         )
                     }
                 }
             }
 
-            if (!loading && filteredMods.isEmpty() && (error == null || hasListing)) {
+            if (!lib.loading && lib.filteredMods.isEmpty() && (lib.error == null || lib.hasListing)) {
                 item(key = "empty") {
                     Card(modifier = Modifier.fillMaxWidth()) {
                         BasicComponent(
-                            title = if (remoteMods.isEmpty()) "No mods available yet" else "No matching mods",
-                            summary = if (remoteMods.isEmpty()) {
+                            title = if (lib.remoteMods.isEmpty()) "No mods available yet" else "No matching mods",
+                            summary = if (lib.remoteMods.isEmpty()) {
                                 "You can still import a ZIP from the Installed tab."
                             } else {
                                 "Try a different filter or clear the search."
@@ -419,37 +473,33 @@ internal fun ModCatalogScreen(
                 }
             }
 
-            items(filteredMods, key = { it.folder }) { mod ->
+            items(lib.filteredMods, key = { it.folder }) { mod ->
                 LibraryModRow(
                     remote = mod,
-                    manifest = manifests[mod.folder],
-                    iconPath = iconPaths[mod.folder].orEmpty(),
-                    installedMod = matchInstalled(mod),
+                    manifest = lib.manifests[mod.folder],
+                    iconPath = lib.iconPaths[mod.folder].orEmpty(),
+                    installedMod = lib.matchInstalled(mod),
                     downloadState = LibraryDownloadManager.states[mod.folder],
                     onOpenDetails = { selectedFolder = mod.folder },
-                    onDownload = { startDownload(mod) },
+                    onDownload = { lib.startDownload(mod) },
                     onCancel = { LibraryDownloadManager.cancel(mod.folder) },
                 )
             }
         }
     }
 
-    val detailsMod = selectedFolder?.let { folder -> remoteMods.find { it.folder == folder } }
+    val detailsMod = selectedFolder?.let { folder -> lib.remoteMods.find { it.folder == folder } }
     if (detailsMod != null) {
         key(detailsMod.folder) {
             LibraryDetailsSheet(
                 remote = detailsMod,
-                manifest = manifests[detailsMod.folder],
-                iconPath = iconPaths[detailsMod.folder].orEmpty(),
-                installedMod = matchInstalled(detailsMod),
+                manifest = lib.manifests[detailsMod.folder],
+                iconPath = lib.iconPaths[detailsMod.folder].orEmpty(),
+                installedMod = lib.matchInstalled(detailsMod),
                 downloadState = LibraryDownloadManager.states[detailsMod.folder],
                 hasStorage = hasStorage,
-                onDownload = { startDownload(detailsMod) },
+                onDownload = { lib.startDownload(detailsMod) },
                 onCancel = { LibraryDownloadManager.cancel(detailsMod.folder) },
-                onRemove = { installed ->
-                    selectedFolder = null
-                    onRequestRemove(installed)
-                },
                 onDismiss = { selectedFolder = null },
             )
         }
@@ -644,16 +694,13 @@ private fun LibraryDetailsSheet(
     hasStorage: Boolean,
     onDownload: () -> Unit,
     onCancel: () -> Unit,
-    onRemove: (InstalledMod) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val show = remember { mutableStateOf(true) }
     var showTechnical by remember(remote.folder) { mutableStateOf(false) }
-    var showRawJson by remember(remote.folder) { mutableStateOf(false) }
 
     val context = LocalContext.current
     val isDark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
-    val destructiveBg = if (isDark) DestructiveTintDark else DestructiveTintLight
     val destructiveFg = if (isDark) DestructiveTextDark else DestructiveRed
 
     val title = manifest?.name?.ifBlank { remote.folder } ?: remote.folder
@@ -800,23 +847,19 @@ private fun LibraryDetailsSheet(
                                 }
                                 installedMod != null -> {
                                     TextButton(
-                                        text = "Remove",
-                                        onClick = {
-                                            show.value = false
-                                            onRemove(installedMod)
-                                        },
-                                        modifier = Modifier.weight(1f),
-                                        colors = ButtonDefaults.textButtonColors(
-                                            color = destructiveBg,
-                                            textColor = destructiveFg,
-                                        ),
-                                        minHeight = 48.dp,
-                                    )
-                                    TextButton(
                                         text = "Reinstall",
                                         onClick = onDownload,
                                         modifier = Modifier.weight(1f),
                                         colors = ButtonDefaults.textButtonColorsPrimary(),
+                                        minHeight = 48.dp,
+                                    )
+                                    TextButton(
+                                        text = "Close",
+                                        onClick = {
+                                            show.value = false
+                                            onDismiss()
+                                        },
+                                        modifier = Modifier.weight(1f),
                                         minHeight = 48.dp,
                                     )
                                 }
@@ -921,27 +964,15 @@ private fun LibraryDetailsSheet(
 
                 if (manifest != null) {
                     item(key = "meta_header") {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            SmallTitle(
-                                text = "METADATA.JSON",
-                                modifier = Modifier.weight(1f),
-                                insideMargin = PaddingValues(horizontal = 8.dp),
-                            )
-                            TextButton(
-                                text = if (showRawJson) "Formatted" else "Raw",
-                                onClick = { showRawJson = !showRawJson },
-                                minHeight = 36.dp,
-                                insideMargin = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            )
-                        }
+                        SmallTitle(
+                            text = "METADATA.JSON",
+                            insideMargin = PaddingValues(horizontal = 12.dp),
+                        )
                     }
                     item(key = "meta_body") {
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Text(
-                                text = if (showRawJson) manifest.rawJson else prettyMetadata(manifest.rawJson),
+                                text = prettyMetadata(manifest.rawJson),
                                 modifier = Modifier.fillMaxWidth().padding(16.dp),
                                 color = MiuixTheme.colorScheme.onSurface,
                                 fontSize = 12.sp,
@@ -960,7 +991,7 @@ private fun LibraryDetailsSheet(
     }
 }
 
-private fun prettyMetadata(raw: String): String {
+internal fun prettyMetadata(raw: String): String {
     return try {
         JSONObject(raw).toString(2)
     } catch (_: Throwable) {
