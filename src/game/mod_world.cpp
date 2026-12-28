@@ -27,9 +27,6 @@
 #include "cpu/x86_context.h"
 #include "d3d/gpu_frame.h"
 #include "game/aspect_fix.h"
-#ifndef MC3DR_MOD_HOST_TEST
-#include "game/cheats_hook.h"
-#endif
 #include "game/d3d_guest_sync.h"
 #include "game/guest_mem_safe.h"
 #include "game/mod_log.h"
@@ -1289,6 +1286,7 @@ bool DrawObjParts(const std::vector<CarPart>& parts) {
                      gpu::kRsDiffuseMaterialSource,gpu::kRsAmbientMaterialSource,gpu::kRsSpecularMaterialSource,
                      gpu::kRsEmissiveMaterialSource,gpu::kRsPsTextureModes,gpu::kRsZBias}) s.rs[key] = 0;
     s.rs[gpu::kRsLighting] = s.rs[gpu::kRsNormalizeNormals] = s.rs[gpu::kRsZEnable] = s.rs[gpu::kRsCullMode] = 1;
+    s.rs[gpu::kRsSpecularEnable] = s.rs[gpu::kRsLocalViewer] = 1;
     s.rs[gpu::kRsFillMode] = s.rs[gpu::kRsBackFillMode] = 3;
     s.rs[gpu::kRsAmbient] = 0xff808080;
     s.simple[gpu::kMBlendEnable>>2] = s.simple[gpu::kMAlphaTestEnable>>2] = 0;
@@ -1300,16 +1298,14 @@ bool DrawObjParts(const std::vector<CarPart>& parts) {
     s.simple[gpu::kMColorWriteEnable>>2] = 0x00010101;
     s.light_enable = 1;
     auto& light = s.lights[0]; light = {}; light[0] = 3;
-    for (int j = 1; j <= 4; ++j) light[j] = FloatBits(0.85f);
+    for (int j = 1; j <= 4; ++j) light[j] = FloatBits(1.00f);   // Diffuse
+    for (int j = 5; j <= 8; ++j) light[j] = FloatBits(1.00f);   // Specular
+    for (int j = 9; j <= 11; ++j) light[j] = FloatBits(0.55f);  // Ambient
+    light[12] = FloatBits(1.0f);
     light[16] = FloatBits(-0.42f); light[17] = FloatBits(-0.76f); light[18] = FloatBits(0.49f);
     for (size_t i = 0; i < draws.size(); ++i) {
         const auto& part = parts[i];
         const bool is_emissive_detail = (part.emission >= 0.0f);
-#ifndef MC3DR_MOD_HOST_TEST
-        const cheats::BloomDrawFlagsScope bloom_scope(
-            (cheats::CurrentBloomDrawFlags() & ~cheats::kBloomFlagCarBody) |
-            (is_emissive_detail ? 0u : cheats::kBloomFlagCarBody));
-#endif
         auto& matrix = s.transforms[256];
         matrix = {}; matrix[15] = 1;
         for (int row = 0; row < 4; ++row) std::copy_n(part.matrix.data()+row*3,3,matrix.data()+row*4);
@@ -1588,12 +1584,6 @@ static bool RenderMeshes(X86Context& ctx, uint8_t* base, const std::vector<CarPa
                 m.power,
             };
             gpu::MarkStateDirty(gpu::kDirtyLighting);
-#ifndef MC3DR_MOD_HOST_TEST
-            const cheats::BloomDrawFlagsScope bloom_scope(
-                car ? ((cheats::CurrentBloomDrawFlags() & ~cheats::kBloomFlagCarBody) |
-                       (is_emissive_detail ? 0u : cheats::kBloomFlagCarBody))
-                    : cheats::CurrentBloomDrawFlags());
-#endif
 
             // modModel::Draw(shader_container, unk0, bucket=b, arg4=0, lod=0) (__thiscall ret 0x14)
             ctx.ecx = model_va;

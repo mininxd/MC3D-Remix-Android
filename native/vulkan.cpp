@@ -39,7 +39,6 @@
 #include "common/options.h"
 #include "core/log.h"
 #include "d3d/gpu_frame.h"
-#include "game/cheats_hook.h"
 #include "game/guest_mem_safe.h"
 #include "game/city_detail.h"
 #include "game/object_logger.h"
@@ -556,35 +555,10 @@ O vs(uint id : SV_VertexID) {
 float psmain(O i) : SV_Depth { return img.SampleLevel(ps, i.uv, 0); }
 )";
 
-const char* kCarMaskPsHlsl = R"(
-float4 main() : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }
-)";
-
-const char* kCarMaskCopyHlsl = R"(
-cbuffer B : register(b1) { float4 uvrect; float4 opts; };
-Texture2D srctex : register(t0);
-Texture2D masktex : register(t1);
-SamplerState ls : register(s0);
-SamplerState ps : register(s1);
-struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
-O vs(uint id : SV_VertexID) {
-    O o;
-    float2 t = float2((id << 1) & 2, id & 2);
-    o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
-    o.uv = uvrect.xy + t * uvrect.zw;
-    return o;
-}
-float4 psmain(O i) : SV_Target {
-    float m = masktex.SampleLevel(ps, i.uv, 0).r;
-    return (m > 0.01) ? float4(0.0, 0.0, 0.0, 0.0) : srctex.SampleLevel(ls, i.uv, 0);
-}
-)";
-
 const char* kPostPrepare1xHlsl = R"(
 cbuffer B : register(b1) { float4 uvrect; float4 opts; };
 Texture2D img : register(t0);
 Texture2D<float> ztex : register(t1);
-Texture2D carmask : register(t2);
 SamplerState ls : register(s0);
 SamplerState ps : register(s1);
 struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
@@ -598,8 +572,7 @@ O vs(uint id : SV_VertexID) {
 float4 psmain(O i) : SV_Target {
     float3 c = img.SampleLevel(ls, i.uv, 0).rgb;
     float z = ztex.SampleLevel(ps, i.uv, 0);
-    float m = carmask.SampleLevel(ls, i.uv, 0).r;
-    return float4(m > 0.01 ? float3(0.0, 0.0, 0.0) : c, z);
+    return float4(c, z);
 }
 )";
 
@@ -607,7 +580,6 @@ const char* kPostPrepareMsaaHlsl = R"(
 cbuffer B : register(b1) { float4 uvrect; float4 opts; };
 Texture2D img : register(t0);
 Texture2DMS<float> ztex : register(t1);
-Texture2D carmask : register(t2);
 SamplerState ls : register(s0);
 struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
 O vs(uint id : SV_VertexID) {
@@ -621,8 +593,7 @@ float4 psmain(O i) : SV_Target {
     float3 c = img.SampleLevel(ls, i.uv, 0).rgb;
     int2 px = int2(clamp(i.uv * opts.xy, float2(0.0, 0.0), opts.xy - 1.0));
     float z = ztex.Load(px, 0);
-    float m = carmask.SampleLevel(ls, i.uv, 0).r;
-    return float4(m > 0.01 ? float3(0.0, 0.0, 0.0) : c, z);
+    return float4(c, z);
 }
 )";
 
@@ -674,9 +645,7 @@ float4 psmain(O i) : SV_Target {
         float lum = Luma(sp.rgb);
         float sky_mask = smoothstep(0.955, 0.997, sp.a);
         // Keep normally lit foreground surfaces out of the light shafts; bright emitters still qualify.
-        // Foreground pixels only contribute when they are genuinely HDR-bright.
-        // A low luma cutoff makes ordinary white paint look emissive.
-        float emissive = sky_mask * max(lum - 0.20, 0.0) + max(lum - 1.05, 0.0) * 0.55;
+        float emissive = sky_mask * max(lum - 0.20, 0.0) + max(lum - 0.82, 0.0) * 0.55;
         shafts += sp.rgb * emissive * decay;
         decay *= VOL_DECAY;
         suv += delta;
@@ -688,8 +657,7 @@ float4 psmain(O i) : SV_Target {
     float3 b1 = half_a.SampleLevel(ls, uv + float2( off.x, -off.y), 0).rgb;
     float3 b2 = half_a.SampleLevel(ls, uv + float2(-off.x,  off.y), 0).rgb;
     float3 b3 = half_a.SampleLevel(ls, uv + float2( off.x,  off.y), 0).rgb;
-    // Keep normalized car paint out of the broad haze bloom; emissive HDR lights remain.
-    float3 bloom_src = max((b0 + b1 + b2 + b3) * 0.25 - 1.05, 0.0);
+    float3 bloom_src = max((b0 + b1 + b2 + b3) * 0.25 - 0.70, 0.0);
     float lin_d = 1.0 / max(1.0 - cur.a, 0.0005);
     float haze_w = smoothstep(8.0, 65.0, lin_d) * 0.24 * opts.z;
 
@@ -702,7 +670,6 @@ float4 psmain(O i) : SV_Target {
 const char* kVolCompositeHlsl = R"(
 cbuffer B : register(b1) { float4 uvrect; float4 opts; };
 Texture2D voltex : register(t0);
-Texture2D carmask : register(t1);
 SamplerState ls : register(s0);
 struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
 O vs(uint id : SV_VertexID) {
@@ -718,8 +685,7 @@ float4 psmain(O i) : SV_Target {
              + voltex.SampleLevel(ls, i.uv + float2( d.x, -d.y), 0).rgb
              + voltex.SampleLevel(ls, i.uv + float2(-d.x,  d.y), 0).rgb
              + voltex.SampleLevel(ls, i.uv + float2( d.x,  d.y), 0).rgb;
-    float m = carmask.SampleLevel(ls, i.uv, 0).r;
-    return float4(c * 0.25 * (1.0 - smoothstep(0.05, 0.5, m)), 1.0);
+    return float4(c * 0.25, 1.0);
 }
 )";
 
@@ -2947,10 +2913,6 @@ private:
     void SavePsoKeys(bool sync = false);
     bool EnsurePostFxTargets(uint32_t w, uint32_t h);
     void ApplyScenePostFx();
-    bool EnsureCarMaskTargets(uint32_t w, uint32_t h, bool use_msaa, VkSampleCountFlagBits samples);
-    VkPipeline EnsureCarMaskPipeline(const PsoKey& k, VkShaderModule vs);
-    void BuildCarMask();
-    VkImageView MaskBloomSource(VkImageView src_view);
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
@@ -3222,33 +3184,6 @@ private:
     uint32_t scene_zfunc_ = 0x203u;
     Image fx_half_a_;
     Image fx_vol_;
-    struct CarMaskDraw {
-        VkPipeline pipe = VK_NULL_HANDLE;
-        VkDescriptorSet set = VK_NULL_HANDLE;
-        VkDeviceSize vc_off = 0, dc_off = 0;
-        float vp_w = 0, vp_h = 0;
-        int32_t sc_x0 = 0, sc_y0 = 0, sc_x1 = 0, sc_y1 = 0;
-        uint32_t vb_count = 0;
-        VkBuffer vbufs[16] = {};
-        VkDeviceSize voffs[16] = {};
-        VkBuffer ib = VK_NULL_HANDLE;
-        VkDeviceSize ib_off = 0;
-        VkIndexType itype = VK_INDEX_TYPE_UINT16;
-        uint32_t index_count = 0;
-        uint32_t draw_count = 0;
-        int32_t base_vertex = 0;
-    };
-    Image car_mask_;
-    Image car_mask_msaa_;
-    Image bloom_masked_rt_;
-    VkFormat car_mask_fmt_ = VK_FORMAT_R8_UNORM;
-    bool car_mask_fmt_checked_ = false;
-    VkShaderModule car_mask_ps_ = VK_NULL_HANDLE;
-    uint64_t car_mask_ps_hash_ = 0;
-    std::vector<CarMaskDraw> car_mask_draws_;
-    bool car_mask_built_ = false;
-    Target* car_mask_rt_ = nullptr;
-    Target* car_mask_ds_ = nullptr;
     uint32_t guest_w_ = 640, guest_h_ = 480;
     float scale_ = 1.0f;
     Assembled asm_;
@@ -4441,11 +4376,7 @@ void VulkanBackend::Submit(bool wait, bool present) {
     }
     f.value = signal;
     if (wait) {
-        if (!present) {
-            vk_perf::RecordMidSubmit();
-            car_mask_draws_.clear();
-            car_mask_built_ = false;
-        }
+        if (!present) vk_perf::RecordMidSubmit();
         ResetFrame(f);
         vkResetCommandPool(dev_, f.pool, 0);
         Begin();
@@ -6736,13 +6667,6 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     }
     if (!BindStageTextures(s, stages) || (!draw_rt_ && !draw_ds_)) return;
     if (!game::Opt().bloom && GlowComposite(s, stages)) return;
-    // mcFbGlow::RenderBloom() Pass 0 extracts bloom from the full-size BackBuffer
-    // into half-res WorkArea1. Swap in a copy with car body pixels zeroed so white
-    // car paint cannot bloom in either m_useFbAlpha=0 or m_useFbAlpha=1 presets.
-    if (game::cheats::IsInBloomPass() && game::Opt().bloom && draw_rt_ && draw_rt_->gw < guest_w_ &&
-        stages.rt[0] && stages.gw[0] >= guest_w_ && !car_mask_draws_.empty() && scene_rt_ && scene_ds_) {
-        stages.view[0] = MaskBloomSource(stages.view[0]);
-    }
     if (game::Opt().volumetric > 0u && !scene_postfx_done_ && scene_rt_ &&
         rt == scene_rt_ && scene_3d_draws_ >= 8u) {
         const bool has_rt_stage = stages.rt[0] || stages.rt[1] || stages.rt[2] || stages.rt[3];
@@ -6796,8 +6720,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     const bool batch_trilist = (a.topology == Topology::Triangles) && !a.index_count && (a.buffer_count == 1u) &&
                                !a.strip && a.draw_count >= 3u && a.draw_count <= 96u && (a.draw_count % 3u) == 0u &&
                                (a.buffers[0].src != nullptr) && (a.buffers[0].stride > 0u && a.buffers[0].stride <= 64u);
-    const bool is_car_body = game::cheats::IsCarBodyBloomPass();
-    const bool can_batch = !is_car_body && (batch_4strip || batch_trilist);
+    const bool can_batch = batch_4strip || batch_trilist;
 
     // Fullscreen city-map sprite quads: bake the fixed-function world transform into the vertices so markers with
     // different world transforms can share one transform-constant block and batch into a single draw. Unlit,
@@ -7075,47 +6998,6 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         vkCmdDraw(Cb(), a.draw_count, 1, 0, 0);
         ++frame_draws_;
         frame_verts_ += a.draw_count;
-    }
-    if (is_car_body && !car_mask_built_ && car_mask_draws_.size() < 128u &&
-        (game::Opt().bloom || game::Opt().volumetric > 0u) &&
-        !a.pretransformed && draw_rt_ && draw_ds_ &&
-        draw_rt_->gw >= guest_w_ && draw_rt_->gh >= guest_h_ &&
-        draw_rt_->w == draw_ds_->w && draw_rt_->h == draw_ds_->h &&
-        s.rs[kRsZEnable] != 0) {
-        if (car_mask_rt_ != draw_rt_ || car_mask_ds_ != draw_ds_) {
-            car_mask_draws_.clear();
-            car_mask_rt_ = draw_rt_;
-            car_mask_ds_ = draw_ds_;
-        }
-        VkPipeline mpipe = EnsureCarMaskPipeline(k, sh.vs);
-        if (mpipe) {
-            CarMaskDraw md{};
-            md.pipe = mpipe;
-            md.set = set;
-            md.vc_off = vc.off;
-            md.dc_off = dc.off;
-            md.vp_w = W;
-            md.vp_h = H;
-            md.sc_x0 = sc_x0;
-            md.sc_y0 = sc_y0;
-            md.sc_x1 = sc_x1;
-            md.sc_y1 = sc_y1;
-            md.vb_count = a.buffer_count;
-            for (uint32_t i = 0; i < a.buffer_count; ++i) {
-                md.vbufs[i] = vbufs[i];
-                md.voffs[i] = voffs[i];
-            }
-            if (a.index_count) {
-                md.ib = ib.buf;
-                md.ib_off = ib.off;
-                md.itype = a.index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-                md.index_count = a.index_count;
-                md.base_vertex = a.base_vertex;
-            } else {
-                md.draw_count = a.draw_count;
-            }
-            car_mask_draws_.push_back(md);
-        }
     }
 }
 
@@ -7670,128 +7552,6 @@ bool VulkanBackend::EnsurePostFxTargets(uint32_t w, uint32_t h) {
     return true;
 }
 
-bool VulkanBackend::EnsureCarMaskTargets(uint32_t w, uint32_t h, bool use_msaa, VkSampleCountFlagBits samples) {
-    if (!car_mask_fmt_checked_) {
-        car_mask_fmt_checked_ = true;
-        VkFormatProperties fp{};
-        vkGetPhysicalDeviceFormatProperties(pd_, VK_FORMAT_R8_UNORM, &fp);
-        constexpr VkFormatFeatureFlags kNeed =
-            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-        car_mask_fmt_ = ((fp.optimalTilingFeatures & kNeed) == kNeed) ? VK_FORMAT_R8_UNORM : color_fmt_;
-    }
-    const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (!car_mask_ || car_mask_.w != w || car_mask_.h != h || car_mask_.fmt != car_mask_fmt_) {
-        Retire(car_mask_);
-        if (!CreateImage(car_mask_, car_mask_fmt_, w, h, 1, 1, 1, usage, VK_IMAGE_VIEW_TYPE_2D)) return false;
-    }
-    if (use_msaa) {
-        if (!car_mask_msaa_ || car_mask_msaa_.w != w || car_mask_msaa_.h != h ||
-            car_mask_msaa_.fmt != car_mask_fmt_ || car_mask_msaa_.samples != samples) {
-            Retire(car_mask_msaa_);
-            if (!CreateImage(car_mask_msaa_, car_mask_fmt_, w, h, 1, 1, 1,
-                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_VIEW_TYPE_2D, false, samples))
-                return false;
-        }
-    } else if (car_mask_msaa_) {
-        Retire(car_mask_msaa_);
-    }
-    return true;
-}
-
-VkPipeline VulkanBackend::EnsureCarMaskPipeline(const PsoKey& k, VkShaderModule vs) {
-    if (!car_mask_fmt_checked_) {
-        car_mask_fmt_checked_ = true;
-        VkFormatProperties fp{};
-        vkGetPhysicalDeviceFormatProperties(pd_, VK_FORMAT_R8_UNORM, &fp);
-        constexpr VkFormatFeatureFlags kNeed =
-            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-        car_mask_fmt_ = ((fp.optimalTilingFeatures & kNeed) == kNeed) ? VK_FORMAT_R8_UNORM : color_fmt_;
-    }
-    if (!car_mask_ps_) {
-        car_mask_ps_ = Module(kCarMaskPsHlsl, "main", vkshader::Stage::Pixel, car_mask_ps_hash_);
-        if (!car_mask_ps_) return VK_NULL_HANDLE;
-    }
-    PsoKey mk = k;
-    mk.ps = car_mask_ps_hash_;
-    mk.rtfmt = uint32_t(car_mask_fmt_);
-    mk.has_rt = 1;
-    mk.has_ds = 1;
-    mk.blend = 0;
-    mk.wmask = (car_mask_fmt_ == VK_FORMAT_R8_UNORM) ? 0x1u : 0xFu;
-    mk.zen = 1;
-    mk.zwrite = 0;
-    mk.zfunc = 0x202u;  // D3DCMP_EQUAL against scene_ds_
-    mk.sten = 0;
-    return EnsurePipeline(mk, vs, car_mask_ps_, false);
-}
-
-void VulkanBackend::BuildCarMask() {
-    if (car_mask_built_ || car_mask_draws_.empty() || !scene_rt_ || !scene_ds_) return;
-    if (car_mask_rt_ != scene_rt_ || car_mask_ds_ != scene_ds_) return;
-    Image* ds_att = (msaa_samples_ > VK_SAMPLE_COUNT_1_BIT && scene_ds_->msaa) ? &scene_ds_->msaa : &scene_ds_->img;
-    const bool use_msaa = (ds_att->samples > VK_SAMPLE_COUNT_1_BIT);
-    if (!EnsureCarMaskTargets(scene_rt_->w, scene_rt_->h, use_msaa, ds_att->samples)) return;
-    Image* mask_att = use_msaa ? &car_mask_msaa_ : &car_mask_;
-    Image* mask_res = use_msaa ? &car_mask_ : nullptr;
-    EndRender();
-    const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    BeginRenderClear(mask_att, ds_att, true, zero, false, 1.0f, false, 0u, mask_res);
-    for (const CarMaskDraw& d : car_mask_draws_) {
-        BindPipeline(d.pipe);
-        BindSet(d.set, d.vc_off, d.dc_off);
-        SetViewport(0, 0, d.vp_w, d.vp_h);
-        SetScissor(d.sc_x0, d.sc_y0, d.sc_x1, d.sc_y1);
-        if (d.vb_count) {
-            cmd_vb_count_ = 0;
-            vkCmdBindVertexBuffers(Cb(), 0, d.vb_count, d.vbufs, d.voffs);
-        }
-        if (d.index_count) {
-            cmd_ib_ = VK_NULL_HANDLE;
-            vkCmdBindIndexBuffer(Cb(), d.ib, d.ib_off, d.itype);
-            vkCmdDrawIndexed(Cb(), d.index_count, 1, 0, d.base_vertex, 0);
-        } else {
-            vkCmdDraw(Cb(), d.draw_count, 1, 0, 0);
-        }
-    }
-    EndRender();
-    Transition(car_mask_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    car_mask_built_ = true;
-}
-
-VkImageView VulkanBackend::MaskBloomSource(VkImageView src_view) {
-    BuildCarMask();
-    if (!car_mask_built_ || !car_mask_.view || !scene_rt_) return src_view;
-    const uint32_t w = scene_rt_->w;
-    const uint32_t h = scene_rt_->h;
-    const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (!bloom_masked_rt_ || bloom_masked_rt_.w != w || bloom_masked_rt_.h != h ||
-        bloom_masked_rt_.fmt != scene_rt_->img.fmt) {
-        Retire(bloom_masked_rt_);
-        if (!CreateImage(bloom_masked_rt_, scene_rt_->img.fmt, w, h, 1, 1, 1, usage, VK_IMAGE_VIEW_TYPE_2D)) {
-            return src_view;
-        }
-    }
-    EndRender();
-    VkPipeline pipe = FullScreenPipeline(kCarMaskCopyHlsl, "psmain", bloom_masked_rt_.fmt, VK_FORMAT_UNDEFINED, 0u);
-    if (!pipe) return src_view;
-    const VkImageView views[4] = {src_view, car_mask_.view, VK_NULL_HANDLE, VK_NULL_HANDLE};
-    const VkSampler samplers[4] = {linear_, point_, point_, point_};
-    VkDescriptorSet set = Set(views, samplers);
-    float pc[8] = {0, 0, 1, 1, 0, 0, 0, 0};
-    Alloc cb = Constants(pc, sizeof(pc));
-    BeginRender(&bloom_masked_rt_, nullptr, nullptr, true);
-    BindPipeline(pipe);
-    BindSet(set, cb.off, cb.off);
-    SetViewport(0, 0, float(w), float(h));
-    SetScissor(0, 0, int32_t(w), int32_t(h));
-    vkCmdDraw(Cb(), 3, 1, 0, 0);
-    EndRender();
-    Transition(bloom_masked_rt_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    return bloom_masked_rt_.view;
-}
-
 void VulkanBackend::ApplyScenePostFx() {
     if (!scene_rt_ || !scene_ds_ || scene_3d_draws_ < 8u || scene_postfx_done_) return;
     scene_postfx_done_ = true;
@@ -7811,8 +7571,6 @@ void VulkanBackend::ApplyScenePostFx() {
     const bool msaa_depth = (depth_src.samples > VK_SAMPLE_COUNT_1_BIT);
 
     if (!EnsurePostFxTargets(scene_rt_->w, scene_rt_->h)) return;
-    if (!car_mask_draws_.empty()) BuildCarMask();
-    const VkImageView car_mask_view = (car_mask_built_ && car_mask_.view) ? car_mask_.view : dummy_[0].view;
     game::objlog::BumpRenderStat(game::objlog::RenderStat::VkPostFxPasses);
     vk_perf::RecordPostFxPass();
 
@@ -7820,14 +7578,14 @@ void VulkanBackend::ApplyScenePostFx() {
     Transition(scene_rt_->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     Transition(depth_src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
-    // 1. Shared half-res scene + depth capture pass (car body color zeroed, depth preserved for occlusion)
+    // 1. Shared half-res scene + depth capture pass
     {
         float pc[8] = {0, 0, 1, 1, float(depth_src.w), float(depth_src.h), 0, 0};
         Alloc cb = Constants(pc, sizeof(pc));
         VkPipeline prep = FullScreenPipeline(msaa_depth ? kPostPrepareMsaaHlsl : kPostPrepare1xHlsl, "psmain",
                                              fx_half_a_.fmt, VK_FORMAT_UNDEFINED, 0u);
         if (!prep) return;
-        const VkImageView views[4] = {scene_rt_->img.view, depth_src.view, car_mask_view, VK_NULL_HANDLE};
+        const VkImageView views[4] = {scene_rt_->img.view, depth_src.view, VK_NULL_HANDLE, VK_NULL_HANDLE};
         const VkSampler samplers[4] = {linear_, point_, point_, point_};
         VkDescriptorSet set = Set(views, samplers);
         BeginRender(&fx_half_a_, nullptr, nullptr, true);
@@ -7871,7 +7629,7 @@ void VulkanBackend::ApplyScenePostFx() {
             VkPipeline cpipe = FullScreenPipeline(kVolCompositeHlsl, "psmain", scene_rt_->img.fmt,
                                                   VK_FORMAT_UNDEFINED, 3u, 0xF, rt_samples, rt_msaa);
             if (cpipe) {
-                const VkImageView cviews[4] = {fx_vol_.view, car_mask_view, VK_NULL_HANDLE, VK_NULL_HANDLE};
+                const VkImageView cviews[4] = {fx_vol_.view, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
                 VkDescriptorSet cset = Set(cviews, samplers);
                 BeginRender(rt_att, nullptr, rt_res);
                 BindPipeline(cpipe);
@@ -8503,12 +8261,6 @@ void VulkanBackend::ApplySettings() {
     targets_.clear();
     Retire(fx_half_a_);
     Retire(fx_vol_);
-    Retire(car_mask_);
-    Retire(car_mask_msaa_);
-    Retire(bloom_masked_rt_);
-    car_mask_draws_.clear();
-    car_mask_built_ = false;
-    car_mask_rt_ = car_mask_ds_ = nullptr;
     draw_rt_ = draw_ds_ = scene_rt_ = scene_ds_ = nullptr;
     scene_3d_draws_ = 0;
     scene_postfx_done_ = false;
@@ -8648,9 +8400,6 @@ void VulkanBackend::Present(const Surface& front) {
     scene_3d_draws_ = 0;
     scene_postfx_done_ = false;
     scene_zfunc_ = 0x203u;
-    car_mask_draws_.clear();
-    car_mask_built_ = false;
-    car_mask_rt_ = car_mask_ds_ = nullptr;
     hiz_.Invalidate();
     hiz_ds_data_ = 0;
 

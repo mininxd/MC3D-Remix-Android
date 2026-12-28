@@ -21,7 +21,6 @@
 #include "core/diag.h"
 #include "core/log.h"
 #include "d3d/gpu_frame.h"
-#include "game/cheats_hook.h"
 #include "game/object_logger.h"
 #include "game/city_detail.h"
 #include "gpu/backend.h"
@@ -63,7 +62,6 @@ enum class Op : uint8_t { State, Draw, Clear, Copy, Present, Sync, RecordLate, F
 struct Cmd {
     Op op;
     uint8_t city_mode = 1;
-    uint8_t render_flags = 0;
     uint32_t a = 0;
     uint32_t b = 0;
     uint32_t c = 0;
@@ -168,7 +166,6 @@ public:
         SendState(s);
         Cmd c{Op::Draw};
         c.city_mode = game::city_detail::draw_mode;
-        c.render_flags = game::cheats::CurrentBloomDrawFlags();
         c.a = prim;
         c.b = start;
         c.c = count;
@@ -612,7 +609,6 @@ private:
             }
             case Op::Draw: {
                     const game::city_detail::DrawScope scope(c.city_mode);
-                    const game::cheats::BloomDrawFlagsScope bloom_scope(c.render_flags);
                     inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
                     break;
                 }

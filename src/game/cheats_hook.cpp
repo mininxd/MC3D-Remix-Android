@@ -6625,13 +6625,6 @@ X86_FUNC(sub_000FDC60) {
         ctx.esp += 8u;  // __thiscall ret 0x04
         return;
     }
-    // 0x100 is the exterior/body pass and 0x80 is the cabin/driver pass.
-    // 0x04 is the game's explicit glow pass and must remain available for lamps.
-    const uint8_t car_flag = (pass_flags == 0x100u || pass_flags == 0x80u)
-                                 ? game::cheats::kBloomFlagCarBody
-                                 : 0u;
-    const game::cheats::BloomDrawFlagsScope bloom_scope(
-        (game::cheats::CurrentBloomDrawFlags() & ~game::cheats::kBloomFlagCarBody) | car_flag);
     game::mods::vehicle::DrawCarModel(ctx, base);
 }
 
