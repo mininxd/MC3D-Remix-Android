@@ -35,9 +35,15 @@ struct FpsBand {
 };
 
 FpsBand BandForTarget(float target) {
-    // Leave room for frame pacing jitter at the cap. Measure sustained misses
-    // against the selected budget, including on a 30 Hz cap.
-    return {target * 0.90f, target * 0.75f, target * 0.97f, target * 0.95f};
+    if (target <= 35.0f) {
+        return {std::max(18.0f, target - 6.0f), std::max(15.0f, target - 9.0f),
+                std::max(20.0f, target - 4.0f), std::max(24.0f, target - 2.0f)};
+    }
+    if (target <= 65.0f) {
+        return {target - 17.0f, target - 23.0f, target - 14.0f, target - 10.0f};
+    }
+    // High refresh / >60 FPS cap: hold 60 FPS as the baseline so running 55-60+ never lowers scale.
+    return {55.0f, 48.0f, 58.0f, 60.0f};
 }
 
 std::atomic<uint32_t> g_percent{0};  // 0 until play starts it, then the resolution in use

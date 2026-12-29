@@ -2991,6 +2991,7 @@ private:
 
     VkSwapchainKHR swap_ = VK_NULL_HANDLE;
     VkFormat swap_fmt_ = VK_FORMAT_B8G8R8A8_UNORM;
+    bool color_mip_blit_ok_ = false;
     VkPresentModeKHR present_mode_ = VK_PRESENT_MODE_FIFO_KHR;
     VkExtent2D swap_extent_{};
     VkSurfaceTransformFlagBitsKHR swap_pre_transform_ = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -3573,6 +3574,11 @@ bool VulkanBackend::CreateDevice() {
                                              VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
                                              VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     postfx_fmt_ = ((fp.optimalTilingFeatures & kFxNeed) == kFxNeed) ? VK_FORMAT_R16G16B16A16_SFLOAT : color_fmt_;
+    vkGetPhysicalDeviceFormatProperties(pd_, color_fmt_, &fp);
+    constexpr VkFormatFeatureFlags kColorMipFeat =
+        VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    color_mip_blit_ok_ = (fp.optimalTilingFeatures & kColorMipFeat) == kColorMipFeat;
     msaa_caps_ = props_.limits.framebufferColorSampleCounts & props_.limits.framebufferDepthSampleCounts;
     VkImageFormatProperties ifp{};
     if (vkGetPhysicalDeviceImageFormatProperties(pd_, depth_fmt_, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
@@ -4330,7 +4336,7 @@ void VulkanBackend::ResetFrame(Frame& f) {
     for (Buffer& b : f.buffers) Destroy(b);
     f.images.clear();
     f.buffers.clear();
-    constexpr size_t kMaxCachedFrameSets = 16384;
+    constexpr size_t kMaxCachedFrameSets = 8192;
     if (f.total_sets >= kMaxCachedFrameSets) {
         vk_perf::RecordPoolReset();
         for (VkDescriptorPool p : f.pools) vkResetDescriptorPool(dev_, p, 0);
@@ -6220,13 +6226,7 @@ VkImageView VulkanBackend::BindTargetCubeTexture(int stage, const TextureDesc& d
     }
     Tex& tx = *tx_ptr;
 
-    VkFormatProperties fmt_props{};
-    vkGetPhysicalDeviceFormatProperties(pd_, color_fmt_, &fmt_props);
-    constexpr VkFormatFeatureFlags kMipFeat =
-        VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
-        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-    const bool mip_blit_ok = (fmt_props.optimalTilingFeatures & kMipFeat) == kMipFeat;
-    const uint32_t want_levels = (d.levels > 1 && mip_blit_ok) ? d.levels : 1u;
+    const uint32_t want_levels = (d.levels > 1 && color_mip_blit_ok_) ? d.levels : 1u;
     const bool same = tx.is_rt_cube && tx.img && tx.fmt == color_fmt_ &&
                       tx.d.width == d.width && tx.d.height == d.height &&
                       tx.levels == want_levels;
@@ -6696,10 +6696,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         !stages.rt[0] && !stages.rt[1] && !stages.rt[2] && !stages.rt[3]) {
         const auto context = static_cast<game::UiContext>(game::Telemetry().ui_context.load(std::memory_order_relaxed));
         const bool menu = context == game::UiContext::MainMenu || context == game::UiContext::Garage;
-        const bool hud = context == game::UiContext::Gameplay && scene_3d_draws_ >= 8u;
         const bool ortho = sh.fixed_transform && fixed_full[3] == 0 && fixed_full[7] == 0 &&
                            fixed_full[11] == 0 && fixed_full[15] != 0;
-        if ((menu || hud) && (a.pretransformed || ortho)) BeginNativeUi(*rt);
+        // Keep full-res UI blit passes in menus/garage only so Gameplay stays free of extra TBDR tile flushes.
+        if (menu && (a.pretransformed || ortho)) BeginNativeUi(*rt);
     }
     if (rt && rt == native_ui_owner_) draw_ds_ = nullptr;
     PixelKey pk = MakePixelKey(s, stages.info);

@@ -49,15 +49,15 @@ VkPresentModeKHR PickPresentMode(const std::vector<VkPresentModeKHR>& modes, boo
         reason = "panvk_wsi_guard";
     } else {
         constexpr VkPresentModeKHR kPref[] = {
-            VK_PRESENT_MODE_IMMEDIATE_KHR,
             VK_PRESENT_MODE_MAILBOX_KHR,
+            VK_PRESENT_MODE_IMMEDIATE_KHR,
             VK_PRESENT_MODE_FIFO_RELAXED_KHR,
             VK_PRESENT_MODE_FIFO_KHR,
         };
         for (VkPresentModeKHR candidate : kPref) {
             if (has_mode(candidate)) {
                 chosen = candidate;
-                reason = "novsync_immediate_pref";
+                reason = "novsync_mailbox_pref";
                 break;
             }
         }
