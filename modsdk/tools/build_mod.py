@@ -18,6 +18,8 @@ SKIP_NAMES = {
     "Thumbs.db",
     ".disabled",
     ".seeded",
+    "save.dat",
+    "saves.dat",
     "package.json",
     "package-lock.json",
     "tsconfig.json",

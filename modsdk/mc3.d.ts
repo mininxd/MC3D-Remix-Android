@@ -38,6 +38,8 @@ declare namespace mc3 {
     function read_file(relPath: string): LuaMultiReturn<[string | undefined, string | undefined]>;
     function save_data(data: string): boolean;
     function load_data(): string | undefined;
+    function save_saves(data: string): boolean;
+    function load_saves(): string | undefined;
   }
 
   namespace menu {

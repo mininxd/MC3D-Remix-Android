@@ -109,6 +109,8 @@ internal data class ModLibrarySnapshot(
 internal object ModLibrary {
     private const val MAX_SETTING_VALUE = 999_999_999L
     private const val MAX_FOLDER_PATH_LEN = 512
+    private const val MAX_SAVES_BYTES = 64 * 1024L
+    private const val SAVES_FILE = "saves.dat"
     private val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "aac", "ogg", "opus", "flac", "wav")
 
     private fun cleanVer(raw: String): String = raw.trim().removePrefix("v").removePrefix("V")
@@ -288,32 +290,29 @@ internal object ModLibrary {
             }
         }
 
-        val content = try {
-            val existing = JSONObject(File(dir, "settings.json").readText(StandardCharsets.UTF_8))
+        val contentBytes = try {
+            val saved = JSONObject()
             for (entry in current.entries) {
                 val updatedVal: Any = when (entry.type) {
                     SettingType.INT -> payload.intValues.getValue(entry.key)
                     SettingType.BOOL -> payload.boolValues.getValue(entry.key)
                     SettingType.FOLDER -> payload.stringValues.getValue(entry.key).trim()
                 }
-                if (entry.structured) {
-                    val obj = existing.optJSONObject(entry.key)
-                        ?: return "The settings changed. Close and reopen this editor."
-                    obj.put("value", updatedVal)
-                } else {
-                    existing.put(entry.key, updatedVal)
-                }
+                saved.put(entry.key, updatedVal)
             }
-            existing.toString(2) + "\n"
+            (saved.toString(2) + "\n").toByteArray(StandardCharsets.UTF_8)
         } catch (t: Throwable) {
-            return t.message ?: "Could not encode settings.json."
+            return t.message ?: "Could not encode saves.dat."
+        }
+        if (contentBytes.size > MAX_SAVES_BYTES) {
+            return "saves.dat exceeds the 64 KiB limit."
         }
 
-        val destination = File(dir, "settings.json")
-        val temporary = File(dir, ".settings.json.tmp")
+        val destination = File(dir, SAVES_FILE)
+        val temporary = File(dir, ".$SAVES_FILE.tmp")
         return try {
             temporary.outputStream().use { stream ->
-                stream.write(content.toByteArray(StandardCharsets.UTF_8))
+                stream.write(contentBytes)
                 stream.fd.sync()
             }
             try {
@@ -329,7 +328,7 @@ internal object ModLibrary {
             null
         } catch (t: Throwable) {
             temporary.delete()
-            t.message ?: "Could not save settings.json."
+            t.message ?: "Could not save saves.dat."
         }
     }
 
@@ -555,9 +554,50 @@ internal object ModLibrary {
             if (entries.isEmpty()) {
                 return SettingsRead(true, error = "settings.json has no editable settings.")
             }
-            SettingsRead(true, entries, button)
+            SettingsRead(true, overlaySavedOptions(entries, readSavedOptions(dir)), button)
         } catch (_: Throwable) {
             SettingsRead(true, error = "settings.json is not a valid JSON object.")
+        }
+    }
+
+    private fun readSavedOptions(dir: File): JSONObject? {
+        val file = File(dir, SAVES_FILE)
+        if (!file.isFile || Files.isSymbolicLink(file.toPath())) return null
+        if (file.length() <= 0L || file.length() > MAX_SAVES_BYTES) return null
+        return try {
+            JSONObject(file.readText(StandardCharsets.UTF_8))
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun overlaySavedOptions(entries: List<SettingEntry>, saved: JSONObject?): List<SettingEntry> {
+        if (saved == null || saved.length() == 0) return entries
+        return entries.map { entry ->
+            if (!saved.has(entry.key) || saved.isNull(entry.key)) return@map entry
+            val raw = saved.opt(entry.key) ?: return@map entry
+            when (entry.type) {
+                SettingType.INT -> {
+                    if (raw !is Number) return@map entry
+                    val number = raw.toDouble()
+                    val value = raw.toLong()
+                    if (!number.isFinite() || number != value.toDouble() || value !in entry.min..entry.max) {
+                        entry
+                    } else {
+                        entry.copy(value = value)
+                    }
+                }
+                SettingType.BOOL -> if (raw is Boolean) entry.copy(boolValue = raw) else entry
+                SettingType.FOLDER -> {
+                    if (raw !is String) return@map entry
+                    val trimmed = raw.trim()
+                    if (trimmed.length > MAX_FOLDER_PATH_LEN || trimmed.contains("..") || trimmed.contains('\u0000')) {
+                        entry
+                    } else {
+                        entry.copy(stringValue = trimmed)
+                    }
+                }
+            }
         }
     }
 

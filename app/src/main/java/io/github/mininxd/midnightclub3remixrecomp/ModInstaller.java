@@ -207,6 +207,13 @@ final class ModInstaller {
                 }
                 Files.copy(save.toPath(), new File(root, "save.dat").toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
+            File saves = new File(destination, "saves.dat");
+            if (saves.exists()) {
+                if (!saves.isFile() || Files.isSymbolicLink(saves.toPath())) {
+                    throw new IOException("Cannot preserve mods/" + folder + "/saves.dat.");
+                }
+                Files.copy(saves.toPath(), new File(root, "saves.dat").toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
             File backup = new File(staging.getParentFile(), ".backup_" + UUID.randomUUID());
             if (replacing && !destination.renameTo(backup)) throw new IOException("Cannot back up mods/" + folder);
             if (!root.renameTo(destination)) {

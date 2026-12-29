@@ -47,7 +47,7 @@ namespace {
 namespace fs = std::filesystem;
 using logx::Level;
 
-constexpr char kSdkVersion[] = "0.1.17";
+constexpr char kSdkVersion[] = "0.1.18";
 constexpr int kMaxInstructionsPerCall = 2000000;
 constexpr size_t kMaxButtonsTotal = 16u;
 constexpr size_t kMaxButtonsPerMod = 4u;
@@ -240,7 +240,7 @@ int LuaModReadFile(lua_State* L) {
     return 1;
 }
 
-int LuaModSaveData(lua_State* L) {
+int SaveModFile(lua_State* L, const char* filename) {
     ModContext* ctx = GetUpvalueContext(L, 1);
     size_t len = 0;
     const char* data = luaL_checklstring(L, 1, &len);
@@ -248,26 +248,50 @@ int LuaModSaveData(lua_State* L) {
         lua_pushboolean(L, 0);
         return 1;
     }
-    const fs::path full = fs::path(ctx->dir) / "save.dat";
-    std::ofstream out(full, std::ios::binary | std::ios::trunc);
+    const fs::path full = fs::path(ctx->dir) / filename;
+    std::error_code ec;
+    if (fs::is_symlink(full, ec)) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    const fs::path tmp = fs::path(ctx->dir) / (std::string(".") + filename + ".tmp");
+    if (fs::is_symlink(tmp, ec)) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
     if (!out) {
         lua_pushboolean(L, 0);
         return 1;
     }
     out.write(data, static_cast<std::streamsize>(len));
-    lua_pushboolean(L, out.good() ? 1 : 0);
+    out.flush();
+    const bool ok = out.good();
+    out.close();
+    if (!ok) {
+        fs::remove(tmp, ec);
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    fs::rename(tmp, full, ec);
+    if (ec) {
+        fs::remove(tmp, ec);
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    lua_pushboolean(L, 1);
     return 1;
 }
 
-int LuaModLoadData(lua_State* L) {
+int LoadModFile(lua_State* L, const char* filename) {
     ModContext* ctx = GetUpvalueContext(L, 1);
     if (!ctx) {
         lua_pushnil(L);
         return 1;
     }
-    const fs::path full = fs::path(ctx->dir) / "save.dat";
+    const fs::path full = fs::path(ctx->dir) / filename;
     std::error_code ec;
-    if (!fs::is_regular_file(full, ec) || ec) {
+    if (fs::is_symlink(full, ec) || !fs::is_regular_file(full, ec) || ec) {
         lua_pushnil(L);
         return 1;
     }
@@ -287,6 +311,11 @@ int LuaModLoadData(lua_State* L) {
     lua_pushlstring(L, data.data(), data.size());
     return 1;
 }
+
+int LuaModSaveData(lua_State* L) { return SaveModFile(L, "save.dat"); }
+int LuaModLoadData(lua_State* L) { return LoadModFile(L, "save.dat"); }
+int LuaModSaveSaves(lua_State* L) { return SaveModFile(L, "saves.dat"); }
+int LuaModLoadSaves(lua_State* L) { return LoadModFile(L, "saves.dat"); }
 
 // Sandboxed require() scoped strictly inside the calling mod's folder (supports multi-file Lua & TypeScriptToLua output).
 int LuaRequire(lua_State* L) {
@@ -1093,8 +1122,10 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     PushCtxFn(L, LuaModVersion, ctx);  lua_setfield(L, -2, "version");
     PushCtxFn(L, LuaModAuthor, ctx);   lua_setfield(L, -2, "author");
     PushCtxFn(L, LuaModReadFile, ctx); lua_setfield(L, -2, "read_file");
-    PushCtxFn(L, LuaModSaveData, ctx); lua_setfield(L, -2, "save_data");
-    PushCtxFn(L, LuaModLoadData, ctx); lua_setfield(L, -2, "load_data");
+    PushCtxFn(L, LuaModSaveData, ctx);  lua_setfield(L, -2, "save_data");
+    PushCtxFn(L, LuaModLoadData, ctx);  lua_setfield(L, -2, "load_data");
+    PushCtxFn(L, LuaModSaveSaves, ctx); lua_setfield(L, -2, "save_saves");
+    PushCtxFn(L, LuaModLoadSaves, ctx); lua_setfield(L, -2, "load_saves");
     lua_setfield(L, -2, "mod");
 
     // mc3.menu

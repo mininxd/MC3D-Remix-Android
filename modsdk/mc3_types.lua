@@ -46,6 +46,15 @@ function mc3.mod.save_data(data) end
 ---@return string|nil
 function mc3.mod.load_data() end
 
+--- Persists user option overrides (typically JSON) to saves.dat inside this mod's folder (max 64 KiB).
+---@param data string
+---@return boolean ok
+function mc3.mod.save_saves(data) end
+
+--- Loads user option overrides from saves.dat inside this mod's folder.
+---@return string|nil
+function mc3.mod.load_saves() end
+
 ---@class mc3.menu
 mc3.menu = {}
 

@@ -230,7 +230,13 @@ static void check_lua() {
     std::ofstream(mods / "alpha/music/02_track_two.flac") << "fake";
     std::ofstream(mods / "alpha/music/ignore_me.txt") << "note";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.17' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.18' and mc3.car.get_scale().x == 1)
+        assert(mc3.mod.load_saves() == nil)
+        assert(mc3.mod.save_saves('{"shuffle":true}'))
+        assert(mc3.mod.load_saves() == '{"shuffle":true}')
+        assert(mc3.mod.save_data('progress'))
+        assert(mc3.mod.load_data() == 'progress')
+        assert(mc3.mod.load_saves() == '{"shuffle":true}')
         assert(mc3.car.set_scale(-1, 2, 500))
         local s = mc3.car.get_scale()
         assert(math.abs(s.x - 0.01) < 0.00001 and s.y == 2 and s.z == 100)

@@ -130,7 +130,7 @@ Optional fields:
 
 ### Modloader settings (`settings.json`)
 
-Mods may include a root-level `settings.json` containing up to 32 editable options. The Android modloader lets players edit integers (`0..999999999`), booleans, and folder paths via a built-in folder picker, then saves updates cleanly back to `settings.json`:
+Mods may include a root-level `settings.json` containing up to 32 editable options as a read-only config schema and default values. The Android modloader lets players edit integers (`0..999999999`), booleans, and folder paths via a built-in folder picker, then saves user-adjusted values to `saves.dat` (keeping `settings.json` untouched):
 
 ```json
 {
@@ -156,7 +156,7 @@ Mods may include a root-level `settings.json` containing up to 32 editable optio
 }
 ```
 
-Flat integer (`"cash": 5000`) or flat boolean (`"shuffle": true`) keys are also supported. Read `settings.json` from Lua via `mc3.mod.read_file("settings.json")`. Note: `"type": "folder"` lets the user pick any local/SD folder with **MC3DR Mods**' Android folder picker and stores its device path string directly in `value`.
+Flat integer (`"cash": 5000`) or flat boolean (`"shuffle": true`) keys are also supported. Read defaults from `settings.json` via `mc3.mod.read_file("settings.json")`, then overlay saved user values from `saves.dat` via `mc3.mod.load_saves()` (a JSON object mapping each setting key to its saved value). Note: `"type": "folder"` lets the user pick any local/SD folder with **MC3DR Mods**' Android folder picker and stores its device path string directly in `saves.dat`.
 
 ---
 
@@ -178,7 +178,7 @@ MC3D Remix renders 3D world mods directly through MC3's native `mshFile` -> `mod
 2. Open **MC3DR Mods** from your Android launcher. On **Installed**, tap **+** and select `collectible.zip`.
 3. Enable the mod and tap **Launch**. Test the mod before sharing it.
 
-To submit a ZIP for review, open **Options > Submit Mods**. Keep the same top-level folder name when updating a mod. The installer preserves `save.dat` and the enabled setting when replacing that folder.
+To submit a ZIP for review, open **Options > Submit Mods**. Keep the same top-level folder name when updating a mod. The installer preserves `save.dat`, `saves.dat`, and the enabled setting when replacing that folder.
 
 Players can also open **Library**, tap **Download**, and review the mod and destination before choosing **Install** or **Replace**. Library rows show the mod name, author, version, and description from `metadata.json`, and **Details** exposes the formatted or raw `metadata.json` plus the complete ZIP file inventory and sizes before installation. Packages up to 4 MiB are previewed automatically; larger packages show their download size and fetch the preview only when **Details** is opened. Preview reads use a temporary cache file and never stage or modify `mc3dr/mods/`. The Library lists ZIPs directly from the `mc3dr-mod` bucket. GitHub Actions uses `ACCESSKEY_MC3DR_MOD` and `PRIVATEACCESSKEY_MC3DR_MOD` for the Library. The APK includes these credentials, so grant only `ListBucket` and `GetObject` on `mc3dr-mod`. Verify Files uses a separate key.
 
@@ -192,7 +192,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.17"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.18"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -222,6 +222,8 @@ Events:
 | `mc3.mod.read_file(rel_path)` | `string \| nil, string \| nil` | Reads a file inside this mod folder (max `512 KiB`; blocks `..` and absolute paths). |
 | `mc3.mod.save_data(data)` | `boolean` | Persists string data to `save.dat` inside this mod's folder (max `64 KiB`). |
 | `mc3.mod.load_data()` | `string \| nil` | Loads previously saved string from `save.dat`, or `nil` if none exists. |
+| `mc3.mod.save_saves(data)` | `boolean` | Persists user option overrides (JSON) to `saves.dat` inside this mod's folder (max `64 KiB`). |
+| `mc3.mod.load_saves()` | `string \| nil` | Loads user option overrides from `saves.dat`, or `nil` if none exists. |
 
 ---
 

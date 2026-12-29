@@ -330,7 +330,7 @@ final class S3GameDownloader {
             if (slash <= 0) continue;
             String folder = obj.key.substring(0, slash);
             String rel = obj.key.substring(slash + 1);
-            if (rel.equals(".disabled") || rel.equals("save.dat")) continue;
+            if (rel.equals(".disabled") || rel.equals("save.dat") || rel.equals("saves.dat")) continue;
             grouped.computeIfAbsent(folder, k -> new ArrayList<>()).add(obj);
         }
         List<RemoteMod> mods = new ArrayList<>();
