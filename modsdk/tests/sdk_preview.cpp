@@ -304,7 +304,7 @@ static void check_lua() {
     std::ofstream(mods / "alpha/music/02_track_two.flac") << "fake";
     std::ofstream(mods / "alpha/music/ignore_me.txt") << "note";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.23' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.24' and mc3.car.get_scale().x == 1)
         assert(mc3.mod.load_saves() == nil)
         assert(mc3.mod.save_saves('{"shuffle":true}'))
         assert(mc3.mod.load_saves() == '{"shuffle":true}')
@@ -1099,10 +1099,15 @@ static void check_player(const fs::path& external = {}) {
             assert(not c.define({exclusive=true,actions={{id="bad",pad="a",hold_ms=600}}}))
             assert(not c.define({actions={{id="a",pad="x",hold_ms=600},{id="b",pad="x",consume=true}}}))
             assert(not c.define({actions={{id="one",pad="a"},{id="one",pad="b"}}}))
+            assert(not c.define({actions={{id="bad",pad="x",gesture=true,radius=.1}}}))
+            assert(not c.define({actions={{id="bad",drag=true,gesture=true,radius=.1}}}))
+            assert(not c.define({actions={{id="bad",pad="left_stick",continuous=true}}}))
             local icon = assert(c.icon("test.rgba"))
             local layout = assert(c.define({exclusive=true, actions={
                 {id="walk", pad="left_stick", x=.2, y=.8, radius=.15, anchor="left", icon=icon},
-                {id="use", pad="a", x=.2, y=.8, radius=.08, anchor="right", drag=true}
+                {id="use", pad="a", x=.2, y=.8, radius=.08, anchor="right", drag=true},
+                {id="swipe", x=.5, y=.15, radius=.08, gesture=true},
+                {id="aim", pad="rb", continuous=true, radius=.08}
             }}))
             assert(not c.use(layout))
             assert(not mc3.actor.load("bad.m3a") and not mc3.actor.load("short.m3a"))
@@ -1120,7 +1125,11 @@ static void check_player(const fs::path& external = {}) {
                     local keys = assert(c.use(layout))
                     if keys.use then
                         assert(keys.walk.x > .59 and keys.walk.y > .79 and keys.dx == .5 and keys.dy == -.25)
+                        assert(keys.swipe.pressed and not keys.swipe.down and keys.swipe.dx == -.125 and keys.swipe.dy == .25)
+                        assert(not keys.aim)
                         print("custom press")
+                    else
+                        assert(not keys.swipe.pressed and keys.swipe.dx == 0 and keys.swipe.dy == 0)
                     end
                 end
                 if s.camera then error("release control") end
@@ -1197,6 +1206,8 @@ static void check_player(const fs::path& external = {}) {
             pad.analog[1] = input.handbrake ? 255 : 0;
             pad.analog[7] = input.camera ? 255 : 0;
             pad.analog[3] = input.look_back ? 255 : 0;
+            auto probe = pad;
+            controls::CapturePad(probe, true, now_ms);
             if (controls::CapturePad(pad, true, now_ms)) {
                 assert(!pad.ly && !pad.analog[3] && !pad.analog[1] && !pad.analog[7]);
                 input = {};
@@ -1259,6 +1270,11 @@ static void check_player(const fs::path& external = {}) {
         controls::Touch(profile, 1, true);
         controls::Drag(profile, .5f, -.25f);
         controls::Touch(profile, 1, false);
+        controls::Touch(profile, 2, true);
+        controls::Drag(profile, -.125f, .25f, 2);
+        controls::Touch(profile, 2, false);
+        controls::Touch(profile, 3, true);
+        controls::Touch(profile, 3, false);
         tick();
         assert(read_file(log).find("custom press") != std::string::npos);
         tick();
@@ -1329,6 +1345,7 @@ static void check_player(const fs::path& external = {}) {
         assert(player::OwnsTraffic(0x30000));
     }
     seam = true;
+    if (!external.empty()) tick({.gas=true});
     tick({.gas=true});
     seam = false;
     check_camera(true);
@@ -1374,10 +1391,10 @@ static void check_player(const fs::path& external = {}) {
         check_camera(true);
     }
     // Walk alongside traffic so the nearest accessible vehicle is the traffic car.
-    for (int i = 0; i < 20; ++i) tick({.gas=true});
+    for (int i = 0; i < (external.empty() ? 20 : 36); ++i) tick({.gas=true});
     check_camera(true);
     assert(parked_intact());
-    tick({.look_back=true});
+    tick({.gas=!external.empty(), .look_back=true});
     // Real mods target a door, auto-walk toward it, and enter once ready.
     for (int i = 0; i < 120 && player::OnFoot(); ++i) tick();
     assert(!player::OnFoot() && player::HideVehicle(0x13000) && !player::Camera(view.data()));
@@ -1441,7 +1458,11 @@ static void check_player(const fs::path& external = {}) {
             tick({.look_back=true});
             assert(!native_y && !player::OnFoot());
         }
+        ground_probe_enabled = false;
         tick({.look_back=true});
+        assert(!native_y && !player::OnFoot());
+        ground_probe_enabled = true;
+        for (int i = 0; i < 6 && !player::OnFoot(); ++i) tick({.look_back=true});
         assert(!native_y && player::OnFoot() && controls::Active() == profile);
         tick({.look_back=true});
         assert(player::OnFoot());
@@ -1473,7 +1494,7 @@ static void check_player(const fs::path& external = {}) {
     assert(player::OnFoot() && player::Camera(view.data()) && view[9] < 10);
     check_camera(true);
     const float start_z = view[11];
-    for (int i = 0; i < 90; ++i) tick({.gas=true});
+    for (int i = 0; i < (external.empty() ? 90 : 160); ++i) tick({.gas=true});
     check_camera(true);
     assert(view[11] < start_z - 10);
     game::Telemetry().in_game_pause = true;

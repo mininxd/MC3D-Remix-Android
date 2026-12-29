@@ -192,7 +192,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.23"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.24"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -414,6 +414,8 @@ end)
 | `radius` | Touch radius in screen heights, `.035` to `.3`. Omit for a gamepad-only action. A stick binding with a radius creates a touch stick. |
 | `icon`, `nub` | Optional handles from `mc3.controls.icon("icons/action.rgba")`. Supply 128×128 raw RGBA8 pixels in row order, 65,536 bytes per icon. `nub` is the movable part of a stick. |
 | `drag` | Allow dragging while holding a button, e.g. to adjust aim. |
+| `gesture` | SDK 0.1.24, touch-only button with a radius. Returns `{down,pressed,dx,dy}`. `pressed` includes a tap between ticks. Deltas are per tick in screen heights, positive right and up, and stay separate from camera drag. Incompatible with `drag` and `pad`. |
+| `continuous` | SDK 0.1.24. Report the current button state without latching brief taps. Useful for hold-to-aim. Excludes sticks, `gesture` and `hold_ms`. |
 | `consume` | In an overlay, `true` reserves this physical gamepad button for the action while other inputs reach the game. Requires a button binding, excludes sticks, and needs SDK 0.1.21. |
 | `hold_ms` | Overlay gamepad button only, 100 to 5000 milliseconds (SDK 0.1.21). A short press goes to the game's normal binding on release. A hold activates the mod action at the threshold and keeps it down until release. Touches on the same action are immediate. Omit `consume` when using `hold_ms`. |
 

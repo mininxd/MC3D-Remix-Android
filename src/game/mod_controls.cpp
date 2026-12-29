@@ -45,6 +45,7 @@ struct PadHold {
 struct State {
     std::array<Value, kMaxActions> touch{}, pad{};
     std::array<bool, kMaxActions> taps{};
+    std::array<Value, kMaxActions> gestures{};
     std::array<PadHold, kMaxActions> holds{};
     float dx = 0, dy = 0;
 } live, snapshot;
@@ -162,6 +163,10 @@ int Define(lua_State* L) {
         a.y = Number(L, "y");
         a.radius = Number(L, "radius");
         a.drag = Flag(L, "drag");
+        a.gesture = Flag(L, "gesture");
+        a.continuous = Flag(L, "continuous");
+        if (a.gesture && (!a.radius || a.stick || a.drag || a.pad >= 0)) return 0;
+        if (a.continuous && (a.stick || a.hold_ms || a.gesture)) return 0;
         const auto anchor = Text(L, "anchor");
         if (anchor == "left") a.anchor = -1;
         else if (anchor == "right") a.anchor = 1;
@@ -201,7 +206,16 @@ int Use(lua_State* L) {
     for (size_t i = 0; i < requested->actions.size(); ++i) {
         const auto& a = requested->actions[i];
         const auto v = current ? Read(snapshot, i) : Value{};
-        if (a.stick) {
+        if (a.gesture) {
+            const auto delta = current ? snapshot.gestures[i] : Value{};
+            lua_createtable(L, 0, 4);
+            lua_pushboolean(L, current && snapshot.touch[i].down); lua_setfield(L, -2, "down");
+            lua_pushboolean(L, current && snapshot.taps[i]); lua_setfield(L, -2, "pressed");
+            lua_pushnumber(L, delta.x); lua_setfield(L, -2, "dx");
+            lua_pushnumber(L, delta.y); lua_setfield(L, -2, "dy");
+        } else if (a.continuous) {
+            lua_pushboolean(L, current && (snapshot.touch[i].down || snapshot.pad[i].down));
+        } else if (a.stick) {
             lua_createtable(L, 0, 2);
             lua_pushnumber(L, v.x); lua_setfield(L, -2, "x");
             lua_pushnumber(L, v.y); lua_setfield(L, -2, "y");
@@ -235,6 +249,7 @@ void BeginTick() {
     snapshot = live;
     live.dx = live.dy = 0;
     live.taps = {};
+    live.gestures = {};
 }
 
 void EndTick() {
@@ -372,9 +387,19 @@ void Touch(const Profile& p, size_t i, bool down, float x, float y) {
     v = down ? Value{true, x/m, y/m} : Value{};
 }
 
-void Drag(const Profile& p, float dx, float dy) {
+void Drag(const Profile& p, float dx, float dy, int action) {
     std::lock_guard lock(mu);
     if (!p || p != active) return;
+    if (action >= 0) {
+        if (size_t(action) >= p->actions.size() || !live.touch[action].down) return;
+        if (p->actions[action].gesture) {
+            auto& g = live.gestures[action];
+            g.x += dx;
+            g.y += dy;
+            return;
+        }
+        if (!p->actions[action].drag) return;
+    }
     live.dx += dx;
     live.dy += dy;
 }

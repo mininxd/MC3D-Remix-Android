@@ -12,6 +12,7 @@
 #include <cstring>
 #include <iterator>
 #include <mutex>
+#include <unordered_map>
 
 #include <SDL3/SDL.h>
 
@@ -33,12 +34,64 @@ namespace {
 std::mutex g_lock;
 SDL_Gamepad* g_pads[4] = {};
 
+constexpr SDL_GamepadButton kButtons[] = {
+    SDL_GAMEPAD_BUTTON_DPAD_UP,    SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT,
+    SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_START,     SDL_GAMEPAD_BUTTON_BACK,
+    SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK};
+constexpr SDL_GamepadButton kAnalog[] = {SDL_GAMEPAD_BUTTON_SOUTH,          SDL_GAMEPAD_BUTTON_EAST,
+                                        SDL_GAMEPAD_BUTTON_WEST,           SDL_GAMEPAD_BUTTON_NORTH,
+                                        SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER};
+
+// SDL's Android driver puts the descriptor CRC in the GUID. Its instance ID
+// is unrelated to InputDevice.getId(), and its joystick path is always null.
+uint64_t PadIdentity(Uint16 vendor, Uint16 product, Uint16 crc) {
+    return (1ull << 48) | (uint64_t(vendor) << 32) | (uint64_t(vendor ? product : 0) << 16) | crc;
+}
+
+struct PadMapping {
+    uint64_t identity = 0;
+    uint16_t keys = 0;
+    bool hidapi = false;
+};
+std::mutex g_loose_lock;
+PadMapping g_mappings[4];
+
+void MapPad(int port, SDL_Gamepad* pad) {
+    PadMapping mapping;
+    if (pad) {
+        const SDL_GUID guid = SDL_GetGamepadGUIDForID(SDL_GetGamepadID(pad));
+        Uint16 vendor, product, crc;
+        SDL_GetJoystickGUIDInfo(guid, &vendor, &product, nullptr, &crc);
+        mapping.identity = PadIdentity(vendor, product, crc);
+        mapping.hidapi = vendor && guid.data[14] == 'h';
+        for (int i = 0; i < 8; ++i)
+            if (SDL_GamepadHasButton(pad, kButtons[i])) mapping.keys |= 1u << (8 + i);
+        for (int i = 0; i < 6; ++i)
+            if (SDL_GamepadHasButton(pad, kAnalog[i])) mapping.keys |= 1u << i;
+        if (SDL_GamepadHasAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER)) mapping.keys |= 1u << 6;
+        if (SDL_GamepadHasAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) mapping.keys |= 1u << 7;
+    }
+    std::lock_guard lock(g_loose_lock);
+    g_mappings[port] = mapping;
+}
+
+bool Mapped(uint64_t identity, uint16_t key = 0) {
+    if (!identity) return false;
+    for (const auto& m : g_mappings) {
+        // HIDAPI supplies its own device name and handles input outside Android's key stream.
+        if (m.hidapi && (m.identity >> 16) == (identity >> 16)) return true;
+        if (m.identity == identity) return !key || (m.keys & key);
+    }
+    return false;
+}
+
 void AddPad(SDL_JoystickID id) {
     for (SDL_Gamepad* pad : g_pads)
         if (pad && SDL_GetGamepadID(pad) == id) return;
     SDL_Gamepad** slot = std::find(std::begin(g_pads), std::end(g_pads), nullptr);
     if (slot == std::end(g_pads)) return;
     *slot = SDL_OpenGamepad(id);
+    MapPad(int(slot - g_pads), *slot);
     const char* name = *slot ? SDL_GetGamepadName(*slot) : SDL_GetError();
     LOGI("input: controller %d %s: %s", int(slot - g_pads) + 1, *slot ? "plugged in" : "failed to open", name ? name : "");
 }
@@ -48,21 +101,14 @@ void RemovePad(SDL_JoystickID id) {
         if (!g_pads[i] || SDL_GetGamepadID(g_pads[i]) != id) continue;
         SDL_CloseGamepad(g_pads[i]);
         g_pads[i] = nullptr;
+        MapPad(i, nullptr);
         LOGI("input: controller %d unplugged", i + 1);
     }
 }
 
 void Read(SDL_Gamepad* pad, Pad& p) {
     p.connected = true;
-    constexpr SDL_GamepadButton kButtons[] = {
-        SDL_GAMEPAD_BUTTON_DPAD_UP,    SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT,
-        SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_START,     SDL_GAMEPAD_BUTTON_BACK,
-        SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK};
     for (int i = 0; i < 8; i++) p.buttons |= uint16_t(SDL_GetGamepadButton(pad, kButtons[i]) << i);
-    // A B X Y black white
-    constexpr SDL_GamepadButton kAnalog[] = {SDL_GAMEPAD_BUTTON_SOUTH,          SDL_GAMEPAD_BUTTON_EAST,
-                                             SDL_GAMEPAD_BUTTON_WEST,           SDL_GAMEPAD_BUTTON_NORTH,
-                                             SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER};
     for (int i = 0; i < 6; i++) p.analog[i] = SDL_GetGamepadButton(pad, kAnalog[i]) ? 0xFF : 0;
     auto axis = [&](SDL_GamepadAxis a) { return int(SDL_GetGamepadAxis(pad, a)); };
     // 0 to 32767 into 0 to 255
@@ -77,15 +123,12 @@ void Read(SDL_Gamepad* pad, Pad& p) {
 
 // A controller Android hands over without its device: some phones' game services (MIUI's on a Redmi Note 8 Pro)
 // take a DualShock 4 and pass its buttons and sticks on as a virtual device, which SDL takes for no controller.
-// BlackActivity sends those here as Android's key codes and axes; they play port 0.
+// MC3DActivity sends those here as Android's key codes and axes; they play port 0.
 struct Loose {
-    uint16_t buttons = 0;
-    uint8_t analog[8] = {};
-    float lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0, hx = 0, hy = 0;
-    bool seen = false;
+    uint16_t keys = 0;
+    Pad axes;
 };
-std::mutex g_loose_lock;
-Loose g_loose;
+std::unordered_map<int, Loose> g_loose;
 
 // Post-overlay anti-stuck-button latch: if any gamepad/loose/touch button was still physically held
 // (or missed ACTION_UP due to overlay focus change) when an overlay closes, suppress it until it
@@ -127,27 +170,22 @@ void LooseKey(int code, int& bit, int& analog) {
 int16_t Axis(float v) { return int16_t(std::clamp(v, -1.0f, 1.0f) * 32767.0f); }
 uint8_t Trigger(float v) { return uint8_t(std::clamp(v, 0.0f, 1.0f) * 255.0f); }
 
-// the loose controller's state on top of what SDL read: buttons added, the stick pushed further taken
 void MergeLoose(Pad& p) {
     std::lock_guard lock(g_loose_lock);
-    const Loose& l = g_loose;
-    if (!l.seen) return;
-    p.connected = true;
-    p.buttons |= l.buttons;
-    // the hat as the dpad: x left -1 right 1, y up -1 down 1
-    if (l.hy < -0.5f) p.buttons |= 1 << 0;
-    if (l.hy > 0.5f) p.buttons |= 1 << 1;
-    if (l.hx < -0.5f) p.buttons |= 1 << 2;
-    if (l.hx > 0.5f) p.buttons |= 1 << 3;
-    for (int i = 0; i < 8; i++) p.analog[i] = std::max(p.analog[i], l.analog[i]);
-    p.analog[6] = std::max(p.analog[6], Trigger(l.lt));
-    p.analog[7] = std::max(p.analog[7], Trigger(l.rt));
-    // Android's y is down, the pad's up
-    auto further = [](int16_t& to, int16_t v) { if (std::abs(int(v)) > std::abs(int(to))) to = v; };
-    further(p.lx, Axis(l.lx));
-    further(p.ly, Axis(-l.ly));
-    further(p.rx, Axis(l.rx));
-    further(p.ry, Axis(-l.ry));
+    auto stick = [](int16_t& x, int16_t& y, int16_t sx, int16_t sy) {
+        if (int64_t(sx)*sx + int64_t(sy)*sy > int64_t(x)*x + int64_t(y)*y) {
+            x = sx;
+            y = sy;
+        }
+    };
+    for (const auto& [id, l] : g_loose) {
+        p.connected = true;
+        p.buttons |= (l.keys >> 8) | l.axes.buttons;
+        for (int i = 0; i < 8; ++i)
+            p.analog[i] = l.keys & (1u << i) ? 255 : std::max(p.analog[i], l.axes.analog[i]);
+        stick(p.lx, p.ly, l.axes.lx, l.axes.ly);
+        stick(p.rx, p.ry, l.axes.rx, l.axes.ry);
+    }
 }
 
 // A stick's dead zone is radial: a push in any direction counts once it is deadzone percent of the way out, and
@@ -177,33 +215,68 @@ void ShapeSticks(Pad& p) {
 
 }  // namespace
 
-// MC3DActivity: the loose controller's buttons, sticks and triggers, and its letting go when the app loses the focus
-extern "C" JNIEXPORT void JNICALL Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeLooseKey(JNIEnv*, jclass, jint code,
-                                                                                                               jboolean down) {
+extern "C" JNIEXPORT jlong JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativePadIdentity(
+        JNIEnv* env, jclass, jint vendor, jint product, jstring descriptor) {
+    if (!descriptor) return 0;
+    const char* text = env->GetStringUTFChars(descriptor, nullptr);
+    if (!text) return 0;
+    auto identity = PadIdentity(vendor, product, SDL_crc16(0, text, std::strlen(text)));
+    env->ReleaseStringUTFChars(descriptor, text);
+    return identity;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeLooseKey(
+        JNIEnv*, jclass, jint device, jlong identity, jint code, jboolean down, jboolean repeat) {
     int bit, analog;
     LooseKey(code, bit, analog);
-    if (bit < 0 && analog < 0) return;
+    if (bit < 0 && analog < 0) return false;
+    const uint16_t mask = 1u << (bit >= 0 ? bit + 8 : analog);
     std::lock_guard lock(g_loose_lock);
-    g_loose.seen = true;
-    if (bit >= 0) g_loose.buttons = uint16_t(down ? g_loose.buttons | (1u << bit) : g_loose.buttons & ~(1u << bit));
-    if (analog >= 0) g_loose.analog[analog] = down ? 0xFF : 0;
+    // A press started before SDL opened must stay on its original route until release.
+    auto it = g_loose.find(device);
+    if (it != g_loose.end() && (it->second.keys & mask)) {
+        if (!down) it->second.keys &= ~mask;
+        return true;
+    }
+    if (!down || repeat || Mapped(identity, mask)) return false;
+    if (it == g_loose.end()) LOGI("input: forwarding Android controller %d to port 1", device);
+    g_loose[device].keys |= mask;
+    return true;
 }
 
-extern "C" JNIEXPORT void JNICALL Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeLooseAxes(JNIEnv*, jclass, jfloat lx,
-                                                                                                               jfloat ly, jfloat rx, jfloat ry,
-                                                                                                               jfloat lt, jfloat rt, jfloat hx,
-                                                                                                               jfloat hy) {
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeLooseAxes(
+        JNIEnv*, jclass, jint device, jlong identity, jfloat lx, jfloat ly, jfloat rx, jfloat ry,
+        jfloat lt, jfloat rt, jfloat hx, jfloat hy) {
     std::lock_guard lock(g_loose_lock);
-    g_loose.seen = true;
-    g_loose.lx = lx, g_loose.ly = ly, g_loose.rx = rx, g_loose.ry = ry;
-    g_loose.lt = lt, g_loose.rt = rt, g_loose.hx = hx, g_loose.hy = hy;
+    if (Mapped(identity)) {
+        auto it = g_loose.find(device);
+        if (it != g_loose.end()) it->second.axes = {};
+        return false;
+    }
+    auto& axes = g_loose[device].axes;
+    axes.lx = Axis(lx);
+    axes.ly = Axis(-ly);
+    axes.rx = Axis(rx);
+    axes.ry = Axis(-ry);
+    axes.analog[6] = Trigger(lt);
+    axes.analog[7] = Trigger(rt);
+    axes.buttons = (hy < -.5f) | ((hy > .5f) << 1) | ((hx < -.5f) << 2) | ((hx > .5f) << 3);
+    return true;
 }
 
-extern "C" JNIEXPORT void JNICALL Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeLooseRelease(JNIEnv*, jclass) {
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeLooseRemove(JNIEnv*, jclass, jint device) {
     std::lock_guard lock(g_loose_lock);
-    bool seen = g_loose.seen;
-    g_loose = {};
-    g_loose.seen = seen;
+    g_loose.erase(device);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_mininxd_midnightclub3remixrecomp_MC3DActivity_nativeLooseRelease(JNIEnv*, jclass) {
+    std::lock_guard lock(g_loose_lock);
+    g_loose.clear();
 }
 
 void Init() {
@@ -221,6 +294,10 @@ void OnPadEvent(const SDL_Event& e) {
     std::lock_guard lock(g_lock);
     if (e.type == SDL_EVENT_GAMEPAD_ADDED) AddPad(e.gdevice.which);
     else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) RemovePad(e.gdevice.which);
+    else if (e.type == SDL_EVENT_GAMEPAD_REMAPPED) {
+        for (int i = 0; i < 4; ++i)
+            if (g_pads[i] && SDL_GetGamepadID(g_pads[i]) == e.gdevice.which) MapPad(i, g_pads[i]);
+    }
 }
 
 bool ControllerOptionsAvailable() {
@@ -237,9 +314,7 @@ bool ControllerOptionsAvailable() {
 void NotifyOverlayClosed() {
     {
         std::lock_guard lock(g_loose_lock);
-        const bool seen = g_loose.seen;
-        g_loose = {};
-        g_loose.seen = seen;
+        g_loose.clear();
     }
     g_overlay_close_grace_until_ms.store(InputNowMs() + 240u, std::memory_order_relaxed);
     g_overlay_latch_armed.store(true, std::memory_order_release);

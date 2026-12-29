@@ -796,6 +796,7 @@ void Dispatch(const SDL_Event& e) {
             return;
         case SDL_EVENT_GAMEPAD_ADDED:
         case SDL_EVENT_GAMEPAD_REMOVED:
+        case SDL_EVENT_GAMEPAD_REMAPPED:
             input::OnPadEvent(e);
             break;
         default:

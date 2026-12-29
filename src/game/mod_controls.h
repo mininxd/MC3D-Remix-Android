@@ -21,7 +21,7 @@ struct Action {
     uint16_t hold_ms = 0;
     float x = 0, y = 0, radius = 0;
     int anchor = 0;
-    bool stick = false, drag = false;
+    bool stick = false, drag = false, gesture = false, continuous = false;
     Circle Bounds(float width, float height) const;
 };
 struct Layout {
@@ -45,7 +45,7 @@ bool CapturePad(input::Pad& pad, bool gameplay, uint64_t now_ms);
 void ResetInput();
 int Hit(const Layout& layout, float x, float y, float width, float height);
 void Touch(const Profile& profile, size_t index, bool down, float x = 0, float y = 0);
-void Drag(const Profile& profile, float dx, float dy);
+void Drag(const Profile& profile, float dx, float dy, int action = -1);
 Value Feedback(const Profile& profile, size_t index);
 uint64_t CopyIcons(uint64_t uploaded, std::vector<uint8_t>& pixels);
 

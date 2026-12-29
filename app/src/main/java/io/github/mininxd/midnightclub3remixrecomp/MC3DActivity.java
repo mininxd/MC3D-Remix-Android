@@ -11,6 +11,7 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.hardware.input.InputManager;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
@@ -30,7 +31,6 @@ import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.InputDevice;
-import android.view.InputEvent;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
@@ -181,6 +181,7 @@ public class MC3DActivity extends SDLActivity {
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
         setupAudioRoutingAndFocus();
+        if (!mBrokenLibraries) getSystemService(InputManager.class).registerInputDeviceListener(padListener, null);
 
         final Thread.UncaughtExceptionHandler defaultHandler = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
@@ -328,53 +329,69 @@ public class MC3DActivity extends SDLActivity {
     // A controller some phones' game services pass on as a virtual device (MIUI's took a DualShock 4 on a Redmi Note
     // 8 Pro): SDL sees no controller in it and drops its input. Its buttons and sticks go to the game as port 0's
     // here (native/input.cpp); a controller SDL has goes its own way as before.
-    private static native void nativeLooseKey(int keyCode, boolean down);
-    private static native void nativeLooseAxes(float lx, float ly, float rx, float ry, float lt, float rt, float hx,
-                                               float hy);
+    private static native long nativePadIdentity(int vendor, int product, String descriptor);
+    private static native boolean nativeLooseKey(int device, long identity, int code, boolean down, boolean repeat);
+    private static native boolean nativeLooseAxes(int device, long identity, float lx, float ly, float rx, float ry,
+                                                  float lt, float rt, float hx, float hy);
+    private static native void nativeLooseRemove(int device);
     private static native void nativeLooseRelease();
 
-    private static boolean loose(InputEvent e, int sources) {
-        return !mBrokenLibraries && (e.getSource() & sources) != 0
-                && !SDLControllerManager.isDeviceSDLJoystick(e.getDeviceId());
+    private final android.util.SparseLongArray padIdentities = new android.util.SparseLongArray();
+    private final InputManager.InputDeviceListener padListener = new InputManager.InputDeviceListener() {
+        public void onInputDeviceAdded(int id) { padIdentities.delete(id); }
+        public void onInputDeviceChanged(int id) { padIdentities.delete(id); }
+        public void onInputDeviceRemoved(int id) {
+            padIdentities.delete(id);
+            nativeLooseRemove(id);
+        }
+    };
+
+    private long padIdentity(int id) {
+        long identity = padIdentities.get(id);
+        if (identity != 0 || id < 0) return identity;
+        InputDevice device = InputDevice.getDevice(id);
+        if (device == null) return 0;
+        String descriptor = device.getDescriptor();
+        if (descriptor == null || descriptor.isEmpty()) descriptor = device.getName();
+        identity = nativePadIdentity(device.getVendorId(), device.getProductId(), descriptor);
+        padIdentities.put(id, identity);
+        return identity;
     }
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
-        boolean pad = KeyEvent.isGamepadButton(e.getKeyCode()) || (e.getKeyCode() >= KeyEvent.KEYCODE_DPAD_UP
-                && e.getKeyCode() <= KeyEvent.KEYCODE_DPAD_RIGHT);
-        boolean isSdlPad = !mBrokenLibraries && SDLControllerManager.isDeviceSDLJoystick(e.getDeviceId());
-        boolean isLoosePad = pad && loose(e, InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_JOYSTICK);
-
-        // Critical: NEVER drop a controller button ACTION_UP when an overlay/dialog has stolen View focus
-        // from mSurface (SDLSurface), otherwise SDL3 keeps the button permanently stuck DOWN (e.g. Confirm spam)!
-        if (e.getAction() == KeyEvent.ACTION_UP) {
-            if (isSdlPad && (mSurface != null && !mSurface.hasFocus())) {
-                try {
-                    SDLControllerManager.onNativePadUp(e.getDeviceId(), e.getKeyCode(), e.getScanCode());
-                } catch (Throwable ignored) {
-                }
+        int code = e.getKeyCode();
+        boolean button = KeyEvent.isGamepadButton(code);
+        boolean dpad = code >= KeyEvent.KEYCODE_DPAD_UP && code <= KeyEvent.KEYCODE_DPAD_RIGHT;
+        boolean up = e.getAction() == KeyEvent.ACTION_UP;
+        if (!mBrokenLibraries && (up || ((button || dpad) && e.getAction() == KeyEvent.ACTION_DOWN))) {
+            int id = e.getDeviceId();
+            boolean sdl = SDLControllerManager.isDeviceSDLJoystick(id);
+            boolean focused = mSurface != null && mSurface.hasFocus();
+            if ((button || dpad) && (up || (focused && (button || sdl
+                    || e.isFromSource(InputDevice.SOURCE_GAMEPAD) || e.isFromSource(InputDevice.SOURCE_DPAD))))
+                    && nativeLooseKey(id, padIdentity(id), code, !up, e.getRepeatCount() != 0)) return true;
+            if (up && sdl && mSurface != null && !focused) {
+                SDLControllerManager.onNativePadUp(id, code, e.getScanCode());
             }
-            if (isLoosePad) {
-                nativeLooseKey(e.getKeyCode(), false);
-            }
-        }
-        if (isLoosePad) {
-            if (e.getRepeatCount() == 0) nativeLooseKey(e.getKeyCode(), e.getAction() == KeyEvent.ACTION_DOWN);
-            return true;
         }
         return super.dispatchKeyEvent(e);
     }
 
     @Override
     public boolean dispatchGenericMotionEvent(MotionEvent e) {
-        if (loose(e, InputDevice.SOURCE_JOYSTICK) && e.getActionMasked() == MotionEvent.ACTION_MOVE) {
-            // the right stick on Z and RZ, the triggers on LTRIGGER and RTRIGGER or BRAKE and GAS, as Android has them
-            nativeLooseAxes(e.getAxisValue(MotionEvent.AXIS_X), e.getAxisValue(MotionEvent.AXIS_Y),
-                    e.getAxisValue(MotionEvent.AXIS_Z), e.getAxisValue(MotionEvent.AXIS_RZ),
+        if (!mBrokenLibraries && mSurface != null && mSurface.hasFocus() && e.getActionMasked() == MotionEvent.ACTION_MOVE
+                && (e.getSource() & InputDevice.SOURCE_CLASS_JOYSTICK) != 0) {
+            InputDevice dev = e.getDevice();
+            boolean useRx = dev != null && dev.getMotionRange(MotionEvent.AXIS_Z) == null
+                    && dev.getMotionRange(MotionEvent.AXIS_RX) != null;
+            if (nativeLooseAxes(e.getDeviceId(), padIdentity(e.getDeviceId()),
+                    e.getAxisValue(MotionEvent.AXIS_X), e.getAxisValue(MotionEvent.AXIS_Y),
+                    e.getAxisValue(useRx ? MotionEvent.AXIS_RX : MotionEvent.AXIS_Z),
+                    e.getAxisValue(useRx ? MotionEvent.AXIS_RY : MotionEvent.AXIS_RZ),
                     Math.max(e.getAxisValue(MotionEvent.AXIS_LTRIGGER), e.getAxisValue(MotionEvent.AXIS_BRAKE)),
                     Math.max(e.getAxisValue(MotionEvent.AXIS_RTRIGGER), e.getAxisValue(MotionEvent.AXIS_GAS)),
-                    e.getAxisValue(MotionEvent.AXIS_HAT_X), e.getAxisValue(MotionEvent.AXIS_HAT_Y));
-            return true;
+                    e.getAxisValue(MotionEvent.AXIS_HAT_X), e.getAxisValue(MotionEvent.AXIS_HAT_Y))) return true;
         }
         return super.dispatchGenericMotionEvent(e);
     }
@@ -672,6 +689,7 @@ public class MC3DActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
+        if (!mBrokenLibraries) getSystemService(InputManager.class).unregisterInputDeviceListener(padListener);
         if (audioManager != null && audioDeviceCallback != null) {
             try {
                 audioManager.unregisterAudioDeviceCallback(audioDeviceCallback);
@@ -688,6 +706,7 @@ public class MC3DActivity extends SDLActivity {
     @Override
     protected void onPause() {
         resumed = false;
+        if (!mBrokenLibraries) nativeLooseRelease();
         if (!mBrokenLibraries) {
             try {
                 nativeSetAudioPaused(true);

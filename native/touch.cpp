@@ -2006,8 +2006,10 @@ void FingerMove(SDL_FingerID id, float x, float y) {
         f.y = y;
         if (f.role == Role::Custom || f.role == Role::CustomLook) {
             if (!g_profile) continue;
-            if (f.role == Role::CustomLook || g_profile->actions[f.button].drag) {
-                custom::Drag(g_profile, (x-f.last_x)/h, (f.last_y-y)/h);
+            if (f.role == Role::CustomLook || g_profile->actions[f.button].drag ||
+                g_profile->actions[f.button].gesture) {
+                custom::Drag(g_profile, (x-f.last_x)/h, (f.last_y-y)/h,
+                             f.role == Role::CustomLook ? -1 : int(f.button));
             } else if (g_profile->actions[f.button].stick) {
                 CustomPress(f);
             }
