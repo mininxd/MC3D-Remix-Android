@@ -192,7 +192,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.22"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.23"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -443,17 +443,20 @@ The returned table contains `started` (first tick), `on_foot`, `traffic` (drivin
 
 | Call | Behavior |
 | --- | --- |
-| `mc3.player.move(speed, yaw, pitch, cameraDistance?, strafe?, options?)` | Move once per tick. Forward and rightward speed are signed m/s (combined limit 12). `strafe` requires 0.1.20. Pitch is ±1.4 radians, camera distance is 1 to 12 m (default 3.5). Returns `{x,y,z,distance,airborne}` or `nil`. Zero yaw faces -Z and positive yaw turns toward +X. |
+| `mc3.player.move(speed, yaw, pitch, cameraDistance?, strafe?, options?)` | Move once per tick. Forward and rightward speed are signed m/s (combined limit 12). `strafe` requires 0.1.20. Pitch is ±1.4 radians, camera distance is 1 to 12 m (default 3.5). Returns `{x,y,z,distance,airborne,aim_origin}` or `nil`. Zero yaw faces -Z and positive yaw turns toward +X. |
 | `mc3.player.entry_target(token?)` | Start or refresh an entry approach to the nearest accessible vehicle within 3.7 m. Returns `{token,kind,side,x,y,z,yaw,distance,ready}` or `nil`. `kind` is `"personal"` or `"traffic"`; `side` is `-1` for the left door and `+1` for the right door. Pass the token back to refresh it. Targets expire after 4 seconds, if the vehicle moves away, or if the approach is blocked. |
 | `mc3.player.enter(token?)` | Enter the targeted vehicle once `entry_target` reports `ready` and the target has aged at least 0.12 s. Returns `"personal"`, `"traffic"` or `nil`. The legacy boolean form `enter(true)` selects only the personal car and `enter(false)` selects the nearest accessible vehicle. Entering a traffic vehicle keeps its appearance and uses the player's driving physics; the personal car stays visible at its parked transform. |
 | `mc3.player.exit()` | Return to a clear spot beside or behind the car. Returns `true` on success, `nil` otherwise. One vehicle transition per tick. |
 | `mc3.player.handling(top, accel, brake, drag, grip, loss)` | Apply custom handling once per tick while driving on the ground. `top` is km/h (18 to 504), `accel` 0.1 to 60 m/s², `brake` 0.1 to 40 m/s², `drag` 0 to 0.02, `grip` 0.05 to 3, and `loss` 0.05 to 1. Returns `true` or `nil` when unavailable, repeated, or invalid. |
-| `mc3.player.trace(yaw, pitch, range, radius?, originX?, originY?, originZ?)` | Trace from shoulder height (or an optional muzzle origin within 100 m of the player) against static geometry, the personal car and traffic, up to 500 m and 16 calls per tick. Radius expands the traffic bounds by 0 to 3 m. Returns `{x,y,z,distance,hit,vehicle}` including the endpoint on a miss, or `nil` on invalid input. |
+| `mc3.player.trace(yaw, pitch, range, radius?, originX?, originY?, originZ?)` | Trace from shoulder height (or an optional muzzle origin within 100 m of the player) against static geometry, the personal car and traffic, up to 500 m and 16 calls per tick. Radius expands the traffic bounds by 0 to 3 m. Returns `{x,y,z,distance,hit,vehicle}` including the endpoint on a miss, or `nil` on invalid input. A traffic hit also returns `target={x,y,z}` at the vehicle center. |
+| `mc3.player.stop_traffic_near(x, y, z, radius, seconds)` | On foot, stop visible traffic within 12 m of a point (up to 100 m from the player) for up to 30 seconds. Returns the count stopped, or `nil` if unavailable. Uses one trace plus one per candidate from the 16 per tick budget. Up to eight vehicles can be held at once. |
 | `mc3.player.stop_traffic(seconds)` | Stop the vehicle from the last successful traffic trace this tick, for up to 30 seconds. Up to eight simultaneous stops. Returns `true` or `nil`. |
 
 SDK 0.1.21 adds the optional movement table and `airborne` result. Pass `jump=true` for one tick at takeoff, then keep calling `move` each tick through landing, even at zero speed. `crouch=true` lowers the camera and trace origin while grounded. `look_back=true` reverses the view and preserves movement direction. The returned position includes jump height. `distance` measures travel along the ground. Supply the corresponding actor animations from your mod.
 
 SDK 0.1.22 adds `entry_target`/token entry so mods can walk to the chosen car door before entering, `handling` for data-driven vehicle physics, `vehicle_class`, `cruise({mute_radio=true})`, and optional muzzle origins for `trace`. While on foot the personal car remains at its parked transform; while driving another traffic vehicle it is still drawn at that saved parked transform instead of disappearing.
+
+In SDK 0.1.23, `move` returns `aim_origin={x,y,z}` on the forward camera's center line. Trace from that point using the movement yaw and pitch to pick a target, then check the path from the actor to the target for obstructions. The `target` field on traffic hits and `stop_traffic_near` also require 0.1.23.
 
 Movement follows slopes, checks for support on both sides of road seams and slides along walls and parked vehicles. With verbose logs enabled, `player.move` records requested and actual displacement and the blocking surface at most once every two seconds. `player.camera` reports use of the on-foot matrix by the city and player view passes.
 
@@ -461,7 +464,8 @@ Movement follows slopes, checks for support on both sides of road seams and slid
 
 Load files once using paths relative to the mod folder. Each loader returns an integer handle scoped to the calling mod, or `nil` on failure. Reloading clears all handles. Limits below are shared across loaded mods.
 
-* `mc3.actor.load(path)` reads `.m3a` models. `mc3.actor.draw(id, frame, x, y, z, yaw?, scale?)` submits one draw for this tick and returns a boolean. Frames start at 0 and fractional values interpolate. Yaw defaults to 0, scale to 1 (positive, up to 100). Submit up to 32 draws per tick. Up to 128 models, 32 MiB of model files and 8 MiB of textures.
+* `mc3.actor.load(path)` reads `.m3a` models. `mc3.actor.draw(id, frame, x, y, z, yaw?, scale?, options?)` submits one draw for this tick and returns a boolean. Frames start at 0 and fractional values interpolate. Yaw defaults to 0, scale to 1 (positive, up to 100). Submit up to 32 draws per tick. Up to 128 models, 32 MiB of model files and 8 MiB of textures.
+* SDK 0.1.23 accepts `{from_frame=12.5, blend=0.25}` to interpolate a quarter of the way from frame 12.5 to `frame`. Both poses must belong to this model. `pitch` rotates around local X in radians, positive to tilt the nose up. `opacity` (0 to 1) enables texture alpha and disables depth writes. Use `additive=true` for light effects. Draw opaque actors first and translucent surfaces from far to near.
 * M3A files use little-endian fields. Start with ASCII `M3A1` and four `uint32` counts: vertices (1..65535), triangle indices (multiple of 3, up to 196608), frames (1..1024), and square texture width (power of two up to 1024). Follow with zero-based `uint16` indices, one `float32` UV pair per vertex, then one signed `int16` XYZ triple per vertex for each frame in order (4096 units per meter, Y up). End with the row-major BGRA8 texture.
 * `mc3.sfx.load(path)` reads headerless mono `.pcm` samples at 48 kHz, signed 16-bit little-endian. Up to 10 seconds per sample, 256 samples and 24 MiB total. `mc3.sfx.play(id, gain?, channel?)` returns whether playback started. Gain defaults to 1 (positive, up to 1). Channel 0 mixes freely. Channels 1..16 replace the previous sound on the same channel for that mod. The mixer supports 16 simultaneous sounds.
 
@@ -508,9 +512,11 @@ Every read/write verifies committed Xbox virtual address bounds (`canAccess`) an
 
 Stream your own soundtrack folders (`.mp3`, `.m4a`, `.aac`, `.ogg`, `.opus`, `.flac`, `.wav`) mixed directly into the game's audio engine, with optional native soundtrack muting, HUD Now-Playing banners, and in-game track-skip interception (`RadioNext` / `RadioPrev`).
 
+Since SDK 0.1.23, **Audio Options > Music Volume** controls playback. Omit `volume` to follow the slider directly. `state().volume` reports the station gain before the slider is applied. At zero volume the track keeps advancing.
+
 | Method | Return Type | Description |
 | :--- | :--- | :--- |
-| `mc3.radio.set_folder(path, opts?)` | `integer \| nil, string \| nil` | Loads tracks from a mod-relative or absolute folder path; `opts` accepts `station`, `shuffle`, `volume` (`0..2`), `mute_native`, `hud_banner`, `intercept_controls`, `autoplay`, `recursive`. |
+| `mc3.radio.set_folder(path, opts?)` | `integer \| nil, string \| nil` | Loads tracks from a mod-relative or absolute folder path; `opts` accepts `station`, `shuffle`, `volume` (`0..1`, default 1), `mute_native`, `hud_banner`, `intercept_controls`, `autoplay`, `recursive`. |
 | `mc3.radio.clear_tracks()` | `void` | Stops playback and clears the current playlist. |
 | `mc3.radio.add_track(path, title?)` | `boolean, string \| nil` | Appends a single audio file (mod-relative or absolute path). |
 | `mc3.radio.play(index?)` | `boolean` | Plays track `index` (1-based) or resumes/starts track 1. |
@@ -518,7 +524,7 @@ Stream your own soundtrack folders (`.mp3`, `.m4a`, `.aac`, `.ogg`, `.opus`, `.f
 | `mc3.radio.next()` / `prev()` | `boolean` | Advances to the next (or shuffled) / previous track. |
 | `mc3.radio.set_station_name(name)` | `void` | Updates the station title displayed in HUD banners. |
 | `mc3.radio.set_shuffle(enabled)` | `void` | Toggles shuffled advance order. |
-| `mc3.radio.set_volume(volume)` | `void` | Sets playback gain (`0.0` to `2.0`). |
+| `mc3.radio.set_volume(volume)` | `void` | Sets station gain (`0.0` to `1.0`). |
 | `mc3.radio.set_mute_native(enabled)` | `void` | Mutes or unmutes MC3's stock radio soundtrack while Custom Radio plays. |
 | `mc3.radio.set_hud_banner(enabled)` | `void` | Enables/disables the HUD Now-Playing banner on track changes. |
 | `mc3.radio.set_intercept_controls(enabled)` | `void` | Intercepts in-game radio next/previous touch swipes & controller bindings during gameplay. |

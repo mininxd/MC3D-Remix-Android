@@ -66,7 +66,7 @@ struct Entry {
     float side = 0, age = 0;
     Vec start{};
 };
-struct Stop { uint32_t address = 0, type = 0; float seconds = 0; };
+struct Stop { uint32_t address = 0, type = 0, instance = 0; float seconds = 0; };
 struct Session {
     std::string owner;
     uint32_t car = 0, event = 0, instance = 0, ambient = 0, model = 0;
@@ -168,6 +168,7 @@ bool Ray(Vec from, Vec to, Vec& hit, Vec* normal = nullptr) {
 
 Vec Feet() { return session.feet + Vec{0, session.lift, 0}; }
 float EyeHeight() { return session.crouch ? .94f : 1.4f; }
+Vec CameraPivot(float yaw) { return Feet() + Vec{0, EyeHeight(), 0} + Right(yaw) * .34f; }
 
 void ScanTraffic() {
     traffic.clear();
@@ -315,8 +316,10 @@ bool Start(lua_State* L) {
     }
     session.target.age += dt;
     for (auto& s : session.stops) {
+        if (!s.address) continue;
         s.seconds -= dt;
-        if (s.seconds <= 0 || !Find(s.address, s.type)) s = {};
+        const auto* t = Find(s.address, s.type);
+        if (s.seconds <= 0 || !t || t->instance != s.instance) s = {};
     }
     if (session.foot) {
         const auto passes = camera_passes.load();
@@ -518,6 +521,9 @@ int Move(lua_State* L) {
     Coordinates(L, Feet());
     Number(L, "distance", (session.feet - before).Length());
     Flag(L, "airborne", session.lift > 0);
+    lua_createtable(L, 0, 3);
+    Coordinates(L, CameraPivot(yaw));
+    lua_setfield(L, -2, "aim_origin");
     return 1;
 }
 
@@ -797,34 +803,46 @@ int Trace(lua_State* L) {
     const float own = Intersect({0,0,0,session.personal_frame,0}, start, dir, distance, 0);
     const bool parked = own < distance;
     distance = own;
+    const Traffic* target = nullptr;
     for (const auto& t : traffic) {
         const auto d = Intersect(t, start, dir, distance, radius);
         if (d < distance) {
             distance = d;
             last_hit = t.address;
+            target = &t;
         }
     }
-    lua_createtable(L, 0, 6);
+    lua_createtable(L, 0, 7);
     Coordinates(L, start + dir * distance);
     Number(L, "distance", distance);
     Flag(L, "hit", wall || parked || last_hit);
     Flag(L, "vehicle", parked || last_hit);
+    if (target) {
+        lua_createtable(L, 0, 3);
+        Coordinates(L, Position(target->matrix) + Vec{0,.44f,0});
+        lua_setfield(L, -2, "target");
+    }
     return 1;
+}
+
+bool HoldTraffic(const Traffic& t, float seconds) {
+    if (t.address == session.ambient || Read32(t.address + 0x13c)) return false;
+    Stop* slot = nullptr;
+    for (auto& s : session.stops) {
+        if (s.address == t.address) { slot = &s; break; }
+        if (!s.address) slot = &s;
+    }
+    if (!slot) return false;
+    *slot = {t.address, t.type, t.instance, std::max(seconds, slot->seconds)};
+    cheats::SyncModTraffic(*tl_guest_ctx, tl_guest_base, t.address, t.matrix.data(), 0, dt);
+    return true;
 }
 
 int StopTraffic(lua_State* L) {
     const float seconds = luaL_checknumber(L, 1);
     if (!Available(L) || !session.foot || !last_hit || !(seconds > 0 && seconds <= 30)) return 0;
     for (const auto& t : traffic) {
-        if (t.address != last_hit || t.address == session.ambient || Read32(t.address + 0x13c)) continue;
-        Stop* slot = nullptr;
-        for (auto& s : session.stops) {
-            if (s.address == t.address) { slot = &s; break; }
-            if (!s.address) slot = &s;
-        }
-        if (!slot) return 0;
-        *slot = {t.address, t.type, std::max(seconds, slot->seconds)};
-        cheats::SyncModTraffic(*tl_guest_ctx, tl_guest_base, t.address, t.matrix.data(), 0, dt);
+        if (t.address != last_hit || !HoldTraffic(t, seconds)) continue;
         last_hit = 0;
         lua_pushboolean(L, true);
         return 1;
@@ -832,11 +850,32 @@ int StopTraffic(lua_State* L) {
     return 0;
 }
 
+int StopTrafficNear(lua_State* L) {
+    const Vec origin{float(luaL_checknumber(L, 1)), float(luaL_checknumber(L, 2)), float(luaL_checknumber(L, 3))};
+    const float radius = luaL_checknumber(L, 4), seconds = luaL_checknumber(L, 5);
+    if (!Available(L) || !session.foot || casts >= 16 ||
+        !((origin - Feet()).Length() <= 100 && radius > 0 && radius <= 12 && seconds > 0 && seconds <= 30)) return 0;
+    ++casts;
+    int count = 0;
+    for (const auto& t : traffic) {
+        if (casts >= 16 || count == int(session.stops.size())) break;
+        const Vec center = Position(t.matrix) + Vec{0,.44f,0};
+        const float distance = (center - origin).Length();
+        if (distance > radius) continue;
+        Vec hit;
+        ++casts;
+        if (distance > .01f && Ray(origin, center, hit) && (hit - origin).Length() < distance - .05f) continue;
+        if (HoldTraffic(t, seconds)) ++count;
+    }
+    lua_pushinteger(L, count);
+    return 1;
+}
+
 void UpdateCamera() {
     const float yaw = session.yaw + (session.look_back ? 3.14159265f : 0.f), pitch = session.pitch;
     auto right = Right(yaw), back = Forward(yaw, pitch) * -1;
     const Vec up{-std::sin(yaw)*std::sin(pitch), std::cos(pitch), std::cos(yaw)*std::sin(pitch)};
-    auto pivot = Feet() + Vec{0,EyeHeight(),0} + right * .34f;
+    auto pivot = CameraPivot(yaw);
     auto pos = pivot + back * session.distance;
     Vec hit;
     if (Ray(pivot, pos, hit)) pos = pivot + back * std::max(.12f, (hit - pivot).Length() - .15f);
@@ -852,7 +891,8 @@ void Register(lua_State* L, const std::string& folder, const std::string& dir) {
     static const luaL_Reg bindings[] = {
         {"cruise",State}, {"move",Move}, {"entry_target",EntryTarget}, {"enter",Enter}, {"exit",Exit},
         {"handling",Handling},
-        {"trace",Trace}, {"stop_traffic",StopTraffic}, {nullptr,nullptr}
+        {"trace",Trace}, {"stop_traffic",StopTraffic}, {"stop_traffic_near",StopTrafficNear},
+        {nullptr,nullptr}
     };
     lua_newtable(L);
     lua_pushlstring(L, folder.data(), folder.size());

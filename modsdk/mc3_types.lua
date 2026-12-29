@@ -395,11 +395,13 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@class mc3.MoveResult: mc3.Vec3
 ---@field distance number
 ---@field airborne boolean
+---@field aim_origin mc3.Vec3 Pivot of the forward camera ray after movement.
 
 ---@class mc3.TraceResult: mc3.Vec3
 ---@field distance number
 ---@field hit boolean
 ---@field vehicle boolean
+---@field target? mc3.Vec3 Center of the traffic vehicle hit by this trace.
 
 ---@alias mc3.PadControl "a"|"b"|"x"|"y"|"lb"|"rb"|"lt"|"rt"|"l3"|"r3"|"up"|"down"|"left"|"right"|"left_stick"|"right_stick"
 ---@class mc3.ControlAction
@@ -491,12 +493,28 @@ function mc3.player.trace(yaw, pitch, range, radius, originX, originY, originZ) 
 ---@return true|nil
 function mc3.player.stop_traffic(seconds) end
 
+--- Stop nearby visible traffic while on foot. Uses the same budget as trace.
+---@param x number
+---@param y number
+---@param z number
+---@param radius number Up to 12 meters
+---@param seconds number Up to 30 seconds
+---@return integer|nil Count stopped, or nil if unavailable
+function mc3.player.stop_traffic_near(x, y, z, radius, seconds) end
+
 ---@class mc3.actor
 mc3.actor = {}
 
 ---@param path string
 ---@return integer|nil
 function mc3.actor.load(path) end
+
+---@class mc3.ActorDrawOptions
+---@field from_frame? number Previous pose, fractional frames allowed.
+---@field blend? number Weight of the new pose, 0..1 (default 1).
+---@field pitch? number Radians around local X. Positive tilts forward (-Z) upwards.
+---@field opacity? number Enable alpha blending with this opacity, 0..1.
+---@field additive? boolean Add light using the texture alpha and opacity.
 
 ---@param id integer
 ---@param frame number Zero-based, interpolated.
@@ -505,8 +523,9 @@ function mc3.actor.load(path) end
 ---@param z number
 ---@param yaw? number
 ---@param scale? number
+---@param options? mc3.ActorDrawOptions
 ---@return boolean
-function mc3.actor.draw(id, frame, x, y, z, yaw, scale) end
+function mc3.actor.draw(id, frame, x, y, z, yaw, scale, options) end
 
 ---@class mc3.sfx
 mc3.sfx = {}
@@ -670,7 +689,7 @@ function mc3.mem.write_f32(va, val) end
 ---@field station? string Display station name shown on the HUD banner.
 ---@field station_name? string Alias of station.
 ---@field shuffle? boolean Randomize track advance order (default false).
----@field volume? number Playback volume from 0.0 to 2.0 (default 1.0).
+---@field volume? number Station gain from 0 to 1 (default 1), multiplied by Music Volume.
 ---@field mute_native? boolean Mute MC3 native radio music (default true).
 ---@field hud_banner? boolean Show HUD Now-Playing banner on track changes (default true).
 ---@field intercept_controls? boolean Intercept RadioNext / RadioPrev controls (default true).
@@ -688,7 +707,7 @@ function mc3.mem.write_f32(va, val) end
 ---@field track_index integer
 ---@field track_count integer
 ---@field shuffle boolean
----@field volume number
+---@field volume number Station gain before Music Volume.
 ---@field mute_native boolean
 ---@field hud_banner boolean
 ---@field intercept_controls boolean
@@ -736,7 +755,7 @@ function mc3.radio.set_station_name(name) end
 ---@param enabled boolean
 function mc3.radio.set_shuffle(enabled) end
 
----@param volume number 0.0 to 2.0
+---@param volume number Station gain from 0 to 1.
 function mc3.radio.set_volume(volume) end
 
 ---@param enabled boolean

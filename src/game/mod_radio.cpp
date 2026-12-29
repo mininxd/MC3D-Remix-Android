@@ -16,6 +16,7 @@
 
 #include "audio/output.h"
 #include "core/log.h"
+#include "game/guest_mem_safe.h"
 #include "game/mod_player.h"
 
 #if !defined(MC3DR_MOD_HOST_TEST) && defined(__ANDROID__)
@@ -122,6 +123,7 @@ std::atomic<bool> g_active{false};
 std::atomic<bool> g_playing{false};
 std::atomic<bool> g_paused{false};
 std::atomic<float> g_volume{1.0f};
+std::atomic<float> g_music_volume{1.0f};
 std::atomic<bool> g_mute_native{true};
 std::atomic<bool> g_intercept_controls{true};
 std::atomic<uint64_t> g_gen{1};
@@ -750,6 +752,7 @@ std::vector<TrackInfo> GetTracks() {
 }
 
 void Shutdown() {
+    g_music_volume.store(1.f, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_active.store(false, std::memory_order_release);
@@ -774,6 +777,11 @@ void Shutdown() {
 }
 
 bool ConsumeTrackChangedForHudAndEvent(X86Context* guest_ctx, uint8_t* guest_base) {
+    // Audio Options callback 0x18EE70 writes the Music slider as 0..1. Keep guest reads off the mixer thread.
+    if (guest_base && g_active.load(std::memory_order_relaxed)) {
+        const float music = safe_mem::ReadF32(0x0053F5E4u, -1.f);
+        if (music >= 0 && music <= 1) g_music_volume.store(music, std::memory_order_relaxed);
+    }
 #if !defined(MC3DR_MOD_HOST_TEST) && defined(__ANDROID__)
     static bool s_need_initial_banner = true;
     const auto& tel = game::Telemetry();
@@ -809,7 +817,6 @@ bool ConsumeTrackChangedForHudAndEvent(X86Context* guest_ctx, uint8_t* guest_bas
     }
 #else
     (void)guest_ctx;
-    (void)guest_base;
 #endif
     return g_track_event_pending.exchange(false, std::memory_order_acq_rel);
 }
@@ -832,10 +839,17 @@ void MixInto(float* out, uint32_t frames, uint32_t channels) {
         IsUiAudioSuppressed()) {
         return;
     }
-    const float vol = g_volume.load(std::memory_order_relaxed);
+    const float vol = g_volume.load(std::memory_order_relaxed) * g_music_volume.load(std::memory_order_relaxed);
     // Keep the station clock running during temporary silence.
-    g_ring.PopMix(out, channels, frames, player::RadioMuted() ? 0.f : vol * 0.85f);
+    g_ring.PopMix(out, channels, frames, player::RadioMuted() ? 0.f : vol);
 }
+
+#ifdef MC3DR_MOD_HOST_TEST
+void QueueTestAudio(const float* stereo, uint32_t frames) {
+    g_ring.ConsumeFlushIfAny();
+    if (frames <= g_ring.AvailableWrite()) g_ring.Push(stereo, frames);
+}
+#endif
 
 bool ShouldInterceptControls() {
     return g_active.load(std::memory_order_relaxed) &&

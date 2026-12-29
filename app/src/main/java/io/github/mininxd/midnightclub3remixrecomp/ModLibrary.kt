@@ -62,14 +62,6 @@ internal data class ModCompatibility(
         }.joinToString(" · ") + " · Compatible"
         else -> "Compatible"
     }
-
-    fun shortBadge(): String = when {
-        !sdkCompatible -> "Needs SDK v$requiredSdk"
-        !appCompatible -> "Needs App v$requiredApp"
-        requiredSdk.isNotBlank() -> "SDK v$requiredSdk"
-        requiredApp.isNotBlank() -> "App v$requiredApp"
-        else -> ""
-    }
 }
 
 @Immutable
@@ -139,6 +131,12 @@ internal object ModLibrary {
             if (d != 0) return d
         }
         return 0
+    }
+
+    fun hasUpdate(installed: String?, available: String?): Boolean {
+        val local = parseVerParts(installed ?: return false, isSdk = false) ?: return false
+        val remote = parseVerParts(available ?: return false, isSdk = false) ?: return false
+        return compareParts(remote, local) > 0
     }
 
     fun checkCompatibility(requiredSdk: String, requiredApp: String): ModCompatibility {

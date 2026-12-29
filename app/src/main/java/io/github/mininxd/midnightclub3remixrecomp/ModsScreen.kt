@@ -743,14 +743,6 @@ private fun ModListItem(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(
-                        text = "Version: ${mod.version}",
-                        color = colors.onBackgroundVariant,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
                     ModBadgeTag(
                         text = if (mod.hasScript) "Lua" else "Assets",
                         highlighted = mod.enabled && mod.hasScript,
@@ -758,13 +750,6 @@ private fun ModListItem(
                     val catBadge = formatCategoryBadge(mod.category, mod.subCategory)
                     if (catBadge.isNotEmpty()) {
                         ModBadgeTag(text = catBadge)
-                    }
-                    val compat = mod.compatibility
-                    if (compat.hasRequirements) {
-                        ModBadgeTag(
-                            text = compat.shortBadge(),
-                            highlighted = compat.isCompatible,
-                        )
                     }
                 }
             }

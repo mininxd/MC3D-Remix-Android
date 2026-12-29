@@ -28,13 +28,26 @@
 static size_t triangles;
 static float first_actor_x;
 static size_t actor_draws;
+static bool saw_blended_actor;
 namespace d3d {
 gpu::State& State() { static gpu::State s; return s; }
 bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint16_t* indices, uint32_t count) {
     assert(v && bytes && bytes <= (2u<<20) && count && count%3==0);
     if (s.vs_handle == 0x142) {
         assert(s.rs[gpu::kRsCullMode] == 0 && s.rs[gpu::kRsZEnable] == 1);
-        assert(s.simple[gpu::kMZWriteEnable >> 2] && s.simple[gpu::kMZFunc >> 2] == 0x203);
+        const bool transparent = s.simple[gpu::kMBlendEnable >> 2];
+        assert(s.simple[gpu::kMZWriteEnable >> 2] == !transparent && s.simple[gpu::kMZFunc >> 2] == 0x203);
+        assert(!s.simple[gpu::kMSolidOffsetEnable >> 2]);
+        if (transparent) {
+            assert(s.tss[0][gpu::kTssAlphaOp] == 4 && s.simple[gpu::kMSrcBlend >> 2] == 0x302);
+            if (bytes == 3 * 24) {
+                float x;
+                std::memcpy(&x, v, sizeof(x));
+                assert(x == .375f && static_cast<const uint8_t*>(v)[15] == 128);
+                assert(s.simple[gpu::kMDestBlend >> 2] == 1 && s.transforms[256][9] < -.99f);
+                saw_blended_actor = true;
+            }
+        }
         assert(s.textures[0] && s.tss[0][gpu::kTssColorArg1] == 2);
         std::memcpy(&first_actor_x, v, sizeof(float));
         ++actor_draws;
@@ -291,7 +304,7 @@ static void check_lua() {
     std::ofstream(mods / "alpha/music/02_track_two.flac") << "fake";
     std::ofstream(mods / "alpha/music/ignore_me.txt") << "note";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.22' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.23' and mc3.car.get_scale().x == 1)
         assert(mc3.mod.load_saves() == nil)
         assert(mc3.mod.save_saves('{"shuffle":true}'))
         assert(mc3.mod.load_saves() == '{"shuffle":true}')
@@ -431,6 +444,18 @@ static void check_lua() {
     Init();
     TriggerMainMenuButton(0);
     FireEvent("tick");
+    {
+        const float stereo[] = {1, -1, .5f, -.5f, .25f, -.25f};
+        radio::QueueTestAudio(stereo, 3);
+        radio::SetVolume(.5f);
+        for (auto [volume, expected] : {std::pair{.4f,.2f}, {0.f,0.f}, {1.f,.125f}}) {
+            std::memcpy(memory + 0x53f5e4, &volume, sizeof(float));
+            radio::ConsumeTrackChangedForHudAndEvent(nullptr, memory);
+            float mix[2]{};
+            radio::MixInto(mix, 1, 2);
+            assert(mix[0] == expected && mix[1] == -expected && radio::GetState().volume == .5f);
+        }
+    }
     assert(game::mods::radio::ShouldMuteNativeMusic());
     assert(game::mods::radio::ShouldInterceptControls());
     const auto alpha = read_file(mods / "alpha.log");
@@ -1118,7 +1143,14 @@ static void check_player(const fs::path& external = {}) {
                 local pos = assert(p.move(s.gas and 3 or 0,s.yaw,s.pitch,3.5,s.steer,
                     {jump=s.brake,crouch=s.flash,look_back=s.forward<0}))
                 assert(type(pos.airborne) == "boolean")
+                assert(math.abs(pos.aim_origin.y - pos.y - (s.flash and .94 or 1.4)) < .001)
                 assert(not p.move(1,0,0))
+                assert(not mc3.actor.draw(model,1,0,0,0,0,1,{from_frame=-1}))
+                assert(not mc3.actor.draw(model,1,0,0,0,0,1,{blend=1.1}))
+                assert(not mc3.actor.draw(model,1,0,0,0,0,1,{pitch=0/0}))
+                assert(not mc3.actor.draw(model,1,0,0,0,0,1,{opacity=-.1}))
+                assert(mc3.actor.draw(model,.75,pos.x,pos.y,pos.z,0,1,
+                    {from_frame=.25,blend=.25,opacity=.5,additive=true,pitch=math.pi/2}))
                 assert(mc3.actor.draw(model,.5,pos.x,pos.y,pos.z))
                 assert(not mc3.actor.draw(model,2,0,0,0))
                 if s.handbrake then
@@ -1127,7 +1159,14 @@ static void check_player(const fs::path& external = {}) {
                     if parked.vehicle then
                         assert(parked.distance < 1)
                         local hit = assert(p.trace(1.5707963,0,50,0,8,2,7))
-                        assert(hit.hit and hit.vehicle and p.stop_traffic(2))
+                        assert(hit.hit and hit.vehicle and hit.target.x == 10 and hit.target.z == 7)
+                        assert(p.stop_traffic(2))
+                        assert(not p.stop_traffic_near(10,2,7,13,2))
+                        assert(not p.stop_traffic_near(10,2,7,2,31))
+                        assert(p.stop_traffic_near(10,2,10,1,2) == 0)
+                        assert(p.stop_traffic_near(10,2,7,2,2) == 1)
+                    else
+                        assert(p.stop_traffic_near(8,2,7,4,2) == 0)
                     end
                     assert(mc3.sfx.play(sound,1,1) and mc3.sfx.play(sound,.5,1))
                 end
@@ -1235,7 +1274,7 @@ static void check_player(const fs::path& external = {}) {
     assert(!player::IgnoreProbe(0x14000, 0x30024));
     assert(!player::IgnoreProbe(0x30024, 0x14000));
     assert(!player::IgnoreCollision(0x30024, 0x12345));
-    if (external.empty()) assert(first_actor_x == .5f);
+    if (external.empty()) assert(first_actor_x == .5f && saw_blended_actor);
     else assert(actor_draws == 2);
     Matrix34 view{};
     assert(player::Camera(view.data()) && view[11] > 10 && view[10] > 2);

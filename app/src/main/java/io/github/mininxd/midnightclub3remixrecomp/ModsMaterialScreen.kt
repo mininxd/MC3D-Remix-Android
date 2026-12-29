@@ -466,13 +466,11 @@ private fun M3InstalledModCard(
                     Text(mod.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
                         text = buildString {
-                            append("v${mod.version} · ${mod.author}")
+                            append(if (mod.hasScript) "Lua" else "Assets")
                             if (catBadge.isNotEmpty()) append(" · $catBadge")
-                            val compat = mod.compatibility
-                            if (compat.hasRequirements) append(" · ${compat.shortBadge()}")
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (mod.compatibility.isCompatible) cs.onSurfaceVariant else cs.error,
+                        color = cs.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -643,7 +641,7 @@ private fun M3LibraryModCard(
     val title = manifest?.name?.ifBlank { remote.folder } ?: remote.folder
     val sizeText = Formatter.formatShortFileSize(context, remote.totalSize)
     val fileCount = if (remote.files.size == 1) "1 file" else "${remote.files.size} files"
-    val hasUpdate = installedMod != null && manifest != null && installedMod.version.trim() != manifest.version.trim()
+    val hasUpdate = ModLibrary.hasUpdate(installedMod?.version, manifest?.version)
     val catBadge = manifest?.let { formatCategoryBadge(it.category, it.subCategory) }.orEmpty()
 
     Card(
@@ -846,7 +844,7 @@ private fun M3LibraryDetailsSheet(
     val title = manifest?.name?.ifBlank { remote.folder } ?: remote.folder
     val sizeText = Formatter.formatShortFileSize(context, remote.totalSize)
     val fileCountText = if (remote.files.size == 1) "1 file" else "${remote.files.size} files"
-    val hasUpdate = installedMod != null && manifest != null && installedMod.version.trim() != manifest.version.trim()
+    val hasUpdate = ModLibrary.hasUpdate(installedMod?.version, manifest?.version)
     val categoryDisplay = listOfNotNull(
         manifest?.category?.takeIf { it.isNotBlank() }?.let(::formatCategoryLabel),
         manifest?.subCategory?.takeIf { it.isNotBlank() }?.let(::formatCategoryLabel),

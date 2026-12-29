@@ -80,6 +80,10 @@ bool ConsumeTrackChangedForHudAndEvent(X86Context* guest_ctx = nullptr, uint8_t*
 bool ShouldMuteNativeMusic();
 void MixInto(float* out, uint32_t frames, uint32_t channels);
 
+#ifdef MC3DR_MOD_HOST_TEST
+void QueueTestAudio(const float* stereo, uint32_t frames);
+#endif
+
 // Input thread controls interception check.
 bool ShouldInterceptControls();
 

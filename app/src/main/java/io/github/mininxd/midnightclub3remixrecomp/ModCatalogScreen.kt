@@ -522,8 +522,7 @@ private fun LibraryModRow(
     val title = manifest?.name?.ifBlank { remote.folder } ?: remote.folder
     val sizeText = Formatter.formatShortFileSize(context, remote.totalSize)
     val fileCount = if (remote.files.size == 1) "1 file" else "${remote.files.size} files"
-    val hasUpdate = installedMod != null && manifest != null &&
-        installedMod.version.trim() != manifest.version.trim()
+    val hasUpdate = ModLibrary.hasUpdate(installedMod?.version, manifest?.version)
     val categoryBadge = manifest?.let { formatCategoryBadge(it.category, it.subCategory) }.orEmpty()
     val subtitle = if (manifest != null) {
         "${manifest.author.ifBlank { "Unknown author" }} · v${manifest.version}"
@@ -706,8 +705,7 @@ private fun LibraryDetailsSheet(
     val title = manifest?.name?.ifBlank { remote.folder } ?: remote.folder
     val sizeText = Formatter.formatShortFileSize(context, remote.totalSize)
     val fileCountText = if (remote.files.size == 1) "1 file" else "${remote.files.size} files"
-    val hasUpdate = installedMod != null && manifest != null &&
-        installedMod.version.trim() != manifest.version.trim()
+    val hasUpdate = ModLibrary.hasUpdate(installedMod?.version, manifest?.version)
     val categoryDisplay = listOfNotNull(
         manifest?.category?.takeIf { it.isNotBlank() }?.let(::formatCategoryLabel),
         manifest?.subCategory?.takeIf { it.isNotBlank() }?.let(::formatCategoryLabel),

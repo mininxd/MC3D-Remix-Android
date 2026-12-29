@@ -99,6 +99,8 @@ struct Model {
 struct Draw {
     std::shared_ptr<Model> model;
     float frame, x, y, z, yaw, scale;
+    float from, blend, pitch, opacity;
+    bool transparent, additive;
 };
 
 struct Sound {
@@ -187,11 +189,37 @@ int Submit(lua_State* L) {
     const float frame = luaL_checknumber(L, 2);
     const float x = luaL_checknumber(L, 3), y = luaL_checknumber(L, 4), z = luaL_checknumber(L, 5);
     const float yaw = luaL_optnumber(L, 6, 0), scale = luaL_optnumber(L, 7, 1);
+    float from = frame, blend = 1, pitch = 0, opacity = 1;
+    bool transparent = false, additive = false;
+    if (!lua_isnoneornil(L, 8)) {
+        luaL_checktype(L, 8, LUA_TTABLE);
+        auto field = [L](const char* name, float fallback) {
+            lua_pushstring(L, name);
+            lua_rawget(L, 8);
+            const float value = luaL_optnumber(L, -1, fallback);
+            lua_pop(L, 1);
+            return value;
+        };
+        from = field("from_frame", frame);
+        blend = field("blend", 1);
+        pitch = field("pitch", 0);
+        lua_pushliteral(L, "additive");
+        lua_rawget(L, 8);
+        additive = lua_toboolean(L, -1);
+        lua_pop(L, 1);
+        lua_pushliteral(L, "opacity");
+        transparent = lua_rawget(L, 8) != LUA_TNIL || additive;
+        opacity = luaL_optnumber(L, -1, 1);
+        lua_pop(L, 1);
+    }
     const bool ok = collecting && pending.size() < kMaxDraws && id > 0 && size_t(id) <= models.size() &&
         models[id-1]->owner == Owner(L) && frame >= 0 && frame <= models[id-1]->frames - 1 &&
+        from >= 0 && from <= models[id-1]->frames - 1 && blend >= 0 && blend <= 1 &&
+        std::isfinite(pitch) && opacity >= 0 && opacity <= 1 &&
         std::abs(x) <= 1e5f && std::abs(y) <= 1e5f && std::abs(z) <= 1e5f &&
         std::isfinite(yaw) && scale > 0 && scale <= 100;
-    if (ok) pending.push_back({models[id-1], frame, x, y, z, yaw, scale});
+    if (ok && opacity > 0) pending.push_back({models[id-1], frame, x, y, z, yaw, scale,
+                                              from, blend, pitch, opacity, transparent, additive});
     lua_pushboolean(L, ok);
     return 1;
 }
@@ -317,13 +345,14 @@ void Render() {
     t[gpu::kTssResultArg] = 1;
     t[gpu::kTssMinFilter] = t[gpu::kTssMagFilter] = 2;
     t[gpu::kTssAddressU] = t[gpu::kTssAddressV] = t[gpu::kTssAddressW] = 3;
-    for (auto key : {gpu::kRsVertexBlend, gpu::kRsLighting, gpu::kRsStencilEnable, gpu::kRsSpecularEnable,
+    for (auto key : {gpu::kRsVertexBlend, gpu::kRsLighting, gpu::kRsTwoSidedLighting, gpu::kRsStencilEnable, gpu::kRsSpecularEnable,
                      gpu::kRsFogEnable, gpu::kRsPsTextureModes, gpu::kRsZBias}) s.rs[key] = 0;
     s.rs[gpu::kRsZEnable] = 1;
     s.rs[gpu::kRsCullMode] = 0;  // The Vulkan backend enables triangle culling for any nonzero value.
     s.rs[gpu::kRsFillMode] = s.rs[gpu::kRsBackFillMode] = 3;
-    s.simple[gpu::kMBlendEnable >> 2] = s.simple[gpu::kMAlphaTestEnable >> 2] = 0;
-    s.simple[gpu::kMZWriteEnable >> 2] = 1;
+    s.simple[gpu::kMSolidOffsetEnable >> 2] = s.simple[gpu::kMAlphaTestEnable >> 2] = 0;
+    s.simple[gpu::kMSrcBlend >> 2] = 0x302; // source alpha
+    s.simple[gpu::kMBlendOp >> 2] = 0x8006;
     s.simple[gpu::kMZFunc >> 2] = 0x203;
     s.simple[gpu::kMColorWriteEnable >> 2] = 0x00010101;
     std::vector<Vertex> vertices;
@@ -335,17 +364,34 @@ void Render() {
             continue;
         }
         s.textures[0] = m.texture;
+        s.simple[gpu::kMBlendEnable >> 2] = draw.transparent;
+        s.simple[gpu::kMDestBlend >> 2] = draw.additive ? 1 : 0x303;
+        s.simple[gpu::kMZWriteEnable >> 2] = !draw.transparent;
+        t[gpu::kTssAlphaOp] = draw.transparent ? 4 : 2; // Texture alpha times vertex opacity.
+        const auto color = (uint32_t(std::lround(draw.opacity * 255)) << 24) | 0xffffffu;
         const float c = std::cos(draw.yaw) * draw.scale, r = std::sin(draw.yaw) * draw.scale;
-        s.transforms[256] = {c,0,r,0, 0,draw.scale,0,0, -r,0,c,0, draw.x,draw.y,draw.z,1};
-        const auto frame = static_cast<uint32_t>(draw.frame);
-        const float blend = draw.frame - frame;
-        auto lerp = [blend](float a, float b) { return (a + blend * (b - a)) / 4096.0f; };
-        const auto* a = m.positions.data() + frame * m.uv.size();
-        const auto* b = frame + 1 < m.frames ? a + m.uv.size() : a;
+        const float cp = std::cos(draw.pitch), sp = std::sin(draw.pitch);
+        s.transforms[256] = {c,0,r,0, -r*sp,draw.scale*cp,c*sp,0, -r*cp,-draw.scale*sp,c*cp,0,
+                             draw.x,draw.y,draw.z,1};
         vertices.resize(m.uv.size());
-        for (size_t i = 0; i < vertices.size(); ++i) {
-            vertices[i] = {lerp(a[i].x,b[i].x), lerp(a[i].y,b[i].y), lerp(a[i].z,b[i].z), 0xffffffff, m.uv[i]};
-        }
+        auto sample = [&](float pose, float weight) {
+            const auto frame = static_cast<uint32_t>(pose);
+            const auto* a = m.positions.data() + frame * m.uv.size();
+            const auto* b = frame + 1 < m.frames ? a + m.uv.size() : a;
+            auto lerp = [f = pose - frame](float x, float y) { return (x + f * (y - x)) / 4096.f; };
+            for (size_t i = 0; i < vertices.size(); ++i) {
+                auto& v = vertices[i];
+                const float x = lerp(a[i].x,b[i].x), y = lerp(a[i].y,b[i].y), z = lerp(a[i].z,b[i].z);
+                if (weight == 1) v = {x, y, z, color, m.uv[i]};
+                else {
+                    v.x += weight * (x - v.x);
+                    v.y += weight * (y - v.y);
+                    v.z += weight * (z - v.z);
+                }
+            }
+        };
+        if (draw.blend < 1) sample(draw.from, 1);
+        if (draw.blend > 0) sample(draw.frame, draw.blend);
         const bool ok = d3d::SubmitModTriangles(s, vertices.data(), vertices.size() * sizeof(Vertex),
                                                m.indices.data(), m.indices.size());
         if (ok && !m.logged_draw && Opt().verbose_logs) {
