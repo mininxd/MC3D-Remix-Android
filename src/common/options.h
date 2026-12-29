@@ -27,6 +27,7 @@ struct Options {
     uint32_t motion_blur = 1;   // 0 Off, 1 On (Low reduced native blur, default On)
     uint32_t reflections = 1;   // 0 Off, 1 On (full dynamic cubemap)
     bool debug_logging = true;  // always save log files to disk regardless of Display Logs HUD mode
+    bool verbose_logs = false; // include object details and ModSDK state transitions in file logs
     uint32_t anti_aliasing = 0;  // 0 Off, 1 FXAA, 2 MSAA, 4 SSAA
     uint32_t volumetric = 0;     // 0 Off, 1 Low, 2 High
     uint32_t draw_distance = 1;

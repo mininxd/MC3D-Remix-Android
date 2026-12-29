@@ -35,10 +35,13 @@ bool IsGamepadQuickChatOpen();
 bool IsGamepadQuickChatEligible();
 
 bool ProbeWorldGroundY(X86Context& ctx, uint8_t* base, float x, float z,
-                       float top_y, float bot_y, float& out_y);
+                       float top_y, float bot_y, float& out_y, uint32_t exclude = 0);
+float ReadVehInstRestClearance(uint32_t sim, uint32_t collider);
 
 bool CastStaticWorldRay(X86Context& ctx, uint8_t* base, float ax, float ay, float az,
                         float bx, float by, float bz, float hit[3], float normal[3]);
+bool CastModWorldRay(X86Context& ctx, uint8_t* base, float ax, float ay, float az,
+                     float bx, float by, float bz, float hit[3], uint32_t exclude);
 void PlaceModVehicle(X86Context& ctx, uint8_t* base, uint32_t car, uint32_t instance,
                      float matrix[12], bool ground);
 void SyncModTraffic(X86Context& ctx, uint8_t* base, uint32_t ambient,

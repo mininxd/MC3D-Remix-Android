@@ -192,7 +192,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.19"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.20"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -380,6 +380,45 @@ Read `get_air_state()` every tick, including touchdown. `roll_delta`, `flip_delt
 
 ---
 
+### State-specific touch and gamepad controls (`mc3.controls`)
+
+Set `"sdk_ver": "0.1.20"`. Define layouts when the script loads. Request the one you need in each offline gameplay `tick`. The first mod to request a layout owns it for that tick. Call `mc3.controls.use(nil)` to release it immediately for the next input poll. Skipping a tick, leaving gameplay, opening the map, pausing, a tick error or unloading the mod restores native controls. Online play, replays and race staging are excluded.
+
+```lua
+local walk = assert(mc3.controls.define({
+    exclusive = true,
+    actions = {
+        {id="move", pad="left_stick", anchor="left", x=.24, y=.75, radius=.15},
+        {id="look", pad="right_stick"},
+        {id="run", pad="a", anchor="right", x=.18, y=.8, radius=.08}
+    }
+}))
+mc3.on("tick", function()
+    local s = mc3.player.cruise()
+    if not s or not s.on_foot then return end
+    local input = mc3.controls.use(walk)
+    if not input then return end
+    local speed = input.run and 5 or 2
+    local yaw = s.yaw + input.dx * 3 + input.look.x * s.dt * 2.5
+    mc3.player.move(input.move.y * speed, yaw, s.pitch, 3.5, input.move.x * speed)
+end)
+```
+
+`exclusive=true` replaces driving buttons and captures controller 1. Pause and map remain available. The default is an overlay: custom buttons take their own touches and physical inputs still reach the game. A newly activated layout returns neutral values for its first tick. Button values are booleans, including short taps. Stick values are `{x,y}` on the unit disk, positive right and up. `dx` and `dy` report accumulated drag in screen heights, positive right and up. In exclusive mode you can drag anywhere outside the buttons.
+
+| Action field | Meaning |
+| --- | --- |
+| `id` | Unique 1 to 24 character action name using letters, digits or underscores. `dx` and `dy` are reserved. |
+| `pad` | `left_stick`, `right_stick`, `a`, `b`, `x`, `y`, `lb`, `rb`, `lt`, `rt`, `l3`, `r3`, `up`, `down`, `left`, `right`. Omit for a touch-only button. |
+| `x`, `y`, `anchor` | Center coordinates in `[0,1]` from the top left. With `anchor="left"` or `"right"`, `x` measures distance from that edge in screen heights. |
+| `radius` | Touch radius in screen heights, `.035` to `.3`. Omit for a gamepad-only action. A stick binding with a radius creates a touch stick. |
+| `icon`, `nub` | Optional handles from `mc3.controls.icon("icons/action.rgba")`. Supply 128×128 raw RGBA8 pixels in row order, 65,536 bytes per icon. `nub` is the movable part of a stick. |
+| `drag` | Allow dragging while holding a button, e.g. to adjust aim. |
+
+Up to 24 actions per layout, 32 layouts and 32 icons across all loaded mods. Registration returns `nil` for invalid input or exhausted capacity. `use` returns `nil` if the profile is unavailable or another mod owns the tick.
+
+For troubleshooting, set `verbose_logs = true` in `mc3dr.toml` before launch. Check `mods/<folder>.log` and `app_logs.txt` for Cruise activation checks, control changes and actor submission. `object_logs.txt` also includes INFO and OK records. `display_logs` controls the on-screen overlay separately.
+
 ### On-foot control in offline Career Cruise (`mc3.player`)
 
 Set `"sdk_ver": "0.1.19"` in `metadata.json` for these APIs. Call `mc3.player.cruise()` inside `tick` to take control. The first caller owns the session and starts on foot at the local vehicle's position. Keep calling each tick, including while driving. Skipping a gameplay tick, leaving Cruise, reloading the mod, or a script error releases control. During pause or map navigation the call returns `nil` and keeps the session. Races, online sessions and replay playback are excluded.
@@ -400,7 +439,7 @@ The returned table contains `started` (first tick), `on_foot`, `x`, `y`, `z`, `d
 
 | Call | Behavior |
 | --- | --- |
-| `mc3.player.move(speed, yaw, pitch, cameraDistance?)` | Move once per tick, following ground and checking for obstacles. Speed is signed m/s (up to 12), pitch is ±1.4 radians, and camera distance is 1 to 12 m (default 3.5). Returns `{x,y,z,distance}` or `nil`. Zero yaw faces -Z and positive yaw turns toward +X. |
+| `mc3.player.move(speed, yaw, pitch, cameraDistance?, strafe?)` | Move once per tick, following ground and checking for obstacles. Forward and rightward speed are signed m/s (combined limit 12). `strafe` requires 0.1.20. Pitch is ±1.4 radians, camera distance is 1 to 12 m (default 3.5). Returns `{x,y,z,distance}` or `nil`. Zero yaw faces -Z and positive yaw turns toward +X. |
 | `mc3.player.enter(personal?)` | Enter the nearest accessible car within 3.7 m, or pass `true` to use the personal car. Returns `"personal"`, `"traffic"`, `"parked"` or `nil`. Traffic keeps its appearance and uses the player's driving physics. |
 | `mc3.player.exit()` | Return to a clear spot beside or behind the car. Returns `true` on success, `nil` otherwise. One vehicle transition per tick. |
 | `mc3.player.trace(yaw, pitch, range, radius?)` | Trace from shoulder height against static geometry and traffic, up to 500 m and 16 calls per tick. Radius expands the traffic bounds by 0 to 3 m. Returns `{x,y,z,distance,hit,vehicle}` including the endpoint on a miss, or `nil` on invalid input. |

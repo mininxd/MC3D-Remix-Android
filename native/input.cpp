@@ -20,6 +20,7 @@
 #include "common/options.h"
 #include "core/log.h"
 #include "game/cheats_hook.h"
+#include "game/mod_controls.h"
 #include "game/mod_radio.h"
 #include "game/touch_context.h"
 #include "host.h"
@@ -257,13 +258,14 @@ Pad Poll(int port) {
     ShapeSticks(p);
     bool analog = std::any_of(std::begin(p.analog), std::end(p.analog), [](uint8_t a) { return a > 0x40; });
     if (p.buttons || analog || pushed(p.lx) || pushed(p.ly) || pushed(p.rx) || pushed(p.ry)) touch::PadUsed();
-    if (port == 0 && p.connected) game::cheats::ProcessGamepadQuickChat(p);
+    const bool exclusive = port == 0 && game::mods::controls::CapturePad(p, !host::IsAdvancedOptionsOpen());
+    if (port == 0 && p.connected && !exclusive) game::cheats::ProcessGamepadQuickChat(p);
     if (port == 0) {
         const auto& tel = game::Telemetry();
         const bool in_gameplay =
             static_cast<game::UiContext>(tel.ui_context.load(std::memory_order_relaxed)) == game::UiContext::Gameplay;
         const bool allow_rs_orbit =
-            p.connected && in_gameplay && !host::IsAdvancedOptionsOpen() &&
+            !exclusive && p.connected && in_gameplay && !host::IsAdvancedOptionsOpen() &&
             !tel.in_game_pause.load(std::memory_order_relaxed) &&
             !tel.in_city_map.load(std::memory_order_relaxed) &&
             !tel.in_save_screen.load(std::memory_order_relaxed) &&
@@ -326,7 +328,7 @@ Pad Poll(int port) {
         static bool s_prev_radio_next = false;
         static bool s_prev_radio_prev = false;
         const bool allow_radio_controls =
-            !host::IsAdvancedOptionsOpen() &&
+            !exclusive && !host::IsAdvancedOptionsOpen() &&
             game::mods::radio::ShouldInterceptControls() &&
             static_cast<game::UiContext>(tel.ui_context.load(std::memory_order_relaxed)) == game::UiContext::Gameplay &&
             !tel.in_game_pause.load(std::memory_order_relaxed) &&

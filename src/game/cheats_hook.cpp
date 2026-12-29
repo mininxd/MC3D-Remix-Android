@@ -3097,12 +3097,12 @@ bool ShouldSkipAmbientAiUpdate(uint32_t amb_va) {
     return !cit->second.native_ai_driven;
 }
 
-// Cast a static-world (FIXED buildings/roads only, stateIncludeFlags=0x04) probe via phLevelSimple::TestProbe.
-bool CastStaticWorldRay(X86Context& ctx, uint8_t* base,
+// phLevelSimple::TestProbe uses separate masks for physics states and surface types.
+static bool CastWorldRay(X86Context& ctx, uint8_t* base, uint32_t states, uint32_t include,
                         float ax, float ay, float az,
                         float bx, float by, float bz,
                         float out_hit_pos[3],
-                        float out_hit_normal[3]) {
+                        float out_hit_normal[3], uint32_t exclude = 0) {
     if (!std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(az) ||
         !std::isfinite(bx) || !std::isfinite(by) || !std::isfinite(bz)) {
         return false;
@@ -3137,10 +3137,10 @@ bool CastStaticWorldRay(X86Context& ctx, uint8_t* base,
     }
 
     ctx.esp = scratch_va;
-    X86_PUSH32(0x04u);        // stateIncludeFlags: state 2 (FIXED static buildings/roads only)
+    X86_PUSH32(states);
     X86_PUSH32(0xFFFFFFFFu);  // typeFlags
-    X86_PUSH32(0xFFFFFFFFu);  // includeFlags
-    X86_PUSH32(0x00000000u);  // excludeInst
+    X86_PUSH32(include);
+    X86_PUSH32(exclude);
     X86_PUSH32(isect_va);     // phIntersection* (NULL for fast boolean occlusion)
     X86_PUSH32(seg_va);       // const phSegment*
     ctx.ecx = ph_level;
@@ -3188,6 +3188,16 @@ bool CastStaticWorldRay(X86Context& ctx, uint8_t* base,
 
     saved.Restore(ctx);
     return hit;
+}
+
+bool CastStaticWorldRay(X86Context& ctx, uint8_t* base, float ax, float ay, float az,
+                        float bx, float by, float bz, float hit[3], float normal[3]) {
+    return CastWorldRay(ctx, base, 0x04u, 0xffffffffu, ax, ay, az, bx, by, bz, hit, normal);
+}
+
+bool CastModWorldRay(X86Context& ctx, uint8_t* base, float ax, float ay, float az,
+                     float bx, float by, float bz, float hit[3], uint32_t exclude) {
+    return CastWorldRay(ctx, base, 0x01u, 0xffffffffu, ax, ay, az, bx, by, bz, hit, nullptr, exclude);
 }
 
 // Enforce real gravity (9.81 m/s^2), road surface normal alignment, and horizontal building/wall collision
@@ -10121,9 +10131,16 @@ void SyncModTraffic(X86Context& ctx, uint8_t* base, uint32_t amb,
 }
 
 bool ProbeWorldGroundY(X86Context& ctx, uint8_t* base, float x, float z,
-                       float top_y, float bot_y, float& out_y) {
+                       float top_y, float bot_y, float& out_y, uint32_t exclude) {
     float pos[3]{}, nrm[3]{};
-    if (CastStaticWorldRay(ctx, base, x, top_y, z, x, bot_y, z, pos, nrm) &&
+    // vehCarSim::PlaceOnRoad (sub_00120B00) requests state mask 1 and road flag 0x800.
+    if (CastWorldRay(ctx, base, 0x01u, 0x800u, x, top_y, z, x, bot_y, z, pos, nrm, exclude) &&
+        std::isfinite(pos[1]) && nrm[1] >= 0.72f) {
+        out_y = pos[1];
+        return true;
+    }
+    // Walkable sidewalks and props may lack the road flag.
+    if (CastWorldRay(ctx, base, 0x01u, 0xffffffffu, x, top_y, z, x, bot_y, z, pos, nrm, exclude) &&
         std::isfinite(pos[1]) && nrm[1] >= 0.72f) {
         out_y = pos[1];
         return true;

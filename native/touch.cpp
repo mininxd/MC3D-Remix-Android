@@ -36,6 +36,7 @@
 #include "common/translations.h"
 #include "core/log.h"
 #include "game/touch_context.h"
+#include "game/mod_controls.h"
 #include "game/mod_player.h"
 #include "host.h"
 #include "vk_driver.h"
@@ -494,11 +495,15 @@ bool HudKey(int vk) { return HostKeyBound(kHudAction, vk); }
 namespace touch {
 
 namespace {
+namespace custom = game::mods::controls;
+custom::Profile g_profile;
 
 using input::NowMs;
 
 enum class Role : uint8_t {
     None,
+    Custom,
+    CustomLook,
     Button,
     AnalogStick,
     RadioSwipe,
@@ -1181,6 +1186,7 @@ bool ButtonShown(size_t i) {
         return IsGameplayButton(b.when);
     }
     if (g_layout[i].hidden) return false;
+    if (g_profile && g_profile->exclusive && i != kIdxPause && i != kIdxMap) return false;
 
     const auto ctx = CurrentUiContext();
     if (ctx != game::UiContext::Gameplay) {
@@ -1723,6 +1729,37 @@ bool HandleQuickChatTapLocked(float x, float y, game::UiContext ctx, int& out_se
     return false;
 }
 
+void SyncProfileLocked() {
+    auto profile = (g_editing || g_advanced_open.load()) ? custom::Profile{} : custom::Active();
+    if (profile == g_profile) return;
+    const bool replace = (profile && profile->exclusive) || (g_profile && g_profile->exclusive);
+    g_profile = std::move(profile);
+    if (replace) {
+        g_fingers.clear();
+        g_stick_raw_x = g_stick_raw_y = g_stick_x = g_stick_y = 0;
+        g_tut_active = g_tut_visual = TutKind::None;
+        g_tut_fire_pulse_until = 0;
+        g_map_was_down = g_map_hold_fired = false;
+        g_map_tap_pulse_until = g_map_full_pulse_until = 0;
+        std::fill(std::begin(g_pulse_until), std::end(g_pulse_until), 0);
+        ClearAutoGasLocked();
+        game::SetRaceTouchOrbitActive(false);
+    } else {
+        std::erase_if(g_fingers, [](const Finger& f) { return f.role == Role::Custom; });
+    }
+    Recount();
+}
+
+void CustomPress(const Finger& f) {
+    const auto& action = g_profile->actions[f.button];
+    if (action.stick) {
+        const auto b = action.Bounds(Width(), Height());
+        custom::Touch(g_profile, f.button, true, (f.x-b.x)/b.r, (b.y-f.y)/b.r);
+    } else {
+        custom::Touch(g_profile, f.button, true);
+    }
+}
+
 void FingerDown(SDL_FingerID id, float x, float y) {
     const uint64_t now = NowMs();
     StartFadeLocked(1.0f, now);  // Smooth 200ms fade-in whenever screen is touched!
@@ -1798,6 +1835,28 @@ void FingerDown(SDL_FingerID id, float x, float y) {
 
     // Interactive first-time spotlight hints: tapping the glowing target button immediately triggers it,
     // marks the hint completed, and smoothly restores full brightness (and 100% speed for slow-mo hints).
+    if (g_profile && ctx == game::UiContext::Gameplay) {
+        const auto button = HitButton(x, y);
+        if (button != kIdxPause && button != kIdxMap) {
+            const int hit = g_controls_hidden ? -1 : custom::Hit(*g_profile, x, y, Width(), Height());
+            if (hit >= 0) {
+                f.button = size_t(hit);
+                if (std::none_of(g_fingers.begin(), g_fingers.end(), [&](const Finger& o) {
+                        return o.role == Role::Custom && o.button == f.button;
+                    })) {
+                    f.role = Role::Custom;
+                    CustomPress(f);
+                    g_fingers.push_back(f);
+                }
+                return;
+            }
+            if (g_profile->exclusive) {
+                f.role = Role::CustomLook;
+                g_fingers.push_back(f);
+                return;
+            }
+        }
+    }
     if (g_tut_active != TutKind::None && ctx == game::UiContext::Gameplay) {
         const size_t target_idx = TutTargetIdx(g_tut_active);
         const uint32_t bit = TutBitOf(g_tut_active);
@@ -1945,6 +2004,17 @@ void FingerMove(SDL_FingerID id, float x, float y) {
         if (f.id != id) continue;
         f.x = x;
         f.y = y;
+        if (f.role == Role::Custom || f.role == Role::CustomLook) {
+            if (!g_profile) continue;
+            if (f.role == Role::CustomLook || g_profile->actions[f.button].drag) {
+                custom::Drag(g_profile, (x-f.last_x)/h, (f.last_y-y)/h);
+            } else if (g_profile->actions[f.button].stick) {
+                CustomPress(f);
+            }
+            f.last_x = x;
+            f.last_y = y;
+            continue;
+        }
         if (TryPromoteLoadingFingerLocked(f, now) && f.role == Role::AnalogStick) {
             UpdateAnalogStickLocked(x, y);
             continue;
@@ -2202,6 +2272,7 @@ void FingerUp(SDL_FingerID id) {
     const auto ctx = CurrentUiContext();
     for (const Finger& f : g_fingers) {
         if (f.id != id || g_editing) continue;
+        if (f.role == Role::Custom) custom::Touch(g_profile, f.button, false);
         if (f.role == Role::Button) {
             if (ctx == game::UiContext::Gameplay && f.from_gas && f.gas_armed) {
                 g_auto_gas = true;
@@ -2961,7 +3032,8 @@ void UpdateTutorialLocked(uint64_t now) {
     const auto& tel = game::Telemetry();
     const bool touch_vis = !g_editing && !g_controls_hidden && input::g_touch.load(std::memory_order_relaxed) &&
                            (CurrentFadeAlphaLocked(now) > 0.5f);
-    const bool touch_ok = touch_vis && (ctx == game::UiContext::Gameplay);
+    const bool touch_ok = touch_vis && (ctx == game::UiContext::Gameplay) &&
+                          !(g_profile && g_profile->exclusive);
     const uint32_t seen = game::Opt().tutorial_seen;
 
     if (g_tut_active != TutKind::None) {
@@ -3125,6 +3197,7 @@ bool OnEvent(const SDL_Event& e) {
             {
                 std::lock_guard lock(g_lock);
                 EnsureLayout();
+                SyncProfileLocked();
                 if (e.type == SDL_EVENT_FINGER_DOWN) {
                     FingerDown(e.tfinger.fingerID, x, y);
                 } else {
@@ -3265,6 +3338,7 @@ void CaptureModControls(input::Pad& pad, float steer) {
     if (!game::mods::player::OnFoot()) return;
     // Preserve remapped pause and map controls while the native car is hidden.
     input::Pad navigation{};
+    navigation.buttons = pad.buttons & 0x30u;
     if (held(GameAction::Pause, kBit + 4)) ApplyRemappedAction(navigation, GameAction::Pause, 0, kBit + 4);
     if (held(GameAction::Map, kBit + 5)) ApplyRemappedAction(navigation, GameAction::Map, 0, kBit + 5);
     pad.buttons = navigation.buttons;
@@ -3325,6 +3399,7 @@ void Apply(int port, input::Pad& pad) {
     }
     if (g_editing) return;
     std::lock_guard lock(g_lock);
+    SyncProfileLocked();
     const uint64_t now = NowMs();
     UpdateFmvHoldLocked(now);
     Recount();
@@ -3501,6 +3576,38 @@ bool Shown() {
     return CurrentFadeAlphaLocked(NowMs()) > 0.005f;
 }
 
+static void DrawProfile(std::vector<Quad>& out, float w, float h, float fade) {
+    if (!g_profile || g_controls_hidden) return;
+    auto icon = [&](int slot, float x, float y, float r, float alpha) {
+        if (slot < 0 || !g_skin_ready.load()) {
+            EmitPanel(out, x-r,y-r,x+r,y+r, .08f,.08f,.08f,alpha, r, 2, 1,1,1,alpha);
+            return;
+        }
+        constexpr int size = custom::kIconSize;
+        constexpr int cols = custom::kAtlasWidth / size;
+        const float u = (slot % cols) * size, v = custom::kAtlasTop + (slot / cols) * size;
+        out.push_back(Quad{x-r, y-r, x+r, y+r,
+            (u+.5f)/custom::kAtlasWidth, (v+.5f)/custom::kAtlasHeight,
+            (u+size-.5f)/custom::kAtlasWidth, (v+size-.5f)/custom::kAtlasHeight,
+            1,1,1,alpha, 0,0,0,0,0,0, 0u});
+    };
+    for (size_t i = 0; i < g_profile->actions.size(); ++i) {
+        const auto& a = g_profile->actions[i];
+        if (!a.radius) continue;
+        auto b = a.Bounds(w,h);
+        const auto v = custom::Feedback(g_profile, i);
+        const float alpha = fade * std::min(1.f, g_opacity + (v.down ? .55f : .20f));
+        icon(a.icon, b.x, b.y, b.r * (v.down && !a.stick ? .92f : 1.f), alpha);
+        if (a.stick) {
+            icon(a.nub, b.x + v.x*b.r*.62f, b.y - v.y*b.r*.62f, b.r*.4f, alpha);
+        } else if (a.icon < 0) {
+            const float width = MeasureTextWidth(b.r*.45f, a.id.c_str());
+            const float height = b.r*.45f * std::min(1.f, 1.65f*b.r/std::max(1.f, width));
+            EmitTextCentered(out, b.x, b.y, height, 1,1,1,fade, a.id.c_str());
+        }
+    }
+}
+
 void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
     if (screen_w > 1.0f && screen_h > 1.0f) {
         host::SetWindowPixels(int(std::lround(screen_w)), int(std::lround(screen_h)));
@@ -3527,6 +3634,7 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
 
     std::lock_guard lock(g_lock);
     EnsureLayout();
+    SyncProfileLocked();
     const uint64_t now = NowMs();
     UpdateFmvHoldLocked(now);
     UpdateMapHoldLocked(now);
@@ -3589,6 +3697,7 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
         return;
     }
 
+    DrawProfile(out, w, h, fade_alpha);
     const float th = std::max(2.0f, h / 360.0f);
     const uint32_t skin = std::min<uint32_t>(g_skin, kSkins - 1);
     const bool atlas_ok = g_skin_ready.load(std::memory_order_relaxed);
@@ -4335,8 +4444,8 @@ void BuildOverlay(std::vector<Quad>& out, float screen_w, float screen_h) {
 }
 
 bool LoadSkin(std::vector<uint8_t>& rgba, uint32_t& out_w, uint32_t& out_h) {
-    constexpr uint32_t kAtlasW = 2048;
-    constexpr uint32_t kAtlasH = 1536;
+    constexpr uint32_t kAtlasW = custom::kAtlasWidth;
+    constexpr uint32_t kAtlasH = custom::kAtlasHeight;
     constexpr uint32_t kPad = 4;
 
     rgba.assign(size_t(kAtlasW) * kAtlasH * 4u, 0u);
@@ -4583,6 +4692,7 @@ void Pump() {
 }
 
 void ClearAllInputsLocked() {
+    custom::ResetInput();
     g_fingers.clear();
     Recount();
     g_stick_raw_x = g_stick_raw_y = g_stick_x = g_stick_y = 0.0f;

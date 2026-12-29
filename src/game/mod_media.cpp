@@ -15,6 +15,8 @@ extern "C" {
 #include "lua.h"
 }
 
+#include "common/options.h"
+#include "game/mod_log.h"
 #include "game/mod_lua_bindings.h"
 #include "game/touch_context.h"
 #include "gpu/state.h"
@@ -49,6 +51,7 @@ struct Model {
     std::vector<uint32_t> pixels;
     uint32_t side = 0, frames = 0;
     uint32_t texture = 0, data = 0;
+    bool logged_draw = false, logged_error = false;
 
     bool Upload() {
 #ifdef MC3DR_MOD_HOST_TEST
@@ -122,7 +125,9 @@ bool collecting = false;
 
 const char* Owner(lua_State* L) { return lua_tostring(L, lua_upvalueindex(1)); }
 
-fs::path Asset(lua_State* L, const char* suffix) {
+}  // namespace
+
+std::filesystem::path Asset(lua_State* L, const char* suffix) {
     size_t n;
     const char* str = luaL_checklstring(L, 1, &n);
     if (!n || n > 240) return {};
@@ -138,6 +143,8 @@ fs::path Asset(lua_State* L, const char* suffix) {
     if (!fs::is_regular_file(path, ec) || ec) return {};
     return path;
 }
+
+namespace {
 
 template<class T>
 bool Read(std::ifstream& file, std::vector<T>& data, size_t count) {
@@ -321,7 +328,11 @@ void Render() {
     std::vector<Vertex> vertices;
     for (const auto& draw : visible) {
         auto& m = *draw.model;
-        if (!m.Upload()) continue;
+        if (!m.Upload()) {
+            if (!m.logged_error) WriteModLog(m.owner, logx::Level::Warn, "actor: texture allocation failed");
+            m.logged_error = true;
+            continue;
+        }
         s.textures[0] = m.texture;
         const float c = std::cos(draw.yaw) * draw.scale, r = std::sin(draw.yaw) * draw.scale;
         s.transforms[256] = {c,0,r,0, 0,draw.scale,0,0, -r,0,c,0, draw.x,draw.y,draw.z,1};
@@ -334,7 +345,16 @@ void Render() {
         for (size_t i = 0; i < vertices.size(); ++i) {
             vertices[i] = {lerp(a[i].x,b[i].x), lerp(a[i].y,b[i].y), lerp(a[i].z,b[i].z), 0xffffffff, m.uv[i]};
         }
-        d3d::SubmitModTriangles(s, vertices.data(), vertices.size() * sizeof(Vertex), m.indices.data(), m.indices.size());
+        const bool ok = d3d::SubmitModTriangles(s, vertices.data(), vertices.size() * sizeof(Vertex),
+                                               m.indices.data(), m.indices.size());
+        if (ok && !m.logged_draw && Opt().verbose_logs) {
+            WriteModLog(m.owner, logx::Level::Info, "actor: first submission, triangles=" +
+                        std::to_string(m.indices.size() / 3) + " frames=" + std::to_string(m.frames));
+            m.logged_draw = true;
+        } else if (!ok && !m.logged_error) {
+            WriteModLog(m.owner, logx::Level::Warn, "actor: draw submission failed");
+            m.logged_error = true;
+        }
     }
 }
 

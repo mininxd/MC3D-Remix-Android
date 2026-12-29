@@ -167,6 +167,7 @@ const app::GameInfo app::kGame = {
     .images = {{"default.xbe", "MC3D Remix"}},
     .options = {{"fps_counter", &game::Opt().fps_counter, nullptr},
                 {"display_logs", nullptr, &game::Opt().display_logs},
+                {"verbose_logs", &game::Opt().verbose_logs, nullptr},
                 {"ai_difficulty", nullptr, &game::Opt().ai_difficulty},
                 {"button_style", nullptr, &game::Opt().button_style},
                 {"tutorial_seen", nullptr, &game::Opt().tutorial_seen},

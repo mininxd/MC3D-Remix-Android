@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -17,8 +18,10 @@ extern "C" {
 #include "common/options.h"
 #include "game/cheats_hook.h"
 #include "game/guest_mem_safe.h"
+#include "game/mod_log.h"
 #include "game/mod_lua_bindings.h"
 #include "game/mod_scale.h"
+#include "game/mod_vehicle.h"
 #include "game/touch_context.h"
 
 namespace game::mods::player {
@@ -62,6 +65,7 @@ struct Session {
     std::string owner;
     uint32_t car = 0, event = 0, instance = 0, ambient = 0, model = 0;
     bool foot = true, parked_car = false;
+    bool wheel_ground = false;
     Vec feet{};
     float yaw = 0, pitch = -.12f, distance = 3.5f, clearance = .35f;
     Matrix34 car_frame{};
@@ -82,6 +86,25 @@ float dt, turn, tilt;
 int casts;
 std::vector<Traffic> traffic;
 uint32_t last_hit = 0;
+std::string last_status, last_owner;
+
+bool Status(lua_State* L, const char* reason, bool ready = false) {
+    if (!Opt().verbose_logs) return ready;
+    const char* owner = lua_tostring(L, lua_upvalueindex(1));
+    if (last_status == reason && last_owner == owner) return ready;
+    last_status = reason;
+    last_owner = owner;
+    const auto city = Read32(0x00533e24), event = city ? Read32(city + 4) : 0;
+    const auto app = Read32(0x00557ed0);
+    char line[320];
+    std::snprintf(line, sizeof(line),
+        "player.cruise: %s (ui=%u app=%u mode=%u event=%u traffic=%zu x=%.2f y=%.2f z=%.2f)",
+        reason, unsigned(Telemetry().ui_context.load()), app ? Read32(app + 4) : 0,
+        Read32(0x0053f2d4), event ? Read32(event + 0x10) : 0, traffic.size(),
+        session.feet.x, session.feet.y, session.feet.z);
+    WriteModLog(lua_tostring(L, lua_upvalueindex(2)), logx::Level::Info, line);
+    return ready;
+}
 
 void Release() {
     session = {};
@@ -103,9 +126,9 @@ bool ValidFrame(uint32_t address, Matrix34& out) {
     return true;
 }
 
-bool Ground(Vec& p, float above, float below) {
+bool Ground(Vec& p, float above, float below, uint32_t exclude) {
     float y = 0;
-    if (!cheats::ProbeWorldGroundY(*tl_guest_ctx, tl_guest_base, p.x, p.z, p.y + above, p.y - below, y) ||
+    if (!cheats::ProbeWorldGroundY(*tl_guest_ctx, tl_guest_base, p.x, p.z, p.y + above, p.y - below, y, exclude) ||
         !std::isfinite(y) || y > p.y + above || y < p.y - below) return false;
     p.y = y;
     return true;
@@ -113,8 +136,8 @@ bool Ground(Vec& p, float above, float below) {
 
 bool Ray(Vec from, Vec to, Vec& hit) {
     float point[3]{};
-    if (!cheats::CastStaticWorldRay(*tl_guest_ctx, tl_guest_base, from.x, from.y, from.z,
-                                    to.x, to.y, to.z, point, nullptr)) return false;
+    if (!cheats::CastModWorldRay(*tl_guest_ctx, tl_guest_base, from.x, from.y, from.z,
+                                 to.x, to.y, to.z, point, collider_inst.load())) return false;
     hit = {point[0], point[1], point[2]};
     return true;
 }
@@ -151,36 +174,49 @@ bool Available(lua_State* L) {
 }
 
 bool Start(lua_State* L) {
-    if (!ticking || paused || !tl_guest_ctx || !tl_guest_base) return false;
+    if (!ticking || !tl_guest_ctx || !tl_guest_base) return false;
+    if (paused) return Status(L, "paused or map open");
     const char* name = lua_tostring(L, lua_upvalueindex(1));
     if (!session.owner.empty() && session.owner != name) return false;
     if (claimed) return true;
     if (tried_start) return false;
     tried_start = true;
     const auto& tel = Telemetry();
-    if (static_cast<UiContext>(tel.ui_context.load()) != UiContext::Gameplay ||
-        tel.race_intro || tel.race_countdown || tel.in_save_screen || cheats::IsOnlineCruiseActive() ||
-        cheats::IsNativeReplayPlaybackActive() || online::IsInOnlineRaceSession()) return false;
-#ifndef MC3DR_MOD_HOST_TEST
-    if (game::Opt().online_mode) return false;
-#endif
+    if (static_cast<UiContext>(tel.ui_context.load()) != UiContext::Gameplay || tel.in_save_screen)
+        return Status(L, "waiting for gameplay");
+    if (tel.race_intro || tel.race_countdown) return Status(L, "race staging");
+    if (cheats::IsNativeReplayPlaybackActive()) return Status(L, "replay");
+    if (Opt().online_mode || cheats::IsOnlineCruiseActive() || online::IsInOnlineRaceSession())
+        return Status(L, "online");
     const auto city = Read32(0x00533e24);
     const auto event = city ? Read32(city + 4) : 0;
-    if (Read32(0x0053f2d4) != 2 || !event || Read32(event + 0x10) != 1) return false;
+    if (Read32(0x0053f2d4) != 2 || !event || Read32(event + 0x10) != 1)
+        return Status(L, "waiting for Career Cruise");
     const auto mgr = Read32(0x00558814);
     const auto p = mgr ? Read32(mgr + 8) : 0;
     const auto car = p ? Read32(p + 0x14) : 0;
-    if (!CanAccess(car, 0x20)) return false;
+    if (!CanAccess(car, 0x20)) return Status(L, "waiting for local vehicle");
     const auto inst = Read32(car + 0x1c), sim = Read32(car + 8);
-    if (!CanAccess(inst, 0x40) || !CanAccess(sim, 0x184) || Read32(sim + 4) != car) return false;
+    if (!CanAccess(inst, 0x40) || !CanAccess(sim, 0x184) || Read32(sim + 4) != car)
+        return Status(L, "waiting for vehicle instance and simulation");
     const auto collider = Read32(sim + 0x68);
-    if (!CanAccess(collider, 0x78) || !CanAccess(Read32(collider + 0x10), 0x8c)) return false;
+    if (!CanAccess(collider, 0x78) || !CanAccess(Read32(collider + 0x10), 0x8c))
+        return Status(L, "waiting for collider");
     Matrix34 frame;
-    if (!ValidFrame(inst + 0x10, frame)) return false;
+    if (!ValidFrame(inst + 0x10, frame)) return Status(L, "invalid vehicle transform");
     if (event != session.event || car != session.car || inst != session.instance) {
         Release();
         auto spawn = Position(frame);
-        if (!Ground(spawn, 1.2f, 3.0f)) return false;
+        if (!Ground(spawn, 1.2f, 3.0f, Read32(collider + 4))) {
+            // At a road seam the wheels can be supported while the center probe misses.
+            bool airborne;
+            if (frame[4] < .72f || !vehicle::ReadAirborne(sim, airborne) || airborne) {
+                session.feet = spawn;
+                return Status(L, "no walkable ground at vehicle; retrying");
+            }
+            spawn.y -= cheats::ReadVehInstRestClearance(sim, collider);
+            session.wheel_ground = true;
+        }
         session.owner = name;
         session.event = event;
         session.car = car;
@@ -207,7 +243,8 @@ bool Start(lua_State* L) {
         tilt = -dy + tel.race_orbit_rs_y.load() * dt * 1.5f;
     }
     claimed = true;
-    return true;
+    return Status(L, !session.foot ? "driving" : session.wheel_ground ?
+                  "on foot (wheel contact, center probe missed)" : "on foot", true);
 }
 
 void Number(lua_State* L, const char* name, float value) {
@@ -275,19 +312,23 @@ int Move(lua_State* L) {
     const float speed = luaL_checknumber(L, 1);
     const float yaw = luaL_checknumber(L, 2), pitch = luaL_checknumber(L, 3);
     const float distance = luaL_optnumber(L, 4, 3.5);
+    const float strafe = luaL_optnumber(L, 5, 0);
     if (!Available(L) || moved || !session.foot || !std::isfinite(yaw) ||
-        !(std::abs(speed) <= 12 && std::abs(pitch) <= 1.4f && distance >= 1 && distance <= 12)) return 0;
+        !(std::hypot(speed, strafe) <= 12 && std::abs(pitch) <= 1.4f && distance >= 1 && distance <= 12)) return 0;
     moved = true;
     session.yaw = yaw;
     session.pitch = pitch;
     session.distance = distance;
-    const auto step = Forward(yaw, 0) * (dt * speed);
+    const auto step = (Forward(yaw, 0) * speed + Right(yaw) * strafe) * dt;
     const auto before = session.feet;
     if (step.Length() > .0001f) {
         Vec to = before + step, hit;
         const Vec origin = before + Vec{0,.85f,0};
         const Vec probe = origin + step * (1 + .26f / step.Length());
-        if (CanWalkTo(before, to) && !Ray(origin, probe, hit) && Ground(to, .45f, .8f)) session.feet = to;
+        if (CanWalkTo(before, to) && !Ray(origin, probe, hit) && Ground(to, .45f, .8f, collider_inst.load())) {
+            session.feet = to;
+            session.wheel_ground = false;
+        }
     }
     lua_createtable(L, 0, 4);
     Coordinates(L, session.feet);
@@ -348,7 +389,7 @@ int Exit(lua_State* L) {
         auto dest = center + offset;
         Vec hit;
         const auto origin = center + Vec{0,.7f,0};
-        if (Ray(origin, origin + offset, hit) || !Ground(dest, .8f, 2.5f)) continue;
+        if (Ray(origin, origin + offset, hit) || !Ground(dest, .8f, 2.5f, collider_inst.load())) continue;
         if (std::any_of(traffic.begin(), traffic.end(), [&](const Traffic& t) {
                 return t.address != session.ambient && InsideVehicle(dest, t.matrix);
             })) continue;
@@ -356,6 +397,7 @@ int Exit(lua_State* L) {
         session.yaw = yaw;
         session.pitch = -.12f;
         session.foot = true;
+        session.wheel_ground = false;
         session.parked_car = !session.ambient;
         transitioned = true;
         if (auto* t = Find(session.ambient, session.model)) {
@@ -452,14 +494,15 @@ void UpdateCamera() {
 
 }  // namespace
 
-void Register(lua_State* L, const std::string& folder) {
+void Register(lua_State* L, const std::string& folder, const std::string& dir) {
     static const luaL_Reg bindings[] = {
         {"cruise",State}, {"move",Move}, {"enter",Enter}, {"exit",Exit},
         {"trace",Trace}, {"stop_traffic",StopTraffic}, {nullptr,nullptr}
     };
     lua_newtable(L);
     lua_pushlstring(L, folder.data(), folder.size());
-    luaL_setfuncs(L, bindings, 1);
+    lua_pushlstring(L, dir.data(), dir.size());
+    luaL_setfuncs(L, bindings, 2);
     lua_setfield(L, -2, "player");
 }
 
@@ -470,7 +513,7 @@ void BeginTick() {
     turn = tilt = 0;
     last_hit = casts = 0;
     const auto& tel = Telemetry();
-    paused = tel.in_game_pause || tel.in_city_map;
+    paused = tel.in_game_pause || tel.in_city_map || g_focus_paused;
     if (session.car && static_cast<UiContext>(tel.ui_context.load()) == UiContext::MainMenu) {
         const uint32_t mgr = Read32(0x00557ed0);
         const uint32_t state = mgr ? Read32(mgr + 4) : 0;
@@ -482,7 +525,7 @@ void BeginTick() {
     if (paused && session.car) {
         const uint32_t city = Read32(0x00533e24);
         if (!city || Read32(city + 4) != session.event || Read32(session.event + 0x10) != 1 ||
-            Read32(0x0053f2d4) != 2 || cheats::IsOnlineCruiseActive() ||
+            Read32(0x0053f2d4) != 2 || Opt().online_mode || cheats::IsOnlineCruiseActive() ||
             online::IsInOnlineRaceSession() || cheats::IsNativeReplayPlaybackActive()) Release();
     }
     dt = ReadF32(0x004b2d48);
@@ -524,6 +567,8 @@ void EndTick() {
 void Cancel(const std::string& folder) { if (session.owner == folder) Release(); }
 void Clear() {
     Release();
+    last_status.clear();
+    last_owner.clear();
     ticking = false;
     std::lock_guard lock(input_mu);
     latest = {};

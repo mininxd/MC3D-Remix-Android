@@ -43,6 +43,7 @@
 #include "game/city_detail.h"
 #include "game/object_logger.h"
 #include "game/touch_context.h"
+#include "game/mod_controls.h"
 #include "gpu/backend.h"
 #include "gpu/shaders.h"
 #include "gpu/texture.h"
@@ -3167,6 +3168,7 @@ private:
     bool ramp_dirty_ = false;
     Image skin_;  // the touch controls' button skins (touch.cpp), made once
     bool skin_tried_ = false;
+    uint64_t skin_revision_ = 0;
     Image xbox_btns_[kBtnStyleCount][kXbBtnCount];  // 64x64 HD prompt icons (0=Xbox, 1=PlayStation)
     std::vector<uint8_t> xbox_btn_rgba_[kBtnStyleCount][kXbBtnCount];  // 64x64 CPU RGBA copies for HD font atlas compositing
     bool gamma_ = false;
@@ -8006,18 +8008,34 @@ void VulkanBackend::UploadGammaRamp() {
 
 // Rasterized SVG button skins + built-in crisp UI font uploaded directly as a native Vulkan texture
 void VulkanBackend::UploadSkin() {
-    skin_tried_ = true;
+    namespace controls = game::mods::controls;
     std::vector<uint8_t> rgba;
-    uint32_t w = 0, h = 0;
-    if (!touch::LoadSkin(rgba, w, h)) return;
-    constexpr VkImageUsageFlags kSampled = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (!CreateImage(skin_, VK_FORMAT_R8G8B8A8_UNORM, w, h, 1, 1, 1, kSampled, VK_IMAGE_VIEW_TYPE_2D)) return;
+    uint32_t w = controls::kAtlasWidth, h = controls::kAtlasHeight, top = 0;
+    uint64_t revision = skin_revision_;
+    if (!skin_tried_) {
+        skin_tried_ = true;
+        if (!touch::LoadSkin(rgba, w, h)) return;
+        std::vector<uint8_t> icons;
+        revision = controls::CopyIcons(0, icons);
+        std::copy(icons.begin(), icons.end(), rgba.begin() + controls::kAtlasTop * w * 4);
+        constexpr VkImageUsageFlags kSampled = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (!CreateImage(skin_, VK_FORMAT_R8G8B8A8_UNORM, w, h, 1, 1, 1, kSampled, VK_IMAGE_VIEW_TYPE_2D)) return;
+    } else {
+        if (!skin_.image) return;
+        revision = controls::CopyIcons(skin_revision_, rgba);
+        if (revision == skin_revision_) return;
+        top = controls::kAtlasTop;
+        h -= top;
+    }
     const uint32_t row_bytes = w * 4u;
     const uint32_t row_align = uint32_t(std::max<VkDeviceSize>(4, tex_row_pitch_align_));
     const uint32_t dst_pitch = ((row_bytes + row_align - 1u) / row_align) * row_align;
     Alloc a = Upload(VkDeviceSize(dst_pitch) * h, tex_copy_align_);
     if (!a.cpu) {
-        Destroy(skin_);
+        if (!top) {
+            Destroy(skin_);
+            skin_tried_ = false;
+        }
         return;
     }
     if (dst_pitch == row_bytes) {
@@ -8029,11 +8047,13 @@ void VulkanBackend::UploadSkin() {
             std::memset(dst + row_bytes, 0, dst_pitch - row_bytes);
         }
     }
+    EndRender();
     Transition(skin_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     const uint32_t buf_row_len = (dst_pitch != row_bytes) ? (dst_pitch / 4u) : 0u;
-    VkBufferImageCopy c{a.off, buf_row_len, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
+    VkBufferImageCopy c{a.off, buf_row_len, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, int32_t(top), 0}, {w, h, 1}};
     vkCmdCopyBufferToImage(Cb(), a.buf, skin_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
     Transition(skin_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    skin_revision_ = revision;
     touch::SetSkinReady(true);
 }
 
@@ -8400,7 +8420,7 @@ void VulkanBackend::Present(const Surface& front) {
     ui_started_ = false;
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();
-    if (!skin_tried_) UploadSkin();
+    UploadSkin();
     if (t && t == scene_rt_ && !scene_postfx_done_ && scene_3d_draws_ >= 8u &&
         game::Opt().volumetric > 0u) {
         ApplyScenePostFx();

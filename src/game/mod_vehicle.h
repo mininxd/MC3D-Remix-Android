@@ -31,6 +31,7 @@ struct AirState {
     float speed_kmh = 0.0f;
 };
 bool GetPlayerAirState(AirState& state);
+bool ReadAirborne(uint32_t sim, bool& airborne);
 bool SpinAirborne(X86Context& ctx, uint8_t* base, float degrees_per_second);
 int AddPlayerNos(int count);
 void BeginAirRotationTick();

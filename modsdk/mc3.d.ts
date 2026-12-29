@@ -275,10 +275,36 @@ declare namespace mc3 {
     vehicle: boolean;
   }
 
+  type PadControl = "a" | "b" | "x" | "y" | "lb" | "rb" | "lt" | "rt" | "l3" | "r3"
+    | "up" | "down" | "left" | "right" | "left_stick" | "right_stick";
+  interface ControlAction {
+    id: string;
+    pad?: PadControl;
+    anchor?: "left" | "right";
+    x?: number;
+    y?: number;
+    radius?: number;
+    icon?: number;
+    nub?: number;
+    drag?: boolean;
+  }
+  interface ControlState {
+    dx: number;
+    dy: number;
+    [action: string]: boolean | number | { x: number; y: number };
+  }
+  namespace controls {
+    /** Load a 128x128 RGBA8 icon relative to the mod directory. */
+    function icon(path: string): number | undefined;
+    function define(layout: { exclusive?: boolean; actions: ControlAction[] }): number | undefined;
+    /** Claim the layout for this tick, or release it with no argument. */
+    function use(layout?: number): ControlState | undefined;
+  }
+
   namespace player {
     /** Claim offline Career Cruise for this tick. Starts on foot. */
     function cruise(): CruiseState | undefined;
-    function move(speed: number, yaw: number, pitch: number, cameraDistance?: number): MoveResult | undefined;
+    function move(speed: number, yaw: number, pitch: number, cameraDistance?: number, strafe?: number): MoveResult | undefined;
     function enter(personal?: boolean): "personal" | "traffic" | "parked" | undefined;
     function exit(): true | undefined;
     function trace(yaw: number, pitch: number, range: number, radius?: number): TraceResult | undefined;

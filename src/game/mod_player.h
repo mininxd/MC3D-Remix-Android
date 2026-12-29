@@ -13,7 +13,7 @@ struct Input {
     bool camera = false, flash = false;
 };
 
-void Register(lua_State* L, const std::string& folder);
+void Register(lua_State* L, const std::string& folder, const std::string& dir);
 void BeginTick();
 void EndTick();
 void Clear();

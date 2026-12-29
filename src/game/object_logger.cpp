@@ -361,7 +361,7 @@ void LogDrawState(const gpu::State& s) {
     RecordAnomalyCounters(anom.flags, sev);
     const bool is_warn_or_error =
         sev == logfmt::Severity::Warn || sev == logfmt::Severity::Error || sev == logfmt::Severity::Danger;
-    if (!is_warn_or_error) return;
+    if (!is_warn_or_error && !Opt().verbose_logs) return;
     if (!under_cap && !is_new_effect) {
         if (anom.flags == kAnomNone ||
             s_anom_budget_full.load(std::memory_order_relaxed) ||

@@ -278,7 +278,7 @@ static bool SamplePose(uint32_t ics, AirState& state) {
     return true;
 }
 
-static bool ReadAirborne(uint32_t sim, bool& airborne) {
+bool ReadAirborne(uint32_t sim, bool& airborne) {
     const uint32_t count = safe_mem::Read32(sim + 0x18u);
     const uint32_t wheels = safe_mem::Read32(sim + 0x1Cu);
     if (count < 2u || count > 8u || !safe_mem::CanAccess(wheels, count * 4u)) return false;

@@ -386,6 +386,40 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field hit boolean
 ---@field vehicle boolean
 
+---@alias mc3.PadControl "a"|"b"|"x"|"y"|"lb"|"rb"|"lt"|"rt"|"l3"|"r3"|"up"|"down"|"left"|"right"|"left_stick"|"right_stick"
+---@class mc3.ControlAction
+---@field id string
+---@field pad? mc3.PadControl
+---@field anchor? "left"|"right"
+---@field x? number
+---@field y? number
+---@field radius? number
+---@field icon? integer
+---@field nub? integer
+---@field drag? boolean
+
+---@class mc3.ControlState
+---@field dx number
+---@field dy number
+---@field [string] boolean|number|{x:number,y:number}
+
+---@class mc3.controls
+mc3.controls = {}
+
+--- Load a 128x128 RGBA8 icon relative to the mod directory.
+---@param path string
+---@return integer|nil
+function mc3.controls.icon(path) end
+
+---@param layout {exclusive?:boolean,actions:mc3.ControlAction[]}
+---@return integer|nil
+function mc3.controls.define(layout) end
+
+--- Claim a layout for this tick. Omit the handle to release it.
+---@param layout? integer
+---@return mc3.ControlState|nil
+function mc3.controls.use(layout) end
+
 ---@class mc3.player
 mc3.player = {}
 
@@ -397,8 +431,9 @@ function mc3.player.cruise() end
 ---@param yaw number
 ---@param pitch number
 ---@param cameraDistance? number
+---@param strafe? number Rightward speed in m/s
 ---@return mc3.MoveResult|nil
-function mc3.player.move(speed, yaw, pitch, cameraDistance) end
+function mc3.player.move(speed, yaw, pitch, cameraDistance, strafe) end
 
 ---@param personal? boolean
 ---@return "personal"|"traffic"|"parked"|nil

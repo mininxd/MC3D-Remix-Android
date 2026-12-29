@@ -1,6 +1,7 @@
 #include "game/mod_lua.h"
 #include "game/mod_lua_bindings.h"
 #include "game/mod_cars.h"
+#include "game/mod_controls.h"
 #include "game/mod_log.h"
 #include "game/mod_media.h"
 #include "game/mod_player.h"
@@ -49,7 +50,7 @@ namespace {
 namespace fs = std::filesystem;
 using logx::Level;
 
-constexpr char kSdkVersion[] = "0.1.19";
+constexpr char kSdkVersion[] = "0.1.20";
 constexpr int kMaxInstructionsPerCall = 2000000;
 constexpr size_t kMaxButtonsTotal = 16u;
 constexpr size_t kMaxButtonsPerMod = 4u;
@@ -1178,7 +1179,8 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     lua_pushcfunction(L, LuaWorldSpawnPickupFx);     lua_setfield(L, -2, "spawn_pickup_fx");
     lua_setfield(L, -2, "world");
     media::Register(L, ctx->dir);
-    player::Register(L, ctx->folder);
+    player::Register(L, ctx->folder, ctx->dir);
+    controls::Register(L, ctx->folder, ctx->dir);
 
     // mc3.mem (bounds-checked guest memory access)
     lua_newtable(L);
@@ -1207,6 +1209,7 @@ void ShutdownLocked() {
     cars::Clear();
     world::ClearAll();
     player::Clear();
+    controls::Clear();
     media::Clear();
     radio::Shutdown();
 #ifndef MC3DR_MOD_HOST_TEST
@@ -1225,6 +1228,7 @@ void FireEventLocked(const char* event_name) {
     if (tick) {
         media::BeginTick();
         player::BeginTick();
+        controls::BeginTick();
     }
     for (const EventEntry& e : listeners) {
         lua_rawgeti(g_L, LUA_REGISTRYINDEX, e.lua_ref);
@@ -1238,13 +1242,17 @@ void FireEventLocked(const char* event_name) {
         if (rc != LUA_OK) {
             const char* err = lua_tostring(g_L, -1);
             if (std::strcmp(event_name, "init") == 0) cars::RemoveOwner(e.mod_folder);
-            if (tick) player::Cancel(e.mod_folder);
+            if (tick) {
+                player::Cancel(e.mod_folder);
+                controls::Cancel(e.mod_folder);
+            }
             WriteModLogByFolder(e.mod_folder, Level::Error, std::string("error in \"") + event_name + "\" handler: " + (err ? err : "unknown error"));
             lua_pop(g_L, 1);
         }
     }
     if (tick) {
         player::EndTick();
+        controls::EndTick();
         media::EndTick();
     }
 }
