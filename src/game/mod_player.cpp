@@ -18,6 +18,7 @@ extern "C" {
 #include "common/options.h"
 #include "game/cheats_hook.h"
 #include "game/guest_mem_safe.h"
+#include "game/mod_cars.h"
 #include "game/mod_log.h"
 #include "game/mod_lua_bindings.h"
 #include "game/mod_scale.h"
@@ -56,22 +57,31 @@ bool InsideVehicle(Vec pos, const Matrix34& frame) {
 }
 
 struct Traffic {
-    uint32_t address, type;
+    uint32_t address, type, instance;
     Matrix34 matrix;
     float speed;
+};
+struct Entry {
+    uint32_t token = 0, address = 0, type = 0, instance = 0;
+    float side = 0, age = 0;
+    Vec start{};
 };
 struct Stop { uint32_t address = 0, type = 0; float seconds = 0; };
 struct Session {
     std::string owner;
     uint32_t car = 0, event = 0, instance = 0, ambient = 0, model = 0;
-    bool foot = true, parked_car = false;
+    bool foot = true, parked_car = false, mute_radio = false;
     bool wheel_ground = false;
     bool crouch = false, look_back = false;
     float lift = 0, vertical_speed = 0, log_delay = 0;
+    float previous_speed = 0;
+    bool tracking_speed = false;
     unsigned camera_log = 0;
     Vec feet{};
-    float yaw = 0, pitch = -.12f, distance = 3.5f, clearance = .35f;
-    Matrix34 car_frame{};
+    float yaw = 0, pitch = -.12f, distance = 3.5f;
+    Matrix34 car_frame{}, personal_frame{};
+    Entry target{};
+    int vehicle_class = -1;
     std::array<Stop, 8> stops{};
 };
 
@@ -79,14 +89,16 @@ struct Session {
 Session session;
 std::atomic<uint32_t> hidden{}, occupied{}, local_inst{}, collider_inst{};
 std::array<std::atomic<uint32_t>, 8> stopped{};
-std::atomic<bool> foot{};
-std::mutex input_mu, camera_mu;
+std::atomic<bool> foot{}, mute_radio{};
+std::mutex input_mu, camera_mu, parking_mu;
+Matrix34 parked_frame{};
+uint32_t parked_id = 0, next_token = 0;
 Input latest, controls;
 Matrix34 camera;
 uint32_t camera_va = 0;
 std::atomic<unsigned> camera_passes{};
 bool ticking = false, claimed = false, paused = false, moved = false, transitioned = false;
-bool started = false, tried_start = false, tried_traffic = false, tried_exit = false;
+bool started = false, tried_start = false, tried_traffic = false, tried_exit = false, adjusted = false;
 float dt, turn, tilt;
 int casts;
 std::vector<Traffic> traffic;
@@ -114,6 +126,11 @@ bool Status(lua_State* L, const char* reason, bool ready = false) {
 void Release() {
     session = {};
     foot = false;
+    mute_radio = false;
+    {
+        std::lock_guard lock(parking_mu);
+        parked_id = 0;
+    }
     camera_passes = 0;
     hidden = occupied = local_inst = collider_inst = 0;
     for (auto& id : stopped) id = 0;
@@ -168,7 +185,7 @@ void ScanTraffic() {
         if (idx == 0xffff || safe_mem::Read8(states + idx, 255) > 2 || !Read32(a + 0xfc)) continue;
         const auto model = Read32(a + 0x138);
         if (!CanAccess(model, 0x298) || Read32(model + 0x294) == 6 || Read32(a + 0xec)) continue;
-        Traffic t{a, model, {}, ReadF32(a + 0xe0)};
+        Traffic t{a, model, Read32(a + 0xfc), {}, ReadF32(a + 0xe0)};
         if (!ValidFrame(a + 0x34, t.matrix) || !(std::abs(t.speed) < 300)) continue;
         traffic.push_back(t);
     }
@@ -181,6 +198,40 @@ Traffic* Find(uint32_t address, uint32_t type) {
 
 bool Available(lua_State* L) {
     return ticking && claimed && session.owner == lua_tostring(L, lua_upvalueindex(1));
+}
+
+bool BesideVehicle(const Matrix34& m, uint32_t ignore, Vec& dest,
+                   bool wheel_contact = false, float fallback_y = 0) {
+    const auto center = Position(m);
+    const auto yaw = std::atan2(-m[6], m[8]);
+    for (const auto offset : {Right(yaw) * -1.65f, Right(yaw) * 1.65f,
+                              Forward(yaw, 0) * -2.9f, Forward(yaw, 0) * 2.9f}) {
+        Vec hit;
+        const auto origin = center + Vec{0,.7f,0};
+        dest = center + offset;
+        if (Ray(origin, origin + offset, hit)) continue;
+        if (!Ground(dest, .8f, 2.5f, collider_inst.load())) {
+            // Across a road seam the wheels can still support the car even
+            // when no probe under the exit point finds a triangle.
+            if (!wheel_contact || !std::isfinite(fallback_y)) continue;
+            dest.y = fallback_y;
+        }
+        if (session.parked_car && InsideVehicle(dest, session.personal_frame)) continue;
+        if (std::none_of(traffic.begin(), traffic.end(), [&](const Traffic& t) {
+                return t.address != ignore && InsideVehicle(dest, t.matrix);
+            })) return true;
+    }
+    return false;
+}
+
+int VehicleClass() {
+    const int id = cars::CurrentVehicleId();
+    const uint32_t table = Read32(0x00557eb0);
+    if (id >= 0 && id < safe_mem::Read16(0x00557eb4) && CanAccess(table, (id + 1) * 0x28)) {
+        const auto type = Read32(table + id * 0x28 + 8);
+        if (type <= 10) return int(type);
+    }
+    return Telemetry().is_bike ? 6 : -1;
 }
 
 bool Start(lua_State* L) {
@@ -217,31 +268,52 @@ bool Start(lua_State* L) {
     if (event != session.event || car != session.car || inst != session.instance) {
         Release();
         auto spawn = Position(frame);
+        bool wheel_ground = false;
+        const float rest_y = Position(frame).y - cheats::ReadVehInstRestClearance(sim, collider);
         if (!Ground(spawn, 1.2f, 3.0f, Read32(collider + 4))) {
-            // At a road seam the wheels can be supported while the center probe misses.
+            // A wheel can still have support across a seam in the road.
             bool airborne;
             if (frame[4] < .72f || !vehicle::ReadAirborne(sim, airborne) || airborne) {
                 session.feet = spawn;
                 return Status(L, "no walkable ground at vehicle; retrying");
             }
-            spawn.y -= cheats::ReadVehInstRestClearance(sim, collider);
-            session.wheel_ground = true;
+            wheel_ground = true;
+        }
+        collider_inst = Read32(collider + 4);
+        ScanTraffic();
+        if (!BesideVehicle(frame, 0, spawn, wheel_ground, rest_y)) {
+            collider_inst = 0;
+            return Status(L, "no clear space beside vehicle; retrying");
         }
         session.owner = name;
         session.event = event;
         session.car = car;
         session.instance = inst;
         session.feet = spawn;
-        session.clearance = std::clamp(frame[10] - spawn.y, .15f, 1.3f);
+        session.parked_car = true;
+        session.personal_frame = frame;
+        session.vehicle_class = VehicleClass();
+        session.wheel_ground = wheel_ground;
         session.yaw = std::atan2(-frame[6], frame[8]);
         started = true;
     }
-    if (!session.parked_car) session.car_frame = frame;
+    session.car_frame = session.foot ? session.personal_frame : frame;
     if (!session.foot) session.yaw = std::atan2(-frame[6], frame[8]);
     local_inst = inst;
     collider_inst = Read32(collider + 4);
-    ScanTraffic();
-    if (session.ambient && !Find(session.ambient, session.model)) session.ambient = 0;
+    if (!started) ScanTraffic();
+    if (session.ambient && !Find(session.ambient, session.model)) {
+        if (!session.foot) {
+            Vec dest;
+            if (!BesideVehicle(frame, 0, dest)) return Status(L, "lost traffic vehicle");
+            session.foot = true;
+            session.feet = dest;
+            session.car_frame = session.personal_frame;
+            transitioned = true;
+        }
+        session.ambient = 0;
+    }
+    session.target.age += dt;
     for (auto& s : session.stops) {
         s.seconds -= dt;
         if (s.seconds <= 0 || !Find(s.address, s.type)) s = {};
@@ -281,6 +353,13 @@ void Coordinates(lua_State* L, Vec p) {
 
 int State(lua_State* L) {
     if (!Start(L)) return 0;
+    session.mute_radio = false;
+    if (lua_istable(L, 1)) {
+        lua_pushliteral(L, "mute_radio");
+        lua_rawget(L, 1);
+        session.mute_radio = lua_toboolean(L, -1);
+        lua_pop(L, 1);
+    }
     lua_createtable(L, 0, 22);
     Coordinates(L, session.foot ? Feet() : Position(session.car_frame));
     Number(L, "yaw", session.yaw);
@@ -293,6 +372,8 @@ int State(lua_State* L) {
     Number(L, "speed", Telemetry().speed_kmh.load());
     Flag(L, "started", started);
     Flag(L, "on_foot", session.foot);
+    Flag(L, "traffic", !session.foot && session.ambient);
+    Number(L, "vehicle_class", session.vehicle_class);
     Flag(L, "gas", controls.gas);
     Flag(L, "brake", controls.brake);
     Flag(L, "handbrake", controls.handbrake);
@@ -322,7 +403,7 @@ bool CanWalkTo(Vec from, Vec to, Vec& normal) {
         normal = std::abs((from - Position(m)).Dot(side)) >= 1.12f ? side : end;
         return true;
     };
-    if (session.parked_car && blocks(session.car_frame)) return false;
+    if (session.parked_car && blocks(session.personal_frame)) return false;
     for (const auto& t : traffic) {
         if (std::abs(t.speed) <= 1.8f && blocks(t.matrix)) return false;
     }
@@ -361,12 +442,12 @@ const char* WalkStep(Vec delta, Vec& normal) {
     return nullptr;
 }
 
-void UpdateJump(bool jump) {
+void UpdateJump(bool jump, float impulse, float gravity) {
     auto& s = session;
-    if (jump && s.lift == 0 && !s.crouch) s.vertical_speed = 4.8f;
+    if (jump && s.lift == 0 && !s.crouch) s.vertical_speed = impulse;
     if (s.vertical_speed == 0 && s.lift == 0) return;
-    const float dy = (s.vertical_speed - 6.f * dt) * dt;
-    s.vertical_speed -= 12.f * dt;
+    const float dy = (s.vertical_speed - gravity * .5f * dt) * dt;
+    s.vertical_speed -= gravity * dt;
     Vec hit;
     const Vec head = Feet() + Vec{0, 1.72f, 0};
     if (dy > 0 && Ray(head, head + Vec{0, dy + .06f, 0}, hit)) s.vertical_speed = 0;
@@ -395,7 +476,15 @@ int Move(lua_State* L) {
     };
     session.crouch = option("crouch") && session.lift == 0;
     session.look_back = option("look_back");
-    UpdateJump(option("jump"));
+    auto scalar = [L](const char* name, float fallback, float lo, float hi) {
+        if (!lua_istable(L, 6)) return fallback;
+        lua_pushstring(L, name);
+        lua_rawget(L, 6);
+        const float n = lua_tonumber(L, -1);
+        lua_pop(L, 1);
+        return n >= lo && n <= hi ? n : fallback;
+    };
+    UpdateJump(option("jump"), scalar("jump_speed", 4.8f, 1, 9), scalar("gravity", 12, 6, 30));
     const auto step = (Forward(yaw, 0) * speed + Right(yaw) * strafe) * dt;
     const auto before = session.feet;
     const float length = step.Length();
@@ -432,48 +521,148 @@ int Move(lua_State* L) {
     return 1;
 }
 
-int Enter(lua_State* L) {
-    if (!Available(L) || !session.foot || session.lift > 0 || transitioned) return 0;
-    const bool personal = lua_toboolean(L, 1);
-    if (!personal && tried_traffic) return 0;
-    tried_traffic = true;
-    float best = 3.7f;
-    Traffic* nearest = nullptr;
-    const auto origin = session.feet + Vec{0,1,0};
-    Vec hit;
-    for (auto& t : traffic) {
-        if (personal) break;
-        auto pos = Position(t.matrix);
-        float d = (pos - origin).Length();
-        if (d >= best || std::abs(pos.y - origin.y) > 1.8f || Read32(t.address + 0x13c)) continue;
-        if (Ray(origin, pos + Vec{0,.5f,0}, hit)) continue;
-        best = d;
-        nearest = &t;
-    }
-    const bool parked = session.parked_car && (Position(session.car_frame) - origin).Length() < best &&
-                        !Ray(origin, Position(session.car_frame) + Vec{0,.5f,0}, hit);
-    if (!nearest && !parked && !personal) return 0;
-    const char* kind = "personal";
-    if (nearest && !parked && !personal) {
-        kind = session.ambient == nearest->address ? "parked" : "traffic";
-        session.ambient = nearest->address;
-        session.model = nearest->type;
-        session.car_frame = nearest->matrix;
-        for (auto& s : session.stops) if (s.address == nearest->address) s = {};
+struct Approach {
+    Matrix34 frame{};
+    Vec point{};
+    float yaw = 0, distance = 0;
+    bool ready = false;
+};
+
+const char* Kind(const Entry& e) {
+    return e.address ? "traffic" : "personal";
+}
+
+bool Resolve(const Entry& e, Approach& result) {
+    if (e.age > 4) return false;
+    if (e.address) {
+        const auto* t = Find(e.address, e.type);
+        if (!t || t->instance != e.instance || Read32(t->address + 0x13c) ||
+            std::abs(t->speed) > 1.8f || (Position(t->matrix) - e.start).Length() > 1.5f) return false;
+        result.frame = t->matrix;
     } else {
-        session.ambient = 0;
-        if (!parked) {
-            auto p = session.feet;
-            session.car_frame = Scale3{}.World(-session.yaw, p.x, p.y + session.clearance, p.z);
+        if (!session.parked_car) return false;
+        result.frame = session.personal_frame;
+    }
+    const auto& m = result.frame;
+    const Vec center = Position(m), delta = session.feet - center;
+    if (m[4] < .7f || std::abs(delta.y) > 1.8f || delta.Length() > 4.5f) return false;
+    const float yaw = std::atan2(-m[6], m[8]);
+    const Vec right = Right(yaw), forward = Forward(yaw, 0);
+    const float side = delta.Dot(right) * e.side, along = delta.Dot(forward);
+    if (side < -.25f || InsideVehicle(session.feet, m)) return false;
+    const auto door = center + right * (1.38f * e.side) + forward * .32f;
+    // When approaching from the bumper, clear the corner before turning toward the seat.
+    const bool corner = side < 1.21f && std::abs(along) > 2.34f;
+    auto point = corner ? center + right * (1.42f * e.side) + forward * std::copysign(2.58f, along) : door;
+    if (!Ground(point, .8f, 2.5f, collider_inst.load()) || std::abs(point.y - session.feet.y) > 1.1f) return false;
+    if (e.address && InsideVehicle(point, session.personal_frame)) return false;
+    for (const auto& t : traffic) {
+        if (t.address != e.address && InsideVehicle(point, t.matrix)) return false;
+    }
+    Vec hit;
+    const auto chest = point + Vec{0,.85f,0};
+    if (Ray(session.feet + Vec{0,.85f,0}, chest, hit) ||
+        Ray(chest, door + Vec{0,.45f,0}, hit) ||
+        Ray(door + Vec{0,.45f,0}, center + Vec{0,.45f,0}, hit)) return false;
+    result.point = point;
+    result.yaw = yaw - e.side * 1.570796327f;
+    result.distance = std::hypot(point.x - session.feet.x, point.z - session.feet.z);
+    result.ready = !corner && result.distance <= .24f && std::abs(point.y - session.feet.y) <= .45f;
+    return true;
+}
+
+bool Select(bool personal, Approach& result) {
+    session.target = {};
+    float best = 3.7f;
+    auto consider = [&](const Matrix34& m, const Traffic* t) {
+        const Vec delta = session.feet - Position(m);
+        const float d = delta.Length();
+        if (d >= best) return;
+        Entry e{};
+        e.side = delta.x*m[0] + delta.z*m[2] > 0 ? 1 : -1;
+        e.start = Position(m);
+        if (t) {
+            e.address = t->address;
+            e.type = t->type;
+            e.instance = t->instance;
+        }
+        Approach a;
+        if (!Resolve(e, a)) return;
+        best = d;
+        result = a;
+        session.target = e;
+    };
+    if (session.parked_car) consider(session.personal_frame, nullptr);
+    if (!personal) for (const auto& t : traffic) consider(t.matrix, &t);
+    if (session.target.side == 0) return false;
+    if (!++next_token) ++next_token;
+    session.target.token = next_token;
+    return true;
+}
+
+bool CanEnter(lua_State* L) {
+    return Available(L) && session.foot && session.lift == 0 && !transitioned;
+}
+
+int EntryTarget(lua_State* L) {
+    if (!CanEnter(L) || tried_traffic) return 0;
+    tried_traffic = true;
+    auto& e = session.target;
+    Approach a;
+    if (lua_isnoneornil(L, 1)) {
+        if (!Select(false, a)) return 0;
+    } else {
+        if (!e.token || lua_tointeger(L, 1) != e.token) return 0;
+        if (!Resolve(e, a)) {
+            e = {};
+            return 0;
         }
     }
+    lua_createtable(L, 0, 9);
+    Coordinates(L, a.point);
+    lua_pushinteger(L, e.token);
+    lua_setfield(L, -2, "token");
+    lua_pushstring(L, Kind(e));
+    lua_setfield(L, -2, "kind");
+    Number(L, "side", e.side);
+    Number(L, "yaw", a.yaw);
+    Number(L, "distance", a.distance);
+    Flag(L, "ready", a.ready);
+    return 1;
+}
+
+int Enter(lua_State* L) {
+    if (!CanEnter(L)) return 0;
+    Approach a;
+    if (lua_isinteger(L, 1)) {
+        const auto& e = session.target;
+        if (!e.token || lua_tointeger(L, 1) != e.token || e.age < .12f) return 0;
+        if (!Resolve(e, a)) {
+            session.target = {};
+            return 0;
+        }
+        if (!a.ready) return 0;
+    } else {
+        if (tried_traffic || !(lua_isnoneornil(L, 1) || lua_isboolean(L, 1))) return 0;
+        tried_traffic = true;
+        if (!Select(lua_toboolean(L, 1), a)) return 0;
+    }
+    const auto e = session.target;
+    const char* kind = Kind(e);
+    session.target = {};
+    session.ambient = e.address;
+    session.model = e.type;
+    session.car_frame = a.frame;
+    for (auto& s : session.stops) if (s.address == e.address) s = {};
     session.foot = false;
+    session.tracking_speed = false;
     session.crouch = session.look_back = false;
     session.camera_log = 0;
     camera_passes = 0;
-    session.parked_car = false;
+    session.parked_car = e.address != 0;
     transitioned = true;
-    cheats::PlaceModVehicle(*tl_guest_ctx, tl_guest_base, session.car, session.instance, session.car_frame.data(), true);
+    cheats::PlaceModVehicle(*tl_guest_ctx, tl_guest_base, session.car, session.instance,
+                            session.car_frame.data(), e.address != 0);
     lua_pushstring(L, kind);
     return 1;
 }
@@ -482,32 +671,89 @@ int Exit(lua_State* L) {
     if (!Available(L) || session.foot || transitioned || tried_exit) return 0;
     tried_exit = true;
     const auto& m = session.car_frame;
-    const auto center = Position(m);
-    const auto yaw = std::atan2(-m[6], m[8]);
-    for (const auto offset : {Right(yaw) * -1.65f, Right(yaw) * 1.65f, Forward(yaw, 0) * -2.9f}) {
-        auto dest = center + offset;
-        Vec hit;
-        const auto origin = center + Vec{0,.7f,0};
-        if (Ray(origin, origin + offset, hit) || !Ground(dest, .8f, 2.5f, collider_inst.load())) continue;
-        if (std::any_of(traffic.begin(), traffic.end(), [&](const Traffic& t) {
-                return t.address != session.ambient && InsideVehicle(dest, t.matrix);
-            })) continue;
-        session.feet = dest;
-        session.yaw = yaw;
-        session.pitch = -.12f;
-        session.foot = true;
-        session.wheel_ground = false;
-        session.parked_car = !session.ambient;
-        transitioned = true;
-        if (auto* t = Find(session.ambient, session.model)) {
-            t->matrix = m;
-            t->speed = 0;
-            cheats::SyncModTraffic(*tl_guest_ctx, tl_guest_base, t->address, m.data(), 0, dt);
-        }
-        lua_pushboolean(L, true);
-        return 1;
+    Vec dest;
+    const auto sim = session.car ? Read32(session.car + 8) : 0;
+    bool wheel_ground = false, airborne = true;
+    if (CanAccess(sim, 0x184) && vehicle::ReadAirborne(sim, airborne) && !airborne && m[4] >= .72f)
+        wheel_ground = true;
+    const auto collider = sim ? Read32(sim + 0x68) : 0;
+    const float fallback_y = collider ? Position(m).y - cheats::ReadVehInstRestClearance(sim, collider)
+                                      : Position(m).y;
+    if (!BesideVehicle(m, session.ambient, dest, wheel_ground, fallback_y)) return 0;
+    session.feet = dest;
+    session.yaw = std::atan2(-m[6], m[8]);
+    session.pitch = -.12f;
+    session.foot = true;
+    session.wheel_ground = false;
+    session.parked_car = true;
+    transitioned = true;
+    if (auto* t = Find(session.ambient, session.model)) {
+        t->matrix = m;
+        t->speed = 0;
+        cheats::SyncModTraffic(*tl_guest_ctx, tl_guest_base, t->address, m.data(), 0, dt);
+    } else {
+        session.personal_frame = m;
     }
-    return 0;
+    lua_pushboolean(L, true);
+    return 1;
+}
+
+// Correct the grounded longitudinal response without replacing the wheel solver,
+// vertical momentum, or an impact impulse delivered since the last tick.
+int Handling(lua_State* L) {
+    if (!Available(L) || session.foot || transitioned || adjusted) return 0;
+    const float top = luaL_checknumber(L, 1) / 3.6f;
+    const float acceleration = luaL_checknumber(L, 2), brake = luaL_checknumber(L, 3);
+    const float drag = luaL_checknumber(L, 4), grip = luaL_checknumber(L, 5);
+    const float loss = luaL_checknumber(L, 6);
+    if (!(top >= 5 && top <= 140 && acceleration > 0 && acceleration <= 60 &&
+          brake > 0 && brake <= 40 && drag >= 0 && drag <= .02f &&
+          grip > 0 && grip <= 3 && loss > 0 && loss <= 1)) return 0;
+    adjusted = true;
+    const auto sim = Read32(session.car + 8);
+    const auto collider = Read32(sim + 0x68), ics = Read32(collider + 0x10);
+    bool airborne;
+    if (!CanAccess(ics, 0x8c) || !vehicle::ReadAirborne(sim, airborne) || airborne ||
+        session.car_frame[4] < .65f) {
+        session.tracking_speed = false;
+        return 0;
+    }
+    const float mass = ReadF32(ics + 4);
+    const Vec v{ReadF32(ics + 0x44), ReadF32(ics + 0x48), ReadF32(ics + 0x4c)};
+    const auto forward = Forward(session.yaw, 0), right = Right(session.yaw);
+    const float speed = v.Dot(forward), slip = v.Dot(right);
+    const float gas = ReadF32(sim + 0x70), pedal = ReadF32(sim + 0x74), hand = ReadF32(sim + 0x78);
+    if (!(mass > 1 && mass < 100000 && v.Length() < 200 && std::abs(gas) <= 1.01f &&
+          std::abs(pedal) <= 1.01f && std::abs(hand) <= 1.01f)) {
+        session.tracking_speed = false;
+        return 0;
+    }
+    const float last = session.previous_speed;
+    session.previous_speed = speed;
+    if (!session.tracking_speed || std::abs(speed - last) > 35.f * dt + .4f) {
+        session.tracking_speed = true;
+        return 0;
+    }
+    const float traction = grip * (hand > .1f || std::abs(slip) > 2 ? loss : 1.f);
+    const float limit = 9.81f * traction;
+    float change = 0;
+    if (last > .2f || (gas > .01f && last >= 0)) {
+        const float drive = std::min(limit, acceleration * std::max(0.f, gas));
+        const float stop = std::min(limit, brake * std::max({0.f, pedal, hand}));
+        const float target = std::clamp(last + (drive - stop - drag*last*last - .22f) * dt, 0.f, top);
+        // Keep native deceleration from walls, slopes and hard braking.
+        change = std::clamp(target - speed, -12.f * dt, speed < last - dt ? 0.f : limit * dt);
+    }
+    const float lateral = std::clamp(-slip * traction * 2 * dt, -limit * dt, limit * dt);
+    const Vec next = v + forward * change + right * lateral;
+    auto write = [](uint32_t addr, float value) { std::memcpy(kernel::HostPtr(addr), &value, sizeof(value)); };
+    write(ics + 0x44, next.x);
+    write(ics + 0x4c, next.z);
+    write(ics + 0x2c, mass * next.x);
+    write(ics + 0x34, mass * next.z);
+    session.previous_speed = speed + change;
+    lua_pushboolean(L, true);
+    return 1;
 }
 
 // Intersect a ray with a traffic car's oriented body, in the car's local axes.
@@ -539,11 +785,18 @@ int Trace(lua_State* L) {
     if (casts >= 16 || !std::isfinite(yaw) ||
         !(std::abs(pitch) <= 1.6f && range > 0 && range <= 500 && radius >= 0 && radius <= 3)) return 0;
     ++casts;
-    const Vec start = Feet() + Vec{0,EyeHeight(),0} + Right(yaw) * .2f;
+    Vec start = Feet() + Vec{0,EyeHeight(),0} + Right(yaw) * .2f;
+    if (!lua_isnoneornil(L, 5)) {
+        start = {float(luaL_checknumber(L, 5)), float(luaL_checknumber(L, 6)), float(luaL_checknumber(L, 7))};
+        if (!((start - Feet()).Length() <= 100)) return 0;
+    }
     const auto dir = Forward(yaw, pitch);
     Vec hit;
     const bool wall = Ray(start, start + dir * range, hit);
     float distance = wall ? std::min(range, (hit - start).Length()) : range;
+    const float own = Intersect({0,0,0,session.personal_frame,0}, start, dir, distance, 0);
+    const bool parked = own < distance;
+    distance = own;
     for (const auto& t : traffic) {
         const auto d = Intersect(t, start, dir, distance, radius);
         if (d < distance) {
@@ -554,8 +807,8 @@ int Trace(lua_State* L) {
     lua_createtable(L, 0, 6);
     Coordinates(L, start + dir * distance);
     Number(L, "distance", distance);
-    Flag(L, "hit", wall || last_hit);
-    Flag(L, "vehicle", last_hit);
+    Flag(L, "hit", wall || parked || last_hit);
+    Flag(L, "vehicle", parked || last_hit);
     return 1;
 }
 
@@ -597,7 +850,8 @@ void UpdateCamera() {
 
 void Register(lua_State* L, const std::string& folder, const std::string& dir) {
     static const luaL_Reg bindings[] = {
-        {"cruise",State}, {"move",Move}, {"enter",Enter}, {"exit",Exit},
+        {"cruise",State}, {"move",Move}, {"entry_target",EntryTarget}, {"enter",Enter}, {"exit",Exit},
+        {"handling",Handling},
         {"trace",Trace}, {"stop_traffic",StopTraffic}, {nullptr,nullptr}
     };
     lua_newtable(L);
@@ -609,7 +863,7 @@ void Register(lua_State* L, const std::string& folder, const std::string& dir) {
 
 void BeginTick() {
     ticking = true;
-    claimed = moved = transitioned = false;
+    claimed = moved = transitioned = adjusted = false;
     started = tried_start = tried_traffic = tried_exit = false;
     turn = tilt = 0;
     last_hit = casts = 0;
@@ -646,10 +900,9 @@ void EndTick() {
     const auto p = s.feet;
     if (s.foot) {
         UpdateCamera();
-        if (s.parked_car && (Position(s.car_frame) - p).Length() > 40) s.parked_car = false;
-        if (!s.parked_car) s.car_frame = Scale3{}.World(-s.yaw, p.x, p.y + s.clearance, p.z);
-        cheats::PlaceModVehicle(*tl_guest_ctx, tl_guest_base, s.car, s.instance, s.car_frame.data(), false);
+        cheats::PlaceModVehicle(*tl_guest_ctx, tl_guest_base, s.car, s.instance, s.personal_frame.data(), false);
     }
+    if (!adjusted) s.tracking_speed = false;
     if (s.ambient) {
         if (!s.foot) {
             const float speed = Telemetry().speed_kmh.load() / 3.6f;
@@ -661,7 +914,13 @@ void EndTick() {
     }
     for (size_t i = 0; i < stopped.size(); ++i) stopped[i] = s.stops[i].address;
     occupied = s.ambient;
-    hidden = (s.foot ? !s.parked_car : s.ambient != 0) ? s.car : 0;
+    {
+        std::lock_guard lock(parking_mu);
+        parked_id = !s.foot && s.parked_car ? s.car : 0;
+        parked_frame = s.personal_frame;
+        hidden = parked_id;
+    }
+    mute_radio = s.foot && s.mute_radio;
     foot = s.foot;
 }
 
@@ -687,7 +946,14 @@ void Capture(Input input) {
 
 bool Active() { return local_inst.load() != 0; }
 bool OnFoot() { return foot.load(); }
+bool RadioMuted() { return mute_radio.load(std::memory_order_relaxed); }
 bool HideVehicle(uint32_t car) { return car && car == hidden.load(); }
+bool ParkedFrame(uint32_t car, float* matrix) {
+    std::lock_guard lock(parking_mu);
+    if (!car || parked_id != car) return false;
+    std::copy(parked_frame.begin(), parked_frame.end(), matrix);
+    return true;
+}
 bool Camera(float* matrix) {
     if (!OnFoot()) return false;
     std::lock_guard lock(camera_mu);

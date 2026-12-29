@@ -192,7 +192,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.21"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.22"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -439,17 +439,21 @@ mc3.on("tick", function()
 end)
 ```
 
-The returned table contains `started` (first tick), `on_foot`, `x`, `y`, `z`, `dt` (seconds), `yaw`, `pitch`, `speed` (km/h), `nearest` (meters to traffic, 10000 if absent), and `contact_speed` (m/s of overlapping traffic while on foot). `steer` and `forward` range from -1 to 1. `turn` and `tilt` are the touch or right stick deltas in radians. `gas`, `brake`, `handbrake`, `look_back`, `camera`, and `flash` follow the player's bindings. While on foot, driving input is suppressed and pause and map remain available.
+The returned table contains `started` (first tick), `on_foot`, `traffic` (driving a hijacked traffic vehicle), `vehicle_class` (integer class ID, or -1 when unavailable), `x`, `y`, `z`, `dt` (seconds), `yaw`, `pitch`, `speed` (km/h), `nearest` (meters to traffic, 10000 if absent), and `contact_speed` (m/s of overlapping traffic while on foot). `steer` and `forward` range from -1 to 1. `turn` and `tilt` are the touch or right stick deltas in radians. `gas`, `brake`, `handbrake`, `look_back`, `camera`, and `flash` follow the player's bindings. While on foot, driving input is suppressed and pause and map remain available. Pass `cruise({mute_radio=true})` to silence native radio and custom-radio output while on foot; playback keeps its station clock and volume, and resumes when driving or when the session ends.
 
 | Call | Behavior |
 | --- | --- |
 | `mc3.player.move(speed, yaw, pitch, cameraDistance?, strafe?, options?)` | Move once per tick. Forward and rightward speed are signed m/s (combined limit 12). `strafe` requires 0.1.20. Pitch is ±1.4 radians, camera distance is 1 to 12 m (default 3.5). Returns `{x,y,z,distance,airborne}` or `nil`. Zero yaw faces -Z and positive yaw turns toward +X. |
-| `mc3.player.enter(personal?)` | Enter the nearest accessible car within 3.7 m, or pass `true` to use the personal car. Returns `"personal"`, `"traffic"`, `"parked"` or `nil`. Traffic keeps its appearance and uses the player's driving physics. |
+| `mc3.player.entry_target(token?)` | Start or refresh an entry approach to the nearest accessible vehicle within 3.7 m. Returns `{token,kind,side,x,y,z,yaw,distance,ready}` or `nil`. `kind` is `"personal"` or `"traffic"`; `side` is `-1` for the left door and `+1` for the right door. Pass the token back to refresh it. Targets expire after 4 seconds, if the vehicle moves away, or if the approach is blocked. |
+| `mc3.player.enter(token?)` | Enter the targeted vehicle once `entry_target` reports `ready` and the target has aged at least 0.12 s. Returns `"personal"`, `"traffic"` or `nil`. The legacy boolean form `enter(true)` selects only the personal car and `enter(false)` selects the nearest accessible vehicle. Entering a traffic vehicle keeps its appearance and uses the player's driving physics; the personal car stays visible at its parked transform. |
 | `mc3.player.exit()` | Return to a clear spot beside or behind the car. Returns `true` on success, `nil` otherwise. One vehicle transition per tick. |
-| `mc3.player.trace(yaw, pitch, range, radius?)` | Trace from shoulder height against static geometry and traffic, up to 500 m and 16 calls per tick. Radius expands the traffic bounds by 0 to 3 m. Returns `{x,y,z,distance,hit,vehicle}` including the endpoint on a miss, or `nil` on invalid input. |
+| `mc3.player.handling(top, accel, brake, drag, grip, loss)` | Apply custom handling once per tick while driving on the ground. `top` is km/h (18 to 504), `accel` 0.1 to 60 m/s², `brake` 0.1 to 40 m/s², `drag` 0 to 0.02, `grip` 0.05 to 3, and `loss` 0.05 to 1. Returns `true` or `nil` when unavailable, repeated, or invalid. |
+| `mc3.player.trace(yaw, pitch, range, radius?, originX?, originY?, originZ?)` | Trace from shoulder height (or an optional muzzle origin within 100 m of the player) against static geometry, the personal car and traffic, up to 500 m and 16 calls per tick. Radius expands the traffic bounds by 0 to 3 m. Returns `{x,y,z,distance,hit,vehicle}` including the endpoint on a miss, or `nil` on invalid input. |
 | `mc3.player.stop_traffic(seconds)` | Stop the vehicle from the last successful traffic trace this tick, for up to 30 seconds. Up to eight simultaneous stops. Returns `true` or `nil`. |
 
 SDK 0.1.21 adds the optional movement table and `airborne` result. Pass `jump=true` for one tick at takeoff, then keep calling `move` each tick through landing, even at zero speed. `crouch=true` lowers the camera and trace origin while grounded. `look_back=true` reverses the view and preserves movement direction. The returned position includes jump height. `distance` measures travel along the ground. Supply the corresponding actor animations from your mod.
+
+SDK 0.1.22 adds `entry_target`/token entry so mods can walk to the chosen car door before entering, `handling` for data-driven vehicle physics, `vehicle_class`, `cruise({mute_radio=true})`, and optional muzzle origins for `trace`. While on foot the personal car remains at its parked transform; while driving another traffic vehicle it is still drawn at that saved parked transform instead of disappearing.
 
 Movement follows slopes, checks for support on both sides of road seams and slides along walls and parked vehicles. With verbose logs enabled, `player.move` records requested and actual displacement and the blocking surface at most once every two seconds. `player.camera` reports use of the on-foot matrix by the city and player view passes.
 

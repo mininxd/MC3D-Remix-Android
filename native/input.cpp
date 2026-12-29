@@ -256,6 +256,7 @@ Pad Poll(int port) {
     auto pushed = [](int16_t v) { return v > kStickPushed || v < -kStickPushed; };
     if (port == 0) MergeLoose(p);
     ShapeSticks(p);
+    const Pad raw_pad = p;
     bool analog = std::any_of(std::begin(p.analog), std::end(p.analog), [](uint8_t a) { return a > 0x40; });
     if (p.buttons || analog || pushed(p.lx) || pushed(p.ly) || pushed(p.rx) || pushed(p.ry)) touch::PadUsed();
     const bool exclusive = port == 0 && game::mods::controls::CapturePad(p, !host::IsAdvancedOptionsOpen(), InputNowMs());
@@ -359,7 +360,7 @@ Pad Poll(int port) {
         tel.weight_transfer_held.store(touch::WeightTransferHeld(p), std::memory_order_relaxed);
         if (static_cast<game::UiContext>(tel.ui_context.load()) == game::UiContext::Gameplay &&
             !tel.in_game_pause && !tel.in_city_map && !tel.in_save_screen && !host::IsAdvancedOptionsOpen()) {
-            touch::CaptureModControls(p, steer);
+            touch::CaptureModControls(p, steer, exclusive ? &raw_pad : nullptr);
         }
     }
     return p;

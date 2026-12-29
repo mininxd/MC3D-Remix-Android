@@ -3321,32 +3321,38 @@ bool WeightTransferHeld(const input::Pad& pad) {
     return PadMatchesBinding(pad, binding);
 }
 
-void CaptureModControls(input::Pad& pad, float steer) {
+void CaptureModControls(input::Pad& pad, float steer, const input::Pad* exclusive_pad) {
     if (!game::mods::player::Active()) return;
     using game::GameAction;
     auto held = [&](GameAction action, int fallback) {
         input::Pad binding{};
         ApplyRemappedAction(binding, action, 0, fallback);
-        return PadMatchesBinding(pad, binding);
+        return PadMatchesBinding(pad, binding) || (exclusive_pad && PadMatchesBinding(*exclusive_pad, binding));
     };
-    game::mods::player::Capture({
-        steer, std::clamp(float(pad.ly) / 32767.0f, -1.0f, 1.0f),
-        held(GameAction::Gas, kAnalogRT), held(GameAction::Brake, kAnalogLT),
-        held(GameAction::Handbrake, kAnalogA), held(GameAction::LookBack, kAnalogY),
-        held(GameAction::Camera, kAnalogBlack), held(GameAction::FlashLights, kAnalogWhite)
-    });
-    if (!game::mods::player::OnFoot()) return;
-    // Preserve remapped pause and map controls while the native car is hidden.
-    input::Pad navigation{};
-    navigation.buttons = pad.buttons & 0x30u;
-    if (held(GameAction::Pause, kBit + 4)) ApplyRemappedAction(navigation, GameAction::Pause, 0, kBit + 4);
-    if (held(GameAction::Map, kBit + 5)) ApplyRemappedAction(navigation, GameAction::Map, 0, kBit + 5);
-    pad.buttons = navigation.buttons;
-    std::copy(std::begin(navigation.analog), std::end(navigation.analog), std::begin(pad.analog));
-    pad.lx = navigation.lx;
-    pad.ly = navigation.ly;
-    pad.rx = navigation.rx;
-    pad.ry = navigation.ry;
+    const bool foot = game::mods::player::OnFoot();
+    if (foot && exclusive_pad) {
+        game::mods::player::Capture({});
+    } else {
+        game::mods::player::Capture({
+            steer, std::clamp(float(pad.ly) / 32767.0f, -1.0f, 1.0f),
+            held(GameAction::Gas, kAnalogRT), held(GameAction::Brake, kAnalogLT),
+            held(GameAction::Handbrake, kAnalogA), held(GameAction::LookBack, kAnalogY),
+            held(GameAction::Camera, kAnalogBlack), held(GameAction::FlashLights, kAnalogWhite)
+        });
+    }
+    if (foot) {
+        // Keep navigation from both touch and remapped physical buttons.
+        input::Pad navigation{};
+        navigation.buttons = pad.buttons & 0x30u;
+        if (held(GameAction::Pause, kBit + 4)) ApplyRemappedAction(navigation, GameAction::Pause, 0, kBit + 4);
+        if (held(GameAction::Map, kBit + 5)) ApplyRemappedAction(navigation, GameAction::Map, 0, kBit + 5);
+        pad.buttons = navigation.buttons;
+        std::copy(std::begin(navigation.analog), std::end(navigation.analog), std::begin(pad.analog));
+        pad.lx = navigation.lx;
+        pad.ly = navigation.ly;
+        pad.rx = navigation.rx;
+        pad.ry = navigation.ry;
+    }
 }
 
 bool RadioControlHeld(input::Pad& pad, bool next, bool strip_from_pad) {
@@ -3425,6 +3431,16 @@ void Apply(int port, input::Pad& pad) {
 
     if (ctx != game::UiContext::Gameplay || g_controls_hidden) {
         ClearAutoGasLocked();
+    }
+    if (g_profile && g_profile->exclusive && ctx == game::UiContext::Gameplay) {
+        // Keep auto-gas, swipes, and vehicle buttons from leaking into MC3 while on foot.
+        ClearAutoGasLocked();
+        if (g_pressed[kIdxPause]) ApplyRemappedAction(pad, game::GameAction::Pause, 0, kBit + 4);
+        if (now < g_map_tap_pulse_until) ApplyRemappedAction(pad, game::GameAction::Map, 0, kBit + 5);
+        if (now < g_map_full_pulse_until) pad.buttons |= uint16_t(1u << 5);
+        if (g_pressed[kIdxPause] || now < g_map_tap_pulse_until || now < g_map_full_pulse_until)
+            pad.connected = true;
+        return;
     }
     const bool analog = EffectiveAnalogMode();
     const bool is_bike = (ctx == game::UiContext::Gameplay) &&

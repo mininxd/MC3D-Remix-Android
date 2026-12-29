@@ -248,6 +248,10 @@ declare namespace mc3 {
     /** First tick of this session. A pause and resume preserves the session. */
     started: boolean;
     on_foot: boolean;
+    /** Driving a hijacked traffic vehicle. */
+    traffic: boolean;
+    /** Vehicle class ID, or -1 when unavailable. */
+    vehicle_class: number;
     dt: number;
     yaw: number;
     pitch: number;
@@ -264,6 +268,21 @@ declare namespace mc3 {
     look_back: boolean;
     camera: boolean;
     flash: boolean;
+  }
+
+  interface CruiseOptions {
+    /** Silence native and custom radio output while on foot; station timing is preserved. */
+    mute_radio?: boolean;
+  }
+
+  interface EntryTarget extends Vec3 {
+    token: number;
+    kind: "personal" | "traffic";
+    /** -1 for the left door, +1 for the right door. */
+    side: number;
+    yaw: number;
+    distance: number;
+    ready: boolean;
   }
 
   interface MoveResult extends Vec3 {
@@ -309,12 +328,19 @@ declare namespace mc3 {
 
   namespace player {
     /** Claim offline Career Cruise for this tick. Starts on foot. */
-    function cruise(): CruiseState | undefined;
+    function cruise(options?: CruiseOptions): CruiseState | undefined;
     function move(speed: number, yaw: number, pitch: number, cameraDistance?: number, strafe?: number,
-                  options?: {jump?: boolean; crouch?: boolean; look_back?: boolean}): MoveResult | undefined;
-    function enter(personal?: boolean): "personal" | "traffic" | "parked" | undefined;
+                  options?: {jump?: boolean; crouch?: boolean; look_back?: boolean;
+                            jump_speed?: number; gravity?: number}): MoveResult | undefined;
+    /** Start or refresh an entry approach. Pass the token to keep tracking it. */
+    function entry_target(token?: number): EntryTarget | undefined;
+    /** Enter the targeted vehicle when ready, or use the legacy boolean personal/nearest selector. */
+    function enter(token?: number | boolean): "personal" | "traffic" | undefined;
     function exit(): true | undefined;
-    function trace(yaw: number, pitch: number, range: number, radius?: number): TraceResult | undefined;
+    function handling(top: number, accel: number, brake: number, drag: number, grip: number,
+                      loss: number): true | undefined;
+    function trace(yaw: number, pitch: number, range: number, radius?: number,
+                   originX?: number, originY?: number, originZ?: number): TraceResult | undefined;
     function stop_traffic(seconds: number): true | undefined;
   }
 

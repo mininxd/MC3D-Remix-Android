@@ -16,6 +16,7 @@
 
 #include "audio/output.h"
 #include "core/log.h"
+#include "game/mod_player.h"
 
 #if !defined(MC3DR_MOD_HOST_TEST) && defined(__ANDROID__)
 #include <fcntl.h>
@@ -781,7 +782,7 @@ bool ConsumeTrackChangedForHudAndEvent(X86Context* guest_ctx, uint8_t* guest_bas
     if (!in_gameplay) {
         s_need_initial_banner = true;
         g_hud_pending.store(false, std::memory_order_release);
-    } else if (guest_ctx && guest_base &&
+    } else if (guest_ctx && guest_base && !player::RadioMuted() &&
                !game::g_focus_paused.load(std::memory_order_relaxed) &&
                !tel.in_game_pause.load(std::memory_order_relaxed) &&
                !tel.in_city_map.load(std::memory_order_relaxed) &&
@@ -814,6 +815,7 @@ bool ConsumeTrackChangedForHudAndEvent(X86Context* guest_ctx, uint8_t* guest_bas
 }
 
 bool ShouldMuteNativeMusic() {
+    if (player::RadioMuted()) return true;
     return g_active.load(std::memory_order_relaxed) &&
            g_playing.load(std::memory_order_relaxed) &&
            !g_paused.load(std::memory_order_relaxed) &&
@@ -831,8 +833,8 @@ void MixInto(float* out, uint32_t frames, uint32_t channels) {
         return;
     }
     const float vol = g_volume.load(std::memory_order_relaxed);
-    if (vol <= 0.001f) return;
-    g_ring.PopMix(out, channels, frames, vol * 0.85f);
+    // Keep the station clock running during temporary silence.
+    g_ring.PopMix(out, channels, frames, player::RadioMuted() ? 0.f : vol * 0.85f);
 }
 
 bool ShouldInterceptControls() {

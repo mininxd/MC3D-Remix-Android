@@ -281,7 +281,10 @@ bool CapturePad(input::Pad& p, bool gameplay, uint64_t now_ms) {
     const bool enabled = gameplay && Gameplay();
     const uint16_t previous = held;
     held = (p.buttons & 0xcfu) << 8;
-    for (int i = 0; i < 8; ++i) if (p.analog[i] > 0x40) held |= 1u << i;
+    for (int i = 0; i < 8; ++i) {
+        const uint8_t threshold = (i == 6 || i == 7) ? 0x30u : 0x40u;
+        if (p.analog[i] > threshold) held |= 1u << i;
+    }
     suppressed &= held;
     p.buttons &= ~(suppressed >> 8);
     for (int i = 0; i < 8; ++i) if (suppressed & (1u << i)) p.analog[i] = 0;
@@ -323,7 +326,8 @@ bool CapturePad(input::Pad& p, bool gameplay, uint64_t now_ms) {
             float x = (key == 16 ? p.lx : p.rx) / 32767.f;
             float y = (key == 16 ? p.ly : p.ry) / 32767.f;
             float m = std::hypot(x, y);
-            float k = m > .12f ? std::min(1.f, (m - .12f) / .88f) / m : 0;
+            constexpr float kDeadzone = 0.08f;
+            float k = m > kDeadzone ? std::min(1.f, (m - kDeadzone) / (1.f - kDeadzone)) / m : 0;
             v = {k > 0, x * k, y * k};
         }
     }

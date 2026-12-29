@@ -362,6 +362,8 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@class mc3.CruiseState: mc3.Vec3
 ---@field started boolean First tick of this session.
 ---@field on_foot boolean
+---@field traffic boolean Driving a hijacked traffic vehicle.
+---@field vehicle_class integer Vehicle class ID, or -1 when unavailable.
 ---@field dt number Simulation seconds.
 ---@field yaw number Radians.
 ---@field pitch number Radians.
@@ -378,6 +380,17 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field look_back boolean
 ---@field camera boolean
 ---@field flash boolean
+
+---@class mc3.EntryTarget: mc3.Vec3
+---@field token integer Token to pass back to entry_target and enter.
+---@field kind '"personal"'|'"traffic"'
+---@field side number -1 for left door, +1 for right door.
+---@field yaw number Radians.
+---@field distance number Distance to the door approach point in meters.
+---@field ready boolean True when close enough to enter.
+
+---@class mc3.CruiseOptions
+---@field mute_radio? boolean Silence native and custom radio on foot while preserving station timing.
 
 ---@class mc3.MoveResult: mc3.Vec3
 ---@field distance number
@@ -428,31 +441,51 @@ function mc3.controls.use(layout) end
 mc3.player = {}
 
 --- Claim offline Career Cruise for this tick. Starts on foot.
+---@param options? mc3.CruiseOptions
 ---@return mc3.CruiseState|nil
-function mc3.player.cruise() end
+function mc3.player.cruise(options) end
 
 ---@param speed number
 ---@param yaw number
 ---@param pitch number
 ---@param cameraDistance? number
 ---@param strafe? number Rightward speed in m/s
----@param options? {jump?:boolean,crouch?:boolean,look_back?:boolean}
+---@param options? {jump?:boolean,crouch?:boolean,look_back?:boolean,jump_speed?:number,gravity?:number}
 ---@return mc3.MoveResult|nil
 function mc3.player.move(speed, yaw, pitch, cameraDistance, strafe, options) end
 
----@param personal? boolean
----@return "personal"|"traffic"|"parked"|nil
-function mc3.player.enter(personal) end
+--- Start or refresh an entry approach. Pass the token to keep tracking it.
+---@param token? integer
+---@return mc3.EntryTarget|nil
+function mc3.player.entry_target(token) end
+
+--- Enter the targeted vehicle when ready, or use the legacy boolean personal/nearest selector.
+---@param token? integer|boolean
+---@return "personal"|"traffic"|nil
+function mc3.player.enter(token) end
 
 ---@return true|nil
 function mc3.player.exit() end
+
+--- Apply custom grounded driving handling once per tick.
+---@param top number Top speed in km/h (18..504).
+---@param accel number Acceleration in m/s^2 (0.1..60).
+---@param brake number Braking in m/s^2 (0.1..40).
+---@param drag number 0..0.02.
+---@param grip number 0.05..3.
+---@param loss number 0.05..1.
+---@return true|nil
+function mc3.player.handling(top, accel, brake, drag, grip, loss) end
 
 ---@param yaw number
 ---@param pitch number
 ---@param range number
 ---@param radius? number
+---@param originX? number Optional muzzle origin X within 100 m of player.
+---@param originY? number Optional muzzle origin Y within 100 m of player.
+---@param originZ? number Optional muzzle origin Z within 100 m of player.
 ---@return mc3.TraceResult|nil
-function mc3.player.trace(yaw, pitch, range, radius) end
+function mc3.player.trace(yaw, pitch, range, radius, originX, originY, originZ) end
 
 ---@param seconds number
 ---@return true|nil

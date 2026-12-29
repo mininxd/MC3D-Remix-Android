@@ -291,7 +291,7 @@ static void check_lua() {
     std::ofstream(mods / "alpha/music/02_track_two.flac") << "fake";
     std::ofstream(mods / "alpha/music/ignore_me.txt") << "note";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.21' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.22' and mc3.car.get_scale().x == 1)
         assert(mc3.mod.load_saves() == nil)
         assert(mc3.mod.save_saves('{"shuffle":true}'))
         assert(mc3.mod.load_saves() == '{"shuffle":true}')
@@ -1021,10 +1021,10 @@ static void setup_cruise() {
     auto frame = Scale3{}.World(0, 10, 1.4f, 10);
     std::memcpy(memory + 0x2900c, frame.data(), sizeof(frame));
     std::memcpy(memory + 0x14010, frame.data(), sizeof(frame));
-    kernel::W32(0x50152c, 0x20000);
-    kernel::W32(0x20008, 0x21000);
-    kernel::W16(0x2112c, 1);
-    kernel::W32(0x21130, 0x30000);
+    kernel::W32(0x50152c, 0x2C000);
+    kernel::W32(0x2C008, 0x2D000);
+    kernel::W16(0x2D12C, 1);
+    kernel::W32(0x2D130, 0x30000);
     kernel::W32(0x5580f0, 0x22000);
     kernel::W32(0x22020, 0x23000);
     kernel::W32(0x300fc, 0x24000);
@@ -1101,13 +1101,19 @@ static void check_player(const fs::path& external = {}) {
                 if s.camera then error("release control") end
                 if s.look_back then
                     if s.on_foot then
-                        if s.flash then assert(p.enter(true) == "personal")
-                        else assert(p.enter() == "traffic") end
+                        if s.flash then
+                            local entered = p.enter(true)
+                            assert(entered == nil or entered == "personal")
+                        else
+                            local entered = p.enter()
+                            assert(entered == nil or entered == "traffic" or entered == "personal")
+                        end
                         c.use(nil)
                     else assert(p.exit()) end
                     return
                 end
                 if not s.on_foot then return end
+                if s.brake then p.cruise({mute_radio = true}) end
                 assert(not p.move(13,0,0) and not p.move(10,0,0,4,10))
                 local pos = assert(p.move(s.gas and 3 or 0,s.yaw,s.pitch,3.5,s.steer,
                     {jump=s.brake,crouch=s.flash,look_back=s.forward<0}))
@@ -1116,9 +1122,13 @@ static void check_player(const fs::path& external = {}) {
                 assert(mc3.actor.draw(model,.5,pos.x,pos.y,pos.z))
                 assert(not mc3.actor.draw(model,2,0,0,0))
                 if s.handbrake then
-                    local hit = assert(p.trace(0,0,50))
-                    assert(hit.hit)
-                    if hit.vehicle then assert(p.stop_traffic(2)) end
+                    local parked = assert(p.trace(1.5707963,0,50))
+                    assert(parked.hit)
+                    if parked.vehicle then
+                        assert(parked.distance < 1)
+                        local hit = assert(p.trace(1.5707963,0,50,0,8,2,7))
+                        assert(hit.hit and hit.vehicle and p.stop_traffic(2))
+                    end
                     assert(mc3.sfx.play(sound,1,1) and mc3.sfx.play(sound,.5,1))
                 end
             end)
@@ -1186,7 +1196,14 @@ static void check_player(const fs::path& external = {}) {
     memory[0x19265] = 0;
     ground_probe_enabled = true;
     tick();
-    assert(player::OnFoot() && player::HideVehicle(0x13000) && actor_draws >= 1);
+    assert(player::OnFoot() && !player::HideVehicle(0x13000) && actor_draws >= 1);
+    Matrix34 personal{};
+    assert(!player::ParkedFrame(0x13000, personal.data()));
+    std::memcpy(personal.data(), memory + 0x14010, sizeof(personal));
+    assert(personal[9] == 10 && personal[11] == 10);
+    auto parked_intact = [&]() {
+        return std::memcmp(memory + 0x14010, personal.data(), sizeof(personal)) == 0;
+    };
     auto profile = controls::Active();
     assert(profile && profile->exclusive);
     std::vector<uint8_t> icons;
@@ -1214,9 +1231,9 @@ static void check_player(const fs::path& external = {}) {
         controls::ResetInput();
         assert(!controls::Feedback(profile,0).down);
     }
-    assert(player::IgnoreCollision(0x30024, 0x14000));
+    assert(!player::IgnoreCollision(0x30024, 0x14000));
     assert(!player::IgnoreProbe(0x14000, 0x30024));
-    assert(player::IgnoreProbe(0x30024, 0x14000));
+    assert(!player::IgnoreProbe(0x30024, 0x14000));
     assert(!player::IgnoreCollision(0x30024, 0x12345));
     if (external.empty()) assert(first_actor_x == .5f);
     else assert(actor_draws == 2);
@@ -1243,54 +1260,105 @@ static void check_player(const fs::path& external = {}) {
         assert(ctx.eax == 0x2900c);
     };
     check_camera(true);
+    const float first_camera_x = view[9];
     memory[0x27068] = 1;
     check_camera(false);
     memory[0x27068] = 0;
     ctx.ecx = kModel;
-    submitted.clear();
-    vehicle::DrawCarModel(ctx, memory);
-    assert(ctx.esp == kStack + 8 && submitted.empty());
     ctx.esp = kStack;
+    submitted.clear();
+    std::memcpy(memory + kPart, wheel.data(), sizeof(wheel));
+    caller = 0xE9450;
+    vehicle::DrawCarModel(ctx, memory);
+    assert(ctx.esp == kStack + 8 && ctx.eax == 42 && submitted.size() == 1 &&
+           submitted.front() == wheel);
+    ctx.esp = kStack;
+    const float wall_z = view[11];
     wall = true;
     tick({.gas=true, .handbrake=true});
     assert(read_file(log).find("player.camera: city=1 view=1") != std::string::npos);
     assert(read_file(log).find("player.move: wall") != std::string::npos);
-    assert(game::safe_mem::ReadF32(0x1403c) == 10 && !player::OwnsTraffic(0x30000));
+    check_camera(true);
+    assert(game::safe_mem::ReadF32(0x1403c) == 10 && parked_intact() && !player::OwnsTraffic(0x30000));
     wall = false;
     float mix[4096]{};
     media::MixInto(mix,2048,2);
     if (external.empty()) assert(mix[0] == .25f && mix[1] == .25f && mix[2] == -.25f && mix[4] == 0);
     else assert(std::any_of(std::begin(mix), std::end(mix), [](float v) {return v != 0;}));
-    for (int i = 0; i < 8; ++i) tick({.handbrake=true});
-    assert(player::OwnsTraffic(0x30000));
+    if (external.empty()) {
+        for (int i = 0; i < 8; ++i) tick({.handbrake=true});
+        assert(player::OwnsTraffic(0x30000));
+    }
     seam = true;
     tick({.gas=true});
     seam = false;
-    assert(game::safe_mem::ReadF32(0x1403c) < 10);
+    check_camera(true);
+    const float seam_z = view[11];
+    assert(seam_z < wall_z - .1f && parked_intact());
     if (external.empty()) {
         ground_probe_enabled = false;
         tick({.gas=true});
-        assert(std::abs(game::safe_mem::ReadF32(0x1403c) - 9.85f) < .001f);
+        check_camera(true);
+        assert(std::abs(view[11] - seam_z) < .001f && parked_intact());
         ground_probe_enabled = true;
         side_wall = true;
         tick({.steer=2,.gas=true});
         side_wall = false;
-        assert(game::safe_mem::ReadF32(0x14034) == 10 && game::safe_mem::ReadF32(0x1403c) < 9.8f);
         check_camera(true);
+        assert(std::abs(view[9] - (first_camera_x)) < .001f);
+        assert(view[11] < seam_z - .1f && parked_intact());
         const float height = view[10];
         tick({.brake=true});
         check_camera(true);
         assert(view[10] > height + .1f);
+        if (external.empty()) {
+            assert(player::RadioMuted() && game::mods::radio::ShouldMuteNativeMusic());
+            float discard[4096]{};
+            media::MixInto(discard, 2048, 2);
+            float muted[256]{};
+            media::MixInto(muted, 128, 2);
+            assert(std::all_of(std::begin(muted), std::end(muted), [](float v) { return v == 0; }));
+        }
         for (int i = 0; i < 20; ++i) tick();
         check_camera(true);
-        assert(view[10] == height);
+        assert(view[10] == height && !player::RadioMuted());
         tick({.forward=-1, .flash=true});
         check_camera(true);
         assert(view[10] < height && view[8] < 0);
         tick();
+        // Legacy direct entry still works beside the personal car, and exit keeps it parked.
+        tick({.look_back=true, .flash=true});
+        assert(!player::OnFoot() && !player::HasHiddenVehicle() && player::RadioMuted() == false);
+        tick();
+        tick({.look_back=true});
+        assert(player::OnFoot() && player::Camera(view.data()) && parked_intact());
+        check_camera(true);
     }
+    // Walk alongside traffic so the nearest accessible vehicle is the traffic car.
+    for (int i = 0; i < 20; ++i) tick({.gas=true});
+    check_camera(true);
+    assert(parked_intact());
     tick({.look_back=true});
+    // Real mods target a door, auto-walk toward it, and enter once ready.
+    for (int i = 0; i < 120 && player::OnFoot(); ++i) tick();
     assert(!player::OnFoot() && player::HideVehicle(0x13000) && !player::Camera(view.data()));
+    {
+        Matrix34 saved{}, source{}, expected = wheel;
+        assert(player::ParkedFrame(0x13000, saved.data()) && saved == personal);
+        std::memcpy(source.data(), memory + 0x14010, sizeof(source));
+        assert(source[11] == 7);
+        expected[11] += saved[11] - source[11];
+        submitted.clear();
+        caller = 0xE9450;
+        X86Context draw_ctx{};
+        draw_ctx.esp = kStack;
+        draw_ctx.ecx = kModel;
+        vehicle::DrawCarModel(draw_ctx, memory);
+        assert(draw_ctx.esp == kStack + 8 && draw_ctx.eax == 42);
+        assert(submitted.size() == 2 && submitted.front() == expected && submitted.back() == wheel);
+        assert(std::memcmp(memory + kPart, wheel.data(), sizeof(wheel)) == 0);
+        assert(std::memcmp(memory + kPacked, wheel.data(), sizeof(wheel)) == 0);
+    }
     check_camera(false);
     if (external.empty()) assert(!controls::Active());
     else assert(controls::Active() && !controls::Active()->exclusive);
@@ -1340,6 +1408,8 @@ static void check_player(const fs::path& external = {}) {
         assert(player::OnFoot());
         tick();
         tick({.look_back=true});
+        assert(player::OnFoot() && controls::Active() == profile);
+        for (int i = 0; i < 120 && player::OnFoot(); ++i) tick({.look_back=true});
         assert(!player::OnFoot() && controls::Active() == overlay);
         // Holding the original entry button past the threshold cannot trigger the new layout.
         for (int i = 0; i < 16; ++i) tick({.look_back=true});
@@ -1383,19 +1453,15 @@ static void check_player(const fs::path& external = {}) {
     tick();
     assert(controls::Active());
     if (external.empty()) {
+        // Far from the personal car, direct entry cannot spawn or teleport into it.
         tick({.look_back=true, .flash=true});
-        check_camera(false);
-        assert(!player::OnFoot() && !player::HasHiddenVehicle());
-        tick();
-        tick({.look_back=true});
         check_camera(true);
-        const float parked_z = game::safe_mem::ReadF32(0x1403c);
+        assert(player::OnFoot() && !player::HasHiddenVehicle() && parked_intact());
         const float camera_z = view[11];
-        assert(!player::HasHiddenVehicle());
         ground_probe_y += .28f;
         for (int i = 0; i < 120; ++i) tick({.gas=true});
         check_camera(true);
-        assert(view[11] < camera_z - 17 && game::safe_mem::ReadF32(0x1403c) == parked_z);
+        assert(view[11] < camera_z - 17 && parked_intact());
         assert(std::abs(view[10] - (ground_probe_y + 1.4f + std::sin(.12f) * 3.5f)) < .001f);
     }
     if (!external.empty()) {
@@ -1408,6 +1474,9 @@ static void check_player(const fs::path& external = {}) {
                 media::MixInto(audio,2400,2);
             }
         }
+        const auto external_log = read_file(log);
+        assert(external_log.find("CJ entered vehicle: traffic") != std::string::npos &&
+               external_log.find("CJ entered vehicle: parked") == std::string::npos);
         std::puts("External player mod checks passed");
     }
     assert(read_file(log).find("[ERROR]") == std::string::npos);

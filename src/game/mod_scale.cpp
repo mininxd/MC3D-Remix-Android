@@ -24,9 +24,41 @@ std::atomic<bool> g_enabled{false};
 
 struct CarDraw {
     CarScale transform;
-    Matrix34 original, scaled;
-    bool changed = false;
+    Matrix34 source, destination, original, scaled;
+    bool relocated = false, changed = false;
 };
+
+// Keep a car part at the same local offset and orientation while its frame
+// moves from the driven traffic instance to the saved parked transform.
+void Relocate(Matrix34& part, const Matrix34& source, const Matrix34& destination) {
+    const auto local = [&source](const float* v, float out[3]) {
+        for (int axis = 0; axis < 3; ++axis) {
+            const float* row = source.data() + 3 * axis;
+            out[axis] = v[0] * row[0] + v[1] * row[1] + v[2] * row[2];
+        }
+    };
+    const auto world = [&destination](const float in[3], float out[3]) {
+        for (int k = 0; k < 3; ++k) {
+            out[k] = in[0] * destination[0 + k] + in[1] * destination[3 + k] +
+                     in[2] * destination[6 + k];
+        }
+    };
+    Matrix34 result = part;
+    for (int row = 0; row < 9; row += 3) {
+        float l[3], w[3];
+        local(part.data() + row, l);
+        world(l, w);
+        std::memcpy(result.data() + row, w, sizeof(w));
+    }
+    const float delta[3] = {part[9] - source[9], part[10] - source[10], part[11] - source[11]};
+    float l[3], w[3];
+    local(delta, l);
+    world(l, w);
+    result[9] = destination[9] + w[0];
+    result[10] = destination[10] + w[1];
+    result[11] = destination[11] + w[2];
+    part = result;
+}
 thread_local CarDraw* current_draw = nullptr;
 
 bool PlayerFrame(uint32_t model, Matrix34& frame) {
@@ -104,23 +136,35 @@ Scale3 GetScale() {
 }
 
 void DrawCarModel(X86Context& ctx, uint8_t* base) {
-    if (!current_draw && player::HasHiddenVehicle() && ctx.ecx >= 4 &&
-        player::HideVehicle(safe_mem::Read32(ctx.ecx - 4))) {
+    const uint32_t car = ctx.ecx >= 4 ? safe_mem::Read32(ctx.ecx - 4) : 0;
+    const bool hidden = !current_draw && player::HasHiddenVehicle() && player::HideVehicle(car);
+    Matrix34 parked;
+    if (hidden && !player::ParkedFrame(car, parked.data())) {
         ctx.esp += 8;
         return;
     }
-    if (!current_draw && cars::HasVehicles() && cars::Draw(ctx, base)) {
+    if (!current_draw && !hidden && cars::HasVehicles() && cars::Draw(ctx, base)) {
         ctx.esp += 8; // vehCarModel::Draw returns with ret 4.
         return;
     }
-    if (!current_draw && !g_enabled.load(std::memory_order_acquire)) {
+    if (!current_draw && !hidden && !g_enabled.load(std::memory_order_acquire)) {
         __imp__sub_000FDC60(ctx, base);
         return;
     }
     CarDraw draw;
     CarDraw* previous = current_draw;
     current_draw = nullptr;
-    if (g_enabled.load(std::memory_order_acquire) && PlayerFrame(ctx.ecx, draw.transform.frame)) {
+    if (hidden) {
+        if (!PlayerFrame(ctx.ecx, draw.source)) {
+            ctx.esp += 8;
+            return;
+        }
+        draw.destination = parked;
+        draw.relocated = true;
+        draw.transform.frame = parked;
+        draw.transform.scale = GetScale();
+        current_draw = &draw;
+    } else if (g_enabled.load(std::memory_order_acquire) && PlayerFrame(ctx.ecx, draw.transform.frame)) {
         draw.transform.scale = GetScale();
         current_draw = &draw;
     }
@@ -142,6 +186,7 @@ X86_FUNC(sub_000E32A0) {
                 auto& draw = *current_draw;
                 std::memcpy(draw.original.data(), base + src, sizeof(draw.original));
                 draw.scaled = draw.original;
+                if (draw.relocated) Relocate(draw.scaled, draw.source, draw.destination);
                 if (draw.transform.Transform(draw.scaled) && SubmitWorld(ctx, base, draw.scaled)) {
                     draw.changed = true;
                     ctx.esp += 4u;
