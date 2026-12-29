@@ -759,6 +759,13 @@ private fun ModListItem(
                     if (catBadge.isNotEmpty()) {
                         ModBadgeTag(text = catBadge)
                     }
+                    val compat = mod.compatibility
+                    if (compat.hasRequirements) {
+                        ModBadgeTag(
+                            text = compat.shortBadge(),
+                            highlighted = compat.isCompatible,
+                        )
+                    }
                 }
             }
 
@@ -1012,6 +1019,20 @@ private fun ModDetailsSheet(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     DetailInfoRow(label = "Load Order", value = "#${mod.loadOrder}")
+                    val compat = mod.compatibility
+                    if (compat.hasRequirements) {
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        DetailInfoRow(label = "Compatibility", value = compat.summary())
+                    }
+                }
+                val compatWarning = mod.compatibility
+                if (!compatWarning.isCompatible) {
+                    Text(
+                        text = compatWarning.summary() + " — update the app to use all features of this mod.",
+                        color = DestructiveRed,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(4.dp))

@@ -270,10 +270,13 @@ final class S3GameDownloader {
         final String entry;
         final String category;
         final String subCategory;
+        final String sdkVer;
+        final String appVer;
         final String rawJson;
 
         ModManifest(String modId, String name, String author, String description, String version,
-                    String entry, String category, String subCategory, String rawJson) {
+                    String entry, String category, String subCategory, String sdkVer, String appVer,
+                    String rawJson) {
             this.modId = modId != null ? modId : "";
             this.name = name != null ? name : "";
             this.author = author != null ? author : "";
@@ -282,6 +285,8 @@ final class S3GameDownloader {
             this.entry = entry != null ? entry : "main.lua";
             this.category = category != null ? category : "";
             this.subCategory = subCategory != null ? subCategory : "";
+            this.sdkVer = sdkVer != null ? sdkVer : "";
+            this.appVer = appVer != null ? appVer : "";
             this.rawJson = rawJson != null ? rawJson : "";
         }
 
@@ -302,7 +307,10 @@ final class S3GameDownloader {
             String description = json.optString("description", "").trim();
             String category = json.optString("category", "").trim().toLowerCase(Locale.ROOT);
             String subCategory = json.optString("sub_category", "").trim().toLowerCase(Locale.ROOT);
-            return new ModManifest(modId, name, author, description, version, entry, category, subCategory, rawJson);
+            String sdkVer = json.optString("sdk_ver", "").trim();
+            String appVer = json.optString("app_ver", "").trim();
+            return new ModManifest(modId, name, author, description, version, entry, category, subCategory,
+                    sdkVer, appVer, rawJson);
         }
     }
 

@@ -906,6 +906,13 @@ private fun LibraryDetailsSheet(
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                         DetailInfoRow(label = "Installed", value = "v${installedMod.version}")
                     }
+                    if (manifest != null) {
+                        val compat = ModLibrary.checkCompatibility(manifest.sdkVer, manifest.appVer)
+                        if (compat.hasRequirements) {
+                            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                            DetailInfoRow(label = "Compatibility", value = compat.summary())
+                        }
+                    }
                 }
             }
 

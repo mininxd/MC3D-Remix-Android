@@ -468,9 +468,11 @@ private fun M3InstalledModCard(
                         text = buildString {
                             append("v${mod.version} · ${mod.author}")
                             if (catBadge.isNotEmpty()) append(" · $catBadge")
+                            val compat = mod.compatibility
+                            if (compat.hasRequirements) append(" · ${compat.shortBadge()}")
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = cs.onSurfaceVariant,
+                        color = if (mod.compatibility.isCompatible) cs.onSurfaceVariant else cs.error,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -800,6 +802,18 @@ private fun M3InstalledDetailsSheet(
                 M3InfoRow("Entry Script", if (mod.hasScript) mod.entry else "None")
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = cs.outlineVariant)
                 M3InfoRow("Load Order", "#${mod.loadOrder}")
+                val compat = mod.compatibility
+                if (compat.hasRequirements) {
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = cs.outlineVariant)
+                    M3InfoRow("Compatibility", compat.summary())
+                }
+            }
+            if (!mod.compatibility.isCompatible) {
+                Text(
+                    text = mod.compatibility.summary() + " — update the app to use all features of this mod.",
+                    color = cs.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedButton(
@@ -918,6 +932,13 @@ private fun M3LibraryDetailsSheet(
                     if (installedMod != null) {
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = cs.outlineVariant)
                         M3InfoRow("Installed", "v${installedMod.version}")
+                    }
+                    if (manifest != null) {
+                        val compat = ModLibrary.checkCompatibility(manifest.sdkVer, manifest.appVer)
+                        if (compat.hasRequirements) {
+                            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = cs.outlineVariant)
+                            M3InfoRow("Compatibility", compat.summary())
+                        }
                     }
                 }
             }

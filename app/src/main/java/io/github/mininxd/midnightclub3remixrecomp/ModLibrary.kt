@@ -42,6 +42,37 @@ internal data class SettingSavePayload(
 )
 
 @Immutable
+internal data class ModCompatibility(
+    val requiredSdk: String = "",
+    val requiredApp: String = "",
+    val sdkCompatible: Boolean = true,
+    val appCompatible: Boolean = true,
+) {
+    val hasRequirements: Boolean get() = requiredSdk.isNotBlank() || requiredApp.isNotBlank()
+    val isCompatible: Boolean get() = sdkCompatible && appCompatible
+
+    fun summary(): String = when {
+        !isCompatible -> buildList {
+            if (!sdkCompatible) add("Requires SDK v$requiredSdk")
+            if (!appCompatible) add("Requires App v$requiredApp")
+        }.joinToString(" · ")
+        hasRequirements -> buildList {
+            if (requiredSdk.isNotBlank()) add("SDK v$requiredSdk")
+            if (requiredApp.isNotBlank()) add("App v$requiredApp")
+        }.joinToString(" · ") + " · Compatible"
+        else -> "Compatible"
+    }
+
+    fun shortBadge(): String = when {
+        !sdkCompatible -> "Needs SDK v$requiredSdk"
+        !appCompatible -> "Needs App v$requiredApp"
+        requiredSdk.isNotBlank() -> "SDK v$requiredSdk"
+        requiredApp.isNotBlank() -> "App v$requiredApp"
+        else -> ""
+    }
+}
+
+@Immutable
 internal data class InstalledMod(
     val folder: String,
     val path: String,
@@ -50,6 +81,8 @@ internal data class InstalledMod(
     val description: String,
     val author: String,
     val version: String,
+    val sdkVer: String = "",
+    val appVer: String = "",
     val category: String = "",
     val subCategory: String = "",
     val entry: String,
@@ -63,7 +96,9 @@ internal data class InstalledMod(
     val settingsEntries: List<SettingEntry> = emptyList(),
     val settingsButton: String = "",
     val settingsError: String?,
-)
+) {
+    val compatibility: ModCompatibility get() = ModLibrary.checkCompatibility(sdkVer, appVer)
+}
 
 @Immutable
 internal data class ModLibrarySnapshot(
@@ -75,6 +110,51 @@ internal object ModLibrary {
     private const val MAX_SETTING_VALUE = 999_999_999L
     private const val MAX_FOLDER_PATH_LEN = 512
     private val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "aac", "ogg", "opus", "flac", "wav")
+
+    private fun cleanVer(raw: String): String = raw.trim().removePrefix("v").removePrefix("V")
+
+    private fun parseVerParts(raw: String, isSdk: Boolean): IntArray? {
+        val clean = cleanVer(raw)
+        if (clean.isEmpty()) return null
+        val tokens = clean.split('.')
+        if (tokens.size !in 2..3) return null
+        val nums = IntArray(tokens.size)
+        for (i in tokens.indices) {
+            val n = tokens[i].toIntOrNull() ?: return null
+            if (n < 0) return null
+            nums[i] = n
+        }
+        // Support shorthand SDK notation such as "1.7" -> 0.1.17.
+        if (isSdk && nums.size == 2 && nums[0] == 1 && nums[1] in 0..99) {
+            return intArrayOf(0, 1, 10 + nums[1])
+        }
+        return intArrayOf(nums[0], nums[1], if (nums.size == 3) nums[2] else 0)
+    }
+
+    private fun compareParts(a: IntArray, b: IntArray): Int {
+        for (i in 0..2) {
+            val d = a[i].compareTo(b[i])
+            if (d != 0) return d
+        }
+        return 0
+    }
+
+    fun checkCompatibility(requiredSdk: String, requiredApp: String): ModCompatibility {
+        val reqSdkClean = cleanVer(requiredSdk)
+        val reqAppClean = cleanVer(requiredApp)
+        val curSdk = parseVerParts(BuildConfig.MOD_SDK_VERSION, isSdk = true)
+        val reqSdk = parseVerParts(reqSdkClean, isSdk = true)
+        val curApp = parseVerParts(BuildConfig.VERSION_NAME, isSdk = false)
+        val reqApp = parseVerParts(reqAppClean, isSdk = false)
+        val sdkOk = reqSdk == null || curSdk == null || compareParts(curSdk, reqSdk) >= 0
+        val appOk = reqApp == null || curApp == null || compareParts(curApp, reqApp) >= 0
+        return ModCompatibility(
+            requiredSdk = reqSdkClean,
+            requiredApp = reqAppClean,
+            sdkCompatible = sdkOk,
+            appCompatible = appOk,
+        )
+    }
 
     fun resolveModsDir(context: Context): File {
         val ext = File(Environment.getExternalStorageDirectory(), "${MC3DActivity.SHARED}/mods")
@@ -123,6 +203,8 @@ internal object ModLibrary {
                     description = obj.optString("description", ""),
                     author = obj.optString("author", "Unknown").ifBlank { "Unknown" },
                     version = obj.optString("version", "1.0.0").ifBlank { "1.0.0" },
+                    sdkVer = obj.optString("sdk_ver", "").trim(),
+                    appVer = obj.optString("app_ver", "").trim(),
                     category = obj.optString("category", "").trim().lowercase(),
                     subCategory = obj.optString("sub_category", "").trim().lowercase(),
                     entry = entry,

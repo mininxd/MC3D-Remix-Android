@@ -349,6 +349,12 @@ def validate_mod_dir(mod_dir: pathlib.Path) -> tuple[list[str], list[str], dict]
     if "load_order" in manifest_data and not isinstance(manifest_data["load_order"], (int, float)):
         errors.append("metadata.json 'load_order' must be a number")
 
+    for ver_key in ("sdk_ver", "app_ver"):
+        if ver_key in manifest_data:
+            ver_val = manifest_data[ver_key]
+            if not isinstance(ver_val, str) or not re.fullmatch(r"v?\d+\.\d+(?:\.\d+)?", ver_val.strip(), re.IGNORECASE):
+                errors.append(f"metadata.json {ver_key!r} must be a version string such as '1.7' or '2.0.1'")
+
     entry = manifest_data.get("entry", "main.lua")
     if not isinstance(entry, str) or not is_safe_rel(entry):
         errors.append(f"Invalid 'entry' script path: {entry!r}")

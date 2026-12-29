@@ -160,6 +160,15 @@ private fun MiuixOptionsScreen(
                     )
                 }
             }
+            item {
+                Spacer(modifier = Modifier.height(4.dp))
+                top.yukonga.miuix.kmp.basic.Text(
+                    text = "App v${BuildConfig.VERSION_NAME} · SDK v${BuildConfig.MOD_SDK_SHORT_VERSION}",
+                    color = MiuixTheme.colorScheme.onBackgroundVariant,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+            }
         }
     }
 }
@@ -303,6 +312,14 @@ private fun MaterialOptionsScreen(
                         onClick = { onOpenIssue("bug-report.yml") },
                     )
                 }
+            }
+            item {
+                M3Text(
+                    text = "App v${BuildConfig.VERSION_NAME} · SDK v${BuildConfig.MOD_SDK_SHORT_VERSION}",
+                    color = cs.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                )
             }
         }
     }
