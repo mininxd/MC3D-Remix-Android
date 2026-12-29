@@ -101,6 +101,7 @@ struct Draw {
     float frame, x, y, z, yaw, scale;
     float from, blend, pitch, opacity;
     bool transparent, additive;
+    std::vector<Vertex> sprites{};
 };
 
 struct Sound {
@@ -224,6 +225,54 @@ int Submit(lua_State* L) {
     return 1;
 }
 
+// Each batch uses one actor texture. Expand billboards once per tick so replaying
+// a render pass never accesses Lua or retains references to mutable script data.
+int SubmitSprites(lua_State* L) {
+    constexpr size_t kFields = 7, kMaxSprites = 512;
+    const auto id = luaL_checkinteger(L, 1);
+    const float yaw = luaL_checknumber(L, 2), pitch = luaL_checknumber(L, 3);
+    const bool additive = lua_toboolean(L, 4);
+    luaL_checktype(L, 5, LUA_TTABLE);
+    const size_t len = lua_rawlen(L, 5);
+    if (!collecting || pending.size() >= kMaxDraws || id <= 0 || size_t(id) > models.size() ||
+        models[id-1]->owner != Owner(L) || !std::isfinite(yaw) || !std::isfinite(pitch) ||
+        !len || len % kFields || len > kFields * kMaxSprites) {
+        lua_pushboolean(L, false);
+        return 1;
+    }
+    const float c = std::cos(yaw), s = std::sin(yaw), cp = std::cos(pitch), sp = std::sin(pitch);
+    Draw draw{models[id-1], 0,0,0,0,0,1, 0,1,0,1, true,additive};
+    draw.sprites.reserve(len / kFields * 4);
+    for (size_t i = 0; i < len; i += kFields) {
+        double values[kFields];
+        for (size_t k = 0; k < kFields; ++k) {
+            const bool numeric = lua_rawgeti(L, 5, i + k + 1) == LUA_TNUMBER;
+            values[k] = lua_tonumber(L, -1);
+            lua_pop(L, 1);
+            if (!numeric || !std::isfinite(values[k])) {
+                lua_pushboolean(L, false);
+                return 1;
+            }
+        }
+        const auto [x, y, z, w, h, angle, argb] = values;
+        if (std::abs(x) > 1e5 || std::abs(y) > 1e5 || std::abs(z) > 1e5 ||
+            w <= 0 || h <= 0 || w > 100 || h > 100 || argb < 0 || argb > 4294967295. || std::trunc(argb) != argb) {
+            lua_pushboolean(L, false);
+            return 1;
+        }
+        const float co = std::cos(angle), si = std::sin(angle);
+        for (const auto uv : {UV{0,1}, UV{1,1}, UV{1,0}, UV{0,0}}) {
+            const float u = (uv.u - .5f) * w, v = (.5f - uv.v) * h;
+            const float right = co*u - si*v, up = si*u + co*v;
+            draw.sprites.push_back({float(x) + c*right - s*sp*up, float(y) + cp*up,
+                                    float(z) + s*right + c*sp*up, uint32_t(argb), uv});
+        }
+    }
+    pending.push_back(std::move(draw));
+    lua_pushboolean(L, true);
+    return 1;
+}
+
 int LoadSound(lua_State* L) {
     const auto path = Asset(L, ".pcm");
     if (path.empty() || sounds.size() >= 256) return 0;
@@ -275,6 +324,7 @@ void Register(lua_State* L, const std::string& dir) {
     lua_newtable(L);
     bind("load", LoadModel);
     bind("draw", Submit);
+    bind("sprites", SubmitSprites);
     lua_setfield(L, -2, "actor");
     lua_newtable(L);
     bind("load", LoadSound);
@@ -356,6 +406,7 @@ void Render() {
     s.simple[gpu::kMZFunc >> 2] = 0x203;
     s.simple[gpu::kMColorWriteEnable >> 2] = 0x00010101;
     std::vector<Vertex> vertices;
+    std::vector<uint16_t> quads;
     for (const auto& draw : visible) {
         auto& m = *draw.model;
         if (!m.Upload()) {
@@ -368,6 +419,20 @@ void Render() {
         s.simple[gpu::kMDestBlend >> 2] = draw.additive ? 1 : 0x303;
         s.simple[gpu::kMZWriteEnable >> 2] = !draw.transparent;
         t[gpu::kTssAlphaOp] = draw.transparent ? 4 : 2; // Texture alpha times vertex opacity.
+        t[gpu::kTssColorOp] = draw.sprites.empty() ? 2 : 4;
+        if (!draw.sprites.empty()) {
+            s.transforms[256] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+            const auto count = draw.sprites.size() / 4 * 6;
+            while (quads.size() < count) {
+                const auto base = uint16_t(quads.size() / 6 * 4);
+                for (const auto index : {0,1,2,0,2,3}) quads.push_back(base + index);
+            }
+            if (!d3d::SubmitModTriangles(s, draw.sprites.data(), draw.sprites.size() * sizeof(Vertex), quads.data(), count) && !m.logged_error) {
+                WriteModLog(m.owner, logx::Level::Warn, "actor: sprite batch submission failed");
+                m.logged_error = true;
+            }
+            continue;
+        }
         const auto color = (uint32_t(std::lround(draw.opacity * 255)) << 24) | 0xffffffu;
         const float c = std::cos(draw.yaw) * draw.scale, r = std::sin(draw.yaw) * draw.scale;
         const float cp = std::cos(draw.pitch), sp = std::sin(draw.pitch);

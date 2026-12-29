@@ -339,15 +339,21 @@ declare namespace mc3 {
     function exit(): true | undefined;
     function handling(top: number, accel: number, brake: number, drag: number, grip: number,
                       loss: number): true | undefined;
+    /** On-foot ground height. Shares the trace budget. Total vertical span up to 30 m. */
+    function ground_y(x: number, y: number, z: number, above: number, below: number): number | undefined;
     function trace(yaw: number, pitch: number, range: number, radius?: number,
                    originX?: number, originY?: number, originZ?: number): TraceResult | undefined;
     function stop_traffic(seconds: number): true | undefined;
+    function stop_traffic_near(x: number, y: number, z: number, radius: number, seconds: number): number | undefined;
   }
 
   namespace actor {
     function load(path: string): number | undefined;
     /** Draw one frame of a textured M3A model. Fractional frames interpolate. */
-    function draw(id: number, frame: number, x: number, y: number, z: number, yaw?: number, scale?: number): boolean;
+    function draw(id: number, frame: number, x: number, y: number, z: number, yaw?: number, scale?: number,
+                  options?: {from_frame?: number; blend?: number; pitch?: number; opacity?: number; additive?: boolean}): boolean;
+    /** Up to 512 groups of x, y, z, width, height, rotation in radians, ARGB multiplier. */
+    function sprites(id: number, yaw: number, pitch: number, additive: boolean, values: number[]): boolean;
   }
 
   namespace sfx {

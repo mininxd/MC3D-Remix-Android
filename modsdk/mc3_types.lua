@@ -479,6 +479,15 @@ function mc3.player.exit() end
 ---@return true|nil
 function mc3.player.handling(top, accel, brake, drag, grip, loss) end
 
+--- Probe world ground on foot. Shares the trace budget and keeps the last traffic hit.
+---@param x number
+---@param y number
+---@param z number
+---@param above number Nonnegative. Total span up to 30 meters.
+---@param below number Nonnegative.
+---@return number|nil
+function mc3.player.ground_y(x, y, z, above, below) end
+
 ---@param yaw number
 ---@param pitch number
 ---@param range number
@@ -526,6 +535,15 @@ function mc3.actor.load(path) end
 ---@param options? mc3.ActorDrawOptions
 ---@return boolean
 function mc3.actor.draw(id, frame, x, y, z, yaw, scale, options) end
+
+--- Draw up to 512 camera-facing quads textured with this model in one draw slot.
+---@param id integer
+---@param yaw number Camera yaw in radians.
+---@param pitch number Camera pitch in radians.
+---@param additive boolean
+---@param values number[] Repeating x, y, z, width, height, rotation (radians), ARGB multiplier.
+---@return boolean
+function mc3.actor.sprites(id, yaw, pitch, additive, values) end
 
 ---@class mc3.sfx
 mc3.sfx = {}

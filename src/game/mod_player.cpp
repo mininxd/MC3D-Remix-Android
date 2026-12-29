@@ -783,6 +783,17 @@ float Intersect(const Traffic& car, Vec from, Vec dir, float limit, float radius
     return lo;
 }
 
+int GroundY(lua_State* L) {
+    Vec point{float(luaL_checknumber(L, 1)), float(luaL_checknumber(L, 2)), float(luaL_checknumber(L, 3))};
+    const float above = luaL_checknumber(L, 4), below = luaL_checknumber(L, 5);
+    if (!Available(L) || !session.foot || casts >= 16 || !((point - Feet()).Length() <= 100 &&
+        above >= 0 && below >= 0 && above + below > 0 && above + below <= 30)) return 0;
+    ++casts;
+    if (!Ground(point, above, below, collider_inst.load())) return 0;
+    lua_pushnumber(L, point.y);
+    return 1;
+}
+
 int Trace(lua_State* L) {
     const float yaw = luaL_checknumber(L, 1), pitch = luaL_checknumber(L, 2);
     const float range = luaL_checknumber(L, 3), radius = luaL_optnumber(L, 4, 0);
@@ -891,7 +902,7 @@ void Register(lua_State* L, const std::string& folder, const std::string& dir) {
     static const luaL_Reg bindings[] = {
         {"cruise",State}, {"move",Move}, {"entry_target",EntryTarget}, {"enter",Enter}, {"exit",Exit},
         {"handling",Handling},
-        {"trace",Trace}, {"stop_traffic",StopTraffic}, {"stop_traffic_near",StopTrafficNear},
+        {"ground_y",GroundY}, {"trace",Trace}, {"stop_traffic",StopTraffic}, {"stop_traffic_near",StopTrafficNear},
         {nullptr,nullptr}
     };
     lua_newtable(L);

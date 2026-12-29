@@ -28,7 +28,7 @@
 static size_t triangles;
 static float first_actor_x;
 static size_t actor_draws;
-static bool saw_blended_actor;
+static bool saw_blended_actor, saw_sprite_batch;
 namespace d3d {
 gpu::State& State() { static gpu::State s; return s; }
 bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint16_t* indices, uint32_t count) {
@@ -40,6 +40,17 @@ bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint
         assert(!s.simple[gpu::kMSolidOffsetEnable >> 2]);
         if (transparent) {
             assert(s.tss[0][gpu::kTssAlphaOp] == 4 && s.simple[gpu::kMSrcBlend >> 2] == 0x302);
+            if (s.tss[0][gpu::kTssColorOp] == 4 && bytes == 8 * 24 && s.simple[gpu::kMDestBlend >> 2] == 1) {
+                uint32_t tint;
+                std::memcpy(&tint, static_cast<const uint8_t*>(v)+12, sizeof(tint));
+                if (tint == 0x80402010) {
+                    float xyz[3];
+                    std::memcpy(xyz, v, sizeof(xyz));
+                    assert(count == 12 && xyz[0] == 2 && xyz[1] == 2 && xyz[2] == 5);
+                    assert(s.transforms[256][0] == 1 && s.transforms[256][12] == 0);
+                    saw_sprite_batch = true;
+                }
+            }
             if (bytes == 3 * 24) {
                 float x;
                 std::memcpy(&x, v, sizeof(x));
@@ -304,7 +315,7 @@ static void check_lua() {
     std::ofstream(mods / "alpha/music/02_track_two.flac") << "fake";
     std::ofstream(mods / "alpha/music/ignore_me.txt") << "note";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.24' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.25' and mc3.car.get_scale().x == 1)
         assert(mc3.mod.load_saves() == nil)
         assert(mc3.mod.save_saves('{"shuffle":true}'))
         assert(mc3.mod.load_saves() == '{"shuffle":true}')
@@ -1160,6 +1171,25 @@ static void check_player(const fs::path& external = {}) {
                 assert(not mc3.actor.draw(model,1,0,0,0,0,1,{opacity=-.1}))
                 assert(mc3.actor.draw(model,.75,pos.x,pos.y,pos.z,0,1,
                     {from_frame=.25,blend=.25,opacity=.5,additive=true,pitch=math.pi/2}))
+                assert(not p.ground_y(pos.x, pos.y, pos.z, -1, 3))
+                assert(not p.ground_y(pos.x+101, pos.y, pos.z, 3, 10))
+                assert(not p.ground_y(pos.x, pos.y, pos.z, 10, 21))
+                if s.handbrake then
+                    local floor = p.ground_y(pos.x, pos.y, pos.z, 3, 10)
+                    assert(floor and math.abs(floor - pos.y) < .001)
+                end
+                local sprites = mc3.actor.sprites
+                assert(not sprites(model,0,0,true,{}))
+                assert(not sprites(model,0,0,true,{1,2,3}))
+                assert(not sprites(model,0/0,0,true,{1,2,3,1,1,0,1}))
+                local too_many = {}
+                for i = 1, 513 * 7 do too_many[i] = 1 end
+                assert(not sprites(model,0,0,true,too_many))
+                assert(not sprites(model,0,0,true,{1,2,3,0,1,0,0}))
+                assert(not sprites(model,0,0,true,{1,2,3,1,1,0/0,0}))
+                assert(not sprites(model,0,0,true,{1,2,3,1,1,0,0x100000000}))
+                assert(not sprites(model,0,0,true,{1,2,3,1,1,0,1, 1,2,3,1,1,0,false}))
+                assert(sprites(model,0,0,true,{3,4,5,2,4,0,0x80402010, 0,0,0,1,1,0,0xffffffff}))
                 assert(mc3.actor.draw(model,.5,pos.x,pos.y,pos.z))
                 assert(not mc3.actor.draw(model,2,0,0,0))
                 if s.handbrake then
@@ -1202,7 +1232,8 @@ static void check_player(const fs::path& external = {}) {
         if (!external.empty()) {
             input::Pad pad{};
             pad.connected = true;
-            pad.ly = input.gas ? 32767 : 0;
+            // Half of the usable stick range (after the 8% dead zone) walks to the traffic car.
+            pad.ly = input.gas ? 17694 : 0;
             pad.analog[1] = input.handbrake ? 255 : 0;
             pad.analog[7] = input.camera ? 255 : 0;
             pad.analog[3] = input.look_back ? 255 : 0;
@@ -1290,7 +1321,7 @@ static void check_player(const fs::path& external = {}) {
     assert(!player::IgnoreProbe(0x14000, 0x30024));
     assert(!player::IgnoreProbe(0x30024, 0x14000));
     assert(!player::IgnoreCollision(0x30024, 0x12345));
-    if (external.empty()) assert(first_actor_x == .5f && saw_blended_actor);
+    if (external.empty()) assert(first_actor_x == .5f && saw_blended_actor && saw_sprite_batch);
     else assert(actor_draws == 2);
     Matrix34 view{};
     assert(player::Camera(view.data()) && view[11] > 10 && view[10] > 2);
@@ -1345,7 +1376,7 @@ static void check_player(const fs::path& external = {}) {
         assert(player::OwnsTraffic(0x30000));
     }
     seam = true;
-    if (!external.empty()) tick({.gas=true});
+    if (!external.empty()) for (int i = 0; i < 4; ++i) tick({.gas=true});
     tick({.gas=true});
     seam = false;
     check_camera(true);
