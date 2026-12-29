@@ -359,6 +359,95 @@ function mc3.car.get_nos() end
 ---@param bonus integer
 function mc3.car.set_bike_nos_bonus(bonus) end
 
+---@class mc3.CruiseState: mc3.Vec3
+---@field started boolean First tick of this session.
+---@field on_foot boolean
+---@field dt number Simulation seconds.
+---@field yaw number Radians.
+---@field pitch number Radians.
+---@field steer number
+---@field forward number
+---@field turn number Look yaw delta in radians.
+---@field tilt number Look pitch delta in radians.
+---@field speed number Vehicle speed in km/h.
+---@field nearest number Distance to nearest traffic in meters.
+---@field contact_speed number Speed of overlapping traffic in m/s.
+---@field gas boolean
+---@field brake boolean
+---@field handbrake boolean
+---@field look_back boolean
+---@field camera boolean
+---@field flash boolean
+
+---@class mc3.MoveResult: mc3.Vec3
+---@field distance number
+
+---@class mc3.TraceResult: mc3.MoveResult
+---@field hit boolean
+---@field vehicle boolean
+
+---@class mc3.player
+mc3.player = {}
+
+--- Claim offline Career Cruise for this tick. Starts on foot.
+---@return mc3.CruiseState|nil
+function mc3.player.cruise() end
+
+---@param speed number
+---@param yaw number
+---@param pitch number
+---@param cameraDistance? number
+---@return mc3.MoveResult|nil
+function mc3.player.move(speed, yaw, pitch, cameraDistance) end
+
+---@param personal? boolean
+---@return "personal"|"traffic"|"parked"|nil
+function mc3.player.enter(personal) end
+
+---@return true|nil
+function mc3.player.exit() end
+
+---@param yaw number
+---@param pitch number
+---@param range number
+---@param radius? number
+---@return mc3.TraceResult|nil
+function mc3.player.trace(yaw, pitch, range, radius) end
+
+---@param seconds number
+---@return true|nil
+function mc3.player.stop_traffic(seconds) end
+
+---@class mc3.actor
+mc3.actor = {}
+
+---@param path string
+---@return integer|nil
+function mc3.actor.load(path) end
+
+---@param id integer
+---@param frame number Zero-based, interpolated.
+---@param x number
+---@param y number
+---@param z number
+---@param yaw? number
+---@param scale? number
+---@return boolean
+function mc3.actor.draw(id, frame, x, y, z, yaw, scale) end
+
+---@class mc3.sfx
+mc3.sfx = {}
+
+---@param path string
+---@return integer|nil
+function mc3.sfx.load(path) end
+
+---@param id integer
+---@param gain? number
+---@param channel? integer
+---@return boolean
+function mc3.sfx.play(id, gain, channel) end
+
 ---@class mc3.world
 mc3.world = {}
 

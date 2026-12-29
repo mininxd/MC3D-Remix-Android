@@ -1,0 +1,30 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+struct lua_State;
+
+namespace game::mods::player {
+
+struct Input {
+    float steer = 0, forward = 0;
+    bool gas = false, brake = false, handbrake = false, look_back = false;
+    bool camera = false, flash = false;
+};
+
+void Register(lua_State* L, const std::string& folder);
+void BeginTick();
+void EndTick();
+void Clear();
+void Capture(Input input);
+bool Active();
+bool OnFoot();
+bool HideVehicle(uint32_t car);
+bool Camera(float* matrix);
+bool OwnsTraffic(uint32_t ambient);
+bool HasHiddenVehicle();
+bool IgnoreCollision(uint32_t inst_a, uint32_t inst_b);
+void Cancel(const std::string& folder);
+
+}  // namespace game::mods::player

@@ -37,6 +37,13 @@ bool IsGamepadQuickChatEligible();
 bool ProbeWorldGroundY(X86Context& ctx, uint8_t* base, float x, float z,
                        float top_y, float bot_y, float& out_y);
 
+bool CastStaticWorldRay(X86Context& ctx, uint8_t* base, float ax, float ay, float az,
+                        float bx, float by, float bz, float hit[3], float normal[3]);
+void PlaceModVehicle(X86Context& ctx, uint8_t* base, uint32_t car, uint32_t instance,
+                     float matrix[12], bool ground);
+void SyncModTraffic(X86Context& ctx, uint8_t* base, uint32_t ambient,
+                    const float matrix[12], float speed, float dt);
+
 bool IsNativeReplayPlaybackActive();
 
 }  // namespace game::cheats

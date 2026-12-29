@@ -36,6 +36,7 @@
 #include "common/translations.h"
 #include "core/log.h"
 #include "game/touch_context.h"
+#include "game/mod_player.h"
 #include "host.h"
 #include "vk_driver.h"
 
@@ -3245,6 +3246,33 @@ bool WeightTransferHeld(const input::Pad& pad) {
     input::Pad binding{};
     ApplyRemappedAction(binding, game::GameAction::WeightTransfer, 0, kAnalogB);
     return PadMatchesBinding(pad, binding);
+}
+
+void CaptureModControls(input::Pad& pad, float steer) {
+    if (!game::mods::player::Active()) return;
+    using game::GameAction;
+    auto held = [&](GameAction action, int fallback) {
+        input::Pad binding{};
+        ApplyRemappedAction(binding, action, 0, fallback);
+        return PadMatchesBinding(pad, binding);
+    };
+    game::mods::player::Capture({
+        steer, std::clamp(float(pad.ly) / 32767.0f, -1.0f, 1.0f),
+        held(GameAction::Gas, kAnalogRT), held(GameAction::Brake, kAnalogLT),
+        held(GameAction::Handbrake, kAnalogA), held(GameAction::LookBack, kAnalogY),
+        held(GameAction::Camera, kAnalogBlack), held(GameAction::FlashLights, kAnalogWhite)
+    });
+    if (!game::mods::player::OnFoot()) return;
+    // Preserve remapped pause and map controls while the native car is hidden.
+    input::Pad navigation{};
+    if (held(GameAction::Pause, kBit + 4)) ApplyRemappedAction(navigation, GameAction::Pause, 0, kBit + 4);
+    if (held(GameAction::Map, kBit + 5)) ApplyRemappedAction(navigation, GameAction::Map, 0, kBit + 5);
+    pad.buttons = navigation.buttons;
+    std::copy(std::begin(navigation.analog), std::end(navigation.analog), std::begin(pad.analog));
+    pad.lx = navigation.lx;
+    pad.ly = navigation.ly;
+    pad.rx = navigation.rx;
+    pad.ry = navigation.ry;
 }
 
 bool RadioControlHeld(input::Pad& pad, bool next, bool strip_from_pad) {

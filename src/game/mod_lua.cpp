@@ -2,6 +2,8 @@
 #include "game/mod_lua_bindings.h"
 #include "game/mod_cars.h"
 #include "game/mod_log.h"
+#include "game/mod_media.h"
+#include "game/mod_player.h"
 #include "game/mod_radio.h"
 #include "game/mod_scale.h"
 #include "game/mod_world.h"
@@ -47,7 +49,7 @@ namespace {
 namespace fs = std::filesystem;
 using logx::Level;
 
-constexpr char kSdkVersion[] = "0.1.18";
+constexpr char kSdkVersion[] = "0.1.19";
 constexpr int kMaxInstructionsPerCall = 2000000;
 constexpr size_t kMaxButtonsTotal = 16u;
 constexpr size_t kMaxButtonsPerMod = 4u;
@@ -1175,6 +1177,8 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     lua_pushcfunction(L, LuaWorldGetFlarePositions); lua_setfield(L, -2, "get_flare_positions");
     lua_pushcfunction(L, LuaWorldSpawnPickupFx);     lua_setfield(L, -2, "spawn_pickup_fx");
     lua_setfield(L, -2, "world");
+    media::Register(L, ctx->dir);
+    player::Register(L, ctx->folder);
 
     // mc3.mem (bounds-checked guest memory access)
     lua_newtable(L);
@@ -1202,6 +1206,8 @@ void ShutdownLocked() {
     vehicle::SetScale({});
     cars::Clear();
     world::ClearAll();
+    player::Clear();
+    media::Clear();
     radio::Shutdown();
 #ifndef MC3DR_MOD_HOST_TEST
     vehicle::SetBikeNosBonus(0);
@@ -1215,6 +1221,11 @@ void FireEventLocked(const char* event_name) {
     if (it == g_events.end() || it->second.empty()) return;
     // Copy list so callbacks registering new listeners don't invalidate iterators
     const std::vector<EventEntry> listeners = it->second;
+    const bool tick = std::strcmp(event_name, "tick") == 0;
+    if (tick) {
+        media::BeginTick();
+        player::BeginTick();
+    }
     for (const EventEntry& e : listeners) {
         lua_rawgeti(g_L, LUA_REGISTRYINDEX, e.lua_ref);
         if (!lua_isfunction(g_L, -1)) {
@@ -1227,9 +1238,14 @@ void FireEventLocked(const char* event_name) {
         if (rc != LUA_OK) {
             const char* err = lua_tostring(g_L, -1);
             if (std::strcmp(event_name, "init") == 0) cars::RemoveOwner(e.mod_folder);
+            if (tick) player::Cancel(e.mod_folder);
             WriteModLogByFolder(e.mod_folder, Level::Error, std::string("error in \"") + event_name + "\" handler: " + (err ? err : "unknown error"));
             lua_pop(g_L, 1);
         }
+    }
+    if (tick) {
+        player::EndTick();
+        media::EndTick();
     }
 }
 

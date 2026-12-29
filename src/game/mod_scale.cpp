@@ -8,6 +8,7 @@
 #include "cpu/x86_ops.h"
 #include "game/cheats_hook.h"
 #include "game/mod_cars.h"
+#include "game/mod_player.h"
 #include "game/guest_mem_safe.h"
 #include "game/touch_context.h"
 
@@ -103,6 +104,11 @@ Scale3 GetScale() {
 }
 
 void DrawCarModel(X86Context& ctx, uint8_t* base) {
+    if (!current_draw && player::HasHiddenVehicle() && ctx.ecx >= 4 &&
+        player::HideVehicle(safe_mem::Read32(ctx.ecx - 4))) {
+        ctx.esp += 8;
+        return;
+    }
     if (!current_draw && cars::HasVehicles() && cars::Draw(ctx, base)) {
         ctx.esp += 8; // vehCarModel::Draw returns with ret 4.
         return;

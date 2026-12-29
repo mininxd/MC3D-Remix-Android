@@ -4,6 +4,7 @@
 
 #include "common/options.h"
 #include "game/mod_radio.h"
+#include "game/mod_media.h"
 #include "game/object_logger.h"
 #include "sound/car_audio_fix.h"
 #include "sound/sound.h"
@@ -638,6 +639,7 @@ void Render(float* out, uint32_t frames) {
         rev_peak = g_reverb.Run(send.data(), out, frames);
     }
     game::mods::radio::MixInto(out, frames, kOuts);
+    game::mods::media::MixInto(out, frames, kOuts);
     g_active_streams.store(active_streams, std::memory_order_relaxed);
     g_active_buffers.store(active_buffers, std::memory_order_relaxed);
     g_last_reverb_peak.store(rev_peak, std::memory_order_relaxed);

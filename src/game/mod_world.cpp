@@ -1,4 +1,5 @@
 #include "game/mod_world.h"
+#include "game/mod_media.h"
 #include "game/mod_cars.h"
 
 #include <algorithm>
@@ -1689,6 +1690,7 @@ static bool RenderMeshes(X86Context& ctx, uint8_t* base, const std::vector<CarPa
 
 void RenderNativeModMeshes(X86Context& ctx, uint8_t* base) {
     RenderMeshes(ctx, base, nullptr);
+    media::Render();
 }
 
 #ifndef MC3DR_MOD_HOST_TEST

@@ -1,0 +1,341 @@
+#include "game/mod_media.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+extern "C" {
+#include "lauxlib.h"
+#include "lua.h"
+}
+
+#include "game/mod_lua_bindings.h"
+#include "game/touch_context.h"
+#include "gpu/state.h"
+#include "gpu/texture.h"
+#include "kernel/kernel.h"
+#include "kernel/memory.h"
+
+namespace d3d {
+bool SubmitModTriangles(gpu::State&, const void*, uint32_t, const uint16_t*, uint32_t);
+gpu::State& State();
+}
+
+namespace game::mods::media {
+namespace {
+
+namespace fs = std::filesystem;
+constexpr size_t kMaxModelBytes = 32u << 20;
+constexpr size_t kMaxTextureBytes = 8u << 20;
+constexpr size_t kMaxSampleBytes = 24u << 20;
+constexpr size_t kMaxDraws = 32;
+
+struct UV { float u, v; };
+struct Point { int16_t x, y, z; };
+struct Vertex { float x, y, z; uint32_t color; UV uv; };
+static_assert(sizeof(Vertex) == 24 && sizeof(Point) == 6);
+
+struct Model {
+    std::string owner;
+    std::vector<uint16_t> indices;
+    std::vector<UV> uv;
+    std::vector<Point> positions;
+    std::vector<uint32_t> pixels;
+    uint32_t side = 0, frames = 0;
+    uint32_t texture = 0, data = 0;
+
+    bool Upload() {
+#ifdef MC3DR_MOD_HOST_TEST
+        texture = 1;
+#else
+        if (texture) return true;
+        const auto bytes = side * side * 4u;
+        data = mem::AllocContiguous(bytes, 0, 0xffffffffu, 0x1000);
+        if (!data) return false;
+        texture = mem::AllocSystem(20);
+        if (!texture) {
+            mem::FreeContiguous(data);
+            data = 0;
+            return false;
+        }
+        const uint32_t log = std::countr_zero(side);
+        kernel::W32(texture, 0x40001);
+        kernel::W32(texture + 4, mem::PhysicalFromVirtual(data));
+        kernel::W32(texture + 8, 0);
+        kernel::W32(texture + 12, 0x10621 | (log << 20) | (log << 24));
+        kernel::W32(texture + 16, 0);
+        // Xbox A8R8G8B8 addresses interleave the column and row bits.
+        std::array<uint32_t, 1024> spread{};
+        for (uint32_t i = 1; i < side; ++i) spread[i] = (spread[i >> 1] << 2) | (i & 1);
+        auto* dst = static_cast<uint32_t*>(kernel::HostPtr(data));
+        for (uint32_t y = 0; y < side; ++y)
+            for (uint32_t x = 0; x < side; ++x)
+                dst[spread[x] | (spread[y] << 1)] = pixels[y * side + x];
+        gpu::MarkDirty(texture);
+        std::vector<uint32_t>().swap(pixels);
+#endif
+        return true;
+    }
+
+    ~Model() {
+#ifndef MC3DR_MOD_HOST_TEST
+        if (mem::Base()) {
+            if (texture) mem::FreeSystem(texture);
+            if (data) mem::FreeContiguous(data);
+        }
+#endif
+    }
+};
+
+struct Draw {
+    std::shared_ptr<Model> model;
+    float frame, x, y, z, yaw, scale;
+};
+
+struct Sound {
+    std::string owner;
+    std::vector<int16_t> pcm;
+};
+
+struct Voice {
+    const Sound* sound = nullptr;
+    size_t index = 0;
+    float gain = 0;
+    int channel = 0;
+};
+
+// Loads and submissions are serialized by the Lua lock. The renderer and
+// mixer only see complete frames and immutable, fully decoded samples.
+std::vector<std::shared_ptr<Model>> models;
+std::vector<std::unique_ptr<Sound>> sounds;
+std::mutex render_mu, mix_mu;
+std::vector<Draw> pending, visible;
+std::array<Voice, 16> voices{};
+size_t model_bytes = 0, texture_bytes = 0, sample_bytes = 0;
+bool collecting = false;
+
+const char* Owner(lua_State* L) { return lua_tostring(L, lua_upvalueindex(1)); }
+
+fs::path Asset(lua_State* L, const char* suffix) {
+    size_t n;
+    const char* str = luaL_checklstring(L, 1, &n);
+    if (!n || n > 240) return {};
+    const std::string rel(str, n);
+    if (rel.find('\0') != std::string::npos || rel.find_first_of("\\:") != std::string::npos ||
+        rel.front() == '/' || rel.find("..") != std::string::npos || !rel.ends_with(suffix)) return {};
+    std::error_code ec;
+    auto path = fs::path(Owner(L));
+    for (const auto& component : fs::path(rel)) {
+        path /= component;
+        if (fs::is_symlink(path, ec) || ec) return {};
+    }
+    if (!fs::is_regular_file(path, ec) || ec) return {};
+    return path;
+}
+
+template<class T>
+bool Read(std::ifstream& file, std::vector<T>& data, size_t count) {
+    data.resize(count);
+    return bool(file.read(reinterpret_cast<char*>(data.data()), count * sizeof(T)));
+}
+
+int LoadModel(lua_State* L) {
+    auto path = Asset(L, ".m3a");
+    if (path.empty() || models.size() >= 128) return 0;
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    const auto size = f.tellg();
+    f.seekg(0);
+    uint32_t h[5]{};
+    if (!f.read(reinterpret_cast<char*>(h), sizeof(h)) || h[0] != 0x3141334d) return 0;
+    const auto [magic, n, count, frames, side] = h;
+    if (!n || n > 65535 || !count || count % 3 || count > 196608 ||
+        !frames || frames > 1024 || !std::has_single_bit(side) || side > 1024) return 0;
+    const size_t pixels = side * side;
+    const size_t expected = sizeof(h) + count * 2 + n * sizeof(UV) + n * frames * sizeof(Point) + pixels * 4;
+    if (size != std::streamoff(expected) || model_bytes + expected > kMaxModelBytes ||
+        texture_bytes + pixels * 4 > kMaxTextureBytes) return 0;
+    auto m = std::make_shared<Model>();
+    m->owner = Owner(L);
+    m->side = side;
+    m->frames = frames;
+    if (!Read(f, m->indices, count) || !Read(f, m->uv, n) ||
+        !Read(f, m->positions, n * frames) || !Read(f, m->pixels, pixels)) return 0;
+    for (auto i : m->indices) if (i >= n) return 0;
+    for (auto uv : m->uv) if (!(std::abs(uv.u) <= 1024 && std::abs(uv.v) <= 1024)) return 0;
+    models.push_back(std::move(m));
+    model_bytes += expected;
+    texture_bytes += pixels * 4;
+    lua_pushinteger(L, models.size());
+    return 1;
+}
+
+int Submit(lua_State* L) {
+    const auto id = luaL_checkinteger(L, 1);
+    const float frame = luaL_checknumber(L, 2);
+    const float x = luaL_checknumber(L, 3), y = luaL_checknumber(L, 4), z = luaL_checknumber(L, 5);
+    const float yaw = luaL_optnumber(L, 6, 0), scale = luaL_optnumber(L, 7, 1);
+    const bool ok = collecting && pending.size() < kMaxDraws && id > 0 && size_t(id) <= models.size() &&
+        models[id-1]->owner == Owner(L) && frame >= 0 && frame <= models[id-1]->frames - 1 &&
+        std::abs(x) <= 1e5f && std::abs(y) <= 1e5f && std::abs(z) <= 1e5f &&
+        std::isfinite(yaw) && scale > 0 && scale <= 100;
+    if (ok) pending.push_back({models[id-1], frame, x, y, z, yaw, scale});
+    lua_pushboolean(L, ok);
+    return 1;
+}
+
+int LoadSound(lua_State* L) {
+    const auto path = Asset(L, ".pcm");
+    if (path.empty() || sounds.size() >= 256) return 0;
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    const std::streamoff bytes = f.tellg();
+    if (bytes <= 0 || bytes % 2 || bytes > 48000 * 2 * 10 || sample_bytes + bytes > kMaxSampleBytes) return 0;
+    f.seekg(0);
+    auto sound = std::make_unique<Sound>();
+    sound->owner = Owner(L);
+    if (!Read(f, sound->pcm, bytes / 2)) return 0;
+    sounds.push_back(std::move(sound));
+    sample_bytes += bytes;
+    lua_pushinteger(L, sounds.size());
+    return 1;
+}
+
+int Play(lua_State* L) {
+    const auto id = luaL_checkinteger(L, 1);
+    const float gain = luaL_optnumber(L, 2, 1);
+    const auto channel = luaL_optinteger(L, 3, 0);
+    bool started = false;
+    if (id > 0 && size_t(id) <= sounds.size() && sounds[id-1]->owner == Owner(L) &&
+        gain > 0 && gain <= 1 && channel >= 0 && channel <= 16) {
+        std::lock_guard lock(mix_mu);
+        if (channel) {
+            for (auto& v : voices) {
+                if (v.sound && v.channel == channel && v.sound->owner == sounds[id-1]->owner) v = {};
+            }
+        }
+        for (auto& v : voices) {
+            if (v.sound) continue;
+            v = {sounds[id-1].get(), 0, gain / 32768.0f, static_cast<int>(channel)};
+            started = true;
+            break;
+        }
+    }
+    lua_pushboolean(L, started);
+    return 1;
+}
+
+}  // namespace
+
+void Register(lua_State* L, const std::string& dir) {
+    auto bind = [&](const char* name, lua_CFunction fn) {
+        lua_pushlstring(L, dir.data(), dir.size());
+        lua_pushcclosure(L, fn, 1);
+        lua_setfield(L, -2, name);
+    };
+    lua_newtable(L);
+    bind("load", LoadModel);
+    bind("draw", Submit);
+    lua_setfield(L, -2, "actor");
+    lua_newtable(L);
+    bind("load", LoadSound);
+    bind("play", Play);
+    lua_setfield(L, -2, "sfx");
+}
+
+void MixInto(float* out, uint32_t frames, uint32_t channels) {
+    if (!out || !channels) return;
+    std::unique_lock lock(mix_mu, std::try_to_lock);
+    if (!lock) return;
+    for (auto& v : voices) {
+        if (!v.sound) continue;
+        const auto& samples = v.sound->pcm;
+        const auto n = std::min<size_t>(frames, samples.size() - v.index);
+        for (size_t i = 0; i < n; ++i) {
+            const float value = samples[v.index++] * v.gain;
+            out[i * channels] += value;
+            if (channels > 1) out[i * channels + 1] += value;
+        }
+        if (v.index == samples.size()) v = {};
+    }
+}
+
+void BeginTick() {
+    pending.clear();
+    collecting = true;
+}
+
+void EndTick() {
+    collecting = false;
+    std::lock_guard lock(render_mu);
+    visible.swap(pending);
+}
+
+void Clear() {
+    {
+        std::lock_guard lock(render_mu);
+        visible.clear();
+        pending.clear();
+        models.clear();
+        collecting = false;
+        model_bytes = texture_bytes = 0;
+    }
+    std::lock_guard lock(mix_mu);
+    voices = {};
+    sounds.clear();
+    sample_bytes = 0;
+}
+
+void Render() {
+    std::lock_guard lock(render_mu);
+    if (visible.empty() || static_cast<UiContext>(Telemetry().ui_context.load()) != UiContext::Gameplay) return;
+    auto state = std::make_unique<gpu::State>(d3d::State());
+    auto& s = *state;
+    s.vs.reset();
+    s.ps.reset();
+    s.vs_handle = 0x142; // XYZ, diffuse, UV. Same 24-byte stride as the OBJ submission path.
+    s.streams = {};
+    s.textures = {};
+    s.palettes = {};
+    s.index_buffer = s.index_data = s.base_vertex = 0;
+    s.tss = {};
+    for (auto& t : s.tss) t[gpu::kTssColorOp] = t[gpu::kTssAlphaOp] = 1;
+    auto& t = s.tss[0];
+    t[gpu::kTssColorOp] = t[gpu::kTssAlphaOp] = 2;
+    t[gpu::kTssColorArg1] = t[gpu::kTssAlphaArg1] = 2;
+    t[gpu::kTssResultArg] = 1;
+    t[gpu::kTssMinFilter] = t[gpu::kTssMagFilter] = 2;
+    t[gpu::kTssAddressU] = t[gpu::kTssAddressV] = t[gpu::kTssAddressW] = 3;
+    for (auto key : {gpu::kRsVertexBlend, gpu::kRsLighting, gpu::kRsStencilEnable, gpu::kRsSpecularEnable,
+                     gpu::kRsFogEnable, gpu::kRsPsTextureModes, gpu::kRsZBias}) s.rs[key] = 0;
+    s.rs[gpu::kRsZEnable] = s.rs[gpu::kRsCullMode] = 1;
+    s.rs[gpu::kRsFillMode] = s.rs[gpu::kRsBackFillMode] = 3;
+    s.simple[gpu::kMBlendEnable >> 2] = s.simple[gpu::kMAlphaTestEnable >> 2] = 0;
+    s.simple[gpu::kMZWriteEnable >> 2] = 1;
+    s.simple[gpu::kMZFunc >> 2] = 0x203;
+    s.simple[gpu::kMColorWriteEnable >> 2] = 0x00010101;
+    std::vector<Vertex> vertices;
+    for (const auto& draw : visible) {
+        auto& m = *draw.model;
+        if (!m.Upload()) continue;
+        s.textures[0] = m.texture;
+        const float c = std::cos(draw.yaw) * draw.scale, r = std::sin(draw.yaw) * draw.scale;
+        s.transforms[256] = {c,0,r,0, 0,draw.scale,0,0, -r,0,c,0, draw.x,draw.y,draw.z,1};
+        const auto frame = static_cast<uint32_t>(draw.frame);
+        const float blend = draw.frame - frame;
+        auto lerp = [blend](float a, float b) { return (a + blend * (b - a)) / 4096.0f; };
+        const auto* a = m.positions.data() + frame * m.uv.size();
+        const auto* b = frame + 1 < m.frames ? a + m.uv.size() : a;
+        vertices.resize(m.uv.size());
+        for (size_t i = 0; i < vertices.size(); ++i) {
+            vertices[i] = {lerp(a[i].x,b[i].x), lerp(a[i].y,b[i].y), lerp(a[i].z,b[i].z), 0xffffffff, m.uv[i]};
+        }
+        d3d::SubmitModTriangles(s, vertices.data(), vertices.size() * sizeof(Vertex), m.indices.data(), m.indices.size());
+    }
+}
+
+}  // namespace game::mods::media

@@ -355,6 +355,10 @@ Pad Poll(int port) {
         tel.steer_axis.store(steer, std::memory_order_relaxed);
         tel.lean_axis.store(axis(p.ly), std::memory_order_relaxed);
         tel.weight_transfer_held.store(touch::WeightTransferHeld(p), std::memory_order_relaxed);
+        if (static_cast<game::UiContext>(tel.ui_context.load()) == game::UiContext::Gameplay &&
+            !tel.in_game_pause && !tel.in_city_map && !tel.in_save_screen && !host::IsAdvancedOptionsOpen()) {
+            touch::CaptureModControls(p, steer);
+        }
     }
     return p;
 }

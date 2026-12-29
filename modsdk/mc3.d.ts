@@ -244,6 +244,59 @@ declare namespace mc3 {
     intensity: number;
   }
 
+  interface CruiseState extends Vec3 {
+    /** First tick of this session. A pause and resume preserves the session. */
+    started: boolean;
+    on_foot: boolean;
+    dt: number;
+    yaw: number;
+    pitch: number;
+    steer: number;
+    forward: number;
+    turn: number;
+    tilt: number;
+    speed: number;
+    nearest: number;
+    contact_speed: number;
+    gas: boolean;
+    brake: boolean;
+    handbrake: boolean;
+    look_back: boolean;
+    camera: boolean;
+    flash: boolean;
+  }
+
+  interface MoveResult extends Vec3 {
+    distance: number;
+  }
+
+  interface TraceResult extends MoveResult {
+    hit: boolean;
+    vehicle: boolean;
+  }
+
+  namespace player {
+    /** Claim offline Career Cruise for this tick. Starts on foot. */
+    function cruise(): CruiseState | undefined;
+    function move(speed: number, yaw: number, pitch: number, cameraDistance?: number): MoveResult | undefined;
+    function enter(personal?: boolean): "personal" | "traffic" | "parked" | undefined;
+    function exit(): true | undefined;
+    function trace(yaw: number, pitch: number, range: number, radius?: number): TraceResult | undefined;
+    function stop_traffic(seconds: number): true | undefined;
+  }
+
+  namespace actor {
+    function load(path: string): number | undefined;
+    /** Draw one frame of a textured M3A model. Fractional frames interpolate. */
+    function draw(id: number, frame: number, x: number, y: number, z: number, yaw?: number, scale?: number): boolean;
+  }
+
+  namespace sfx {
+    function load(path: string): number | undefined;
+    /** Channel 0 mixes freely. Channels 1..16 replace this mod's previous sound on that channel. */
+    function play(id: number, gain?: number, channel?: number): boolean;
+  }
+
   namespace world {
     function city_id(): number | undefined;
     function city_name(): string;

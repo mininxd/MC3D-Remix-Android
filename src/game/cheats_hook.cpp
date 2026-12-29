@@ -16,6 +16,7 @@
 #include "game/mod_cars.h"
 #include "game/mod_scale.h"
 #include "game/mod_vehicle.h"
+#include "game/mod_player.h"
 #include "game/mp_spawn_logger.h"
 #include "game/object_logger.h"
 #include "game/online_session_state.h"
@@ -5673,6 +5674,7 @@ bool ClassifyRemoteOnlineCollisionSide(uint32_t collider_va, uint32_t inst_va, b
 }
 
 bool ShouldSkipOnlineGhostInstPair(uint32_t inst_a, uint32_t inst_b) {
+    if (game::mods::player::IgnoreCollision(inst_a, inst_b)) return true;
     if (!inst_a || !inst_b || !game::Opt().online_mode ||
         !g_online_cruise_active.load(std::memory_order_relaxed)) {
         return false;
@@ -5705,6 +5707,9 @@ struct ScopedGhostProbeContext {
 };
 
 bool ShouldSkipOnlineGhostCollision(uint32_t impact_va) {
+    if (impact_va && game::mods::player::HasHiddenVehicle() &&
+        game::mods::player::IgnoreCollision(safe_mem::Read32(impact_va + 0x20B4u),
+                                           safe_mem::Read32(impact_va + 0x20B8u))) return true;
     if (!impact_va || !game::Opt().online_mode ||
         !g_online_cruise_active.load(std::memory_order_relaxed)) {
         return false;
@@ -6721,7 +6726,7 @@ X86_FUNC(sub_001E4EC0) {
 // Never despawn ambient cars currently representing online players or debug bots.
 X86_FUNC(sub_00080C10) {
     const uint32_t amb_va = game::safe_mem::Read32(ctx.esp + 4u, 0u);
-    if (game::cheats::IsAmbientHijacked(amb_va)) {
+    if (game::mods::player::OwnsTraffic(amb_va) || game::cheats::IsAmbientHijacked(amb_va)) {
         ctx.eax = (ctx.eax & ~0xFFu);
         ctx.esp += 8u;
         return;
@@ -6733,7 +6738,7 @@ X86_FUNC(sub_00080C10) {
 // Skip AI lane driving for hijacked ambient cars unless they are native-AI autobots or have an active crash collider.
 X86_FUNC(sub_00080D10) {
     const uint32_t amb_va = game::safe_mem::Read32(ctx.esp + 4u, 0u);
-    if (game::cheats::ShouldSkipAmbientAiUpdate(amb_va) &&
+    if ((game::mods::player::OwnsTraffic(amb_va) || game::cheats::ShouldSkipAmbientAiUpdate(amb_va)) &&
         game::safe_mem::Read32(amb_va + 0x13Cu, 0u) == 0u) {
         ctx.esp += 12u;
         return;
@@ -10088,6 +10093,32 @@ X86_FUNC(sub_00325AB8) {
 }
 
 namespace game::cheats {
+
+void PlaceModVehicle(X86Context& ctx, uint8_t* base, uint32_t car, uint32_t instance,
+                     float matrix[12], bool ground) {
+    if (ground) PlaceVehCarOnRoad(ctx, base, car, instance, matrix);
+    else SyncColliderNoSweepAfterPlace(safe_mem::Read32(car + 8u), instance, matrix);
+    UpdateAmbientCollisionAndVis(ctx, base, safe_mem::Read32(kPhLevelGlobalPtr), 0, 0,
+                                 safe_mem::Read16(instance + 8u, 0xffff));
+}
+
+void SyncModTraffic(X86Context& ctx, uint8_t* base, uint32_t amb,
+                    const float matrix[12], float speed, float dt) {
+    if (safe_mem::Read32(amb + 0x13Cu)) ReleaseAmbientCrashCollider(ctx, base, amb);
+    WriteRawMat34(amb + 0x34u, matrix);
+    WriteRawMat34(amb + 0x74u, matrix);
+    for (unsigned i = 0; i < 3; ++i) {
+        WriteGuestFloat(amb + 0xC8u + i * 4, matrix[9 + i]);
+        WriteGuestFloat(amb + 0xD4u + i * 4, -matrix[6 + i]);
+    }
+    WriteGuestFloat(amb + 0xE0u, speed);
+    auto spin = safe_mem::Read16(amb + 0x140u);
+    kernel::W16(amb + 0x140u, (spin + std::lround(std::abs(speed) * dt * 16)) & 0x7f);
+    WriteByteFlag(amb + 0xB1u, 0);
+    UpdateAmbientCollisionAndVis(ctx, base, safe_mem::Read32(kPhLevelGlobalPtr),
+                                 safe_mem::Read32(kRenderVisGridPtr), amb,
+                                 safe_mem::Read16(amb + 0x2cu, 0xffff));
+}
 
 bool ProbeWorldGroundY(X86Context& ctx, uint8_t* base, float x, float z,
                        float top_y, float bot_y, float& out_y) {

@@ -14,6 +14,8 @@
 #include "game/mod_log.h"
 #include "game/mod_cars.h"
 #include "game/mod_lua.h"
+#include "game/mod_media.h"
+#include "game/mod_player.h"
 #include "game/mod_radio.h"
 #include "game/mod_scale.h"
 #include "game/mod_world.h"
@@ -21,10 +23,17 @@
 #include "host.h"
 #include "gpu/state.h"
 static size_t triangles;
+static float first_actor_x;
+static size_t actor_draws;
 namespace d3d {
 gpu::State& State() { static gpu::State s; return s; }
 bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint16_t* indices, uint32_t count) {
-    assert(v && bytes && bytes <= (2u<<20) && count && count%3==0 && s.vs_handle==0x12);
+    assert(v && bytes && bytes <= (2u<<20) && count && count%3==0);
+    if (s.vs_handle == 0x142) {
+        assert(s.textures[0] && s.tss[0][gpu::kTssColorArg1] == 2);
+        std::memcpy(&first_actor_x, v, sizeof(float));
+        ++actor_draws;
+    } else assert(s.vs_handle == 0x12);
     for (uint32_t i=0;i<count;++i) assert(indices[i]<bytes/24);
     triangles += count/3;
     return true;
@@ -46,6 +55,7 @@ static std::string native_log;
 static bool ground_probe_enabled;
 static float ground_probe_y;
 static size_t ground_probe_calls;
+static bool wall;
 
 fs::path app::ExeDir() { return root; }
 void host::ShowModMessageDialog(const std::string&, const std::string&) {}
@@ -68,6 +78,24 @@ namespace online { bool IsInOnlineRaceSession() { return race; } }
 namespace game::cheats {
 bool IsOnlineCruiseActive() { return cruise; }
 bool IsNativeReplayPlaybackActive() { return replay; }
+bool CastStaticWorldRay(X86Context&, uint8_t*, float x, float y, float z,
+                        float bx, float by, float bz, float* hit, float*) {
+    if (!wall) return false;
+    hit[0] = x + (bx-x)*.01f;
+    hit[1] = y + (by-y)*.01f;
+    hit[2] = z + (bz-z)*.01f;
+    return true;
+}
+void PlaceModVehicle(X86Context&, uint8_t* base, uint32_t car, uint32_t inst, float* matrix, bool) {
+    assert(car == 0x13000 && inst == 0x14000);
+    std::memcpy(base + inst + 0x10, matrix, sizeof(Matrix34));
+}
+void SyncModTraffic(X86Context&, uint8_t* base, uint32_t addr, const float* matrix, float speed, float) {
+    assert(addr == 0x30000);
+    std::memcpy(base + addr + 0x34, matrix, sizeof(Matrix34));
+    std::memcpy(base + addr + 0x74, matrix, sizeof(Matrix34));
+    std::memcpy(base + addr + 0xe0, &speed, sizeof(speed));
+}
 bool ProbeWorldGroundY(X86Context&, uint8_t*, float, float, float top_y, float bot_y, float& out_y) {
     ++ground_probe_calls;
     if (!ground_probe_enabled || ground_probe_y > top_y || ground_probe_y < bot_y) return false;
@@ -230,7 +258,7 @@ static void check_lua() {
     std::ofstream(mods / "alpha/music/02_track_two.flac") << "fake";
     std::ofstream(mods / "alpha/music/ignore_me.txt") << "note";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.18' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.19' and mc3.car.get_scale().x == 1)
         assert(mc3.mod.load_saves() == nil)
         assert(mc3.mod.save_saves('{"shuffle":true}'))
         assert(mc3.mod.load_saves() == '{"shuffle":true}')
@@ -932,6 +960,199 @@ static void check_cars(const fs::path& external = {}) {
     lua::Shutdown();
 }
 
+static void setup_cruise() {
+    std::memset(memory, 0, sizeof(memory));
+    race = cruise = replay = wall = false;
+    ground_probe_enabled = true;
+    ground_probe_y = 1;
+    game::Telemetry().ui_context = static_cast<uint8_t>(game::UiContext::Gameplay);
+    kernel::W32(0x53f2d4, 2);
+    kernel::W32(0x533e24, 0x10000);
+    kernel::W32(0x10004, 0x10500);
+    kernel::W32(0x10510, 1);
+    kernel::W32(0x558814, 0x11000);
+    kernel::W32(0x11008, 0x12000);
+    kernel::W32(0x12014, 0x13000);
+    kernel::W32(0x1301c, 0x14000);
+    kernel::W32(kModel - 4, 0x13000);
+    kernel::W32(0x13008, 0x15000);
+    kernel::W32(0x15004, 0x13000);
+    kernel::W32(0x15068, 0x16000);
+    kernel::W32(0x16004, 0x14000);
+    kernel::W32(0x16010, 0x17000);
+    auto frame = Scale3{}.World(0, 10, 1.4f, 10);
+    std::memcpy(memory + 0x14010, frame.data(), sizeof(frame));
+    kernel::W32(0x50152c, 0x20000);
+    kernel::W32(0x20008, 0x21000);
+    kernel::W16(0x2112c, 1);
+    kernel::W32(0x21130, 0x30000);
+    kernel::W32(0x5580f0, 0x22000);
+    kernel::W32(0x22020, 0x23000);
+    kernel::W32(0x300fc, 0x24000);
+    kernel::W32(0x30138, 0x25000);
+    frame[11] = 7;
+    std::memcpy(memory + 0x30034, frame.data(), sizeof(frame));
+    const float dt = .05f;
+    std::memcpy(memory + 0x4b2d48, &dt, 4);
+}
+
+static void check_player(const fs::path& external = {}) {
+    setup_cruise();
+    const auto dir = root / "mods/player";
+    fs::create_directories(dir);
+    if (external.empty()) {
+        std::ofstream model(dir / "test.m3a", std::ios::binary);
+        const uint32_t header[] = {0x3141334d, 3, 3, 2, 1};
+        const uint16_t indices[] = {0,1,2};
+        const float uv[6]{};
+        const int16_t points[18] = {0,0,0, 4096,0,0, 0,4096,0, 4096,0,0, 8192,0,0, 4096,4096,0};
+        const uint32_t pixel = 0xffffffff;
+        model.write((const char*)header, sizeof(header));
+        model.write((const char*)indices, sizeof(indices));
+        model.write((const char*)uv, sizeof(uv));
+        model.write((const char*)points, sizeof(points));
+        model.write((const char*)&pixel, sizeof(pixel));
+        model.close();
+        std::ofstream(dir / "short.m3a", std::ios::binary).write((const char*)header, sizeof(header));
+        auto bad = read_file(dir / "test.m3a");
+        bad[20] = 3;
+        std::ofstream(dir / "bad.m3a", std::ios::binary) << bad;
+        std::ofstream(dir / "bad.pcm") << "odd";
+        std::ofstream(dir / "test.pcm", std::ios::binary).write("\x00\x40\x00\xc0", 4);
+        fs::create_symlink(dir / "test.pcm", dir / "link.pcm");
+        std::ofstream(dir / "main.lua") << R"lua(
+            assert(not mc3.actor.load("bad.m3a") and not mc3.actor.load("short.m3a"))
+            assert(not mc3.sfx.load("bad.pcm") and not mc3.sfx.load("link.pcm"))
+            assert(not mc3.sfx.load("../test.pcm"))
+            local model = assert(mc3.actor.load("test.m3a"))
+            local sound = assert(mc3.sfx.load("test.pcm"))
+            assert(not mc3.actor.draw(model,0,0,0,0) and not mc3.player.cruise())
+            assert(not mc3.sfx.play(sound,2) and not mc3.sfx.play(sound,1,17))
+            mc3.on("tick", function()
+                local p = mc3.player
+                local s = p.cruise()
+                if not s then return end
+                if s.camera then error("release control") end
+                if s.look_back then
+                    if s.on_foot then assert(p.enter() == "traffic")
+                    else assert(p.exit()) end
+                    return
+                end
+                if not s.on_foot then return end
+                assert(not p.move(13,0,0))
+                local pos = assert(p.move(s.gas and 3 or 0,s.yaw,s.pitch))
+                assert(not p.move(1,0,0))
+                assert(mc3.actor.draw(model,.5,pos.x,pos.y,pos.z))
+                assert(not mc3.actor.draw(model,2,0,0,0))
+                if s.handbrake then
+                    local hit = assert(p.trace(0,0,50))
+                    assert(hit.hit)
+                    if hit.vehicle then assert(p.stop_traffic(2)) end
+                    assert(mc3.sfx.play(sound,1,1) and mc3.sfx.play(sound,.5,1))
+                end
+            end)
+        )lua";
+    } else {
+        fs::copy(external, dir, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+    }
+    std::vector<ModInfo> mods(1);
+    mods[0].folder = "player";
+    mods[0].path = dir.string();
+    mods[0].has_script = true;
+    const auto log = dir.parent_path() / "player.log";
+    fs::remove(log);
+    lua::LoadAll(mods);
+    if (!mods[0].script_loaded) std::fprintf(stderr,"%s",read_file(log).c_str());
+    assert(mods[0].script_loaded && lua::HasListeners("tick"));
+    X86Context ctx{};
+    ctx.esp = kStack;
+    auto tick = [&](player::Input input = {}) {
+        player::Capture(input);
+        OnFrameTick(ctx, memory);
+        actor_draws = 0;
+        media::Render();
+    };
+    tick();
+    assert(player::OnFoot() && player::HideVehicle(0x13000) && actor_draws >= 1);
+    assert(player::IgnoreCollision(0x30024, 0x14000));
+    assert(!player::IgnoreCollision(0x30024, 0x12345));
+    if (external.empty()) assert(first_actor_x == .5f);
+    else assert(actor_draws == 2);
+    Matrix34 view{};
+    assert(player::Camera(view.data()) && view[11] > 10 && view[10] > 2);
+    ctx.ecx = kModel;
+    submitted.clear();
+    vehicle::DrawCarModel(ctx, memory);
+    assert(ctx.esp == kStack + 8 && submitted.empty());
+    ctx.esp = kStack;
+    wall = true;
+    tick({.gas=true, .handbrake=true});
+    assert(game::safe_mem::ReadF32(0x1403c) == 10 && !player::OwnsTraffic(0x30000));
+    wall = false;
+    float mix[4096]{};
+    media::MixInto(mix,2048,2);
+    if (external.empty()) assert(mix[0] == .25f && mix[1] == .25f && mix[2] == -.25f && mix[4] == 0);
+    else assert(std::any_of(std::begin(mix), std::end(mix), [](float v) {return v != 0;}));
+    for (int i = 0; i < 8; ++i) tick({.handbrake=true});
+    assert(player::OwnsTraffic(0x30000));
+    tick({.gas=true});
+    assert(game::safe_mem::ReadF32(0x1403c) < 10);
+    tick({.look_back=true});
+    assert(!player::OnFoot() && player::HideVehicle(0x13000) && !player::Camera(view.data()));
+    assert(player::OwnsTraffic(0x30000) && player::IgnoreCollision(0x14000,0x30024));
+    assert(!player::IgnoreCollision(0x14000,0x12345));
+    assert(game::safe_mem::ReadF32(0x1403c) == 7);
+    tick();
+    tick({.look_back=true});
+    assert(player::OnFoot() && player::Camera(view.data()) && view[9] < 10);
+    game::Telemetry().in_game_pause = true;
+    tick();
+    assert(player::OnFoot());
+    game::Telemetry().in_game_pause = false;
+    tick();
+    assert(player::Camera(view.data()) && view[9] < 10);
+    if (!external.empty()) {
+        for (int i = 0; i < 17; ++i) {
+            tick({.camera=true});
+            for (int j = 0; j < 36; ++j) {
+                tick({.handbrake=true});
+                assert(actor_draws >= 2);
+                float audio[4800]{};
+                media::MixInto(audio,2400,2);
+            }
+        }
+        std::puts("External player mod checks passed");
+    }
+    assert(read_file(log).find("[ERROR]") == std::string::npos);
+    if (external.empty()) {
+        tick({.camera=true});
+        assert(!player::OnFoot() && !player::OwnsTraffic(0x30000));
+        assert(read_file(log).find("release control") != std::string::npos);
+    }
+    for (auto* blocked : {&cruise,&race,&replay}) {
+        *blocked = true;
+        tick();
+        assert(!player::OnFoot() && !actor_draws && !player::HideVehicle(0x13000));
+        *blocked = false;
+    }
+    kernel::W32(0x10510, 2);
+    tick();
+    assert(!player::OnFoot());
+    kernel::W32(0x10510, 1);
+    kernel::W32(0x53f2d4, 1);
+    tick();
+    assert(!player::OnFoot());
+    kernel::W32(0x53f2d4, 2);
+    tick();
+    assert(player::OnFoot());
+    lua::Shutdown();
+    assert(!player::OnFoot() && !player::HasHiddenVehicle() && !player::OwnsTraffic(0x30000));
+    float empty[2]{};
+    media::MixInto(empty,1,2);
+    assert(!empty[0] && !empty[1]);
+    fs::remove_all(dir);
+}
+
 int main(int argc, char** argv) {
     auto path = (fs::temp_directory_path() / "mc3-sdk-XXXXXX").string();
     if (!mkdtemp(path.data())) return 1;
@@ -941,6 +1162,8 @@ int main(int argc, char** argv) {
     check_cars();
     check_cars("modsdk/tests/fixtures/vehicle-attachments");
     if (const auto* external = std::getenv("MC3_TEST_CAR")) check_cars(external);
+    check_player();
+    if (const auto* external = std::getenv("MC3_TEST_PLAYER")) check_player(external);
     for (int i = 1; i < argc; ++i) {
         uint32_t mesh = 0;
         assert(world::LoadMesh(argv[i], mesh) && mesh);

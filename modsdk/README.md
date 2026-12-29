@@ -192,7 +192,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.18"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.19"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -379,6 +379,40 @@ Call `mc3.car.control_air_tricks(1.35, 360)` once per airborne tick for a full-s
 Read `get_air_state()` every tick, including touchdown. `roll_delta`, `flip_delta` and `spin_delta` are signed angles in radians since the previous sample. Sum roll and flip separately for a combined trick. Reset jump tracking on `nil` or a change of `vehicle_id`.
 
 ---
+
+### On-foot control in offline Career Cruise (`mc3.player`)
+
+Set `"sdk_ver": "0.1.19"` in `metadata.json` for these APIs. Call `mc3.player.cruise()` inside `tick` to take control. The first caller owns the session and starts on foot at the local vehicle's position. Keep calling each tick, including while driving. Skipping a gameplay tick, leaving Cruise, reloading the mod, or a script error releases control. During pause or map navigation the call returns `nil` and keeps the session. Races, online sessions and replay playback are excluded.
+
+```lua
+local body = assert(mc3.actor.load("models/walker.m3a"))
+mc3.on("tick", function()
+    local s = mc3.player.cruise()
+    if not s or not s.on_foot then return end
+    local yaw = s.yaw + s.turn + s.steer * s.dt * 2.5
+    local pitch = math.max(-1, math.min(1, s.pitch + s.tilt))
+    local p = mc3.player.move(s.gas and 4 or 3 * s.forward, yaw, pitch)
+    if p then mc3.actor.draw(body, 0, p.x, p.y, p.z, yaw) end
+end)
+```
+
+The returned table contains `started` (first tick), `on_foot`, `x`, `y`, `z`, `dt` (seconds), `yaw`, `pitch`, `speed` (km/h), `nearest` (meters to traffic, 10000 if absent), and `contact_speed` (m/s of overlapping traffic while on foot). `steer` and `forward` range from -1 to 1. `turn` and `tilt` are the touch or right stick deltas in radians. `gas`, `brake`, `handbrake`, `look_back`, `camera`, and `flash` follow the player's bindings. While on foot, driving input is suppressed and pause and map remain available.
+
+| Call | Behavior |
+| --- | --- |
+| `mc3.player.move(speed, yaw, pitch, cameraDistance?)` | Move once per tick, following ground and checking for obstacles. Speed is signed m/s (up to 12), pitch is ±1.4 radians, and camera distance is 1 to 12 m (default 3.5). Returns `{x,y,z,distance}` or `nil`. Zero yaw faces -Z and positive yaw turns toward +X. |
+| `mc3.player.enter(personal?)` | Enter the nearest accessible car within 3.7 m, or pass `true` to use the personal car. Returns `"personal"`, `"traffic"`, `"parked"` or `nil`. Traffic keeps its appearance and uses the player's driving physics. |
+| `mc3.player.exit()` | Return to a clear spot beside or behind the car. Returns `true` on success, `nil` otherwise. One vehicle transition per tick. |
+| `mc3.player.trace(yaw, pitch, range, radius?)` | Trace from shoulder height against static geometry and traffic, up to 500 m and 16 calls per tick. Radius expands the traffic bounds by 0 to 3 m. Returns `{x,y,z,distance,hit,vehicle}` including the endpoint on a miss, or `nil` on invalid input. |
+| `mc3.player.stop_traffic(seconds)` | Stop the vehicle from the last successful traffic trace this tick, for up to 30 seconds. Up to eight simultaneous stops. Returns `true` or `nil`. |
+
+### Animated actors and sound effects (`mc3.actor`, `mc3.sfx`)
+
+Load files once using paths relative to the mod folder. Each loader returns an integer handle scoped to the calling mod, or `nil` on failure. Reloading clears all handles. Limits below are shared across loaded mods.
+
+* `mc3.actor.load(path)` reads `.m3a` models. `mc3.actor.draw(id, frame, x, y, z, yaw?, scale?)` submits one draw for this tick and returns a boolean. Frames start at 0 and fractional values interpolate. Yaw defaults to 0, scale to 1 (positive, up to 100). Submit up to 32 draws per tick. Up to 128 models, 32 MiB of model files and 8 MiB of textures.
+* M3A files use little-endian fields. Start with ASCII `M3A1` and four `uint32` counts: vertices (1..65535), triangle indices (multiple of 3, up to 196608), frames (1..1024), and square texture width (power of two up to 1024). Follow with zero-based `uint16` indices, one `float32` UV pair per vertex, then one signed `int16` XYZ triple per vertex for each frame in order (4096 units per meter, Y up). End with the row-major BGRA8 texture.
+* `mc3.sfx.load(path)` reads headerless mono `.pcm` samples at 48 kHz, signed 16-bit little-endian. Up to 10 seconds per sample, 256 samples and 24 MiB total. `mc3.sfx.play(id, gain?, channel?)` returns whether playback started. Gain defaults to 1 (positive, up to 1). Channel 0 mixes freely. Channels 1..16 replace the previous sound on the same channel for that mod. The mixer supports 16 simultaneous sounds.
 
 ### Native 3D World Objects & Probes (`mc3.world`)
 

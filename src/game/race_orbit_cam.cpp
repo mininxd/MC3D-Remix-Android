@@ -9,6 +9,7 @@
 #include "cpu/x86_context.h"
 #include "cpu/x86_ops.h"
 #include "game/guest_mem_safe.h"
+#include "game/mod_player.h"
 #include "game/touch_context.h"
 #include "kernel/memory.h"
 
@@ -267,6 +268,14 @@ void BeginPlayerCameraUpdate(uint32_t cam_mgr_va, const uint8_t* /*base*/) {
         return;
     }
 
+    if (mods::player::OnFoot()) {
+        g_state = {};
+        const auto view = safe_mem::Read32(cam_mgr_va + 0x0Cu);
+        g_active_cam_va = view ? safe_mem::Read32(view + 0x2Cu) : 0;
+        g_active_has_car_pos = g_active_cam_va != 0;
+        return;
+    }
+
     float dt = 1.0f / 60.0f;
     (void)ReadFloat(0x004B2D70u, dt);
 
@@ -335,8 +344,10 @@ extern "C" void sub_00357960(X86Context& ctx, uint8_t* base) {
         return;
     }
     std::memcpy(orbited_mat, saved_mat, sizeof(saved_mat));
-    game::race_cam::ApplyOrbitToMat34(orbited_mat, game::race_cam::g_active_car_pos,
-                                      game::race_cam::g_state.yaw, game::race_cam::g_state.pitch);
+    if (!game::mods::player::Camera(orbited_mat)) {
+        game::race_cam::ApplyOrbitToMat34(orbited_mat, game::race_cam::g_active_car_pos,
+                                          game::race_cam::g_state.yaw, game::race_cam::g_state.pitch);
+    }
     game::race_cam::WriteMat34(cam_va + 0x0Cu, orbited_mat);
     __imp__sub_00357960(ctx, base);
     game::race_cam::WriteMat34(cam_va + 0x0Cu, saved_mat);
