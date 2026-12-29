@@ -18,6 +18,7 @@ struct Circle { float x, y, r; };
 struct Action {
     std::string id;
     int pad = -1, icon = -1, nub = -1;
+    uint16_t hold_ms = 0;
     float x = 0, y = 0, radius = 0;
     int anchor = 0;
     bool stick = false, drag = false;
@@ -26,6 +27,7 @@ struct Action {
 struct Layout {
     std::string owner, dir;
     bool exclusive = false;
+    uint16_t reserved = 0;
     uint64_t revision = 0;
     std::vector<Action> actions;
 };
@@ -39,7 +41,7 @@ void Cancel(const std::string& folder);
 void Clear();
 
 Profile Active();
-bool CapturePad(input::Pad& pad, bool gameplay);
+bool CapturePad(input::Pad& pad, bool gameplay, uint64_t now_ms);
 void ResetInput();
 int Hit(const Layout& layout, float x, float y, float width, float height);
 void Touch(const Profile& profile, size_t index, bool down, float x = 0, float y = 0);

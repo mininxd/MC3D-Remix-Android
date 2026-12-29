@@ -15,6 +15,8 @@
 
 extern "C" void __imp__sub_002CA890(X86Context& ctx, uint8_t* base);
 extern "C" void __imp__sub_00357960(X86Context& ctx, uint8_t* base);
+extern "C" void __imp__sub_002C4230(X86Context& ctx, uint8_t* base);
+extern "C" void __imp__sub_00138750(X86Context& ctx, uint8_t* base);
 
 namespace game::race_cam {
 namespace {
@@ -270,9 +272,6 @@ void BeginPlayerCameraUpdate(uint32_t cam_mgr_va, const uint8_t* /*base*/) {
 
     if (mods::player::OnFoot()) {
         g_state = {};
-        const auto view = safe_mem::Read32(cam_mgr_va + 0x0Cu);
-        g_active_cam_va = view ? safe_mem::Read32(view + 0x2Cu) : 0;
-        g_active_has_car_pos = g_active_cam_va != 0;
         return;
     }
 
@@ -344,11 +343,31 @@ extern "C" void sub_00357960(X86Context& ctx, uint8_t* base) {
         return;
     }
     std::memcpy(orbited_mat, saved_mat, sizeof(saved_mat));
-    if (!game::mods::player::Camera(orbited_mat)) {
-        game::race_cam::ApplyOrbitToMat34(orbited_mat, game::race_cam::g_active_car_pos,
-                                          game::race_cam::g_state.yaw, game::race_cam::g_state.pitch);
-    }
+    game::race_cam::ApplyOrbitToMat34(orbited_mat, game::race_cam::g_active_car_pos,
+                                      game::race_cam::g_state.yaw, game::race_cam::g_state.pitch);
     game::race_cam::WriteMat34(cam_va + 0x0Cu, orbited_mat);
     __imp__sub_00357960(ctx, base);
     game::race_cam::WriteMat34(cam_va + 0x0Cu, saved_mat);
+}
+
+// City visibility and rendering cache the matrix returned by mcPlayerCamera separately
+// from camView's projection setup. Both must use the same pose after chase-camera physics.
+extern "C" void sub_002C4230(X86Context& ctx, uint8_t* base) {
+    const uint32_t manager = ctx.ecx;
+    __imp__sub_002C4230(ctx, base);
+    if (const auto matrix = game::mods::player::CameraForView(manager, 0)) ctx.eax = matrix;
+}
+
+extern "C" void sub_00138750(X86Context& ctx, uint8_t* base) {
+    const auto matrix = game::mods::player::CameraForView(0, ctx.ecx);
+    const auto cam = matrix ? game::safe_mem::Read32(ctx.ecx + 0x2Cu) : 0;
+    float saved[12], pose[12];
+    if (!cam || !game::race_cam::ReadMat34(cam + 0x0Cu, saved) ||
+        !game::race_cam::ReadMat34(matrix, pose)) {
+        __imp__sub_00138750(ctx, base);
+        return;
+    }
+    game::race_cam::WriteMat34(cam + 0x0Cu, pose);
+    __imp__sub_00138750(ctx, base);
+    game::race_cam::WriteMat34(cam + 0x0Cu, saved);
 }

@@ -33,6 +33,8 @@ gpu::State& State() { static gpu::State s; return s; }
 bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint16_t* indices, uint32_t count) {
     assert(v && bytes && bytes <= (2u<<20) && count && count%3==0);
     if (s.vs_handle == 0x142) {
+        assert(s.rs[gpu::kRsCullMode] == 0 && s.rs[gpu::kRsZEnable] == 1);
+        assert(s.simple[gpu::kMZWriteEnable >> 2] && s.simple[gpu::kMZFunc >> 2] == 0x203);
         assert(s.textures[0] && s.tss[0][gpu::kTssColorArg1] == 2);
         std::memcpy(&first_actor_x, v, sizeof(float));
         ++actor_draws;
@@ -58,7 +60,15 @@ static std::string native_log;
 static bool ground_probe_enabled;
 static float ground_probe_y;
 static size_t ground_probe_calls;
-static bool wall;
+static bool wall, side_wall, seam, camera_allocated;
+static Matrix34 rendered_view;
+extern "C" void sub_00138750(X86Context&, uint8_t*);
+extern "C" void sub_002C4230(X86Context&, uint8_t*);
+extern "C" void sub_002D3DA0(X86Context& ctx, uint8_t* base) {
+    std::memcpy(rendered_view.data(), base + kernel::R32(ctx.esp + 4), sizeof(rendered_view));
+    ctx.esp += 4;
+}
+extern "C" void sub_002D4AE0(X86Context& ctx, uint8_t*) { ctx.esp += 20; }
 
 fs::path app::ExeDir() { return root; }
 game::Options& game::Opt() { static Options o; return o; }
@@ -77,6 +87,15 @@ namespace kernel { uint8_t* g_base = memory; }
 namespace mem {
 uint8_t* Base() { return memory; }
 bool IsCommitted(uint32_t va) { return va < sizeof(memory); }
+uint32_t AllocSystem(uint32_t bytes, uint32_t) {
+    assert(!camera_allocated && bytes == sizeof(Matrix34));
+    camera_allocated = true;
+    return 0x2a000;
+}
+void FreeSystem(uint32_t va) {
+    assert(camera_allocated && va == 0x2a000);
+    camera_allocated = false;
+}
 }
 namespace online { bool IsInOnlineRaceSession() { return race; } }
 namespace game::cheats {
@@ -87,9 +106,10 @@ float ReadVehInstRestClearance(uint32_t sim, uint32_t collider) {
     return .4f;
 }
 bool CastModWorldRay(X86Context&, uint8_t*, float x, float y, float z,
-                     float bx, float by, float bz, float* hit, uint32_t exclude) {
+                     float bx, float by, float bz, float* hit, uint32_t exclude, float* normal) {
     assert(exclude == 0x14000);
-    if (!wall) return false;
+    if (!wall && !(side_wall && bx > x)) return false;
+    if (normal && side_wall) normal[0] = -1;
     hit[0] = x + (bx-x)*.01f;
     hit[1] = y + (by-y)*.01f;
     hit[2] = z + (bz-z)*.01f;
@@ -105,10 +125,12 @@ void SyncModTraffic(X86Context&, uint8_t* base, uint32_t addr, const float* matr
     std::memcpy(base + addr + 0x74, matrix, sizeof(Matrix34));
     std::memcpy(base + addr + 0xe0, &speed, sizeof(speed));
 }
-bool ProbeWorldGroundY(X86Context&, uint8_t*, float, float, float top_y, float bot_y, float& out_y,
+bool ProbeWorldGroundY(X86Context&, uint8_t*, float, float z, float top_y, float bot_y, float& out_y,
                        uint32_t exclude) {
     assert(!exclude || exclude == 0x14000);
+    if (exclude && player::IgnoreProbe(exclude, 0x40000)) return false;
     ++ground_probe_calls;
+    if (seam && std::abs(z - 9.85f) < .03f) return false;
     if (!ground_probe_enabled || ground_probe_y > top_y || ground_probe_y < bot_y) return false;
     out_y = ground_probe_y;
     return true;
@@ -269,7 +291,7 @@ static void check_lua() {
     std::ofstream(mods / "alpha/music/02_track_two.flac") << "fake";
     std::ofstream(mods / "alpha/music/ignore_me.txt") << "note";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.20' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.21' and mc3.car.get_scale().x == 1)
         assert(mc3.mod.load_saves() == nil)
         assert(mc3.mod.save_saves('{"shuffle":true}'))
         assert(mc3.mod.load_saves() == '{"shuffle":true}')
@@ -984,6 +1006,11 @@ static void setup_cruise() {
     kernel::W32(0x558814, 0x11000);
     kernel::W32(0x11008, 0x12000);
     kernel::W32(0x12014, 0x13000);
+    kernel::W32(0x12054, 0x27000);
+    kernel::W32(0x2700c, 0x28000);
+    kernel::W32(0x2710c, 0x28100);
+    kernel::W32(0x2802c, 0x29000);
+    kernel::W32(0x2812c, 0x29000);
     kernel::W32(0x1301c, 0x14000);
     kernel::W32(kModel - 4, 0x13000);
     kernel::W32(0x13008, 0x15000);
@@ -992,6 +1019,7 @@ static void setup_cruise() {
     kernel::W32(0x16004, 0x14000);
     kernel::W32(0x16010, 0x17000);
     auto frame = Scale3{}.World(0, 10, 1.4f, 10);
+    std::memcpy(memory + 0x2900c, frame.data(), sizeof(frame));
     std::memcpy(memory + 0x14010, frame.data(), sizeof(frame));
     kernel::W32(0x50152c, 0x20000);
     kernel::W32(0x20008, 0x21000);
@@ -1038,6 +1066,13 @@ static void check_player(const fs::path& external = {}) {
             local c = mc3.controls
             assert(not c.icon("../test.rgba") and not c.icon("short.rgba"))
             assert(not c.define({actions={{id="bad",pad="start"}}}))
+            assert(not c.define({actions={{id="bad",pad="left_stick",consume=true}}}))
+            assert(not c.define({actions={{id="bad",pad="right_stick",hold_ms=600}}}))
+            assert(not c.define({actions={{id="bad",pad="a",consume=true,hold_ms=600}}}))
+            assert(not c.define({actions={{id="bad",pad="a",hold_ms=99}}}))
+            assert(not c.define({actions={{id="bad",pad="a",hold_ms=5001}}}))
+            assert(not c.define({exclusive=true,actions={{id="bad",pad="a",hold_ms=600}}}))
+            assert(not c.define({actions={{id="a",pad="x",hold_ms=600},{id="b",pad="x",consume=true}}}))
             assert(not c.define({actions={{id="one",pad="a"},{id="one",pad="b"}}}))
             local icon = assert(c.icon("test.rgba"))
             local layout = assert(c.define({exclusive=true, actions={
@@ -1065,13 +1100,18 @@ static void check_player(const fs::path& external = {}) {
                 end
                 if s.camera then error("release control") end
                 if s.look_back then
-                    if s.on_foot then assert(p.enter() == "traffic"); c.use(nil)
+                    if s.on_foot then
+                        if s.flash then assert(p.enter(true) == "personal")
+                        else assert(p.enter() == "traffic") end
+                        c.use(nil)
                     else assert(p.exit()) end
                     return
                 end
                 if not s.on_foot then return end
                 assert(not p.move(13,0,0) and not p.move(10,0,0,4,10))
-                local pos = assert(p.move(s.gas and 3 or 0,s.yaw,s.pitch))
+                local pos = assert(p.move(s.gas and 3 or 0,s.yaw,s.pitch,3.5,s.steer,
+                    {jump=s.brake,crouch=s.flash,look_back=s.forward<0}))
+                assert(type(pos.airborne) == "boolean")
                 assert(not p.move(1,0,0))
                 assert(mc3.actor.draw(model,.5,pos.x,pos.y,pos.z))
                 assert(not mc3.actor.draw(model,2,0,0,0))
@@ -1097,17 +1137,22 @@ static void check_player(const fs::path& external = {}) {
     assert(mods[0].script_loaded && lua::HasListeners("tick"));
     X86Context ctx{};
     ctx.esp = kStack;
+    uint64_t now_ms = 1000;
+    uint8_t native_y = 0;
     auto tick = [&](player::Input input = {}) {
+        now_ms += 50;
         if (!external.empty()) {
             input::Pad pad{};
+            pad.connected = true;
             pad.ly = input.gas ? 32767 : 0;
-            pad.analog[7] = input.handbrake ? 255 : 0;
-            pad.analog[4] = input.camera ? 255 : 0;
+            pad.analog[1] = input.handbrake ? 255 : 0;
+            pad.analog[7] = input.camera ? 255 : 0;
             pad.analog[3] = input.look_back ? 255 : 0;
-            if (controls::CapturePad(pad, true)) {
-                assert(!pad.ly && !pad.analog[3] && !pad.analog[4] && !pad.analog[7]);
+            if (controls::CapturePad(pad, true, now_ms)) {
+                assert(!pad.ly && !pad.analog[3] && !pad.analog[1] && !pad.analog[7]);
                 input = {};
-            }
+            } else if (controls::Active()) input.look_back = false;
+            native_y = pad.analog[3];
         }
         player::Capture(input);
         OnFrameTick(ctx, memory);
@@ -1165,16 +1210,42 @@ static void check_player(const fs::path& external = {}) {
         pad.buttons = 0xff;
         pad.analog[7] = 255;
         pad.ly = 32767;
-        assert(controls::CapturePad(pad, true) && pad.buttons == 0x30 && !pad.analog[7] && !pad.ly);
+        assert(controls::CapturePad(pad, true, now_ms) && pad.buttons == 0x30 && !pad.analog[7] && !pad.ly);
         controls::ResetInput();
         assert(!controls::Feedback(profile,0).down);
     }
     assert(player::IgnoreCollision(0x30024, 0x14000));
+    assert(!player::IgnoreProbe(0x14000, 0x30024));
+    assert(player::IgnoreProbe(0x30024, 0x14000));
     assert(!player::IgnoreCollision(0x30024, 0x12345));
     if (external.empty()) assert(first_actor_x == .5f);
     else assert(actor_draws == 2);
     Matrix34 view{};
     assert(player::Camera(view.data()) && view[11] > 10 && view[10] > 2);
+    auto check_camera = [&](bool enabled) {
+        Matrix34 original{};
+        std::memcpy(original.data(), memory + 0x2900c, sizeof(original));
+        auto call = [&](auto fn, uint32_t object) {
+            ctx.ecx = object;
+            ctx.esp = kStack - 4;
+            fn(ctx, memory);
+            assert(ctx.esp == kStack);
+        };
+        call(sub_002C4230, 0x27000);
+        if (enabled) assert(player::Camera(view.data()));
+        const auto& expected = enabled ? view : original;
+        assert(std::memcmp(memory + ctx.eax, expected.data(), sizeof(view)) == 0);
+        call(sub_00138750, 0x28000);
+        assert(rendered_view == expected && std::memcmp(memory + 0x2900c, original.data(), sizeof(view)) == 0);
+        call(sub_00138750, 0x28100);
+        assert(rendered_view == original);
+        call(sub_002C4230, 0x27100);
+        assert(ctx.eax == 0x2900c);
+    };
+    check_camera(true);
+    memory[0x27068] = 1;
+    check_camera(false);
+    memory[0x27068] = 0;
     ctx.ecx = kModel;
     submitted.clear();
     vehicle::DrawCarModel(ctx, memory);
@@ -1182,6 +1253,8 @@ static void check_player(const fs::path& external = {}) {
     ctx.esp = kStack;
     wall = true;
     tick({.gas=true, .handbrake=true});
+    assert(read_file(log).find("player.camera: city=1 view=1") != std::string::npos);
+    assert(read_file(log).find("player.move: wall") != std::string::npos);
     assert(game::safe_mem::ReadF32(0x1403c) == 10 && !player::OwnsTraffic(0x30000));
     wall = false;
     float mix[4096]{};
@@ -1190,27 +1263,113 @@ static void check_player(const fs::path& external = {}) {
     else assert(std::any_of(std::begin(mix), std::end(mix), [](float v) {return v != 0;}));
     for (int i = 0; i < 8; ++i) tick({.handbrake=true});
     assert(player::OwnsTraffic(0x30000));
+    seam = true;
     tick({.gas=true});
+    seam = false;
     assert(game::safe_mem::ReadF32(0x1403c) < 10);
+    if (external.empty()) {
+        ground_probe_enabled = false;
+        tick({.gas=true});
+        assert(std::abs(game::safe_mem::ReadF32(0x1403c) - 9.85f) < .001f);
+        ground_probe_enabled = true;
+        side_wall = true;
+        tick({.steer=2,.gas=true});
+        side_wall = false;
+        assert(game::safe_mem::ReadF32(0x14034) == 10 && game::safe_mem::ReadF32(0x1403c) < 9.8f);
+        check_camera(true);
+        const float height = view[10];
+        tick({.brake=true});
+        check_camera(true);
+        assert(view[10] > height + .1f);
+        for (int i = 0; i < 20; ++i) tick();
+        check_camera(true);
+        assert(view[10] == height);
+        tick({.forward=-1, .flash=true});
+        check_camera(true);
+        assert(view[10] < height && view[8] < 0);
+        tick();
+    }
     tick({.look_back=true});
     assert(!player::OnFoot() && player::HideVehicle(0x13000) && !player::Camera(view.data()));
-    assert(!controls::Active());
+    check_camera(false);
+    if (external.empty()) assert(!controls::Active());
+    else assert(controls::Active() && !controls::Active()->exclusive);
     input::Pad held{};
+    held.connected = true;
     held.analog[external.empty() ? 7 : 3] = 255;
-    assert(!controls::CapturePad(held, true) && !held.analog[7] && !held.analog[3]);
-    controls::CapturePad(held, true);
+    assert(!controls::CapturePad(held, true, now_ms) && !held.analog[7] && !held.analog[3]);
+    controls::CapturePad(held, true, now_ms);
     held.analog[7] = 255;
-    assert(!controls::CapturePad(held, true) && held.analog[7] == 255);
+    assert(!controls::CapturePad(held, true, now_ms) && held.analog[7] == 255);
+    if (!external.empty()) {
+        held.analog[3] = 255;
+        held.ly = 23000;
+        assert(!controls::CapturePad(held, true, now_ms) && !held.analog[3] && held.ly == 23000 && held.analog[7]);
+        controls::ResetInput();
+        controls::CapturePad(held, true, now_ms);
+        assert(!held.analog[3]);
+    }
     controls::Touch(profile, 0, true);
     assert(!controls::Feedback(profile,0).down);
     assert(player::OwnsTraffic(0x30000) && player::IgnoreCollision(0x14000,0x30024));
     assert(!player::IgnoreCollision(0x14000,0x12345));
     assert(game::safe_mem::ReadF32(0x1403c) == 7);
     tick();
-    tick({.look_back=true});
+    if (external.empty()) {
+        tick({.look_back=true});
+    } else {
+        const auto overlay = controls::Active();
+        assert(overlay && !overlay->exclusive && overlay->actions.size() == 1);
+        const auto& action = overlay->actions.front();
+        assert(action.icon >= 0 && action.radius > 0 && action.hold_ms == 600);
+        tick({.look_back=true});
+        assert(!native_y && !player::OnFoot());
+        tick();
+        assert(native_y == 255 && !player::OnFoot());
+        tick();
+        assert(native_y == 255 && !player::OnFoot());
+        tick();
+        assert(!native_y && !player::OnFoot());
+        for (int i = 0; i < 12; ++i) {
+            tick({.look_back=true});
+            assert(!native_y && !player::OnFoot());
+        }
+        tick({.look_back=true});
+        assert(!native_y && player::OnFoot() && controls::Active() == profile);
+        tick({.look_back=true});
+        assert(player::OnFoot());
+        tick();
+        tick({.look_back=true});
+        assert(!player::OnFoot() && controls::Active() == overlay);
+        // Holding the original entry button past the threshold cannot trigger the new layout.
+        for (int i = 0; i < 16; ++i) tick({.look_back=true});
+        tick();
+        assert(!native_y && !player::OnFoot());
+        for (int i = 0; i < 60; ++i) tick();
+        assert(controls::Active() == overlay && !player::OnFoot());
+        for (auto [w,h] : {std::pair{640,360}, {1024,768}, {1920,1080}, {2460,1080}}) {
+            auto b = action.Bounds(w,h);
+            assert(b.r >= 22 && b.y >= b.r && b.y + b.r <= h && b.x == w*.5f);
+            assert(controls::Hit(*overlay, w*.5f, h*.075f, w, h) == 0);
+        }
+        // A complete tap between frames must survive until the next Lua tick.
+        controls::Touch(overlay, 0, true);
+        assert(controls::Feedback(overlay, 0).down);
+        controls::Touch(overlay, 0, false);
+        tick();
+        assert(controls::Active() == profile);
+        tick();
+        assert(player::OnFoot());
+    }
     assert(player::OnFoot() && player::Camera(view.data()) && view[9] < 10);
+    check_camera(true);
+    const float start_z = view[11];
+    for (int i = 0; i < 90; ++i) tick({.gas=true});
+    check_camera(true);
+    assert(view[11] < start_z - 10);
     game::Telemetry().in_game_pause = true;
     tick();
+    check_camera(false);
     assert(player::OnFoot() && !controls::Active());
     game::Telemetry().in_game_pause = false;
     tick();
@@ -1218,10 +1377,27 @@ static void check_player(const fs::path& external = {}) {
     assert(controls::Active());
     game::Telemetry().in_city_map = true;
     tick();
+    check_camera(false);
     assert(!controls::Active() && player::OnFoot());
     game::Telemetry().in_city_map = false;
     tick();
     assert(controls::Active());
+    if (external.empty()) {
+        tick({.look_back=true, .flash=true});
+        check_camera(false);
+        assert(!player::OnFoot() && !player::HasHiddenVehicle());
+        tick();
+        tick({.look_back=true});
+        check_camera(true);
+        const float parked_z = game::safe_mem::ReadF32(0x1403c);
+        const float camera_z = view[11];
+        assert(!player::HasHiddenVehicle());
+        ground_probe_y += .28f;
+        for (int i = 0; i < 120; ++i) tick({.gas=true});
+        check_camera(true);
+        assert(view[11] < camera_z - 17 && game::safe_mem::ReadF32(0x1403c) == parked_z);
+        assert(std::abs(view[10] - (ground_probe_y + 1.4f + std::sin(.12f) * 3.5f)) < .001f);
+    }
     if (!external.empty()) {
         for (int i = 0; i < 17; ++i) {
             tick({.camera=true});
@@ -1258,6 +1434,7 @@ static void check_player(const fs::path& external = {}) {
     assert(player::OnFoot());
     lua::Shutdown();
     assert(!player::OnFoot() && !player::HasHiddenVehicle() && !player::OwnsTraffic(0x30000));
+    assert(!camera_allocated);
     assert(!controls::Active());
     float empty[2]{};
     media::MixInto(empty,1,2);

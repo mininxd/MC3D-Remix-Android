@@ -192,7 +192,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.20"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.21"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -414,6 +414,10 @@ end)
 | `radius` | Touch radius in screen heights, `.035` to `.3`. Omit for a gamepad-only action. A stick binding with a radius creates a touch stick. |
 | `icon`, `nub` | Optional handles from `mc3.controls.icon("icons/action.rgba")`. Supply 128×128 raw RGBA8 pixels in row order, 65,536 bytes per icon. `nub` is the movable part of a stick. |
 | `drag` | Allow dragging while holding a button, e.g. to adjust aim. |
+| `consume` | In an overlay, `true` reserves this physical gamepad button for the action while other inputs reach the game. Requires a button binding, excludes sticks, and needs SDK 0.1.21. |
+| `hold_ms` | Overlay gamepad button only, 100 to 5000 milliseconds (SDK 0.1.21). A short press goes to the game's normal binding on release. A hold activates the mod action at the threshold and keeps it down until release. Touches on the same action are immediate. Omit `consume` when using `hold_ms`. |
+
+For example, `{id="interact", pad="y", hold_ms=600, x=.5, y=.075, radius=.065}` keeps the normal Y tap and adds a long press and a top-center touch button. Check the action's rising edge for one-shot interactions. A layout switch, focus loss or pause cancels a pending hold.
 
 Up to 24 actions per layout, 32 layouts and 32 icons across all loaded mods. Registration returns `nil` for invalid input or exhausted capacity. `use` returns `nil` if the profile is unavailable or another mod owns the tick.
 
@@ -439,11 +443,15 @@ The returned table contains `started` (first tick), `on_foot`, `x`, `y`, `z`, `d
 
 | Call | Behavior |
 | --- | --- |
-| `mc3.player.move(speed, yaw, pitch, cameraDistance?, strafe?)` | Move once per tick, following ground and checking for obstacles. Forward and rightward speed are signed m/s (combined limit 12). `strafe` requires 0.1.20. Pitch is ±1.4 radians, camera distance is 1 to 12 m (default 3.5). Returns `{x,y,z,distance}` or `nil`. Zero yaw faces -Z and positive yaw turns toward +X. |
+| `mc3.player.move(speed, yaw, pitch, cameraDistance?, strafe?, options?)` | Move once per tick. Forward and rightward speed are signed m/s (combined limit 12). `strafe` requires 0.1.20. Pitch is ±1.4 radians, camera distance is 1 to 12 m (default 3.5). Returns `{x,y,z,distance,airborne}` or `nil`. Zero yaw faces -Z and positive yaw turns toward +X. |
 | `mc3.player.enter(personal?)` | Enter the nearest accessible car within 3.7 m, or pass `true` to use the personal car. Returns `"personal"`, `"traffic"`, `"parked"` or `nil`. Traffic keeps its appearance and uses the player's driving physics. |
 | `mc3.player.exit()` | Return to a clear spot beside or behind the car. Returns `true` on success, `nil` otherwise. One vehicle transition per tick. |
 | `mc3.player.trace(yaw, pitch, range, radius?)` | Trace from shoulder height against static geometry and traffic, up to 500 m and 16 calls per tick. Radius expands the traffic bounds by 0 to 3 m. Returns `{x,y,z,distance,hit,vehicle}` including the endpoint on a miss, or `nil` on invalid input. |
 | `mc3.player.stop_traffic(seconds)` | Stop the vehicle from the last successful traffic trace this tick, for up to 30 seconds. Up to eight simultaneous stops. Returns `true` or `nil`. |
+
+SDK 0.1.21 adds the optional movement table and `airborne` result. Pass `jump=true` for one tick at takeoff, then keep calling `move` each tick through landing, even at zero speed. `crouch=true` lowers the camera and trace origin while grounded. `look_back=true` reverses the view and preserves movement direction. The returned position includes jump height. `distance` measures travel along the ground. Supply the corresponding actor animations from your mod.
+
+Movement follows slopes, checks for support on both sides of road seams and slides along walls and parked vehicles. With verbose logs enabled, `player.move` records requested and actual displacement and the blocking surface at most once every two seconds. `player.camera` reports use of the on-foot matrix by the city and player view passes.
 
 ### Animated actors and sound effects (`mc3.actor`, `mc3.sfx`)
 

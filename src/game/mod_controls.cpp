@@ -39,9 +39,13 @@ std::mutex mu;
 std::vector<std::string> icon_owners;
 std::vector<uint8_t> atlas;
 uint64_t revision = 0;
+struct PadHold {
+    uint64_t deadline = 0, tap_until = 0;
+};
 struct State {
     std::array<Value, kMaxActions> touch{}, pad{};
     std::array<bool, kMaxActions> taps{};
+    std::array<PadHold, kMaxActions> holds{};
     float dx = 0, dy = 0;
 } live, snapshot;
 uint16_t held = 0, suppressed = 0;
@@ -63,6 +67,8 @@ void SetProfile(const Profile& next) {
     if (active == next) return;
     // Don't turn a held trigger into gas, or a held confirm into a new action.
     if ((active && active->exclusive) || (next && next->exclusive)) suppressed |= held;
+    if (active) suppressed |= held & active->reserved;
+    if (next) suppressed |= held & next->reserved;
     live = {};
     active = next;
 }
@@ -141,6 +147,16 @@ int Define(lua_State* L) {
             if (it == std::end(kKeys)) return 0;
             a.pad = int(it - kKeys);
             a.stick = a.pad >= 16;
+        }
+        const bool consume = Flag(L, "consume");
+        const float ms = Number(L, "hold_ms");
+        if (ms != 0) {
+            if (consume || p->exclusive || !(ms >= 100 && ms <= 5000 && ms == std::floor(ms))) return 0;
+            a.hold_ms = uint16_t(ms);
+        }
+        if (consume || a.hold_ms) {
+            if (a.pad < 0 || a.stick || (p->reserved & (1u << a.pad))) return 0;
+            p->reserved |= 1u << a.pad;
         }
         a.x = Number(L, "x");
         a.y = Number(L, "y");
@@ -257,9 +273,10 @@ void ResetInput() {
     std::lock_guard lock(mu);
     live = {};
     if (active && active->exclusive) suppressed |= held;
+    else if (active) suppressed |= held & active->reserved;
 }
 
-bool CapturePad(input::Pad& p, bool gameplay) {
+bool CapturePad(input::Pad& p, bool gameplay, uint64_t now_ms) {
     std::lock_guard lock(mu);
     const bool enabled = gameplay && Gameplay();
     const uint16_t previous = held;
@@ -272,13 +289,34 @@ bool CapturePad(input::Pad& p, bool gameplay) {
     if (!enabled) {
         live = {};
         if (active->exclusive) suppressed |= held;
+        else suppressed |= held & active->reserved;
         return false;
     }
+    uint16_t native_taps = 0;
     for (size_t i = 0; i < active->actions.size(); ++i) {
-        const int key = active->actions[i].pad;
+        const auto& action = active->actions[i];
+        const int key = action.pad;
         if (key < 0) continue;
         auto& v = live.pad[i];
-        if (key < 16) {
+        if (action.hold_ms) {
+            auto& h = live.holds[i];
+            const uint16_t bit = 1u << key;
+            if (!p.connected || (suppressed & bit)) {
+                h = {};
+                v = {};
+                continue;
+            }
+            const bool down = held & bit;
+            if (down && !h.deadline) h = {now_ms + action.hold_ms, 0};
+            if (h.deadline && !v.down && now_ms >= h.deadline) live.taps[i] = true;
+            if (!down && h.deadline) {
+                // A connection check can poll first. Keep a short press visible to XInputGetState.
+                if (now_ms < h.deadline) h.tap_until = now_ms + 80;
+                h.deadline = 0;
+            }
+            v.down = down && now_ms >= h.deadline;
+            if (now_ms < h.tap_until) native_taps |= bit;
+        } else if (key < 16) {
             v.down = ((held & ~suppressed) >> key) & 1;
             if (v.down && !(previous & (1u << key))) live.taps[i] = true;
         } else {
@@ -289,7 +327,13 @@ bool CapturePad(input::Pad& p, bool gameplay) {
             v = {k > 0, x * k, y * k};
         }
     }
-    if (!active->exclusive) return false;
+    if (!active->exclusive) {
+        p.buttons = (p.buttons & ~(active->reserved >> 8)) | (native_taps >> 8);
+        for (int i = 0; i < 8; ++i) {
+            if (active->reserved & (1u << i)) p.analog[i] = native_taps & (1u << i) ? 255 : 0;
+        }
+        return false;
+    }
     p.buttons &= 0x30u;  // Start and Back remain available for pause and map.
     std::fill(std::begin(p.analog), std::end(p.analog), 0);
     p.lx = p.ly = p.rx = p.ry = 0;

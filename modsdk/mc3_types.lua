@@ -381,8 +381,10 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 
 ---@class mc3.MoveResult: mc3.Vec3
 ---@field distance number
+---@field airborne boolean
 
----@class mc3.TraceResult: mc3.MoveResult
+---@class mc3.TraceResult: mc3.Vec3
+---@field distance number
 ---@field hit boolean
 ---@field vehicle boolean
 
@@ -397,6 +399,8 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field icon? integer
 ---@field nub? integer
 ---@field drag? boolean
+---@field consume? boolean Suppress only this gamepad button in an overlay.
+---@field hold_ms? integer Overlay: native short press, mod hold (100..5000 ms), immediate touch. Omit consume.
 
 ---@class mc3.ControlState
 ---@field dx number
@@ -432,8 +436,9 @@ function mc3.player.cruise() end
 ---@param pitch number
 ---@param cameraDistance? number
 ---@param strafe? number Rightward speed in m/s
+---@param options? {jump?:boolean,crouch?:boolean,look_back?:boolean}
 ---@return mc3.MoveResult|nil
-function mc3.player.move(speed, yaw, pitch, cameraDistance, strafe) end
+function mc3.player.move(speed, yaw, pitch, cameraDistance, strafe, options) end
 
 ---@param personal? boolean
 ---@return "personal"|"traffic"|"parked"|nil

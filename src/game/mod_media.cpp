@@ -319,7 +319,8 @@ void Render() {
     t[gpu::kTssAddressU] = t[gpu::kTssAddressV] = t[gpu::kTssAddressW] = 3;
     for (auto key : {gpu::kRsVertexBlend, gpu::kRsLighting, gpu::kRsStencilEnable, gpu::kRsSpecularEnable,
                      gpu::kRsFogEnable, gpu::kRsPsTextureModes, gpu::kRsZBias}) s.rs[key] = 0;
-    s.rs[gpu::kRsZEnable] = s.rs[gpu::kRsCullMode] = 1;
+    s.rs[gpu::kRsZEnable] = 1;
+    s.rs[gpu::kRsCullMode] = 0;  // The Vulkan backend enables triangle culling for any nonzero value.
     s.rs[gpu::kRsFillMode] = s.rs[gpu::kRsBackFillMode] = 3;
     s.simple[gpu::kMBlendEnable >> 2] = s.simple[gpu::kMAlphaTestEnable >> 2] = 0;
     s.simple[gpu::kMZWriteEnable >> 2] = 1;

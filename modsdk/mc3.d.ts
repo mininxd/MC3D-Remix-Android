@@ -268,9 +268,11 @@ declare namespace mc3 {
 
   interface MoveResult extends Vec3 {
     distance: number;
+    airborne: boolean;
   }
 
-  interface TraceResult extends MoveResult {
+  interface TraceResult extends Vec3 {
+    distance: number;
     hit: boolean;
     vehicle: boolean;
   }
@@ -287,6 +289,10 @@ declare namespace mc3 {
     icon?: number;
     nub?: number;
     drag?: boolean;
+    /** Suppress just this controller button in an overlay layout. */
+    consume?: boolean;
+    /** Overlay: native short press, mod hold (100..5000 ms), immediate touch. Omit consume. */
+    hold_ms?: number;
   }
   interface ControlState {
     dx: number;
@@ -304,7 +310,8 @@ declare namespace mc3 {
   namespace player {
     /** Claim offline Career Cruise for this tick. Starts on foot. */
     function cruise(): CruiseState | undefined;
-    function move(speed: number, yaw: number, pitch: number, cameraDistance?: number, strafe?: number): MoveResult | undefined;
+    function move(speed: number, yaw: number, pitch: number, cameraDistance?: number, strafe?: number,
+                  options?: {jump?: boolean; crouch?: boolean; look_back?: boolean}): MoveResult | undefined;
     function enter(personal?: boolean): "personal" | "traffic" | "parked" | undefined;
     function exit(): true | undefined;
     function trace(yaw: number, pitch: number, range: number, radius?: number): TraceResult | undefined;

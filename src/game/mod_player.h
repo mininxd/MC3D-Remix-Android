@@ -22,9 +22,11 @@ bool Active();
 bool OnFoot();
 bool HideVehicle(uint32_t car);
 bool Camera(float* matrix);
+uint32_t CameraForView(uint32_t manager, uint32_t view);
 bool OwnsTraffic(uint32_t ambient);
 bool HasHiddenVehicle();
 bool IgnoreCollision(uint32_t inst_a, uint32_t inst_b);
+bool IgnoreProbe(uint32_t exclude, uint32_t candidate);
 void Cancel(const std::string& folder);
 
 }  // namespace game::mods::player

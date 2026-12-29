@@ -3196,8 +3196,8 @@ bool CastStaticWorldRay(X86Context& ctx, uint8_t* base, float ax, float ay, floa
 }
 
 bool CastModWorldRay(X86Context& ctx, uint8_t* base, float ax, float ay, float az,
-                     float bx, float by, float bz, float hit[3], uint32_t exclude) {
-    return CastWorldRay(ctx, base, 0x01u, 0xffffffffu, ax, ay, az, bx, by, bz, hit, nullptr, exclude);
+                     float bx, float by, float bz, float hit[3], uint32_t exclude, float normal[3]) {
+    return CastWorldRay(ctx, base, 0x01u, 0xffffffffu, ax, ay, az, bx, by, bz, hit, normal, exclude);
 }
 
 // Enforce real gravity (9.81 m/s^2), road surface normal alignment, and horizontal building/wall collision
@@ -5684,7 +5684,7 @@ bool ClassifyRemoteOnlineCollisionSide(uint32_t collider_va, uint32_t inst_va, b
 }
 
 bool ShouldSkipOnlineGhostInstPair(uint32_t inst_a, uint32_t inst_b) {
-    if (game::mods::player::IgnoreCollision(inst_a, inst_b)) return true;
+    if (game::mods::player::IgnoreProbe(inst_a, inst_b)) return true;
     if (!inst_a || !inst_b || !game::Opt().online_mode ||
         !g_online_cruise_active.load(std::memory_order_relaxed)) {
         return false;

@@ -66,6 +66,9 @@ struct Session {
     uint32_t car = 0, event = 0, instance = 0, ambient = 0, model = 0;
     bool foot = true, parked_car = false;
     bool wheel_ground = false;
+    bool crouch = false, look_back = false;
+    float lift = 0, vertical_speed = 0, log_delay = 0;
+    unsigned camera_log = 0;
     Vec feet{};
     float yaw = 0, pitch = -.12f, distance = 3.5f, clearance = .35f;
     Matrix34 car_frame{};
@@ -80,6 +83,8 @@ std::atomic<bool> foot{};
 std::mutex input_mu, camera_mu;
 Input latest, controls;
 Matrix34 camera;
+uint32_t camera_va = 0;
+std::atomic<unsigned> camera_passes{};
 bool ticking = false, claimed = false, paused = false, moved = false, transitioned = false;
 bool started = false, tried_start = false, tried_traffic = false, tried_exit = false;
 float dt, turn, tilt;
@@ -109,6 +114,7 @@ bool Status(lua_State* L, const char* reason, bool ready = false) {
 void Release() {
     session = {};
     foot = false;
+    camera_passes = 0;
     hidden = occupied = local_inst = collider_inst = 0;
     for (auto& id : stopped) id = 0;
     claimed = false;
@@ -134,13 +140,17 @@ bool Ground(Vec& p, float above, float below, uint32_t exclude) {
     return true;
 }
 
-bool Ray(Vec from, Vec to, Vec& hit) {
-    float point[3]{};
+bool Ray(Vec from, Vec to, Vec& hit, Vec* normal = nullptr) {
+    float point[3]{}, n[3]{};
     if (!cheats::CastModWorldRay(*tl_guest_ctx, tl_guest_base, from.x, from.y, from.z,
-                                 to.x, to.y, to.z, point, collider_inst.load())) return false;
+                                 to.x, to.y, to.z, point, collider_inst.load(), normal ? n : nullptr)) return false;
     hit = {point[0], point[1], point[2]};
+    if (normal) *normal = {n[0], n[1], n[2]};
     return true;
 }
+
+Vec Feet() { return session.feet + Vec{0, session.lift, 0}; }
+float EyeHeight() { return session.crouch ? .94f : 1.4f; }
 
 void ScanTraffic() {
     traffic.clear();
@@ -237,6 +247,14 @@ bool Start(lua_State* L) {
         if (s.seconds <= 0 || !Find(s.address, s.type)) s = {};
     }
     if (session.foot) {
+        const auto passes = camera_passes.load();
+        if (Opt().verbose_logs && passes != session.camera_log) {
+            session.camera_log = passes;
+            char line[144];
+            std::snprintf(line, sizeof(line), "player.camera: city=%u view=%u feet=(%.2f,%.2f,%.2f)",
+                passes & 1u, (passes >> 1) & 1u, session.feet.x, session.feet.y, session.feet.z);
+            WriteModLog(lua_tostring(L, lua_upvalueindex(2)), logx::Level::Info, line);
+        }
         float dx = 0, dy = 0;
         ConsumeRaceTouchOrbit(dx, dy);
         turn = -dx + tel.race_orbit_rs_x.load() * dt * 2.8f;
@@ -264,7 +282,7 @@ void Coordinates(lua_State* L, Vec p) {
 int State(lua_State* L) {
     if (!Start(L)) return 0;
     lua_createtable(L, 0, 22);
-    Coordinates(L, session.foot ? session.feet : Position(session.car_frame));
+    Coordinates(L, session.foot ? Feet() : Position(session.car_frame));
     Number(L, "yaw", session.yaw);
     Number(L, "pitch", session.pitch);
     Number(L, "dt", dt);
@@ -297,15 +315,63 @@ int State(lua_State* L) {
     return 1;
 }
 
-bool CanWalkTo(Vec from, Vec to) {
+bool CanWalkTo(Vec from, Vec to, Vec& normal) {
     auto blocks = [&](const Matrix34& m) {
-        return InsideVehicle(to, m) && !InsideVehicle(from, m);
+        if (!InsideVehicle(to, m) || InsideVehicle(from, m)) return false;
+        const Vec side{m[0], 0, m[2]}, end{m[6], 0, m[8]};
+        normal = std::abs((from - Position(m)).Dot(side)) >= 1.12f ? side : end;
+        return true;
     };
     if (session.parked_car && blocks(session.car_frame)) return false;
     for (const auto& t : traffic) {
         if (std::abs(t.speed) <= 1.8f && blocks(t.matrix)) return false;
     }
     return true;
+}
+
+bool WalkableGround(Vec& to, Vec delta) {
+    const auto exclude = collider_inst.load();
+    if (Ground(to, .52f, 1.05f, exclude)) return true;
+    // Bridge a missing triangle edge only if both sides have compatible support.
+    const float radius = .16f / delta.Length();
+    for (Vec offset : {delta * radius, Vec{-delta.z, 0, delta.x} * radius}) {
+        Vec a = to + offset, b = to - offset;
+        if (Ground(a, .52f, 1.05f, exclude) && Ground(b, .52f, 1.05f, exclude) &&
+            std::abs(a.y - b.y) <= .38f) {
+            to.y = (a.y + b.y) * .5f;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char* WalkStep(Vec delta, Vec& normal) {
+    const Vec from = session.feet;
+    Vec to = from + delta, hit;
+    if (!CanWalkTo(from, to, normal)) return "vehicle";
+    const Vec chest = Feet() + Vec{0, session.crouch ? .68f : .85f, 0};
+    if (Ray(chest, chest + delta * (1 + .22f / delta.Length()), hit, &normal)) return "wall";
+    if (!WalkableGround(to, delta)) return "ground";
+    if (session.lift > 0) {
+        session.lift = std::max(0.f, Feet().y - to.y);
+        if (session.lift == 0) session.vertical_speed = 0;
+    }
+    session.feet = to;
+    session.wheel_ground = false;
+    return nullptr;
+}
+
+void UpdateJump(bool jump) {
+    auto& s = session;
+    if (jump && s.lift == 0 && !s.crouch) s.vertical_speed = 4.8f;
+    if (s.vertical_speed == 0 && s.lift == 0) return;
+    const float dy = (s.vertical_speed - 6.f * dt) * dt;
+    s.vertical_speed -= 12.f * dt;
+    Vec hit;
+    const Vec head = Feet() + Vec{0, 1.72f, 0};
+    if (dy > 0 && Ray(head, head + Vec{0, dy + .06f, 0}, hit)) s.vertical_speed = 0;
+    else s.lift = std::max(0.f, s.lift + dy);
+    if (s.lift == 0) s.vertical_speed = 0;
 }
 
 int Move(lua_State* L) {
@@ -319,25 +385,55 @@ int Move(lua_State* L) {
     session.yaw = yaw;
     session.pitch = pitch;
     session.distance = distance;
+    auto option = [L](const char* name) {
+        if (!lua_istable(L, 6)) return false;
+        lua_pushstring(L, name);
+        lua_rawget(L, 6);
+        const bool value = lua_toboolean(L, -1);
+        lua_pop(L, 1);
+        return value;
+    };
+    session.crouch = option("crouch") && session.lift == 0;
+    session.look_back = option("look_back");
+    UpdateJump(option("jump"));
     const auto step = (Forward(yaw, 0) * speed + Right(yaw) * strafe) * dt;
     const auto before = session.feet;
-    if (step.Length() > .0001f) {
-        Vec to = before + step, hit;
-        const Vec origin = before + Vec{0,.85f,0};
-        const Vec probe = origin + step * (1 + .26f / step.Length());
-        if (CanWalkTo(before, to) && !Ray(origin, probe, hit) && Ground(to, .45f, .8f, collider_inst.load())) {
-            session.feet = to;
-            session.wheel_ground = false;
+    const float length = step.Length();
+    session.log_delay -= dt;
+    if (length > .0001f) {
+        const int count = int(std::ceil(length / .22f));
+        const Vec delta = step * (1.f / count);
+        const char* blocked = nullptr;
+        for (int i = 0; i < count; ++i) {
+            Vec normal{};
+            const char* reason = WalkStep(delta, normal);
+            if (!reason) continue;
+            blocked = reason;
+            normal.y = 0;
+            const float n2 = normal.Dot(normal);
+            if (n2 < .01f) break;
+            const auto tangent = delta - normal * (delta.Dot(normal) / n2);
+            if (tangent.Length() < .0001f || WalkStep(tangent, normal)) break;
+        }
+        if (Opt().verbose_logs && session.log_delay <= 0) {
+            session.log_delay = 2;
+            char line[220];
+            std::snprintf(line, sizeof(line),
+                "player.move: %s requested=(%.3f,%.3f) moved=%.3f feet=(%.2f,%.2f,%.2f) camera=%u",
+                blocked ? blocked : "clear", step.x, step.z, (session.feet - before).Length(),
+                session.feet.x, session.feet.y, session.feet.z, camera_passes.load());
+            WriteModLog(lua_tostring(L, lua_upvalueindex(2)), logx::Level::Info, line);
         }
     }
-    lua_createtable(L, 0, 4);
-    Coordinates(L, session.feet);
+    lua_createtable(L, 0, 5);
+    Coordinates(L, Feet());
     Number(L, "distance", (session.feet - before).Length());
+    Flag(L, "airborne", session.lift > 0);
     return 1;
 }
 
 int Enter(lua_State* L) {
-    if (!Available(L) || !session.foot || transitioned) return 0;
+    if (!Available(L) || !session.foot || session.lift > 0 || transitioned) return 0;
     const bool personal = lua_toboolean(L, 1);
     if (!personal && tried_traffic) return 0;
     tried_traffic = true;
@@ -372,6 +468,9 @@ int Enter(lua_State* L) {
         }
     }
     session.foot = false;
+    session.crouch = session.look_back = false;
+    session.camera_log = 0;
+    camera_passes = 0;
     session.parked_car = false;
     transitioned = true;
     cheats::PlaceModVehicle(*tl_guest_ctx, tl_guest_base, session.car, session.instance, session.car_frame.data(), true);
@@ -440,7 +539,7 @@ int Trace(lua_State* L) {
     if (casts >= 16 || !std::isfinite(yaw) ||
         !(std::abs(pitch) <= 1.6f && range > 0 && range <= 500 && radius >= 0 && radius <= 3)) return 0;
     ++casts;
-    const Vec start = session.feet + Vec{0,1.4f,0} + Right(yaw) * .2f;
+    const Vec start = Feet() + Vec{0,EyeHeight(),0} + Right(yaw) * .2f;
     const auto dir = Forward(yaw, pitch);
     Vec hit;
     const bool wall = Ray(start, start + dir * range, hit);
@@ -481,15 +580,17 @@ int StopTraffic(lua_State* L) {
 }
 
 void UpdateCamera() {
-    const float yaw = session.yaw, pitch = session.pitch;
+    const float yaw = session.yaw + (session.look_back ? 3.14159265f : 0.f), pitch = session.pitch;
     auto right = Right(yaw), back = Forward(yaw, pitch) * -1;
     const Vec up{-std::sin(yaw)*std::sin(pitch), std::cos(pitch), std::cos(yaw)*std::sin(pitch)};
-    auto pivot = session.feet + Vec{0,1.4f,0} + right * .34f;
+    auto pivot = Feet() + Vec{0,EyeHeight(),0} + right * .34f;
     auto pos = pivot + back * session.distance;
     Vec hit;
     if (Ray(pivot, pos, hit)) pos = pivot + back * std::max(.12f, (hit - pivot).Length() - .15f);
     std::lock_guard lock(camera_mu);
     camera = {right.x,right.y,right.z, up.x,up.y,up.z, back.x,back.y,back.z, pos.x,pos.y,pos.z};
+    if (!camera_va) camera_va = mem::AllocSystem(sizeof(camera));
+    if (camera_va) std::memcpy(kernel::HostPtr(camera_va), camera.data(), sizeof(camera));
 }
 
 }  // namespace
@@ -567,6 +668,11 @@ void EndTick() {
 void Cancel(const std::string& folder) { if (session.owner == folder) Release(); }
 void Clear() {
     Release();
+    {
+        std::lock_guard lock(camera_mu);
+        if (camera_va && mem::Base()) mem::FreeSystem(camera_va);
+        camera_va = 0;
+    }
     last_status.clear();
     last_owner.clear();
     ticking = false;
@@ -588,6 +694,20 @@ bool Camera(float* matrix) {
     std::copy(camera.begin(), camera.end(), matrix);
     return true;
 }
+uint32_t CameraForView(uint32_t manager, uint32_t view) {
+    if (!OnFoot() || g_focus_paused || Opt().online_mode || cheats::IsNativeReplayPlaybackActive()) return 0;
+    const auto& tel = Telemetry();
+    if (tel.in_game_pause || tel.in_city_map || tel.in_save_screen || tel.race_intro || tel.race_countdown ||
+        static_cast<UiContext>(tel.ui_context.load()) != UiContext::Gameplay) return 0;
+    const auto players = Read32(0x00558814);
+    const auto local = players ? Read32(players + 8) : 0;
+    const auto mgr = local ? Read32(local + 0x54) : 0;
+    if ((!manager && !view) || !mgr || safe_mem::Read8(mgr + 0x68) || (manager && manager != mgr) ||
+        (view && view != Read32(mgr + 0x0c))) return 0;
+    std::lock_guard lock(camera_mu);
+    if (camera_va) camera_passes.fetch_or(manager ? 1u : 2u);
+    return camera_va;
+}
 bool OwnsTraffic(uint32_t ambient) {
     if (!ambient || !local_inst.load()) return false;
     if (occupied.load() == ambient) return true;
@@ -595,6 +715,11 @@ bool OwnsTraffic(uint32_t ambient) {
     return false;
 }
 bool HasHiddenVehicle() { return hidden.load() != 0; }
+bool IgnoreProbe(uint32_t exclude, uint32_t candidate) {
+    // A probe's exclude instance is its source, not a body colliding with every candidate.
+    if (!OnFoot()) return IgnoreCollision(exclude, candidate);
+    return HasHiddenVehicle() && candidate && (candidate == local_inst.load() || candidate == collider_inst.load());
+}
 bool IgnoreCollision(uint32_t a, uint32_t b) {
     if (!a || !b || !HasHiddenVehicle()) return false;
     const auto local = local_inst.load(), other = collider_inst.load();

@@ -15,6 +15,12 @@ pending = {'00271E20', '0026BD10', '00272010'}
 seen = set()
 with open(sys.argv[1], 'w') as out:
     print('#include "x86_recomp_shared.h"', file=out)
+    # Use the real city camera getter and camView submission, through the runtime hooks.
+    for unit, addr in [(41, '002C4230'), (17, '00138750')]:
+        camera = Path(f'generated/game/x86_recomp.{unit}.cpp').read_text()
+        start = camera.index('X86_FUNC(__imp__sub_' + addr + ')')
+        end = camera.index('X86_WEAK_FUNC(sub_' + addr, start)
+        print(camera[start:camera.index('\n', end)], file=out)
     while pending:
         addr = pending.pop()
         seen.add(addr)
@@ -28,6 +34,6 @@ PYTHON
 "${CXX:-c++}" -std=c++20 -O1 -DMC3DR_MOD_HOST_TEST -ffunction-sections -fdata-sections \
     -Inative/compat -I"$sdk/harness/compat" -Inative -Isrc -I"$sdk/runtime" -Igenerated/game \
     -include native/compat/crt.h $(pkg-config --cflags lua5.4) modsdk/tests/sdk_preview.cpp "$out/guest.cpp" \
-    src/game/mod_{log,cars,scale,sdk,world,radio,media,player,vehicle,controls,lua,lua_car,lua_ui,lua_memory,lua_radio}.cpp \
+    src/game/race_orbit_cam.cpp src/game/mod_{log,cars,scale,sdk,world,radio,media,player,vehicle,controls,lua,lua_car,lua_ui,lua_memory,lua_radio}.cpp \
     -Wl,--gc-sections -pthread $(pkg-config --libs lua5.4) -o "$out/sdk_preview"
 timeout 120 "$out/sdk_preview" "$@"
