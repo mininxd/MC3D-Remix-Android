@@ -331,7 +331,7 @@ declare namespace mc3 {
     function cruise(options?: CruiseOptions): CruiseState | undefined;
     function move(speed: number, yaw: number, pitch: number, cameraDistance?: number, strafe?: number,
                   options?: {jump?: boolean; crouch?: boolean; look_back?: boolean;
-                            jump_speed?: number; gravity?: number}): MoveResult | undefined;
+                            jump_speed?: number; gravity?: number; heading?: number}): MoveResult | undefined;
     /** Start or refresh an entry approach. Pass the token to keep tracking it. */
     function entry_target(token?: number): EntryTarget | undefined;
     /** Enter the targeted vehicle when ready, or use the legacy boolean personal/nearest selector. */

@@ -37,7 +37,6 @@ thread_local int tl_fs_bypass_depth  = 0;
 thread_local int tl_ui_ortho_depth   = 0;
 thread_local int tl_minimap_vp_depth = 0;
 thread_local int tl_minimap_clear_depth = 0;
-thread_local int tl_city_map_draw_depth = 0;
 thread_local int tl_ref_par_depth    = 0;
 
 struct LocalAspectState {
@@ -753,11 +752,8 @@ ScopedSpeedoAspect::~ScopedSpeedoAspect() {
     tl_local_aspect.sx = prev_sx_;
 }
 
-ScopedCityMapDraw::ScopedCityMapDraw() { ++tl_city_map_draw_depth; }
-ScopedCityMapDraw::~ScopedCityMapDraw() { --tl_city_map_draw_depth; }
-
 bool ShouldSkipWorldForCityMap() {
-    return game::Telemetry().in_city_map.load(std::memory_order_relaxed) && tl_city_map_draw_depth <= 0;
+    return game::Telemetry().in_city_map.load(std::memory_order_relaxed) && !ScopedCityMapDraw::Active();
 }
 
 bool IsUiOrtho() {

@@ -452,7 +452,7 @@ function mc3.player.cruise(options) end
 ---@param pitch number
 ---@param cameraDistance? number
 ---@param strafe? number Rightward speed in m/s
----@param options? {jump?:boolean,crouch?:boolean,look_back?:boolean,jump_speed?:number,gravity?:number}
+---@param options? {jump?:boolean,crouch?:boolean,look_back?:boolean,jump_speed?:number,gravity?:number,heading?:number}
 ---@return mc3.MoveResult|nil
 function mc3.player.move(speed, yaw, pitch, cameraDistance, strafe, options) end
 

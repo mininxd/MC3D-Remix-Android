@@ -100,10 +100,13 @@ private:
 
 class ScopedCityMapDraw {
 public:
-    ScopedCityMapDraw();
-    ~ScopedCityMapDraw();
+    ScopedCityMapDraw() { ++depth_; }
+    ~ScopedCityMapDraw() { --depth_; }
+    static bool Active() { return depth_ != 0; }
     ScopedCityMapDraw(const ScopedCityMapDraw&) = delete;
     ScopedCityMapDraw& operator=(const ScopedCityMapDraw&) = delete;
+private:
+    static inline thread_local unsigned depth_ = 0;
 };
 
 // True when Fullscreen City Map is active and current call is NOT inside map drawing.

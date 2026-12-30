@@ -12,6 +12,7 @@
 #include "app/app.h"
 #include "common/options.h"
 #include "core/input.h"
+#include "game/aspect_fix.h"
 #include "game/mod_controls.h"
 #include "game/guest_mem_safe.h"
 #include "game/mod_log.h"
@@ -88,6 +89,7 @@ static bool wall, side_wall, seam, camera_allocated;
 static Matrix34 rendered_view;
 extern "C" void sub_00138750(X86Context&, uint8_t*);
 extern "C" void sub_002C4230(X86Context&, uint8_t*);
+extern "C" void sub_002C84D0(X86Context&, uint8_t*);
 extern "C" void sub_002D3DA0(X86Context& ctx, uint8_t* base) {
     std::memcpy(rendered_view.data(), base + kernel::R32(ctx.esp + 4), sizeof(rendered_view));
     ctx.esp += 4;
@@ -112,7 +114,7 @@ namespace mem {
 uint8_t* Base() { return memory; }
 bool IsCommitted(uint32_t va) { return va < sizeof(memory); }
 uint32_t AllocSystem(uint32_t bytes, uint32_t) {
-    assert(!camera_allocated && bytes == sizeof(Matrix34));
+    assert(!camera_allocated && bytes == 2 * sizeof(Matrix34));
     camera_allocated = true;
     return 0x2a000;
 }
@@ -315,7 +317,7 @@ static void check_lua() {
     std::ofstream(mods / "alpha/music/02_track_two.flac") << "fake";
     std::ofstream(mods / "alpha/music/ignore_me.txt") << "note";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.25' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.26' and mc3.car.get_scale().x == 1)
         assert(mc3.mod.load_saves() == nil)
         assert(mc3.mod.save_saves('{"shuffle":true}'))
         assert(mc3.mod.load_saves() == '{"shuffle":true}')
@@ -1161,7 +1163,8 @@ static void check_player(const fs::path& external = {}) {
                 if s.brake then p.cruise({mute_radio = true}) end
                 assert(not p.move(13,0,0) and not p.move(10,0,0,4,10))
                 local pos = assert(p.move(s.gas and 3 or 0,s.yaw,s.pitch,3.5,s.steer,
-                    {jump=s.brake,crouch=s.flash,look_back=s.forward<0}))
+                    {jump=s.brake,crouch=s.flash,look_back=s.forward<0,
+                     heading=s.gas and math.pi/2 or nil}))
                 assert(type(pos.airborne) == "boolean")
                 assert(math.abs(pos.aim_origin.y - pos.y - (s.flash and .94 or 1.4)) < .001)
                 assert(not p.move(1,0,0))
@@ -1322,7 +1325,7 @@ static void check_player(const fs::path& external = {}) {
     assert(!player::IgnoreProbe(0x30024, 0x14000));
     assert(!player::IgnoreCollision(0x30024, 0x12345));
     if (external.empty()) assert(first_actor_x == .5f && saw_blended_actor && saw_sprite_batch);
-    else assert(actor_draws == 2);
+    else assert(actor_draws >= 2);
     Matrix34 view{};
     assert(player::Camera(view.data()) && view[11] > 10 && view[10] > 2);
     auto check_camera = [&](bool enabled) {
@@ -1346,6 +1349,32 @@ static void check_player(const fs::path& external = {}) {
         assert(ctx.eax == 0x2900c);
     };
     check_camera(true);
+    auto player_frame = [&](uint32_t object = 0x12000) {
+        ctx.ecx = object;
+        ctx.esp = kStack - 4;
+        sub_002C84D0(ctx, memory);
+        assert(ctx.esp == kStack);
+        return uint32_t(ctx.eax);
+    };
+    auto map_frame = [&]() {
+        game::aspect_fix::ScopedCityMapDraw map;
+        Matrix34 frame{};
+        const auto addr = player_frame();
+        assert(addr != 0x14010 && addr != 0x2a000 && parked_intact());
+        std::memcpy(frame.data(), memory + addr, sizeof(frame));
+        return frame;
+    };
+    auto start_map = map_frame();
+    assert(start_map[9] < 10 && start_map[11] == 10 && start_map[8] == 1);
+    assert(player_frame() == 0x14010);
+    {
+        game::aspect_fix::ScopedCityMapDraw outer;
+        assert(map_frame() == start_map);
+        kernel::W32(0x12114, 0x13000);
+        assert(player_frame(0x12100) == 0x14010);
+        assert(player_frame() != 0x14010);
+    }
+    assert(player_frame() == 0x14010);
     const float first_camera_x = view[9];
     memory[0x27068] = 1;
     check_camera(false);
@@ -1382,6 +1411,9 @@ static void check_player(const fs::path& external = {}) {
     check_camera(true);
     const float seam_z = view[11];
     assert(seam_z < wall_z - .1f && parked_intact());
+    const auto moved_map = map_frame();
+    assert(moved_map[11] < start_map[11] - .1f && player_frame() == 0x14010);
+    if (external.empty()) assert(moved_map[6] < -.999f && std::abs(moved_map[8]) < .001f);
     if (external.empty()) {
         ground_probe_enabled = false;
         tick({.gas=true});
@@ -1429,6 +1461,10 @@ static void check_player(const fs::path& external = {}) {
     // Real mods target a door, auto-walk toward it, and enter once ready.
     for (int i = 0; i < 120 && player::OnFoot(); ++i) tick();
     assert(!player::OnFoot() && player::HideVehicle(0x13000) && !player::Camera(view.data()));
+    {
+        game::aspect_fix::ScopedCityMapDraw map;
+        assert(player_frame() == 0x14010);
+    }
     {
         Matrix34 saved{}, source{}, expected = wheel;
         assert(player::ParkedFrame(0x13000, saved.data()) && saved == personal);

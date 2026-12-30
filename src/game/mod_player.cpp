@@ -16,6 +16,8 @@ extern "C" {
 
 #include "common/online_client.h"
 #include "common/options.h"
+#include "cpu/x86_context.h"
+#include "game/aspect_fix.h"
 #include "game/cheats_hook.h"
 #include "game/guest_mem_safe.h"
 #include "game/mod_cars.h"
@@ -78,7 +80,7 @@ struct Session {
     bool tracking_speed = false;
     unsigned camera_log = 0;
     Vec feet{};
-    float yaw = 0, pitch = -.12f, distance = 3.5f;
+    float yaw = 0, pitch = -.12f, distance = 3.5f, heading = 0;
     Matrix34 car_frame{}, personal_frame{};
     Entry target{};
     int vehicle_class = -1;
@@ -487,6 +489,7 @@ int Move(lua_State* L) {
         lua_pop(L, 1);
         return n >= lo && n <= hi ? n : fallback;
     };
+    session.heading = scalar("heading", yaw, -6.283186f, 6.283186f);
     UpdateJump(option("jump"), scalar("jump_speed", 4.8f, 1, 9), scalar("gravity", 12, 6, 30));
     const auto step = (Forward(yaw, 0) * speed + Right(yaw) * strafe) * dt;
     const auto before = session.feet;
@@ -892,8 +895,14 @@ void UpdateCamera() {
     if (Ray(pivot, pos, hit)) pos = pivot + back * std::max(.12f, (hit - pivot).Length() - .15f);
     std::lock_guard lock(camera_mu);
     camera = {right.x,right.y,right.z, up.x,up.y,up.z, back.x,back.y,back.z, pos.x,pos.y,pos.z};
-    if (!camera_va) camera_va = mem::AllocSystem(sizeof(camera));
-    if (camera_va) std::memcpy(kernel::HostPtr(camera_va), camera.data(), sizeof(camera));
+    // Map and camera getters return guest pointers which can both be live in one frame.
+    if (!camera_va) camera_va = mem::AllocSystem(2 * sizeof(Matrix34));
+    if (camera_va) {
+        const auto feet = Feet();
+        const auto map = Scale3{}.World(-(moved ? session.heading : session.yaw), feet.x, feet.y, feet.z);
+        std::memcpy(kernel::HostPtr(camera_va), camera.data(), sizeof(camera));
+        std::memcpy(kernel::HostPtr(camera_va + sizeof(Matrix34)), map.data(), sizeof(map));
+    }
 }
 
 }  // namespace
@@ -998,6 +1007,14 @@ void Capture(Input input) {
 bool Active() { return local_inst.load() != 0; }
 bool OnFoot() { return foot.load(); }
 bool RadioMuted() { return mute_radio.load(std::memory_order_relaxed); }
+uint32_t MapFrame(uint32_t player, uint32_t original) {
+    if (!OnFoot() || Opt().online_mode || cheats::IsNativeReplayPlaybackActive()) return original;
+    const auto mgr = Read32(0x00558814);
+    if (!player || !mgr || player != Read32(mgr + 8) || original != local_inst.load() + 0x10)
+        return original;
+    std::lock_guard lock(camera_mu);
+    return camera_va ? camera_va + sizeof(Matrix34) : original;
+}
 bool HideVehicle(uint32_t car) { return car && car == hidden.load(); }
 bool ParkedFrame(uint32_t car, float* matrix) {
     std::lock_guard lock(parking_mu);
@@ -1047,3 +1064,13 @@ bool IgnoreCollision(uint32_t a, uint32_t b) {
 }
 
 }  // namespace game::mods::player
+
+// hudMapLocal::ComputeTransform (0xB9310) and the local/global player
+// markers ask for the same frame. Physics must still see the parked car.
+extern "C" void __imp__sub_002C84D0(X86Context& ctx, uint8_t* base);
+extern "C" void sub_002C84D0(X86Context& ctx, uint8_t* base) {
+    const auto player = ctx.ecx;
+    __imp__sub_002C84D0(ctx, base);
+    if (game::aspect_fix::ScopedCityMapDraw::Active())
+        ctx.eax = game::mods::player::MapFrame(player, ctx.eax);
+}

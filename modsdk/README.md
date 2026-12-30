@@ -192,7 +192,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.25"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.26"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -446,6 +446,7 @@ The returned table contains `started` (first tick), `on_foot`, `traffic` (drivin
 | Call | Behavior |
 | --- | --- |
 | `mc3.player.move(speed, yaw, pitch, cameraDistance?, strafe?, options?)` | Move once per tick. Forward and rightward speed are signed m/s (combined limit 12). `strafe` requires 0.1.20. Pitch is ±1.4 radians, camera distance is 1 to 12 m (default 3.5). Returns `{x,y,z,distance,airborne,aim_origin}` or `nil`. Zero yaw faces -Z and positive yaw turns toward +X. |
+| `move` option `heading` | SDK 0.1.26. On foot, the radar and city map use the player's position. Set `heading` to the actor's facing in radians (±2π) when the camera turns independently. Defaults to `yaw`. Driving restores the native vehicle marker. |
 | `mc3.player.entry_target(token?)` | Start or refresh an entry approach to the nearest accessible vehicle within 3.7 m. Returns `{token,kind,side,x,y,z,yaw,distance,ready}` or `nil`. `kind` is `"personal"` or `"traffic"`; `side` is `-1` for the left door and `+1` for the right door. Pass the token back to refresh it. Targets expire after 4 seconds, if the vehicle moves away, or if the approach is blocked. |
 | `mc3.player.enter(token?)` | Enter the targeted vehicle once `entry_target` reports `ready` and the target has aged at least 0.12 s. Returns `"personal"`, `"traffic"` or `nil`. The legacy boolean form `enter(true)` selects only the personal car and `enter(false)` selects the nearest accessible vehicle. Entering a traffic vehicle keeps its appearance and uses the player's driving physics; the personal car stays visible at its parked transform. |
 | `mc3.player.exit()` | Return to a clear spot beside or behind the car. Returns `true` on success, `nil` otherwise. One vehicle transition per tick. |
