@@ -284,8 +284,10 @@ declare namespace mc3 {
     mute_radio?: boolean;
   }
 
-  interface EntryTarget extends Vec3 {
-    token: number;
+  interface EntryPreview extends Vec3 {
+    vehicle_x: number;
+    vehicle_z: number;
+    bike: boolean;
     id?: number;
     kind: "personal" | "traffic";
     /** -1 for the left door, +1 for the right door. */
@@ -294,6 +296,17 @@ declare namespace mc3 {
     vehicle_yaw: number;
     distance: number;
     ready: boolean;
+  }
+
+  interface EntryTarget extends EntryPreview {
+    token: number;
+  }
+
+  interface ExitLanding extends Vec3 {
+    /** Signed offsets from the vehicle center in meters. */
+    side: number;
+    forward: number;
+    yaw: number;
   }
 
   interface MoveResult extends Vec3 {
@@ -316,6 +329,12 @@ declare namespace mc3 {
     speed: number;
     vx: number;
     vz: number;
+  }
+
+  interface Pedestrian extends NearbyActor {
+    held: boolean;
+    /** ID zero identifies the personal car. */
+    vehicle_hit?: { id: number; vx: number; vz: number; speed: number };
   }
 
   interface TrafficCar extends NearbyActor {
@@ -344,6 +363,8 @@ declare namespace mc3 {
     icon?: number;
     nub?: number;
     drag?: boolean;
+    gesture?: boolean;
+    continuous?: boolean;
     /** Suppress just this controller button in an overlay layout. */
     consume?: boolean;
     /** Overlay: native short press, mod hold (100..5000 ms), immediate touch. Omit consume. */
@@ -352,7 +373,8 @@ declare namespace mc3 {
   interface ControlState {
     dx: number;
     dy: number;
-    [action: string]: boolean | number | { x: number; y: number };
+    [action: string]: boolean | number | { x: number; y: number }
+      | { down: boolean; pressed: boolean; dx: number; dy: number };
   }
   namespace controls {
     /** Load a 128x128 RGBA8 icon relative to the mod directory. */
@@ -360,6 +382,8 @@ declare namespace mc3 {
     function define(layout: { exclusive?: boolean; actions: ControlAction[] }): number | undefined;
     /** Claim the layout for this tick, or release it with no argument. */
     function use(layout?: number): ControlState | undefined;
+    /** Override a touch button for this tick. Angle is clockwise in radians from up. */
+    function indicate(action: string, icon: number, arrow?: number, angle?: number): true | undefined;
   }
 
   namespace player {
@@ -367,10 +391,13 @@ declare namespace mc3 {
     function cruise(options?: CruiseOptions): CruiseState | undefined;
     /** Nearest first; radius in meters. IDs are valid only while tracked. */
     function traffic(radius?: number, limit?: number): TrafficCar[] | undefined;
-    function pedestrians(radius?: number, limit?: number): NearbyActor[] | undefined;
+    function pedestrians(radius?: number, limit?: number): Pedestrian[] | undefined;
     function hold_traffic(id: number, seconds: number): true | undefined;
+    function hold_pedestrian(id: number, seconds: number): true | undefined;
+    /** ID zero is the personal vehicle. Dimensions are half-extents in meters. */
+    function vehicle_bounds(id: number, width: number, length: number, bike?: boolean): true | undefined;
     function replace_actor(id: number, model: number, frame?: number, yaw?: number, offsetY?: number,
-                           alignGround?: boolean): boolean | undefined;
+                           alignGround?: boolean, smoothingSeconds?: number): boolean | undefined;
     /** Renew each tick. ID zero selects the vehicle being driven. */
     function engine_sound(id: number, sample: number, gain?: number, rate?: number, pan?: number,
                           one_shot?: boolean): boolean | undefined;
@@ -379,11 +406,13 @@ declare namespace mc3 {
     function move(speed: number, yaw: number, pitch: number, cameraDistance?: number, strafe?: number,
                   options?: {jump?: boolean; crouch?: boolean; look_back?: boolean;
                             jump_speed?: number; gravity?: number; heading?: number; zoom?: number}): MoveResult | undefined;
+    /** Inspect the nearest eligible vehicle once per tick without changing the approach. */
+    function entry_preview(): EntryPreview | undefined;
     /** Start or refresh an entry approach. Pass the token to keep tracking it. */
     function entry_target(token?: number, lateral?: number, forward?: number): EntryTarget | undefined;
     /** Enter the targeted vehicle when ready, or use the legacy boolean personal/nearest selector. */
     function enter(token?: number | boolean): "personal" | "traffic" | undefined;
-    function exit(): true | undefined;
+    function exit(): LuaMultiReturn<[true, ExitLanding] | [undefined, undefined]>;
     function handling(top: number, accel: number, brake: number, drag: number, grip: number,
                       loss: number): true | undefined;
     /** On-foot ground height. Shares the trace budget. Total vertical span up to 30 m. */

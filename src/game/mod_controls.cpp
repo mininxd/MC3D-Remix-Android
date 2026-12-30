@@ -34,6 +34,7 @@ constexpr size_t kIconBytes = kIconSize * kIconSize * 4;
 // Profiles are immutable after registration. Lua publishes one at the end of a tick.
 std::vector<Profile> profiles;
 Profile requested, active;
+std::array<Indicator,kMaxActions> pending_icons{}, active_icons{};
 bool ticking = false, eligible = false;
 std::mutex mu;
 std::vector<std::string> icon_owners;
@@ -190,6 +191,25 @@ int Define(lua_State* L) {
     return 1;
 }
 
+int Indicate(lua_State* L) {
+    if (!ticking || !requested || requested->owner != lua_tostring(L,lua_upvalueindex(2))) return 0;
+    const std::string_view name = luaL_checkstring(L,1);
+    const auto icon = luaL_checkinteger(L,2), arrow = luaL_optinteger(L,3,0);
+    const float angle = luaL_optnumber(L,4,0);
+    auto owned = [](lua_Integer id) {
+        return id > 0 && size_t(id) <= icon_owners.size() && icon_owners[id-1] == requested->dir;
+    };
+    if (!owned(icon) || (arrow && !owned(arrow)) || !std::isfinite(angle)) return 0;
+    for (size_t i=0; i<requested->actions.size(); ++i) {
+        const auto& a = requested->actions[i];
+        if (a.id != name || !a.radius || a.stick) continue;
+        pending_icons[i] = {int(icon)-1,int(arrow)-1,angle};
+        lua_pushboolean(L,true);
+        return 1;
+    }
+    return 0;
+}
+
 int Use(lua_State* L) {
     if (!ticking || !eligible) return 0;
     const char* owner = lua_tostring(L, lua_upvalueindex(2));
@@ -200,6 +220,7 @@ int Use(lua_State* L) {
     }
     const auto n = lua_tointeger(L, 1);
     if (n < 1 || size_t(n) > profiles.size() || profiles[n-1]->owner != owner) return 0;
+    if (requested != profiles[n-1]) pending_icons = {};
     requested = profiles[n-1];
     const bool current = requested == active;
     lua_createtable(L, 0, int(requested->actions.size()) + 2);
@@ -231,7 +252,7 @@ int Use(lua_State* L) {
 
 void Register(lua_State* L, const std::string& folder, const std::string& dir) {
     static const luaL_Reg functions[] = {
-        {"icon", Icon}, {"define", Define}, {"use", Use}, {nullptr, nullptr}
+        {"icon", Icon}, {"define", Define}, {"use", Use}, {"indicate",Indicate}, {nullptr, nullptr}
     };
     lua_newtable(L);
     lua_pushlstring(L, dir.data(), dir.size());
@@ -262,6 +283,7 @@ void EndTick() {
     }
     std::lock_guard lock(mu);
     SetProfile(requested);
+    active_icons = pending_icons;
 }
 
 void Cancel(const std::string& folder) {
@@ -341,8 +363,9 @@ bool CapturePad(input::Pad& p, bool gameplay, uint64_t now_ms) {
             float x = (key == 16 ? p.lx : p.rx) / 32767.f;
             float y = (key == 16 ? p.ly : p.ry) / 32767.f;
             float m = std::hypot(x, y);
-            constexpr float kDeadzone = 0.08f;
-            float k = m > kDeadzone ? std::min(1.f, (m - kDeadzone) / (1.f - kDeadzone)) / m : 0;
+            // Match the driving camera's radial threshold on the right stick.
+            const float deadzone = key == 16 ? .08f : .14f;
+            float k = m > deadzone ? std::min(1.f, (m - deadzone) / (1.f - deadzone)) / m : 0;
             v = {k > 0, x * k, y * k};
         }
     }
@@ -402,6 +425,11 @@ void Drag(const Profile& p, float dx, float dy, int action) {
     }
     live.dx += dx;
     live.dy += dy;
+}
+
+Indicator GetIndicator(const Profile& p, size_t i) {
+    std::lock_guard lock(mu);
+    return p && p == active && i < p->actions.size() ? active_icons[i] : Indicator{};
 }
 
 Value Feedback(const Profile& p, size_t i) {

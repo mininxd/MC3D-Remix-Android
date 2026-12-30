@@ -8,6 +8,7 @@
 #include "cpu/x86_ops.h"
 #include "game/cheats_hook.h"
 #include "game/mod_cars.h"
+#include "game/mod_media.h"
 #include "game/mod_player.h"
 #include "game/guest_mem_safe.h"
 #include "game/touch_context.h"
@@ -137,6 +138,10 @@ Scale3 GetScale() {
 
 void DrawCarModel(X86Context& ctx, uint8_t* base) {
     const uint32_t car = ctx.ecx >= 4 ? safe_mem::Read32(ctx.ecx - 4) : 0;
+    if (!current_draw && player::Active() && media::Replaced(car)) {
+        ctx.esp += 8;
+        return;
+    }
     const bool hidden = !current_draw && player::HasHiddenVehicle() && player::HideVehicle(car);
     Matrix34 parked;
     if (hidden && !player::ParkedFrame(car, parked.data())) {

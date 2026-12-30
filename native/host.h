@@ -135,6 +135,7 @@ struct Quad {
     float border_px;
     float br, bg, bb, ba;
     uint32_t mode;
+    float rotation = 0;
 };
 // main thread, every input event; true when the touch controls took it
 bool OnEvent(const SDL_Event& e);

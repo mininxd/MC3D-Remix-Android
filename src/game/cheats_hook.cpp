@@ -1,5 +1,6 @@
 #include "game/cheats_hook.h"
 #include "game/touch_context.h"
+#include "game/train_audio.h"
 
 #include "app/app.h"
 #include "common/aspect.h"
@@ -83,8 +84,11 @@ X86_EXTERN_FUNC(__imp__sub_000197C0);
 X86_EXTERN_FUNC(__imp__sub_0001EDB0);
 X86_EXTERN_FUNC(__imp__sub_0001F400);
 X86_EXTERN_FUNC(__imp__sub_0006CC90);
+X86_EXTERN_FUNC(__imp__sub_0007B5A0);
+X86_EXTERN_FUNC(sub_00219120);
 X86_EXTERN_FUNC(__imp__sub_00080C10);
 X86_EXTERN_FUNC(__imp__sub_00080D10);
+X86_EXTERN_FUNC(__imp__sub_002257B0);
 X86_EXTERN_FUNC(__imp__sub_00073FF0);
 X86_EXTERN_FUNC(__imp__sub_00223ED0);
 X86_EXTERN_FUNC(__imp__sub_0012AB00);
@@ -6683,10 +6687,23 @@ X86_FUNC(sub_001C20E0) {
     __imp__sub_001C20E0(ctx, base);
 }
 
+static game::train_audio::Passes train_passes;
+
+X86_FUNC(sub_0007B5A0) {
+    train_passes.Segment(ctx.ecx, [&] { __imp__sub_0007B5A0(ctx, base); }, [&](uint32_t sound) {
+        const auto saved = ctx;
+        ctx.ecx = sound;
+        X86_PUSH32(0u);
+        sub_00219120(ctx, base);
+        ctx = saved;
+    });
+}
+
 // mcCityManager::Shutdown (__cdecl void sub_001C11C0() [ret 0]):
 // Runs BEFORE mcRacerManager::Shutdown (00029712 vs 00029731) and destroys mcEventData (ev).
 // Restore original [ev + 0x2C] & [ev + 0x658] pointers and free our temporary guest allocations first!
 X86_FUNC(sub_001C11C0) {
+    train_passes.horns.clear();
     game::cheats::ClearRemoteCarBindings();
     game::cheats::CleanupOnlineCruiseRacerPatch(ctx, base);
     __imp__sub_001C11C0(ctx, base);
@@ -6759,6 +6776,14 @@ X86_FUNC(sub_00080D10) {
         return;
     }
     __imp__sub_00080D10(ctx, base);
+}
+
+X86_FUNC(sub_002257B0) {
+    if (game::mods::player::HeldPedestrian(ctx.ecx)) {
+        ctx.esp += 0x18u;
+        return;
+    }
+    __imp__sub_002257B0(ctx, base);
 }
 
 // Both visibility callbacks receive a drawable subobject and one pass argument.

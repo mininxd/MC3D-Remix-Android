@@ -7877,10 +7877,22 @@ void VulkanBackend::PrepareUi(float w, float h) {
         const float ny0 = 1.0f - q.y0 * inv_h;
         const float ny1 = 1.0f - q.y1 * inv_h;
         float x00 = 0, y00 = 0, x10 = 0, y10 = 0, x01 = 0, y01 = 0, x11 = 0, y11 = 0;
-        RotateNdc(swap_rot_mode_, nx0, ny0, x00, y00);
-        RotateNdc(swap_rot_mode_, nx1, ny0, x10, y10);
-        RotateNdc(swap_rot_mode_, nx0, ny1, x01, y01);
-        RotateNdc(swap_rot_mode_, nx1, ny1, x11, y11);
+        if (q.rotation == 0) {
+            RotateNdc(swap_rot_mode_, nx0, ny0, x00, y00);
+            RotateNdc(swap_rot_mode_, nx1, ny0, x10, y10);
+            RotateNdc(swap_rot_mode_, nx0, ny1, x01, y01);
+            RotateNdc(swap_rot_mode_, nx1, ny1, x11, y11);
+        } else {
+            const float c = std::cos(q.rotation), s = std::sin(q.rotation);
+            auto corner = [&](float x, float y, float& ox, float& oy) {
+                RotateNdc(swap_rot_mode_, (nx0+nx1)*.5f + (c*x-s*y)*inv_w*.5f,
+                          (ny0+ny1)*.5f - (s*x+c*y)*inv_h*.5f, ox,oy);
+            };
+            corner(-qw,-qh,x00,y00);
+            corner(qw,-qh,x10,y10);
+            corner(-qw,qh,x01,y01);
+            corner(qw,qh,x11,y11);
+        }
         const bool is_sdf = (q.mode != 0u);
 
         if (!is_sdf) {

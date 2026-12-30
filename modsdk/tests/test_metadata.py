@@ -1,5 +1,6 @@
 import json
 import pathlib
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,29 @@ from validate_mod import validate_mod_dir
 
 
 class ModIdTests(unittest.TestCase):
+    def test_cruise_actor_and_control_assets(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            (root / "metadata.json").write_text(json.dumps({
+                "mod_id": "cruise", "mod_name": "Cruise", "author": "Test",
+                "description": "Cruise assets", "version": "1.0.0",
+            }))
+            icon, sound, model = root / "arrow.rgba", root / "line.pcm", root / "rider.m3a"
+            icon.write_bytes(bytes(65536))
+            sound.write_bytes(bytes(960000))
+            for magic, stride in [(b"M3A1", 8), (b"M3A2", 12)]:
+                data = struct.pack("<4s4I3H", magic, 3, 3, 1, 1, 0, 1, 2) + bytes(3 * (stride + 6) + 4)
+                model.write_bytes(data)
+                self.assertEqual(validate_mod_dir(root)[0], [])
+                for bad in (data[:10], data[:-1], data[:20] + b"\x03" + data[21:],
+                            data[:26] + struct.pack("<f", float("nan")) + data[30:]):
+                    model.write_bytes(bad)
+                    self.assertIn(model.name, validate_mod_dir(root)[0][0])
+            model.unlink()
+            sound.write_bytes(b"\0")
+            icon.write_bytes(bytes(65535))
+            self.assertEqual(len(validate_mod_dir(root)[0]), 2)
+
     def test_validator_rejects_rider_animation_out_of_range(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             mod_dir = pathlib.Path(temp_dir)

@@ -7,6 +7,7 @@ import math
 import pathlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -302,6 +303,28 @@ def validate_vehicle_scripts(mod_dir: pathlib.Path, scripts: list[pathlib.Path])
     return errors, warnings
 
 
+def validate_actor(path: pathlib.Path) -> str | None:
+    with path.open("rb") as stream:
+        header = stream.read(20)
+        if len(header) < 20:
+            return "truncated actor header"
+        magic, n, count, frames, side = struct.unpack("<4s4I", header)
+        if magic not in (b"M3A1", b"M3A2"):
+            return "expected M3A1 or M3A2"
+        if not (0 < n <= 65535 and 0 < count <= 196608 and count % 3 == 0
+                and 0 < frames <= 1024 and 0 < side <= 1024 and side & (side - 1) == 0):
+            return "invalid vertex, index, frame or texture dimensions"
+        stride = 12 if magic == b"M3A2" else 8
+        size = 20 + 2 * count + n * (stride + 6 * frames) + 4 * side * side
+        if size != path.stat().st_size or size > 112 << 20:
+            return "invalid actor byte length"
+        if any(i >= n for i, in struct.iter_unpack("<H", stream.read(2 * count))):
+            return "actor index outside vertex array"
+        if any(not abs(x) <= 1024 for x, in struct.iter_unpack("<f", stream.read(8 * n))):
+            return "invalid actor texture coordinates"
+    return None
+
+
 def validate_mod_dir(mod_dir: pathlib.Path) -> tuple[list[str], list[str], dict]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -390,6 +413,16 @@ def validate_mod_dir(mod_dir: pathlib.Path) -> tuple[list[str], list[str], dict]
             errors.append(f"Unsafe path in mod folder: {rel}")
         elif p.is_file() and p.suffix.lower() == ".lua":
             scripts.append(p)
+        elif p.is_file() and p.suffix == ".m3a":
+            problem = validate_actor(p)
+            if problem:
+                errors.append(f"{rel}: {problem}")
+        elif p.is_file() and p.suffix == ".pcm":
+            size = p.stat().st_size
+            if not 0 < size <= 960000 or size % 2:
+                errors.append(f"{rel}: expected 1..480000 signed 16-bit samples")
+        elif p.is_file() and p.suffix == ".rgba" and p.stat().st_size != 65536:
+            errors.append(f"{rel}: expected a 128x128 RGBA8 control icon")
         elif p.is_file() and p.suffix.lower() == ".mesh":
             head = p.read_bytes()[:32].decode("ascii", errors="ignore")
             if not head.startswith("version:"):

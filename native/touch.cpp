@@ -3615,10 +3615,19 @@ static void DrawProfile(std::vector<Quad>& out, float w, float h, float fade) {
         auto b = a.Bounds(w,h);
         const auto v = custom::Feedback(g_profile, i);
         const float alpha = fade * std::min(1.f, g_opacity + (v.down ? .55f : .20f));
-        icon(a.icon, b.x, b.y, b.r * (v.down && !a.stick ? .92f : 1.f), alpha);
+        const auto indicator = custom::GetIndicator(g_profile,i);
+        const auto slot = indicator.icon >= 0 ? indicator.icon : a.icon;
+        icon(slot, b.x, b.y, b.r * (v.down && !a.stick ? .92f : 1.f), alpha);
+        if (indicator.arrow >= 0 && g_skin_ready.load()) {
+            const float r = b.r*.29f;
+            const float x = std::clamp(b.x + b.r*.88f*std::sin(indicator.angle), r, w-r);
+            const float y = std::clamp(b.y - b.r*.88f*std::cos(indicator.angle), r, h-r);
+            icon(indicator.arrow,x,y,r,fade);
+            out.back().rotation = indicator.angle;
+        }
         if (a.stick) {
             icon(a.nub, b.x + v.x*b.r*.62f, b.y - v.y*b.r*.62f, b.r*.4f, alpha);
-        } else if (a.icon < 0) {
+        } else if (slot < 0) {
             const float width = MeasureTextWidth(b.r*.45f, a.id.c_str());
             const float height = b.r*.45f * std::min(1.f, 1.65f*b.r/std::max(1.f, width));
             EmitTextCentered(out, b.x, b.y, height, 1,1,1,fade, a.id.c_str());

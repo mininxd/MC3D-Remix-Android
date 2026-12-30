@@ -37,12 +37,13 @@ namespace game::mods::media {
 namespace {
 
 namespace fs = std::filesystem;
-constexpr size_t kMaxModelBytes = 56u << 20;
-constexpr size_t kMaxTextureBytes = 14u << 20;
-constexpr size_t kMaxSampleBytes = 32u << 20;
+constexpr size_t kMaxModelBytes = 112u << 20;
+constexpr size_t kMaxTextureBytes = 20u << 20;
+constexpr size_t kMaxSampleBytes = 48u << 20;
 constexpr size_t kMaxDraws = 32;
-constexpr size_t kMaxReplacements = 24;
-size_t replacements = 0;
+constexpr size_t kMaxReplacements = 128 + 256 + 1;
+constexpr size_t kMaxAttachments = 130;
+size_t replacements = 0, attachments = 0;
 
 struct UV { float u, v; };
 struct Point { int16_t x, y, z; };
@@ -231,8 +232,10 @@ int Submit(lua_State* L) {
         screen = lua_toboolean(L, -1);
         lua_pop(L, 1);
         lua_pushliteral(L, "attach");
-        lua_rawget(L, 8);
-        attach = luaL_optinteger(L, -1, 0);
+        if (lua_rawget(L, 8) != LUA_TNIL) {
+            attach = luaL_checkinteger(L,-1);
+            if (attach == 0) attach = UINT32_MAX;
+        }
         lua_pop(L, 1);
         lua_pushliteral(L, "additive");
         lua_rawget(L, 8);
@@ -247,7 +250,8 @@ int Submit(lua_State* L) {
         return d.drawable && d.actor == attach && d.model->owner == Owner(L);
     });
     const bool ok = (!attach || (!screen && parent != pending.end())) &&
-        collecting && pending.size() < kMaxDraws + replacements && id > 0 && size_t(id) <= models.size() &&
+        collecting && (attach ? attachments < kMaxAttachments : pending.size() < kMaxDraws + replacements + attachments) &&
+        id > 0 && size_t(id) <= models.size() &&
         models[id-1]->owner == Owner(L) && frame >= 0 && frame <= models[id-1]->frames - 1 &&
         from >= 0 && from <= models[id-1]->frames - 1 && blend >= 0 && blend <= 1 &&
         std::isfinite(pitch) && opacity >= 0 && opacity <= 1 &&
@@ -257,6 +261,7 @@ int Submit(lua_State* L) {
         Draw draw{models[id-1], frame, x, y, z, yaw, scale, from, blend, pitch, opacity, transparent, additive};
         draw.screen = screen;
         if (attach) {
+            ++attachments;
             draw.actor = parent->actor;
             draw.world = parent->world;
         }
@@ -280,7 +285,7 @@ int SubmitSprites(lua_State* L) {
     const bool additive = lua_toboolean(L, 4);
     luaL_checktype(L, 5, LUA_TTABLE);
     const size_t len = lua_rawlen(L, 5);
-    if (!collecting || pending.size() >= kMaxDraws + replacements || id <= 0 || size_t(id) > models.size() ||
+    if (!collecting || pending.size() >= kMaxDraws + replacements + attachments || id <= 0 || size_t(id) > models.size() ||
         models[id-1]->owner != Owner(L) || !std::isfinite(yaw) || !std::isfinite(pitch) ||
         !len || len % kFields || len > kFields * kMaxSprites) {
         lua_pushboolean(L, false);
@@ -321,7 +326,7 @@ int SubmitSprites(lua_State* L) {
 
 int LoadSound(lua_State* L) {
     const auto path = Asset(L, ".pcm");
-    if (path.empty() || sounds.size() >= 320) return 0;
+    if (path.empty() || sounds.size() >= 512) return 0;
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     const std::streamoff bytes = f.tellg();
     if (bytes <= 0 || bytes % 2 || bytes > 48000 * 2 * 10 || sample_bytes + bytes > kMaxSampleBytes) return 0;
@@ -407,7 +412,7 @@ bool Engine(const char* dir, uint32_t vehicle, int64_t id, float gain, float rat
 
 void CancelCruise() {
     next_engines = {};
-    replacements = 0;
+    replacements = attachments = 0;
     std::erase_if(pending, [](const Draw& d) { return d.actor; });
     std::lock_guard lock(render_mu);
     std::erase_if(visible, [](const Draw& d) { return d.actor; });
@@ -467,7 +472,7 @@ void MixInto(float* out, uint32_t frames, uint32_t channels) {
 }
 
 void BeginTick() {
-    replacements = 0;
+    replacements = attachments = 0;
     next_engines = {};
     paused_owner.clear();
     pending.clear();
@@ -498,7 +503,7 @@ void EndTick() {
         visible.swap(pending);
     } else {
         std::erase_if(visible, [](const Draw& d) { return d.screen || d.model->owner != paused_owner; });
-        size_t draws = std::count_if(visible.begin(), visible.end(), [](const Draw& d) { return !d.drawable; });
+        size_t draws = std::count_if(visible.begin(), visible.end(), [](const Draw& d) { return !d.drawable && !d.actor; });
         for (auto& draw : pending) {
             if (draws == kMaxDraws) break;
             if (draw.screen || draw.model->owner == paused_owner) continue;

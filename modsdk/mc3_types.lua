@@ -386,8 +386,10 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field camera boolean
 ---@field flash boolean
 
----@class mc3.EntryTarget: mc3.Vec3
----@field token integer Token to pass back to entry_target and enter.
+---@class mc3.EntryPreview: mc3.Vec3
+---@field vehicle_x number
+---@field vehicle_z number
+---@field bike boolean
 ---@field id? integer Traffic vehicle, absent for the personal car.
 ---@field vehicle_yaw number Vehicle heading in radians.
 ---@field kind '"personal"'|'"traffic"'
@@ -395,6 +397,14 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field yaw number Radians.
 ---@field distance number Distance to the door approach point in meters.
 ---@field ready boolean True when close enough to enter.
+
+---@class mc3.EntryTarget: mc3.EntryPreview
+---@field token integer Token to pass back to entry_target and enter.
+
+---@class mc3.ExitLanding: mc3.Vec3
+---@field side number Signed lateral offset in meters.
+---@field forward number Signed forward offset in meters.
+---@field yaw number Vehicle heading in radians.
 
 ---@class mc3.CruiseOptions
 ---@field mute_radio? boolean Silence native and custom radio on foot while preserving station timing.
@@ -420,6 +430,10 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field vx number
 ---@field vz number
 
+---@class mc3.Pedestrian: mc3.NearbyActor
+---@field held boolean
+---@field vehicle_hit? {id:integer,vx:number,vz:number,speed:number} ID zero identifies the personal car.
+
 ---@class mc3.TrafficCar: mc3.NearbyActor
 ---@field acceleration number
 ---@field vehicle_class integer
@@ -444,13 +458,15 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field icon? integer
 ---@field nub? integer
 ---@field drag? boolean
+---@field gesture? boolean
+---@field continuous? boolean
 ---@field consume? boolean Suppress only this gamepad button in an overlay.
 ---@field hold_ms? integer Overlay: native short press, mod hold (100..5000 ms), immediate touch. Omit consume.
 
 ---@class mc3.ControlState
 ---@field dx number
 ---@field dy number
----@field [string] boolean|number|{x:number,y:number}
+---@field [string] boolean|number|{x:number,y:number}|{down:boolean,pressed:boolean,dx:number,dy:number}
 
 ---@class mc3.controls
 mc3.controls = {}
@@ -469,6 +485,14 @@ function mc3.controls.define(layout) end
 ---@return mc3.ControlState|nil
 function mc3.controls.use(layout) end
 
+--- Override a touch button for this tick after calling use.
+---@param action string
+---@param icon integer
+---@param arrow? integer
+---@param angle? number Clockwise from up in radians.
+---@return true|nil
+function mc3.controls.indicate(action, icon, arrow, angle) end
+
 ---@class mc3.player
 mc3.player = {}
 
@@ -478,13 +502,13 @@ mc3.player = {}
 function mc3.player.cruise(options) end
 
 ---@param radius? number Meters, up to 150.
----@param limit? integer 1..64, nearest first.
+---@param limit? integer 1..128, nearest first.
 ---@return mc3.TrafficCar[]|nil
 function mc3.player.traffic(radius, limit) end
 
 ---@param radius? number Meters, up to 150.
----@param limit? integer 1..64, nearest first.
----@return mc3.NearbyActor[]|nil
+---@param limit? integer 1..256, nearest first.
+---@return mc3.Pedestrian[]|nil
 function mc3.player.pedestrians(radius, limit) end
 
 ---@param id integer
@@ -493,13 +517,26 @@ function mc3.player.pedestrians(radius, limit) end
 function mc3.player.hold_traffic(id, seconds) end
 
 ---@param id integer
+---@param seconds number 0 to release, up to 30 to hold.
+---@return true|nil
+function mc3.player.hold_pedestrian(id, seconds) end
+
+---@param id integer Zero for the personal vehicle, otherwise a traffic ID.
+---@param width number Half-width in meters, 0.4..2.
+---@param length number Half-length in meters, 0.75..5.
+---@param bike? boolean Use motorcycle mounting clearance.
+---@return true|nil
+function mc3.player.vehicle_bounds(id, width, length, bike) end
+
+---@param id integer
 ---@param model integer
 ---@param frame? number
 ---@param yaw? number
 ---@param offsetY? number
 ---@param alignGround? boolean
+---@param smoothingSeconds? number Pedestrian position smoothing, 0..0.25.
 ---@return boolean|nil
-function mc3.player.replace_actor(id, model, frame, yaw, offsetY, alignGround) end
+function mc3.player.replace_actor(id, model, frame, yaw, offsetY, alignGround, smoothingSeconds) end
 
 ---@param id integer Zero for the vehicle being driven, otherwise a traffic ID.
 ---@param sample integer
@@ -526,9 +563,13 @@ function mc3.player.set_population(pedestrians, cars) end
 ---@return mc3.MoveResult|nil
 function mc3.player.move(speed, yaw, pitch, cameraDistance, strafe, options) end
 
+--- Inspect the nearest eligible vehicle once per tick without changing the approach.
+---@return mc3.EntryPreview|nil
+function mc3.player.entry_preview() end
+
 --- Start or refresh an entry approach. Pass the token to keep tracking it.
 ---@param token? integer
----@param lateral? number Distance from center toward selected door, 1.21..2.5 m.
+---@param lateral? number Distance from center, 0.49..2.5 m, at least half-width + 0.085.
 ---@param forward? number Offset along vehicle heading, -2..2 m.
 ---@return mc3.EntryTarget|nil
 function mc3.player.entry_target(token, lateral, forward) end
@@ -539,6 +580,7 @@ function mc3.player.entry_target(token, lateral, forward) end
 function mc3.player.enter(token) end
 
 ---@return true|nil
+---@return mc3.ExitLanding|nil
 function mc3.player.exit() end
 
 --- Apply custom grounded driving handling once per tick.
