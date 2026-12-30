@@ -21,10 +21,21 @@ bool LoadMesh(const std::string& path, uint32_t& out_mesh_id, const std::string&
 bool LoadObj(const std::string& obj_path, uint32_t& out_mesh_id);
 
 struct CarPart {
+    struct MaterialOverride {
+        int material = -1;
+        std::array<float, 3> color{1.0f, 1.0f, 1.0f};
+    };
+    struct TextureOverride {
+        int material;
+        std::shared_ptr<media::Texture> image;
+        bool vinyl;
+    };
     uint32_t mesh_id = 0;
     Matrix34 matrix{};
     int paint_material = -1;
     std::array<float, 3> paint{};
+    std::vector<MaterialOverride> material_overrides;
+    std::vector<TextureOverride> textures;
     float emission = -1;
     cars::BloomConfig bloom;
 };
@@ -35,8 +46,10 @@ struct MeshGroundPoint {
     float z = 0;
 };
 
-bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& error);
-bool DrawObjParts(const std::vector<CarPart>& parts);
+bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& error,
+                std::vector<uint32_t>& loaded_parts);
+void DiscardCarObj(const std::vector<uint32_t>& loaded_parts);
+bool DrawObjParts(const std::vector<CarPart>& parts, bool shared_materials);
 bool ValidCarMesh(uint32_t mesh_id, const std::string& mod_dir, int material = -1);
 bool GetMeshGroundPoint(uint32_t mesh_id, MeshGroundPoint& out);
 bool DrawCarParts(const X86Context& caller, uint8_t* base, const std::vector<CarPart>& parts);

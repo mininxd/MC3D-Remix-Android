@@ -1372,6 +1372,10 @@ bool IsLocalArcadeCheatEnabled() {
     return g_state.arcade_powerups.load(std::memory_order_relaxed);
 }
 
+bool IsZeroCostActive() {
+    return g_state.zero_cost.load(std::memory_order_relaxed);
+}
+
 bool HasGameplayCheatsActive() {
     if (g_state.full_throttle.load(std::memory_order_relaxed)) return true;
     if (g_state.no_traffic.load(std::memory_order_relaxed)) return true;

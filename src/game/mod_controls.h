@@ -19,6 +19,7 @@ struct Action {
     std::string id;
     int pad = -1, icon = -1, nub = -1;
     uint16_t hold_ms = 0;
+    bool camera = false, city_map = false;
     float x = 0, y = 0, radius = 0;
     int anchor = 0;
     bool stick = false, drag = false, gesture = false, continuous = false;

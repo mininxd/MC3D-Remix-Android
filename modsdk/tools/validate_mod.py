@@ -129,13 +129,89 @@ def literal_number(table: str, name: str) -> float | None:
         return None
 
 
-def obj_names(path: pathlib.Path) -> set[str]:
+def obj_features(path: pathlib.Path) -> tuple[set[str], set[str], set[str]]:
     names: set[str] = set()
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        fields = line.strip().split()
-        if fields and fields[0] in {"o", "g"}:
-            names.update(fields[1:])
-    return names
+    materials: set[str] = set()
+    missing_uvs: set[str] = set()
+    material = ""
+    with path.open(encoding="utf-8", errors="replace") as obj:
+        for line in obj:
+            fields = line.partition("#")[0].split(maxsplit=1)
+            if len(fields) != 2:
+                continue
+            cmd, value = fields
+            if cmd in {"o", "g"}:
+                names.update(value.split())
+            elif cmd == "usemtl":
+                material = value.strip()
+            elif cmd == "f" and material:
+                materials.add(material)
+                if material not in missing_uvs and any(not token.partition("/")[2].partition("/")[0]
+                                                      for token in value.split()):
+                    missing_uvs.add(material)
+    return names, materials, missing_uvs
+
+
+def validate_appearance(table: str, mod_dir: pathlib.Path, materials: set[str] | None,
+                        missing_uvs: set[str], check_attachment, errors: list[str], source: str) -> None:
+    appearance = table_after(table, r"\bappearance\s*=")
+    if not appearance:
+        return
+    mode = literal_field(table, "customization")
+    if mode is not None and mode != "appearance":
+        errors.append(f"{source}: appearance requires customization='appearance'")
+    definition = appearance[0]
+    channels = [literal_field(table, "paint_name"), literal_field(definition, "secondary_name"),
+                literal_field(definition, "tertiary_name")]
+    if materials is not None:
+        for name in filter(None, channels):
+            if name not in materials:
+                errors.append(f"{source}: missing OBJ paint material {name!r}")
+        if len(set(filter(None, channels))) != sum(bool(name) for name in channels):
+            errors.append(f"{source}: paint channels must use different materials")
+    options = table_after(definition, r"\boptions\s*=")
+    if not options:
+        return
+    rows = top_level_tables(options[0])
+    if len(rows) > 64:
+        errors.append(f"{source}: maximum is 64 appearance options")
+    wheels = table_after(table, r"\bwheels\s*=")
+    ids: set[tuple[str, str]] = set()
+    defaults: set[str] = set()
+    for index, row in enumerate(rows, 1):
+        label = f"{source}: appearance option {index}"
+        category, key = literal_field(row, "category"), literal_field(row, "id")
+        for value in (category, key):
+            if value is not None and not DETAIL_ID_RE.fullmatch(value):
+                errors.append(f"{label}: invalid category or id {value!r}")
+        stock = re.search(r"\bstock\s*=\s*true\b", row)
+        if category and key:
+            if (category, key) in ids or (stock and category in defaults):
+                errors.append(f"{label}: duplicate option or stock entry {category}/{key}")
+            ids.add((category, key))
+            if stock:
+                defaults.add(category)
+        price = literal_number(row, "price")
+        if price is not None and (not price.is_integer() or not 0 <= price <= 1000000 or (stock and price)):
+            errors.append(f"{label}: invalid price")
+        bottles = literal_number(row, "bottles")
+        if bottles is not None and (not bottles.is_integer() or not 0 <= bottles <= 10 or
+                                    (bottles and (stock or category not in (None, "nitro")))):
+            errors.append(f"{label}: invalid nitro bottles")
+        groups = literal_field(row, "groups")
+        check_attachment(row, f"appearance option {index}")
+        if category == "wheels" and groups and wheels and len(groups.split()) != len(top_level_tables(wheels[0])):
+            errors.append(f"{label}: expected one group per replacement wheel")
+        material = literal_field(row, "material_name")
+        if materials is not None and material is not None and material not in materials:
+            errors.append(f"{label}: missing OBJ material {material!r}")
+        texture = literal_field(row, "texture")
+        if texture is not None:
+            path = mod_dir / texture
+            if not is_safe_rel(texture) or ".." in texture or path.suffix != ".bgra" or not path.is_file():
+                errors.append(f"{label}: invalid vehicle texture {texture!r}")
+            if material in missing_uvs:
+                errors.append(f"{label}: missing texture coordinates on {material!r}")
 
 
 def validate_vehicle_scripts(mod_dir: pathlib.Path, scripts: list[pathlib.Path]) -> tuple[list[str], list[str]]:
@@ -169,6 +245,8 @@ def validate_vehicle_scripts(mod_dir: pathlib.Path, scripts: list[pathlib.Path])
 
             obj_path: pathlib.Path | None = None
             names: set[str] = set()
+            materials: set[str] | None = None
+            missing_uvs: set[str] = set()
             obj_name = literal_field(table, "obj")
             if obj_name:
                 if not is_safe_rel(obj_name):
@@ -180,7 +258,7 @@ def validate_vehicle_scripts(mod_dir: pathlib.Path, scripts: list[pathlib.Path])
                     elif obj_path.suffix.lower() != ".obj":
                         warnings.append(f"{script_path.relative_to(mod_dir)}: vehicle asset is not an OBJ: {obj_name}")
                     else:
-                        names = obj_names(obj_path)
+                        names, materials, missing_uvs = obj_features(obj_path)
 
             referenced: set[str] = set()
 
@@ -189,6 +267,8 @@ def validate_vehicle_scripts(mod_dir: pathlib.Path, scripts: list[pathlib.Path])
                 if not groups or not obj_path:
                     return
                 for group in groups.split():
+                    if group in referenced:
+                        errors.append(f"{script_path.relative_to(mod_dir)}: duplicate attachment group {group!r}")
                     referenced.add(group)
                     if group not in names:
                         errors.append(
@@ -247,6 +327,9 @@ def validate_vehicle_scripts(mod_dir: pathlib.Path, scripts: list[pathlib.Path])
                     radius = literal_number(wheel, "radius")
                     if radius is not None and (not math.isfinite(radius) or not 0.05 <= radius <= 3):
                         errors.append(f"{script_path.relative_to(mod_dir)}: wheel {number} radius must be between 0.05 and 3")
+
+            validate_appearance(table, mod_dir, materials, missing_uvs, check_attachment, errors,
+                                str(script_path.relative_to(mod_dir)))
 
             flames = table_after(table, r"\bnitro_flames\s*=")
             if flames:
@@ -423,6 +506,8 @@ def validate_mod_dir(mod_dir: pathlib.Path) -> tuple[list[str], list[str], dict]
                 errors.append(f"{rel}: expected 1..480000 signed 16-bit samples")
         elif p.is_file() and p.suffix == ".rgba" and p.stat().st_size != 65536:
             errors.append(f"{rel}: expected a 128x128 RGBA8 control icon")
+        elif p.is_file() and p.suffix == ".bgra" and p.stat().st_size not in {4 << (2 * n) for n in range(11)}:
+            errors.append(f"{rel}: expected a square power-of-two BGRA8 texture, 1..1024 pixels per side")
         elif p.is_file() and p.suffix.lower() == ".mesh":
             head = p.read_bytes()[:32].decode("ascii", errors="ignore")
             if not head.startswith("version:"):

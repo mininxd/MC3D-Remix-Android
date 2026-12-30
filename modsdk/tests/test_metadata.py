@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 import uuid
+import zipfile
 
 SDK_DIR = pathlib.Path(__file__).resolve().parents[1]
 TOOLS_DIR = SDK_DIR / "tools"
@@ -16,6 +17,59 @@ from validate_mod import validate_mod_dir
 
 
 class ModIdTests(unittest.TestCase):
+    def test_appearance_validation_and_packaging(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            mod = pathlib.Path(temp_dir) / "racer"
+            mod.mkdir()
+            (mod / "metadata.json").write_text(json.dumps({
+                "mod_id": "racer", "mod_name": "Racer", "author": "Test",
+                "description": "Appearance fixture", "version": "1.0.0", "sdk_ver": "0.1.31",
+            }))
+            (mod / "car.obj").write_text(
+                "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nusemtl body\nf 1/1 2/1 3/1\n"
+                "usemtl trim\ng kit\nf 1 2 3\ng wheel\nf 1 2 3\ng rim\nf 1 2 3\n"
+            )
+            source = """mc3.car.register_vehicle({
+                id='racer', name='Racer', class='Tuner', obj='car.obj',
+                customization='appearance', paint_name='body', wheels={{groups='wheel',radius=.5}},
+                appearance={secondary_name='trim',nos=true,options={
+                    {category='wheels',id='sport',groups='rim'},
+                    {category='spoiler',id='wing',groups='kit',price=300},
+                    {category='nitro',id='race',bottles=3},
+                    {category='livery',id='race',material_name='body',texture='race.bgra'}
+                }}
+            })"""
+            entry = mod / "main.lua"
+            texture = mod / "race.bgra"
+            texture.write_bytes(bytes(16))
+            for old, new, message in [
+                ("groups='kit'", "groups='kit lost'", "missing OBJ group"),
+                ("groups='kit'", "groups='rim'", "duplicate attachment"),
+                ("groups='rim'", "groups='rim kit'", "one group per replacement wheel"),
+                ("material_name='body'", "material_name='trim'", "missing texture coordinates"),
+                ("material_name='body'", "material_name='missing'", "missing OBJ material"),
+                ("secondary_name='trim'", "secondary_name='body'", "different materials"),
+                ("race.bgra", "../race.bgra", "invalid vehicle texture"),
+                ("price=300", "price=1.5", "invalid price"),
+                ("bottles=3", "bottles=11", "invalid nitro bottles"),
+            ]:
+                with self.subTest(message=message):
+                    entry.write_text(source.replace(old, new))
+                    self.assertIn(message, "\n".join(validate_mod_dir(mod)[0]))
+            entry.write_text(source)
+            texture.write_bytes(bytes(36))
+            self.assertIn("BGRA8", "\n".join(validate_mod_dir(mod)[0]))
+            texture.write_bytes(bytes(16))
+            (mod / "appearance-4294967295.dat").write_text("player data")
+            (mod / ".appearance-4294967295.dat.tmp").write_text("pending write")
+            self.assertEqual(validate_mod_dir(mod)[0], [])
+            archive = mod.parent / "racer.zip"
+            subprocess.run([sys.executable, TOOLS_DIR / "build_mod.py", mod, "--no-convert-obj", "--output", archive],
+                           check=True, capture_output=True)
+            with zipfile.ZipFile(archive) as package:
+                self.assertEqual(set(package.namelist()), {"racer/metadata.json", "racer/main.lua",
+                                                          "racer/race.bgra", "racer/car.obj"})
+
     def test_cruise_actor_and_control_assets(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = pathlib.Path(temp_dir)

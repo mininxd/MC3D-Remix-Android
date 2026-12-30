@@ -1,10 +1,14 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 struct X86Context;
+namespace game::mods::media { struct Texture; }
 
 namespace game::mods::cars {
 
@@ -47,6 +51,35 @@ struct BloomConfig {
     float intensity = 1.0f;  // bloom strength multiplier (0..4)
 };
 
+struct AppearanceOption {
+    std::string category, id, name, groups, material_name, texture;
+    std::shared_ptr<media::Texture> image;
+    std::vector<uint32_t> meshes;
+    int price = 0;
+    int bottles = 0;
+    bool stock = false;
+    int material = -1;
+    std::array<float, 3> color{1.0f, 1.0f, 1.0f};
+    bool has_color = false;
+};
+
+struct AppearanceState {
+    std::array<float, 3> primary{1.0f, 1.0f, 1.0f};
+    std::array<float, 3> secondary{1.0f, 1.0f, 1.0f};
+    std::array<float, 3> tertiary{1.0f, 1.0f, 1.0f};
+    bool has_primary = false;
+    bool has_secondary = false;
+    bool has_tertiary = false;
+    int nos = 0;
+    std::map<std::string, std::string> selections;
+};
+
+struct AppearanceChoice {
+    std::string category, id, name;
+    int price, bottles;
+    bool stock, installed;
+};
+
 constexpr size_t kMaxExhaustFlames = 8;
 
 struct VehicleDef {
@@ -56,6 +89,11 @@ struct VehicleDef {
     uint32_t type = 0;
     uint32_t body_mesh = 0;
     int paint_material = -1;
+    bool appearance_enabled = false, allow_nos = false;
+    std::string secondary_name, tertiary_name;
+    int secondary_material = -1;
+    int tertiary_material = -1;
+    std::vector<AppearanceOption> appearance_options;
     float offset_y = 0;
     std::vector<Wheel> wheels;
     bool has_rider = false;
@@ -83,6 +121,14 @@ bool ResetNitroFlames(const std::string& owner, const std::string& vehicle_id);
 bool SetBloom(const std::string& owner, const std::string& vehicle_id, BloomConfig bloom);
 bool GetBloom(const std::string& owner, const std::string& vehicle_id, BloomConfig& out);
 bool ResetBloom(const std::string& owner, const std::string& vehicle_id);
+bool SetAppearance(const std::string& owner, const std::string& vehicle_id,
+                   AppearanceState appearance);
+bool GetAppearance(const std::string& owner, const std::string& vehicle_id,
+                   AppearanceState& out);
+bool GetAppearanceOptions(const std::string& owner, const std::string& vehicle_id,
+                          std::vector<AppearanceChoice>& out);
+bool ResetAppearance(const std::string& owner, const std::string& vehicle_id);
+int InstalledNos(uint32_t nitro);
 int CurrentVehicleId();
 void Clear();
 void FinishLoad();

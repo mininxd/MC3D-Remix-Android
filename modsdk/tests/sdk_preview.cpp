@@ -23,6 +23,7 @@
 #include "game/train_audio.h"
 #include "game/mod_radio.h"
 #include "game/mod_scale.h"
+#include "game/mod_vehicle.h"
 #include "game/mod_world.h"
 #include "game/touch_context.h"
 #include "host.h"
@@ -32,6 +33,13 @@ static float first_actor_x;
 static size_t actor_draws;
 static bool saw_blended_actor, saw_sprite_batch;
 static bool saw_screen, saw_attachment, check_occupant_order;
+struct CarBatch {
+    float x, world_x, roll, steer;
+    std::array<float, 3> diffuse;
+    uint32_t base_op, overlay_op;
+};
+static std::vector<CarBatch> car_batches;
+static bool capture_car;
 namespace d3d {
 gpu::State& State() { static gpu::State s; return s; }
 bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint16_t* indices, uint32_t count) {
@@ -89,8 +97,30 @@ bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint
         assert(s.textures[0] && s.tss[0][gpu::kTssColorArg1] == 2);
         std::memcpy(&first_actor_x, v, sizeof(float));
         ++actor_draws;
-    } else assert(s.vs_handle == 0x12);
-    for (uint32_t i=0;i<count;++i) assert(indices[i]<bytes/24);
+    } else {
+        const bool textured = s.vs_handle == 0x112;
+        assert(textured || s.vs_handle == 0x12);
+        assert(bool(s.textures[0]) == textured);
+        if (capture_car) {
+            assert(bytes == 3 * (textured ? 32 : 24));
+            if (textured) {
+                float uv[2];
+                std::memcpy(uv, static_cast<const uint8_t*>(v) + 24, sizeof(uv));
+                assert(uv[0] == .25f && uv[1] == .75f);
+                assert(!s.tss[0][gpu::kTssTextureTransformFlags]);
+            }
+            const auto& world = s.transforms[256];
+            float x;
+            std::memcpy(&x, v, sizeof(x));
+            car_batches.push_back({x, world[12], world[5], world[0],
+                                   {s.material[0], s.material[1], s.material[2]},
+                                   s.tss[0][gpu::kTssColorOp], s.tss[1][gpu::kTssColorOp]});
+            assert(bool(s.textures[1]) == (s.tss[1][gpu::kTssColorOp] == 14));
+        }
+    }
+    const uint32_t stride = s.vs_handle == 0x112 ? 32 : 24;
+    assert(bytes % stride == 0);
+    for (uint32_t i=0;i<count;++i) assert(indices[i]<bytes/stride);
     triangles += count/3;
     return true;
 }
@@ -101,7 +131,7 @@ using namespace game::mods;
 
 static fs::path root;
 static uint8_t memory[6 << 20];
-static bool cruise, race, replay, reflection;
+static bool cruise, race, replay, reflection, zero_cost;
 static uint32_t caller;
 static std::vector<Matrix34> submitted;
 static std::vector<Matrix34> flame_capture;
@@ -135,6 +165,7 @@ fs::path app::ExeDir() { return root; }
 game::Options& game::Opt() { static Options o; return o; }
 void host::ShowModMessageDialog(const std::string&, const std::string&) {}
 void host::ShowModToast(const std::string&) {}
+void touch::PressCamera(input::Pad& pad) { pad.analog[4] = 255; }
 void logx::Write(Level, const char* fmt, ...) {
     char text[512];
     va_list args;
@@ -161,6 +192,7 @@ void FreeSystem(uint32_t va) {
 namespace online { bool IsInOnlineRaceSession() { return race; } }
 namespace game::cheats {
 bool IsOnlineCruiseActive() { return cruise; }
+bool IsZeroCostActive() { return zero_cost; }
 bool IsNativeReplayPlaybackActive() { return replay; }
 float ReadVehInstRestClearance(uint32_t sim, uint32_t collider) {
     assert(sim == 0x15000 && collider == 0x16000);
@@ -354,7 +386,7 @@ static void check_lua() {
     std::ofstream(mods / "alpha/music/02_track_two.flac") << "fake";
     std::ofstream(mods / "alpha/music/ignore_me.txt") << "note";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.30' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.31' and mc3.car.get_scale().x == 1)
         assert(mc3.mod.load_saves() == nil)
         assert(mc3.mod.save_saves('{"shuffle":true}'))
         assert(mc3.mod.load_saves() == '{"shuffle":true}')
@@ -382,7 +414,8 @@ static void check_lua() {
             }))
             assert(mc3.car.register_vehicle({
                 id='test-detailed-bike', name='Test Detailed Bike', class='SportBike',
-                physics='vp_ninja_03', body_mesh=id,
+                physics='vp_ninja_03', body_mesh=id, customization='appearance', paint_material=0,
+                appearance={nos=true,options={{category='vinyls',id='stripe',material=0,color={255,64,0}}}},
                 rider={mesh=id, x=0, y=0.8, z=0},
                 details={
                     {id='headlamp', state='headlights', mesh=id, x=0, y=0.5, z=-1, emission=1.5},
@@ -391,6 +424,20 @@ static void check_lua() {
                     {id='exhaust', state='always', mesh=id, x=0, y=0.2, z=0.8},
                 }
             }))
+            assert(mc3.car.set_appearance('test-detailed-bike', {primary={r=.1,g=.2,b=.3}, vinyls='stripe', nos=2}))
+            local appearance = assert(mc3.car.get_appearance('test-detailed-bike'))
+            assert(math.abs(appearance.primary.r-.1)<1e-6 and appearance.nos==2 and appearance.options.vinyls=='stripe')
+            assert(not mc3.car.set_appearance('test-detailed-bike', {vinyls='missing'}))
+            assert(not mc3.car.set_appearance('test-detailed-bike', {vinyl='stripe'}))
+            assert(not mc3.car.set_appearance('test-detailed-bike', {secondary={1,0,0}}))
+            assert(not mc3.car.set_appearance('test-detailed-bike', {primary={1,2,0/0}}))
+            assert(not mc3.car.set_appearance('test-detailed-bike', {nos=11}))
+            assert(not mc3.car.set_appearance('test-detailed-bike', {vinyls='stripe',options={vinyls='stripe'}}))
+            assert(mc3.car.get_appearance_options('test-detailed-bike')[1].installed)
+            assert(mc3.car.set_appearance('test-detailed-bike', appearance))
+            assert(mc3.car.reset_appearance('test-detailed-bike'))
+            assert(mc3.car.get_appearance('test-detailed-bike').primary == nil)
+            assert(not mc3.car.get_appearance_options('test-detailed-bike')[1].installed)
             assert(mc3.car.set_detail('test-detailed-bike', 'custom', true))
             assert(mc3.car.set_detail_position('test-detailed-bike', 'custom', 0.1, 0.2, 0.3))
             assert(mc3.car.set_exhaust_position('test-detailed-bike', 0.2, 0.1, 1.1))
@@ -492,6 +539,10 @@ static void check_lua() {
         mc3.on('tick', function() error('tick failure') end)
     )lua";
     Init();
+    if (read_file(mods / "alpha.log").find("[INFO] ready") == std::string::npos) {
+        std::fprintf(stderr, "%s", read_file(mods / "alpha.log").c_str());
+        assert(false);
+    }
     TriggerMainMenuButton(0);
     FireEvent("tick");
     {
@@ -543,13 +594,19 @@ static void check_lua() {
 X86_EXTERN_FUNC(sub_00139690);
 X86_EXTERN_FUNC(sub_00139540);
 X86_EXTERN_FUNC(sub_0014B9C0);
+X86_EXTERN_FUNC(sub_001519D0);
+X86_EXTERN_FUNC(sub_00146B90);
 static int purchased, cleared;
 static std::string display;
+static std::string part_name, part_price;
+static std::array<uint32_t, 3> menu_status;
 X86_EXTERN_FUNC(sub_001395E0);
 X86_EXTERN_FUNC(sub_00273300);
 X86_EXTERN_FUNC(sub_00270AE0);
 X86_FUNC(__imp__sub_001395E0) {
     display = game::safe_mem::ReadSanitizedCString(kernel::R32(ctx.esp + 8));
+    if (kernel::R32(ctx.esp + 4) == 0x45B09C) part_name = display;
+    if (kernel::R32(ctx.esp + 4) == 0x45A1D4) part_price = display;
     ctx.esp += 12;
 }
 X86_FUNC(__imp__sub_00273300) { kernel::W32(ctx.ecx + 4, 123); ctx.esp += 16; }
@@ -566,12 +623,86 @@ X86_FUNC(__imp__sub_00139520) {
     ctx.esp += 12;
 }
 X86_FUNC(__imp__sub_00139540) { status = kernel::R32(ctx.esp + 12); ctx.esp += 16; }
+X86_FUNC(__imp__sub_00139590) {
+    const auto index = kernel::R32(ctx.esp + 8);
+    assert(index < menu_status.size());
+    menu_status[index] = kernel::R32(ctx.esp + 12);
+    ctx.esp += 16;
+}
+X86_FUNC(__imp__sub_001395F0) { ctx.eax = menu_status.size(); ctx.esp += 8; }
 X86_FUNC(__imp__sub_00139650) {
     kernel::W32(kernel::R32(ctx.esp + 12), kernel::R32(ctx.esp + 8) == 0 ? 0x71000 : 0x71040);
     ctx.eax = 1;
     ctx.esp += 16;
 }
 X86_FUNC(__imp__sub_0014B9C0) { ++purchased; ctx.esp += 4; }
+X86_FUNC(__imp__sub_001519D0) { assert(false && "unexpected donor preview"); }
+X86_FUNC(__imp__sub_00146B90) { assert(false && "unexpected donor performance upgrade"); }
+
+X86_EXTERN_FUNC(sub_00128BE0);
+X86_EXTERN_FUNC(sub_00128C20);
+
+static void check_registered_nos() {
+    constexpr uint32_t nitro = 0x88000, stock = 0x88100, other = 0x88200;
+    kernel::W32(0x13200 + 0x180, nitro);
+    kernel::W16(stock, 1);
+    auto run = [&](auto fn, uint32_t target, int expected) {
+        kernel::W32(target + 4, stock);
+        kernel::W16(target + 0x0e, 1);
+        kernel::W16(target + 0x10, 1);
+        kernel::W16(target + 0x12, 0);
+        X86Context call{};
+        call.esp = kStack;
+        call.ecx = target;
+        fn(call, memory);
+        assert(call.esp == kStack + 4 && kernel::R16(stock) == 1);
+        for (auto offset : {0x0e, 0x10, 0x12}) assert(kernel::R16(target + offset) == expected);
+    };
+    cars::AppearanceState state;
+    state.nos = 5;
+    assert(cars::SetAppearance("racer", "a", state));
+    for (auto fn : {sub_00128BE0, sub_00128C20}) {
+        run(fn, nitro, 5);
+        run(fn, other, 1);
+        for (auto flag : {&race, &cruise, &replay}) {
+            *flag = true;
+            run(fn, nitro, 1);
+            *flag = false;
+        }
+    }
+    assert(cars::ResetAppearance("racer", "a"));
+    run(sub_00128BE0, nitro, 1);
+    kernel::W32(0x13200 + 0x180, 0);
+}
+
+static void write_appearance_fixture(const fs::path& dir) {
+    std::ofstream(dir / "paint.bgra", std::ios::binary) << std::string(16, '\xff');
+    std::ofstream(dir / "stripe.bgra", std::ios::binary) << std::string(16, '\x7f');
+    std::ofstream(dir / "bad.bgra") << "bad";
+    std::ofstream(dir / "parts.obj") << R"(
+        v 0 0 0
+        v 1 0 0
+        v 0 1 0
+        v 2 1 1
+        vt .25 .25
+        vt 1 0
+        vt 0 1
+        usemtl body
+        f 1/-3 2/2 3/3
+        usemtl trim
+        f 1 2 3
+        usemtl accent
+        f 1 2 3
+        g original
+        f 1 2 3
+        g kit
+        f 4 2 3
+        g wheel
+        f 2 1 3
+        g rim
+        f 4 1 3
+    )";
+}
 
 static void check_cars(const fs::path& external = {}) {
     purchased = cleared = 0;
@@ -585,12 +716,14 @@ static void check_cars(const fs::path& external = {}) {
     kernel::W32(0x557ED0, app);
     fs::create_directories(dir);
     if (external.empty()) {
+        write_appearance_fixture(dir);
         std::ofstream(dir / "metadata.json") << R"({"mod_name":"Two racers"})";
         std::ofstream(dir / "car.mesh") << "version: 1.10\nverts: 1\nv 1 -0.5 0\nmtl #0 {\ndiffuse: 1 0 0\n}\n";
         std::ofstream(dir / "main.lua") << R"(
             local mesh = assert(mc3.world.load_mesh('car.mesh'))
             local add = mc3.car.register_vehicle
-            local car = {id='a', name='Racer A', class='Exotic', customization='color', paint_material=0,
+            local car = {id='a', name='Racer A', class='Exotic', customization='appearance', paint_material=0,
+                appearance={nos=true,options={{category='vinyls', id='manufacturer', material=0, color={r=.2,g=.4,b=.8}}}},
                 body_mesh=mesh, wheels={{mesh=mesh, x=0.6, y=0.35, z=-1.5, radius=0.35, steer=true}},
                 rider={mesh=mesh, x=0, y=0.8, z=0,
                        animation={lean=0.3, turn=0.1, tuck=0.1, brake=0.12}},
@@ -627,6 +760,42 @@ static void check_cars(const fs::path& external = {}) {
             local success, _, second = add(car)
             assert(success and second == 103)
             assert(add({id='c', name='Racer C', class='Exotic', body_mesh=mesh}))
+            assert(not mc3.car.get_appearance_options('c') and not mc3.car.set_appearance('c', {}))
+            local d = {id='d', name='Racer D', class='Exotic', customization='appearance', obj='parts.obj',
+                paint_name='body', wheels={{groups='wheel', x=1, y=.5, z=0, radius=.5, steer=true}},
+                appearance={nos=true, secondary_name='trim', tertiary_name='accent'}}
+            local function reject(options)
+                d.appearance.options = options
+                local valid, reason = add(d)
+                assert(not valid and reason)
+            end
+            reject({{category='roof', id='bad', groups='kit missing'}})
+            reject({{category='roof', id='bad', groups='wheel'}})
+            reject({{category='wheels', id='bad', groups='kit rim'}})
+            reject({{category='livery', id='bad', material_name='body', texture='bad.bgra'}})
+            reject({{category='livery', id='bad', material_name='trim', texture='paint.bgra'}})
+            reject({{category='livery', id='bad', material_name='missing', texture='paint.bgra'}})
+            reject({{category='livery', id='bad', material_name='body', texture='../paint.bgra'}})
+            reject({{category='nitro', id='bad', bottles=11}})
+            reject({{category='roof', id='one', stock=true}, {category='roof', id='two', stock=true}})
+            reject({[3]={category='roof', id='bad', groups='kit'}})
+            d.appearance.options = {
+                {category='livery',id='race',material_name='body',texture='paint.bgra'},
+                {category='vinyls',id='stripe',material_name='body',texture='stripe.bgra'},
+                {category='spoiler',id='base',stock=true,groups='original'},
+                {category='spoiler',id='sport',name='Sport wing',price=250,groups='kit'},
+                {category='wheels',id='alloy',groups='rim',material_name='accent',color={0,255,0}},
+                {category='nitro',id='twin',bottles=2}
+            }
+            assert(add(d))
+            assert(not add(d))
+            mc3.world.clear_meshes()
+            local choices = mc3.car.get_appearance_options('d')
+            assert(#choices==6 and choices[3].stock and choices[4].price==250 and choices[6].bottles==2)
+            assert(mc3.car.set_appearance('d', {nitro='twin',spoiler='base'}))
+            local state = mc3.car.get_appearance('d')
+            assert(state.nos==2 and not state.options.spoiler and state.options.nitro=='twin')
+            assert(mc3.car.reset_appearance('d'))
             assert(not add({id='bad-rider-motion', name='Bad Rider Motion', class='SportBike',
                 body_mesh=mesh, rider={mesh=mesh, animation={lean=0.8}}}))
         )";
@@ -635,8 +804,38 @@ static void check_cars(const fs::path& external = {}) {
     }
     Reload();
     assert(cars::HasVehicles());
+    cars::AppearanceState loaded_appearance;
+    if (external.empty()) {
+        cars::AppearanceState appearance;
+        appearance.has_primary = true;
+        appearance.primary = {0.11f, 0.22f, 0.33f};
+        appearance.selections["vinyls"] = "manufacturer";
+        appearance.nos = 3;
+        assert(cars::SetAppearance("racer", "a", appearance));
+        assert(cars::GetAppearance("racer", "a", loaded_appearance));
+        assert(loaded_appearance.has_primary && loaded_appearance.primary[1] == 0.22f &&
+               loaded_appearance.selections["vinyls"] == "manufacturer" && loaded_appearance.nos == 3);
+        fs::path record;
+        for (const auto& file : fs::directory_iterator(dir)) {
+            if (file.path().filename().string().starts_with("appearance-")) record = file.path();
+        }
+        assert(!record.empty());
+        const auto saved = read_file(record);
+        const auto temp = dir / ("." + record.filename().string() + ".tmp");
+        fs::create_directory(temp);
+        appearance.nos = 8;
+        assert(!cars::SetAppearance("racer", "a", appearance));
+        assert(read_file(record) == saved && cars::GetAppearance("racer", "a", loaded_appearance));
+        assert(loaded_appearance.nos == 3);
+        fs::remove(temp);
+        fs::rename(record, temp);
+        fs::create_directory(record);
+        assert(!cars::ResetAppearance("racer", "a") && fs::is_directory(record));
+        fs::remove(record);
+        fs::rename(temp, record);
+    }
     const int stock_count = external.empty() ? 3 : 4;
-    const int added = external.empty() ? 3 : 1;
+    const int added = external.empty() ? 4 : 1;
     const bool external_chopper = !external.empty() &&
         fs::exists(external / "main.lua") &&
         [&] {
@@ -719,6 +918,14 @@ static void check_cars(const fs::path& external = {}) {
     sync();
     assert(memory[count] == 1 + added && memory[count+1] == 1);
     Reload(); sync();
+    if (external.empty()) {
+        loaded_appearance = {};
+        assert(cars::GetAppearance("racer", "a", loaded_appearance));
+        assert(loaded_appearance.has_primary && loaded_appearance.primary[0] == 0.11f &&
+               loaded_appearance.selections["vinyls"] == "manufacturer" && loaded_appearance.nos == 3);
+        assert(!cars::ResetAppearance("other", "a"));
+        assert(cars::ResetAppearance("racer", "102"));
+    }
     assert(memory[custom + 0x41] == 88 && memory[count+1] == 1 && memory[count] == 1 + added);
     X86Context sale{};
     sale.esp = kStack; sale.ecx = 0x53F308;
@@ -785,7 +992,7 @@ static void check_cars(const fs::path& external = {}) {
             assert(c.esp == kStack+16);
             return status;
         };
-        for (int i=0;i<4;++i) assert(choice("ShopStatus",i)==(i==1 ? 0x44b600 : 0x4582f8));
+        for (int i=0;i<4;++i) assert(choice("ShopStatus",i)==(i==1 || i==3 ? 0x44b600 : 0x4582f8));
         memory[garage+0x774] = 2;
         put(0x71000,"Paint"); put(0x71040,"Rim color");
         assert(choice("UpgradeTypesStatus",0)==0x44b600 && choice("UpgradeTypesStatus",1)==0x4582f8);
@@ -796,6 +1003,108 @@ static void check_cars(const fs::path& external = {}) {
         put(garage+0x1C8,"Paint");
         buy = ctx; sub_0014B9C0(buy,memory);
         assert(purchased == 1 && buy.esp == kStack+4);
+
+        constexpr uint32_t cash = 0x90000 + 0xACC, donor = 0x5499F8 + 0x1BC;
+        kernel::W32(0x557F0C, 0x8F000);
+        kernel::W32(0x8F00C, 0x90000);
+        kernel::W32(cash, 400);
+        kernel::W32(donor + 4, 35000);
+        kernel::W32(app + 4, 5);
+        native_copy(data, custom + 3 * stride, sub_00272010);
+        memory[garage + 0x731] = 4;
+        for (int i = 0; i < 4; ++i) assert(choice("ShopStatus", i) == 0x44b600);
+        kernel::W32(garage + 0x490, 1);
+        kernel::W32(garage + 0x1B4, 0x59);
+        assert(request(0x14EBD9) == 1);
+        auto catalog = [&](int shop, const std::string& list, int row) {
+            memory[garage + 0x774] = shop;
+            kernel::W32(garage + 0x448, 2);
+            kernel::W32(garage + 0x494, row);
+            put(garage + 0x3E4, (list + "Names").c_str());
+            put(garage + 0x416, (list + "Status").c_str());
+            auto c = ctx;
+            menu_status = {};
+            if (shop == 3) sub_00146B90(c, memory);
+            else sub_001519D0(c, memory);
+            assert(c.esp == kStack + 4);
+        };
+        put(0x71000, "Spoiler"); put(0x71040, "Tail Lights");
+        catalog(1, "BodyUpgrade", 1);
+        assert(menu_status[0] == 1 && menu_status[1] == 5);
+        catalog(1, "BodyUpgradeSpoiler", 2);
+        assert(menu_status[0] == 4 && menu_status[1] == 1 && menu_status[2] == 5);
+        assert(part_name == "Sport wing" && part_price == "$250.00");
+        const Matrix34 parked{1,0,0, 0,1,0, 0,0,1, 10,20,30};
+        std::memcpy(memory + kModel + 0x98, parked.data(), sizeof(parked));
+        auto preview_wing = [&] {
+            auto render = ctx;
+            render.ecx = kModel;
+            kernel::W32(kStack + 4, 0x100);
+            car_batches.clear();
+            capture_car = true;
+            assert(cars::Draw(render, memory) && car_batches.size() == 5);
+            capture_car = false;
+            return car_batches[3].x;
+        };
+        assert(preview_wing() == 2);
+        catalog(1, "BodyUpgrade", 1);
+        assert(preview_wing() == 0);
+        catalog(1, "BodyUpgradeSpoiler", 2);
+        assert(cars::GetAppearance("racer", "d", loaded_appearance) && loaded_appearance.selections.empty());
+        assert(request(0x152789) == 0 && kernel::R32(cash) == 400);
+        kernel::W32(garage + 0x494, 3);
+        assert(request(0x1533C9) == 0);
+        kernel::W32(garage + 0x494, 2);
+        memory[garage + 0x731] = 1;
+        assert(request(0x1533C9) == 0);
+        memory[garage + 0x731] = 4;
+        race = true;
+        assert(request(0x1533C9) == 0);
+        race = false;
+        kernel::W32(cash, 249);
+        assert(!request(0x1533C9) && kernel::R32(cash) == 249);
+        kernel::W32(cash, 400);
+        const auto save = dir / ("appearance-" + std::to_string(kernel::R32(data + 0xF5)) + ".dat");
+        fs::create_directory(save);
+        assert(!request(0x1533C9) && kernel::R32(cash) == 400);
+        assert(cars::GetAppearance("racer", "d", loaded_appearance) && loaded_appearance.selections.empty());
+        fs::remove(save);
+        assert(request(0x1533C9) && request(0x1533C9) && kernel::R32(cash) == 150);
+        assert(cars::GetAppearance("racer", "d", loaded_appearance) && loaded_appearance.selections.at("spoiler") == "sport");
+        buy = ctx; sub_0014B9C0(buy, memory);
+        assert(purchased == 1 && buy.esp == kStack + 4);
+        catalog(1, "BodyUpgradeSpoiler", 1);
+        assert(menu_status[0] == 1 && menu_status[1] == 4 && part_name == "base");
+        assert(request(0x1533C9) && !fs::exists(save));
+        zero_cost = true;
+        catalog(1, "BodyUpgradeSpoiler", 2);
+        assert(request(0x1533C9) && kernel::R32(cash) == 150 && part_price == "$0.00");
+        zero_cost = false;
+        catalog(3, "NitrousUpgrade", 2);
+        assert(request(0x1533C9));
+        catalog(4, "ManufacturerVinyl", 2);
+        assert(request(0x1533C9));
+        assert(cars::GetAppearance("racer", "d", loaded_appearance) && loaded_appearance.nos == 2 &&
+               loaded_appearance.selections.at("vinyls") == "stripe" && loaded_appearance.selections.at("spoiler") == "sport");
+        loaded_appearance.has_primary = true;
+        assert(cars::SetAppearance("racer", "d", loaded_appearance));
+        memory[garage + 0x774] = 2;
+        put(garage + 0x1C8, "Paint"); put(garage + 0x1F0, "Gloss");
+        assert(request(0x153400));
+        assert(cars::GetAppearance("racer", "d", loaded_appearance) && !loaded_appearance.has_primary &&
+               loaded_appearance.nos == 2 && loaded_appearance.selections.at("spoiler") == "sport");
+        for (auto pc : {0x1532CE, 0x153385, 0x153390}) {
+            unlock.esp = kStack;
+            kernel::W32(kStack, pc);
+            sub_00273300(unlock, memory);
+            assert(unlock.esp == kStack + 16 && kernel::R32(donor + 4) == 35000);
+        }
+        assert(cars::ResetAppearance("racer", "d"));
+        memory[garage + 0x731] = 1;
+        memory[garage + 0x774] = 5;
+        kernel::W32(garage + 0x448, 0);
+        native_copy(data, custom, sub_00272010);
+        std::puts("Garage categories, installation, stock reset, funds and donor isolation passed");
     }
     auto& ui = game::Telemetry().ui_context;
     ui.store(static_cast<uint8_t>(game::UiContext::Garage));
@@ -866,6 +1175,7 @@ static void check_cars(const fs::path& external = {}) {
         game::Telemetry().speed_kmh.store(120.0f);
         assert(cars::Draw(render, memory));
         assert(parts.size() == 7 && parts[3].emission == 1.5f);
+        check_registered_nos();
         assert(std::abs(parts[2].matrix[0] - 1.0f) > 0.01f);
         assert(std::abs(parts[2].matrix[10] - 20.765f) < 0.002f);
         assert(std::abs(parts[2].matrix[11] - 29.9f) < 0.002f);
@@ -972,6 +1282,41 @@ static void check_cars(const fs::path& external = {}) {
         assert(ground_probe_calls == 1 && parts.size() == 1);
         assert(std::abs(parts[0].matrix[10] - 20.2f) < 0.0001f);
         ground_probe_enabled = false;
+        native_copy(local, custom + 3 * stride, sub_00272010);
+        kernel::W32(kStack + 4, 0x100);
+        capture_car = true;
+        auto draw_options = [&] {
+            car_batches.clear();
+            assert(cars::Draw(render, memory));
+            assert(car_batches.size() == 5);
+        };
+        draw_options();
+        assert(car_batches[0].base_op == 1 && car_batches[3].x == 0 && car_batches[4].x == 0);
+        cars::AppearanceState style;
+        style.has_primary = style.has_secondary = style.has_tertiary = true;
+        style.primary = {.25f, .5f, .75f};
+        style.secondary = {1, 0, 0};
+        style.tertiary = {0, 0, 1};
+        style.selections = {{"livery", "race"}, {"vinyls", "stripe"}, {"spoiler", "sport"}, {"wheels", "alloy"}};
+        assert(cars::SetAppearance("racer", "d", style));
+        game::Telemetry().steer_axis.store(1);
+        const float travel = 30.f;
+        std::memcpy(memory + kModel + 0x98 + 44, &travel, 4);
+        draw_options();
+        assert(car_batches[0].base_op == 4 && car_batches[0].overlay_op == 14);
+        assert(car_batches[0].diffuse == style.primary && car_batches[1].diffuse == style.secondary);
+        assert(car_batches[1].base_op == 1 && car_batches[2].diffuse[1] == 1);
+        assert(car_batches[3].x == 2 && car_batches[4].x == 1 && car_batches[4].world_x == 11);
+        assert(car_batches[4].roll != 1 && car_batches[4].steer != 1);
+        game::Telemetry().steer_axis.store(0);
+        style.selections = {{"vinyls", "stripe"}};
+        assert(cars::SetAppearance("racer", "d", style));
+        draw_options();
+        assert(car_batches[0].base_op == 14 && car_batches[0].overlay_op == 1);
+        assert(car_batches[2].diffuse == style.tertiary && car_batches[3].x == 0 && car_batches[4].x == 0);
+        assert(cars::ResetAppearance("racer", "d"));
+        capture_car = false;
+        std::puts("Appearance geometry, texture layers, paint, persistence and registered NOS checks passed");
         memory[count + 1] = 1;
         native_copy(local, custom, sub_00272010);
         kernel::W32(0x12010, local);
@@ -1724,6 +2069,13 @@ static void check_player(const fs::path& external = {}) {
             local c = mc3.controls
             assert(not c.icon("../test.rgba") and not c.icon("short.rgba"))
             assert(not c.define({actions={{id="bad",pad="start"}}}))
+            assert(not c.define({actions={{id="bad",pad="select",native="other"}}}))
+            assert(not c.define({actions={{id="bad",pad="select",native="camera",consume=true}}}))
+            assert(not c.define({actions={{id="bad",pad="up",native="city_map",radius=.05}}}))
+            assert(not c.define({actions={{id="bad",pad="left_stick",native="city_map"}}}))
+            assert(not c.define({exclusive=true, actions={{id="bad",pad="select",native="camera"}}}))
+            assert(not c.define({actions={{id="bad",pad="select",native="camera",hold_ms=450}}}))
+            assert(not c.define({actions={{id="bad",pad="up",native="city_map"},{id="dup",pad="up",consume=true}}}))
             assert(not c.define({actions={{id="bad",pad="left_stick",consume=true}}}))
             assert(not c.define({actions={{id="bad",pad="right_stick",hold_ms=600}}}))
             assert(not c.define({actions={{id="bad",pad="a",consume=true,hold_ms=600}}}))
@@ -1740,7 +2092,8 @@ static void check_player(const fs::path& external = {}) {
                 {id="walk", pad="left_stick", x=.2, y=.8, radius=.15, anchor="left", icon=icon},
                 {id="use", pad="a", x=.2, y=.8, radius=.08, anchor="right", drag=true},
                 {id="swipe", x=.5, y=.15, radius=.08, gesture=true},
-                {id="aim", pad="rb", continuous=true, radius=.08}
+                {id="aim", pad="rb", continuous=true, radius=.08},
+                {id="navigation", pad="up", native="city_map", hold_ms=450}
             }}))
             assert(not c.use(layout))
             assert(not mc3.actor.load("bad.m3a") and not mc3.actor.load("short.m3a"))
@@ -1915,6 +2268,23 @@ static void check_player(const fs::path& external = {}) {
     assert(uploaded && icons.size() == 2048 * 256 * 4);
     assert(controls::CopyIcons(uploaded, icons) == uploaded);
     assert(read_file(log).find("actor: first submission") != std::string::npos);
+    {
+        auto navigation = [&](uint16_t keys, int delta) {
+            input::Pad pad{.connected=true, .buttons=keys};
+            now_ms += delta;
+            assert(controls::CapturePad(pad, true, now_ms));
+            return pad.buttons;
+        };
+        // Only Cruise reserves Select. Other exclusive layouts retain the native Back button.
+        assert(navigation(0x20, 5) == (external.empty() ? 0x20 : 0));
+        assert(navigation(0x10, 5) == 0x10);
+        assert(!navigation(1, 5) && !navigation(1, 449));
+        controls::ResetInput();
+        assert(!navigation(1, 500) && !navigation(0, 5));
+        assert(!navigation(1, 5) && navigation(1, 450) == 0x20);
+        assert(!navigation(1, 200) && !navigation(0, 10));
+        controls::ResetInput();
+    }
     if (external.empty()) {
         assert(icons.front() == 'i');
         assert(controls::Hit(*profile,200,800,2200,1000) == 0);
@@ -2151,26 +2521,24 @@ static void check_player(const fs::path& external = {}) {
         tick({.look_back=true});
     } else {
         const auto overlay = controls::Active();
-        assert(overlay && !overlay->exclusive && overlay->actions.size() == 1);
+        assert(overlay && !overlay->exclusive && overlay->actions.size() == 3);
         const auto& action = overlay->actions.front();
-        assert(action.icon >= 0 && action.radius > 0 && action.hold_ms == 600);
+        assert(action.icon >= 0 && action.radius > 0 && !action.hold_ms);
+        auto poll = [&](uint16_t buttons, int delta) {
+            input::Pad pad{.connected=true, .buttons=buttons};
+            now_ms += delta;
+            controls::CapturePad(pad,true,now_ms);
+            return pad;
+        };
+        auto select = poll(0x20,10);
+        assert(!select.buttons && select.analog[4] && !select.analog[3]);
+        tick();
+        assert(!player::OnFoot());
+        assert(!poll(1,10).buttons && !poll(0,200).buttons);
+        assert(!poll(1,10).buttons && !poll(1,449).buttons);
+        assert(poll(1,1).buttons==0x20 && poll(1,1).buttons==0x20);
+        assert(!poll(1,160).buttons && poll(0x10,20).buttons==0x10);
         tick({.look_back=true});
-        assert(!native_y && !player::OnFoot());
-        tick();
-        assert(native_y == 255 && !player::OnFoot());
-        tick();
-        assert(native_y == 255 && !player::OnFoot());
-        tick();
-        assert(!native_y && !player::OnFoot());
-        for (int i = 0; i < 12; ++i) {
-            tick({.look_back=true});
-            assert(!native_y && !player::OnFoot());
-        }
-        ground_probe_enabled = false;
-        tick({.look_back=true});
-        assert(!native_y && !player::OnFoot());
-        ground_probe_enabled = true;
-        for (int i = 0; i < 6 && !player::OnFoot(); ++i) tick({.look_back=true});
         assert(!native_y && player::OnFoot() && controls::Active() == profile);
         tick({.look_back=true});
         assert(player::OnFoot());
@@ -2180,7 +2548,7 @@ static void check_player(const fs::path& external = {}) {
         assert(player::OnFoot() && controls::Active() == profile);
         for (int i = 0; i < 180 && player::OnFoot(); ++i) tick({.look_back=true});
         assert(!player::OnFoot() && controls::Active() == overlay);
-        // Holding the original entry button past the threshold cannot trigger the new layout.
+        // A held entry press must not exit through the new layout.
         for (int i = 0; i < 16; ++i) tick({.look_back=true});
         tick();
         assert(!native_y && !player::OnFoot());

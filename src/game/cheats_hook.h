@@ -22,6 +22,7 @@ std::string FormatCollectionRowValue(int row_id, int step);
 bool BetaFeaturesActive();
 void SyncPersistedBetaCheat();
 bool IsOnlineCruiseActive();
+bool IsZeroCostActive();
 bool ShouldSkipOnlineRemoteGlowDraw();
 void NoteCityMapRendered();
 std::string ActiveSaveName();

@@ -135,6 +135,69 @@ declare namespace mc3 {
       dz?: number;
     }
 
+    interface AppearanceColor {
+      /** If any channel exceeds 1, all three are interpreted as 0..255. */
+      r: number;
+      g: number;
+      b: number;
+    }
+
+    interface AppearanceOption {
+      category: string;
+      id: string;
+      name?: string;
+      price?: number;
+      /** Only for a nitro option on a vehicle with appearance.nos enabled. */
+      bottles?: number;
+      stock?: boolean;
+      material?: number;
+      material_name?: string;
+      groups?: string;
+      texture?: string;
+      color?: AppearanceColor;
+    }
+
+    interface AppearanceChoice {
+      category: string;
+      id: string;
+      name: string;
+      price: number;
+      bottles: number;
+      stock: boolean;
+      installed: boolean;
+    }
+
+    interface AppearanceDefinition {
+      nos?: boolean;
+      secondary_name?: string;
+      tertiary_name?: string;
+      secondary_material?: number;
+      tertiary_material?: number;
+      options?: AppearanceOption[];
+    }
+
+    interface AppearanceState {
+      primary?: AppearanceColor;
+      secondary?: AppearanceColor;
+      tertiary?: AppearanceColor;
+      /** Minimum bottles on offline reset/refill, 0..10. */
+      nos?: number;
+      /** Stable option ids keyed by category, including custom categories. */
+      options?: Record<string, string>;
+      vinyls?: string;
+      livery?: string;
+      spoiler?: string;
+      hood?: string;
+      roof?: string;
+      skirt?: string;
+      exhaust?: string;
+      wheels?: string;
+      front_bumper?: string;
+      rear_bumper?: string;
+      body_kit?: string;
+      nitro?: string;
+    }
+
     type Vehicle = {
       id: string;
       name: string;
@@ -147,12 +210,14 @@ declare namespace mc3 {
       bloom?: BloomConfig | boolean;
     } & (({ body_mesh: number; obj?: never; wheels?: Wheel[];
             rider?: Rider<MeshAttachment>; details?: Detail<MeshAttachment>[] } &
-          ({ customization: "color"; paint_material: number } | { customization?: "none"; paint_material?: never })) |
+          ({ customization: "color"; paint_material: number } | { customization?: "none"; paint_material?: never } |
+           { customization: "appearance"; paint_material?: number; appearance: AppearanceDefinition })) |
          ({ obj: string; body_mesh?: never; units?: number; axes?: string;
             wheels?: (Omit<Wheel, "mesh"> & { groups: string })[];
             rider?: Rider<ObjAttachment>;
             details?: Detail<ObjAttachment>[] } &
-          ({ customization: "color"; paint_name: string } | { customization?: "none"; paint_name?: never })));
+          ({ customization: "color"; paint_name: string } | { customization?: "none"; paint_name?: never } |
+           { customization: "appearance"; paint_name?: string; appearance: AppearanceDefinition })));
 
     function register_vehicle(vehicle: Vehicle): LuaMultiReturn<[true | undefined, string | undefined, number | undefined]>;
     /** ID of the selected profile car for this SDK session. */
@@ -190,6 +255,14 @@ declare namespace mc3 {
     function get_bloom(vehicleId: string | number): BloomState | undefined;
     /** Clear any bloom override for one registered vehicle. */
     function reset_bloom(vehicleId: string | number): boolean;
+    /** Set registered-vehicle colors and GTA-style material option selections, then persist them by owner and vehicle ID. */
+    function set_appearance(vehicleId: string | number, appearance: AppearanceState): boolean;
+    /** Read the persisted appearance state for one registered vehicle. */
+    function get_appearance(vehicleId: string | number): AppearanceState | undefined;
+    /** Catalog in registration order; installed excludes temporary garage previews. */
+    function get_appearance_options(vehicleId: string | number): AppearanceChoice[] | undefined;
+    /** Clear all custom appearance values and selections for one registered vehicle. */
+    function reset_appearance(vehicleId: string | number): boolean;
     /** Current native vehicle lamp state while driving. */
     function get_light_state(): { headlights: boolean; tail_lights: boolean; brake_lights: boolean } | undefined;
 
@@ -374,7 +447,7 @@ declare namespace mc3 {
   }
 
   type PadControl = "a" | "b" | "x" | "y" | "lb" | "rb" | "lt" | "rt" | "l3" | "r3"
-    | "up" | "down" | "left" | "right" | "left_stick" | "right_stick";
+    | "up" | "down" | "left" | "right" | "select" | "left_stick" | "right_stick";
   interface ControlAction {
     id: string;
     pad?: PadControl;
@@ -389,7 +462,8 @@ declare namespace mc3 {
     continuous?: boolean;
     /** Suppress just this controller button in an overlay layout. */
     consume?: boolean;
-    /** Overlay: native short press, mod hold (100..5000 ms), immediate touch. Omit consume. */
+    native?: "camera" | "city_map";
+    /** 100..5000 ms. A city_map hold ignores taps and also works in exclusive mode. */
     hold_ms?: number;
   }
   interface ControlState {

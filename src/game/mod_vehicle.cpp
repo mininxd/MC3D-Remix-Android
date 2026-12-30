@@ -12,6 +12,7 @@
 #include "game/cheats_hook.h"
 #include "game/guest_mem_safe.h"
 #include "game/mod_air_control.h"
+#include "game/mod_cars.h"
 #include "game/touch_context.h"
 
 X86_EXTERN_FUNC(__imp__sub_003423D0);
@@ -184,6 +185,13 @@ void EnsureNitroCapacity(uint32_t nitro, int desired, bool reset_max) {
     }
 }
 
+void RefillRegisteredNos(uint32_t nitro) {
+    const int bottles = game::mods::cars::InstalledNos(nitro);
+    if (!bottles) return;
+    EnsureNitroCapacity(nitro, bottles, false);
+    if (static_cast<int16_t>(kernel::R16(nitro + 0x12u)) < bottles) kernel::W16(nitro + 0x12u, bottles);
+}
+
 void ApplyBikeNitroBonusToStruct(uint32_t nitro, int32_t bonus, bool reset_max, bool refill_cur) {
     if (bonus <= 0 || !nitro || !game::safe_mem::CanAccess(nitro + 0x04u, 0x18u)) return;
     const uint32_t stock_ptr = game::safe_mem::Read32(nitro + 0x04u, 0u);
@@ -217,6 +225,7 @@ X86_FUNC(sub_00128BE0) {
     if (bonus > 0 && IsLocalPlayerBikeAndGetNitro(player_nitro) && player_nitro == nitro) {
         ApplyBikeNitroBonusToStruct(nitro, bonus, true, true);
     }
+    RefillRegisteredNos(nitro);
 }
 
 X86_FUNC(sub_00128C20) {
@@ -227,6 +236,7 @@ X86_FUNC(sub_00128C20) {
     if (bonus > 0 && IsLocalPlayerBikeAndGetNitro(player_nitro) && player_nitro == nitro) {
         ApplyBikeNitroBonusToStruct(nitro, bonus, false, true);
     }
+    RefillRegisteredNos(nitro);
 }
 
 namespace game::mods::vehicle {

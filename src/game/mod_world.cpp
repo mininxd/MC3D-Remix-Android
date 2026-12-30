@@ -21,6 +21,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -86,11 +87,14 @@ struct Vec3 {
     float x = 0.0f, y = 0.0f, z = 0.0f;
 };
 struct Vertex { Vec3 position, normal; };
+struct TexturedVertex { Vertex vertex; float u, v; };
+static_assert(sizeof(TexturedVertex) == 32);
 static_assert(sizeof(Vertex) == 24);
 struct Batch {
     int material;
     std::vector<Vertex> vertices;
     std::vector<uint16_t> indices;
+    std::vector<TexturedVertex> textured;
 };
 using Geometry = std::vector<Batch>;
 
@@ -1038,11 +1042,21 @@ bool SpawnCollectibleParticles(X86Context& ctx, uint8_t* base,
     return true;
 }
 
-bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& error) {
+bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& error,
+                std::vector<uint32_t>& loaded_parts) {
     auto fail = [&](const std::string& why) { error = why; return false; };
     namespace fs = std::filesystem;
-    const auto path = fs::path(dir) / def.obj;
     std::error_code ec;
+    auto local_file = [&](const std::string& relative) -> fs::path {
+        auto file = fs::path(dir);
+        for (const auto& component : fs::path(relative)) {
+            if (component.is_absolute() || component == "..") return {};
+            file /= component;
+            if (fs::is_symlink(file, ec) || ec) return {};
+        }
+        return fs::is_regular_file(file, ec) ? file : fs::path{};
+    };
+    const auto path = local_file(def.obj);
     if (ToLowerAscii(path.extension().string()) != ".obj" || fs::file_size(path, ec) > (512u << 20) || ec ||
         !(def.units > 0 && def.units <= 10000) || def.wheels.size() > 8) return fail("invalid OBJ path, size or units");
     std::ifstream in(path);
@@ -1106,11 +1120,43 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
         if (!add_part(detail.part.groups, {detail.part.x, detail.part.y, detail.part.z}, part)) return false;
         detail_parts.push_back(part);
     }
+    const size_t first_option = builders.size();
+    std::vector<Vec2> uvs;
+    std::unordered_map<std::string, std::shared_ptr<media::Texture>> images;
+    std::unordered_set<std::string> textured_materials, missing_groups;
+    for (auto& option : def.appearance_options) {
+        size_t part;
+        if (!option.groups.empty()) {
+            std::istringstream names(option.groups);
+            std::string name;
+            if (option.category == "wheels") {
+                for (const auto& wheel : def.wheels) {
+                    if (!(names >> name)) return fail("expected one group per replacement wheel");
+                    if (!add_part(name, {wheel.x, wheel.y, wheel.z}, part)) return false;
+                }
+                if (def.wheels.empty() || names >> name) return fail("wheel count mismatch");
+                option.meshes.resize(def.wheels.size());
+            } else {
+                if (!add_part(option.groups, {}, part)) return false;
+                while (names >> name) missing_groups.insert(name);
+                option.meshes.resize(1);
+            }
+        }
+        if (option.texture.empty()) continue;
+        if (option.material_name.empty()) return fail("texture requires material_name");
+        textured_materials.insert(option.material_name);
+        auto& image = images[option.texture];
+        if (!image) {
+            image = media::LoadCarTexture(local_file(option.texture));
+            if (!image) return fail("invalid BGRA texture or vehicle texture budget exceeded: " + option.texture);
+        }
+        option.image = image;
+    }
     std::vector<Vec3> positions, normals;
     std::vector<std::string> materials;
     std::unordered_map<std::string, MaterialDef> library;
     std::string line, material, group, object;
-    struct Corner { int v, n; };
+    struct Corner { int v, n, uv; };
     std::vector<Corner> face;
     size_t faces = 0, triangles = 0, total_vertices = 0;
     while (std::getline(in, line)) {
@@ -1134,11 +1180,18 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
             if (pool.size() >= 5000000) return fail("OBJ vector limit");
             const float scale = cmd == "v" ? def.units : 1;
             pool.push_back({a[axes[0]]*signs[0]*scale, a[axes[1]]*signs[1]*scale, a[axes[2]]*signs[2]*scale});
+        } else if (cmd == "vt" && !images.empty()) {
+            Vec2 uv;
+            std::istringstream values(p);
+            if (!(values >> uv.u >> uv.v) || !(std::abs(uv.u) <= 1024 && std::abs(uv.v) <= 1024) || uvs.size() >= 5000000)
+                return fail("invalid OBJ texture coordinate");
+            uvs.push_back({uv.u, 1 - uv.v});
         } else if (cmd == "mtllib") {
             const auto file = Trim(p);
             if (file.empty() || file.find_first_of("/\\:") != std::string::npos || file == "..") return fail("MTL must be beside OBJ");
             const auto mtl = path.parent_path()/file;
-            if (fs::file_size(mtl, ec) > (4u<<20) || ec) return fail("missing or oversized MTL: " + file);
+            if (fs::is_symlink(mtl, ec) || fs::file_size(mtl, ec) > (4u<<20) || ec)
+                return fail("missing or oversized MTL: " + file);
             library.merge(ParseMtlFile(mtl));
         } else if (cmd == "usemtl") material = Trim(p);
         else if (cmd == "g") group = Trim(p);
@@ -1157,11 +1210,14 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
             while (p < end) {
                 while (p < end && *p <= ' ') ++p;
                 if (p == end) break;
-                int v = index(positions.size()), n = -1;
+                int v = index(positions.size()), n = -1, uv = -1;
                 if (v < 0 || face.size() >= 65535) return fail("invalid OBJ face");
                 if (*p == '/') {
                     ++p;
-                    while (p < end && *p > ' ' && *p != '/') ++p;
+                    if (!images.empty() && p < end && *p > ' ' && *p != '/') {
+                        uv = index(uvs.size());
+                        if (uv < 0) return fail("invalid texture coordinate index");
+                    } else while (p < end && *p > ' ' && *p != '/') ++p;
                     if (*p == '/') {
                         ++p;
                         n = index(normals.size());
@@ -1169,7 +1225,7 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
                     }
                 }
                 if (*p > ' ') return fail("malformed OBJ index");
-                face.push_back({v,n});
+                face.push_back({v,n,uv});
             }
             if (face.size() < 3 || (triangles += face.size()-2) > 5000000) return fail("invalid face or triangle limit");
             ++faces;
@@ -1182,11 +1238,13 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
                     return fail("OBJ face matches groups from different vehicle attachments");
                 it = match;
                 part_seen[match->second] = true;
+                if (match->second >= first_option) missing_groups.erase(word);
             }
             if (it == groups.end()) {
                 it = groups.find(object);
                 if (it != groups.end()) {
                     part_seen[it->second] = true;
+                    if (it->second >= first_option) missing_groups.erase(object);
                 }
             }
             const size_t part = it == groups.end() ? 0 : it->second;
@@ -1198,11 +1256,12 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
                 if (materials.size() >= 256) return fail("OBJ material limit");
                 materials.push_back(material);
             }
+            const bool textured = textured_materials.contains(material);
             for (size_t i = 2; i < face.size(); ++i) {
                 if (batches.empty() || batches.back().material != id || batches.back().vertices.size() > 60000 ||
                     batches.back().indices.size() >= 180000) {
                     if (batches.size() >= 8192) return fail("OBJ batch limit");
-                    batches.push_back(Batch{id, {}, {}});
+                    batches.push_back(Batch{id, {}, {}, {}});
                     builder.lookup.clear();
                 }
                 auto& batch = batches.back();
@@ -1212,11 +1271,15 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
                 for (auto c : {face[0], face[i-1], face[i]}) {
                     uint64_t key = (uint64_t(c.v) << 32) | uint32_t(c.n);
                     auto idx = static_cast<uint16_t>(batch.vertices.size());
-                    if (c.n >= 0) idx = builder.lookup.emplace(key,idx).first->second;
+                    if (c.n >= 0 && !textured) idx = builder.lookup.emplace(key,idx).first->second;
                     if (idx == batch.vertices.size()) {
                         if (++total_vertices > 7000000) return fail("OBJ vertex budget exceeded");
                         Vec3 pos = positions[c.v], origin = origins[part];
                         batch.vertices.push_back({{pos.x-origin.x,pos.y-origin.y,pos.z-origin.z},c.n < 0 ? normal : normals[c.n]});
+                        if (textured) {
+                            if (c.uv < 0) return fail("textured material requires UVs: " + material);
+                            batch.textured.push_back({batch.vertices.back(), uvs[c.uv].u, uvs[c.uv].v});
+                        }
                     }
                     batch.indices.push_back(idx);
                 }
@@ -1224,19 +1287,24 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
         }
     }
     if (!in.eof() || !faces) return fail("incomplete OBJ");
+    if (!missing_groups.empty()) return fail("missing OBJ option group: " + *missing_groups.begin());
     for (size_t i = 1; i < part_seen.size(); ++i) {
         if (!part_seen[i]) return fail("OBJ attachment group not found");
     }
-    if (!def.paint_name.empty()) {
-        auto paint = std::find(materials.begin(), materials.end(), def.paint_name);
-        if (paint == materials.end()) return fail("unknown paint material: " + def.paint_name);
-        def.paint_material = static_cast<int>(paint-materials.begin());
-    }
+    auto resolve = [&](const std::string& name, int& id) {
+        if (name.empty()) return true;
+        auto it = std::find(materials.begin(), materials.end(), name);
+        if (it == materials.end()) return fail("unknown appearance material: " + name);
+        id = int(it - materials.begin());
+        return true;
+    };
+    if (!resolve(def.paint_name, def.paint_material) || !resolve(def.secondary_name, def.secondary_material) ||
+        !resolve(def.tertiary_name, def.tertiary_material)) return false;
+    for (auto& option : def.appearance_options) if (!resolve(option.material_name, option.material)) return false;
     std::vector<MaterialDef> mats;
     for (const auto& name : materials) mats.push_back(library.contains(name) ? library.at(name) : MaterialDef{});
     for (const auto& b : builders) if (b.batches.empty()) return fail("empty car part");
     std::lock_guard lock(g_mu);
-    std::vector<uint32_t> loaded_parts;
     loaded_parts.reserve(builders.size());
     for (size_t i = 0; i < builders.size(); ++i) {
         MeshEntry entry;
@@ -1261,8 +1329,15 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
     for (size_t i = 0; i < wheel_parts.size(); ++i) def.wheels[i].mesh = loaded_parts[wheel_parts[i]];
     if (def.has_rider) def.rider.mesh = loaded_parts[rider_part];
     for (size_t i = 0; i < detail_parts.size(); ++i) def.details[i].part.mesh = loaded_parts[detail_parts[i]];
+    size_t next = first_option;
+    for (auto& option : def.appearance_options) for (auto& mesh : option.meshes) mesh = loaded_parts[next++];
     WriteModLog(dir, logx::Level::Info, def.obj + ": " + std::to_string(faces) + " faces, " + std::to_string(triangles) + " triangles");
     return true;
+}
+
+void DiscardCarObj(const std::vector<uint32_t>& loaded_parts) {
+    std::lock_guard lock(g_mu);
+    for (auto id : loaded_parts) g_meshes.erase(id);
 }
 
 namespace {
@@ -1290,9 +1365,48 @@ void ResolveCarPartBloom(const float* color, bool is_emissive_detail, float deta
     out_write_alpha = (bloom_alpha > 0.001f);
     out_alpha = out_write_alpha ? bloom_alpha : 1.0f;
 }
+
+const float* MaterialColor(const CarPart& part, int material, const float* fallback) {
+    const auto found = std::find_if(part.material_overrides.rbegin(), part.material_overrides.rend(),
+                                    [material](const CarPart::MaterialOverride& override) {
+                                        return override.material == material;
+                                    });
+    if (found != part.material_overrides.rend()) return found->color.data();
+    return part.paint_material == material ? part.paint.data() : fallback;
+}
+
+bool BindCarTextures(gpu::State& state, const CarPart& part, const Batch& batch) {
+    const CarPart::TextureOverride* layers[2] = {};
+    for (const auto& texture : part.textures) {
+        if (texture.material == batch.material) layers[texture.vinyl] = &texture;
+    }
+    size_t slot = 0;
+    for (const auto* layer : layers) {
+        if (!layer || batch.textured.empty()) continue;
+        const auto handle = media::UploadTexture(layer->image);
+        if (!handle) continue;
+        state.textures[slot] = handle;
+        auto& stage = state.tss[slot];
+        stage = {};
+        // Both stages use UV0. Blend vinyl alpha over the lit paint or livery.
+        stage[gpu::kTssColorOp] = layer->vinyl ? 14 : 4;
+        stage[gpu::kTssColorArg1] = 2;
+        stage[gpu::kTssColorArg2] = slot ? 1 : 0;
+        stage[gpu::kTssAlphaOp] = 1;
+        stage[gpu::kTssResultArg] = 1;
+        stage[gpu::kTssMinFilter] = stage[gpu::kTssMagFilter] = 2;
+        stage[gpu::kTssAddressU] = stage[gpu::kTssAddressV] = stage[gpu::kTssAddressW] = 1;
+        ++slot;
+    }
+    for (size_t i = slot; i < 2; ++i) {
+        state.textures[i] = 0;
+        state.tss[i][gpu::kTssColorOp] = 1;
+    }
+    return slot != 0;
+}
 }  // namespace
 
-bool DrawObjParts(const std::vector<CarPart>& parts) {
+bool DrawObjParts(const std::vector<CarPart>& parts, bool shared_materials) {
     struct Draw { std::shared_ptr<const Geometry> geometry; std::vector<MaterialDef> mats; };
     std::vector<Draw> draws;
     {
@@ -1333,13 +1447,14 @@ bool DrawObjParts(const std::vector<CarPart>& parts) {
     light[16] = FloatBits(-0.42f); light[17] = FloatBits(-0.76f); light[18] = FloatBits(0.49f);
     for (size_t i = 0; i < draws.size(); ++i) {
         const auto& part = parts[i];
+        const auto& style = shared_materials ? parts.front() : part;
         const bool is_emissive_detail = (part.emission >= 0.0f);
         auto& matrix = s.transforms[256];
         matrix = {}; matrix[15] = 1;
         for (int row = 0; row < 4; ++row) std::copy_n(part.matrix.data()+row*3,3,matrix.data()+row*4);
         for (const auto& batch : *draws[i].geometry) {
             const auto& mat = draws[i].mats[batch.material];
-            const auto* color = part.paint_material == batch.material ? part.paint.data() : mat.kd;
+            const float* color = MaterialColor(style, batch.material, mat.kd);
             float emission = 0.15f;
             float diff_alpha = 1.0f;
             bool write_alpha = false;
@@ -1348,8 +1463,12 @@ bool DrawObjParts(const std::vector<CarPart>& parts) {
             s.simple[gpu::kMColorWriteEnable>>2] = write_alpha ? 0x01010101u : 0x00010101u;
             s.material = {color[0],color[1],color[2],diff_alpha, color[0]*.5f,color[1]*.5f,color[2]*.5f,1,
                           mat.ks[0],mat.ks[1],mat.ks[2],1, color[0]*emission,color[1]*emission,color[2]*emission,1,mat.power};
-            if (!d3d::SubmitModTriangles(s,batch.vertices.data(),batch.vertices.size()*sizeof(Vertex),
-                                         batch.indices.data(),batch.indices.size())) return false;
+            const bool textured = BindCarTextures(s, style, batch);
+            s.vs_handle = textured ? 0x112 : 0x12;
+            const void* vertices = textured ? static_cast<const void*>(batch.textured.data()) : batch.vertices.data();
+            const size_t stride = textured ? sizeof(TexturedVertex) : sizeof(Vertex);
+            if (!d3d::SubmitModTriangles(s, vertices, batch.vertices.size() * stride,
+                                         batch.indices.data(), batch.indices.size())) return false;
         }
     }
     return !draws.empty();
@@ -1601,10 +1720,11 @@ static bool RenderMeshes(X86Context& ctx, uint8_t* base, const std::vector<CarPa
 
         for (uint32_t b = 0; b < num_buckets; ++b) {
             MaterialDef m = (b < mats.size()) ? mats[b] : MaterialDef{};
-            if (part && static_cast<int>(b) == part->paint_material) {
+            const float* override = part ? MaterialColor(*part, static_cast<int>(b), nullptr) : nullptr;
+            if (override) {
                 for (int c = 0; c < 3; ++c) {
-                    m.kd[c] = part->paint[c];
-                    m.ka[c] = part->paint[c] * 0.5f;
+                    m.kd[c] = override[c];
+                    m.ka[c] = override[c] * 0.5f;
                 }
             }
             const bool is_emissive_detail = (part && part->emission >= 0.0f);

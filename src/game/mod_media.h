@@ -2,11 +2,16 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 
 struct lua_State;
 
 namespace game::mods::media {
+
+struct Texture;
+std::shared_ptr<Texture> LoadCarTexture(const std::filesystem::path& path);
+uint32_t UploadTexture(const std::shared_ptr<Texture>& texture);
 
 // First argument is a relative file name and upvalue 1 is the owning mod directory.
 std::filesystem::path Asset(lua_State* L, const char* suffix);

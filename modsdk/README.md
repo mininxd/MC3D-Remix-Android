@@ -48,7 +48,8 @@ TypeScript projects need `npm install` in the project folder before packaging. T
 - `--center`: Center vertices around the bounding-box origin.
 
 `mcdk validate` also checks literal `register_vehicle` tables in Lua. For OBJ vehicles it
-checks that rider, wheel, and detail group names exist in the referenced OBJ. It reports
+checks that rider, wheel, detail and appearance groups exist in the referenced OBJ.
+It checks literal appearance IDs, prices, paint materials, texture files and UV use. It reports
 duplicate detail IDs, unsupported detail states, invalid vehicle classes, oversized detail
 or wheel lists, invalid literal wheel radii, missing OBJ files, and calls that reference
 unknown detail IDs. Dynamic Lua values receive a warning when static inspection cannot
@@ -178,7 +179,7 @@ MC3D Remix renders 3D world mods directly through MC3's native `mshFile` -> `mod
 2. Open **MC3DR Mods** from your Android launcher. On **Installed**, tap **+** and select `collectible.zip`.
 3. Enable the mod and tap **Launch**. Test the mod before sharing it.
 
-To submit a ZIP for review, open **Options > Submit Mods**. Keep the same top-level folder name when updating a mod. The installer preserves `save.dat`, `saves.dat`, and the enabled setting when replacing that folder.
+To submit a ZIP for review, open **Options > Submit Mods**. Keep the same top-level folder name when updating a mod. The installer preserves `save.dat`, `saves.dat`, vehicle appearance records, and the enabled setting when replacing that folder.
 
 Players can also open **Library**, tap **Download**, and review the mod and destination before choosing **Install** or **Replace**. Library rows show the mod name, author, version, and description from `metadata.json`, and **Details** exposes the formatted or raw `metadata.json` plus the complete ZIP file inventory and sizes before installation. Packages up to 4 MiB are previewed automatically; larger packages show their download size and fetch the preview only when **Details** is opened. Preview reads use a temporary cache file and never stage or modify `mc3dr/mods/`. The Library lists ZIPs directly from the `mc3dr-mod` bucket. GitHub Actions uses `ACCESSKEY_MC3DR_MOD` and `PRIVATEACCESSKEY_MC3DR_MOD` for the Library. The APK includes these credentials, so grant only `ListBucket` and `GetObject` on `mc3dr-mod`. Verify Files uses a separate key.
 
@@ -192,7 +193,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.30"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.31"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -242,7 +243,7 @@ Events:
 
 ### Add a garage car (`mc3.car.register_vehicle`, SDK 0.1.7)
 
-SDK 0.1.8 accepts original Wavefront files. Put the OBJ and its referenced MTL together in your mod and build with `--no-convert-obj`. The loader reads the files directly and triangulates polygons in memory. It uses positions, normals and material colors. Texture maps are unsupported. Export concave polygons as triangles for accurate surfaces. Large models cost memory and frame time.
+SDK 0.1.8 accepts original Wavefront files. Put the OBJ and its referenced MTL together in your mod and build with `--no-convert-obj`. The loader reads the files directly and triangulates polygons in memory. It uses positions, normals and material colors. SDK 0.1.31 also reads UVs for materials with explicit appearance textures. The loader ignores MTL texture maps. Export concave polygons as triangles for accurate surfaces. Large models cost memory and frame time.
 
 ```lua
 local ok, reason, id = mc3.car.register_vehicle({
@@ -261,6 +262,45 @@ assert(ok, reason)
 `register_vehicle` returns `true, nil, vehicle_id` on success. Compare this session ID with `mc3.car.current_vehicle_id()` to identify the selected profile car. IDs 0–101 are reserved for native models. New definitions receive IDs starting at 102. Registration order can change on reload. Save identity uses the mod folder and string `id`. The game still uses the stock model number for physics and collision lookup.
 
 During driving, MC3DR probes the static road surface beneath each configured wheel and raises the rendered custom vehicle by at most 1 meter when a wheel would intersect that surface. Vehicles without wheel attachments use the lowest point in the body mesh. This keeps the visible model above roads while leaving the donor vehicle's handling and physical collision unchanged. Binary `.mesh` files do not expose a ground point to the SDK, so automatic body alignment for those meshes is unavailable.
+
+#### Vehicle appearance (SDK 0.1.31)
+
+Use `customization="appearance"` to register paint channels, parts or nitrous kits. The following example assumes the OBJ has materials `paint` and `trim`, separate groups for both spoilers, and texture coordinates on every `paint` face.
+
+```lua
+local ok, reason = mc3.car.register_vehicle({
+    id="coupe", name="Club Coupe", class="Tuner", obj="coupe.obj",
+    customization="appearance", paint_name="paint",
+    appearance={
+        secondary_name="trim", nos=true,
+        options={
+            {category="spoiler", id="original", stock=true, groups="stock_wing"},
+            {category="spoiler", id="sport", name="Sport wing", price=250, groups="sport_wing"},
+            {category="livery", id="race", material_name="paint", texture="race.bgra"},
+            {category="vinyls", id="stripe", material_name="paint", texture="stripe.bgra"},
+            {category="nitro", id="twin", bottles=2},
+        },
+    },
+})
+assert(ok, reason)
+```
+
+`mc3.car.get_appearance_options("coupe")` returns the declared options in order, with `category`, `id`, `name`, `price`, `bottles`, `stock` and `installed`. `get_appearance` returns the installed colors, `nos` and an `options` table keyed by category. Both getters return `nil` for another mod's car or a vehicle without appearance support. To change one selection while keeping the others, read the current state first:
+
+```lua
+local style = assert(mc3.car.get_appearance("coupe"))
+style.secondary = {r=70, g=82, b=96}
+style.options.spoiler = "sport"
+assert(mc3.car.set_appearance("coupe", style))
+```
+
+`set_appearance` replaces the entire state without charging the player. Omit a category or select its stock ID to restore that part. `reset_appearance(id)` clears all overrides. Both return `false` on invalid input or a failed save. The SDK writes `appearance-<tag>.dat` atomically inside the mod folder. The tag depends on the folder and string vehicle ID, so keep both stable across updates. This state is shared across game profiles on the device. The packager excludes these files.
+
+* Paint: use `paint_name` on the vehicle and `secondary_name` / `tertiary_name` inside `appearance` for distinct OBJ materials. Native meshes take zero-based `paint_material`, `secondary_material` and `tertiary_material` indices instead. A color accepts `{r,g,b}` or named channels. If any channel exceeds 1, the SDK divides all three by 255. Getters return normalized values. A selected option's `color` overrides the corresponding channel. Later declarations win ties on the same material.
+* Parts: use up to 64 options. Category and option IDs accept 1 to 32 ASCII letters, digits, dots, underscores or hyphens. Each category can have one free `stock=true` option. Give each part its own space-separated OBJ `groups`. Only the active groups draw. A `wheels` replacement needs one group per wheel, in axle order, and inherits each wheel's steering and rotation.
+* Textures: use `material_name` with a relative `.bgra` file containing square, row-major BGRA8 pixels. Each side must be a power of two from 1 through 1024. The vehicle texture budget is 16 MiB across registrations. Reusing the same path within a car shares its texture. A `vinyls` texture blends over the livery or paint using its alpha. OBJ `vt` coordinates use the usual bottom-left origin.
+* Nitrous: `appearance.nos=true` accepts a `nos` minimum of 0 to 10 bottles. A `nitro` option with `bottles` sets that minimum when installed. It applies to the local vehicle at offline reset and refill. It preserves higher native levels.
+* Garage: the visual shop uses `front_bumper`, `rear_bumper`, `skirt`, `spoiler`, `hood`, `roof` (Chop Top), `body_kit`, `exhaust` and `wheels`. The detail shop uses Fullbody for `livery` and Manufacturer for `vinyls`. The mechanical shop uses Nitrous for `nitro`. The native movie determines which lists and how many rows exist for the donor. The first row restores stock, followed by upgrades in declaration order. The garage previews the highlighted row and charges its `price` (integer 0 to 1,000,000, default 0) on successful installation. Reinstalling the current option costs nothing. Use `options` for additional script-only categories.
 
 #### Separate mesh handles
 
@@ -413,7 +453,7 @@ In SDK 0.1.29, call `mc3.controls.indicate(action, icon, arrow?, angle?)` after 
 | Action field | Meaning |
 | --- | --- |
 | `id` | Unique 1 to 24 character action name using letters, digits or underscores. `dx` and `dy` are reserved. |
-| `pad` | `left_stick`, `right_stick`, `a`, `b`, `x`, `y`, `lb`, `rb`, `lt`, `rt`, `l3`, `r3`, `up`, `down`, `left`, `right`. Omit for a touch-only button. |
+| `pad` | `left_stick`, `right_stick`, `a`, `b`, `x`, `y`, `lb`, `rb`, `lt`, `rt`, `l3`, `r3`, `up`, `down`, `left`, `right`, `select` (Back, SDK 0.1.31). Omit for a touch-only button. |
 | `x`, `y`, `anchor` | Center coordinates in `[0,1]` from the top left. With `anchor="left"` or `"right"`, `x` measures distance from that edge in screen heights. |
 | `radius` | Touch radius in screen heights, `.035` to `.3`. Omit for a gamepad-only action. A stick binding with a radius creates a touch stick. |
 | `icon`, `nub` | Optional handles from `mc3.controls.icon("icons/action.rgba")`. Supply 128×128 raw RGBA8 pixels in row order, 65,536 bytes per icon. `nub` is the movable part of a stick. |
@@ -421,7 +461,18 @@ In SDK 0.1.29, call `mc3.controls.indicate(action, icon, arrow?, angle?)` after 
 | `gesture` | SDK 0.1.24, touch-only button with a radius. Returns `{down,pressed,dx,dy}`. `pressed` includes a tap between ticks. Deltas are per tick in screen heights, positive right and up, and stay separate from camera drag. Incompatible with `drag` and `pad`. |
 | `continuous` | SDK 0.1.24. Report the current button state without latching brief taps. Useful for hold-to-aim. Excludes sticks, `gesture` and `hold_ms`. |
 | `consume` | In an overlay, `true` reserves this physical gamepad button for the action while other inputs reach the game. Requires a button binding, excludes sticks, and needs SDK 0.1.21. |
-| `hold_ms` | Overlay gamepad button only, 100 to 5000 milliseconds (SDK 0.1.21). A short press goes to the game's normal binding on release. A hold activates the mod action at the threshold and keeps it down until release. Touches on the same action are immediate. Omit `consume` when using `hold_ms`. |
+| `hold_ms` | Gamepad button, 100 to 5000 milliseconds (SDK 0.1.21). An ordinary overlay action passes a short press to the game on release. A hold activates the mod action at the threshold and keeps it down until release. Touches on the same action are immediate. Omit `consume` when using `hold_ms`. |
+| `native` | SDK 0.1.31. Route a physical button to `"camera"` (overlay, immediate) or `"city_map"` (overlay or exclusive). Omit `consume` and `radius`. A city-map hold ignores short taps and opens the full map once per hold. |
+
+For immediate Y exit with Select camera and a held D-pad Up map, use these overlay actions:
+
+```lua
+local driving = mc3.controls.define({actions={
+    {id="exit", pad="y", consume=true, x=.5, y=.075, radius=.065},
+    {id="camera", pad="select", native="camera"},
+    {id="navigation", pad="up", native="city_map", hold_ms=450},
+}})
+```
 
 For example, `{id="interact", pad="y", hold_ms=600, x=.5, y=.075, radius=.065}` keeps the normal Y tap and adds a long press and a top-center touch button. Check the action's rising edge for one-shot interactions. A layout switch, focus loss or pause cancels a pending hold.
 

@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,8 @@ def should_skip(rel_parts: tuple[str, ...]) -> bool:
     if any(part in SKIP_DIRS for part in rel_parts):
         return True
     name = rel_parts[-1]
+    if len(rel_parts) == 1 and re.fullmatch(r"appearance-[0-9]{1,10}\.dat", name):
+        return True
     if name in SKIP_NAMES or name.endswith((".tmp", ".ts", ".map")):
         return True
     return False

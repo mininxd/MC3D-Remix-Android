@@ -19,13 +19,14 @@ extern "C" {
 #include "game/mod_log.h"
 #include "game/mod_media.h"
 #include "game/touch_context.h"
+#include "host.h"
 
 namespace game::mods::controls {
 namespace {
 
 constexpr std::string_view kKeys[] = {
     "a", "b", "x", "y", "rb", "lb", "lt", "rt", "up", "down", "left", "right",
-    "", "", "l3", "r3", "left_stick", "right_stick"
+    "", "select", "l3", "r3", "left_stick", "right_stick"
 };
 constexpr int kColumns = kAtlasWidth / kIconSize;
 constexpr size_t kRowBytes = kAtlasWidth * 4;
@@ -69,7 +70,7 @@ Value Read(const State& state, size_t i) {
 void SetProfile(const Profile& next) {
     if (active == next) return;
     // Don't turn a held trigger into gas, or a held confirm into a new action.
-    if ((active && active->exclusive) || (next && next->exclusive)) suppressed |= held;
+    if ((active && active->exclusive) || (next && next->exclusive)) suppressed |= held & 0xcfff;
     if (active) suppressed |= held & active->reserved;
     if (next) suppressed |= held & next->reserved;
     live = {};
@@ -152,12 +153,16 @@ int Define(lua_State* L) {
             a.stick = a.pad >= 16;
         }
         const bool consume = Flag(L, "consume");
+        const auto native = Text(L, "native");
+        a.camera = native == "camera";
+        a.city_map = native == "city_map";
+        if (!native.empty() && ((!a.camera && !a.city_map) || consume || (p->exclusive && a.camera))) return 0;
         const float ms = Number(L, "hold_ms");
         if (ms != 0) {
-            if (consume || p->exclusive || !(ms >= 100 && ms <= 5000 && ms == std::floor(ms))) return 0;
+            if (consume || a.camera || (p->exclusive && !a.city_map) || !(ms >= 100 && ms <= 5000 && ms == std::floor(ms))) return 0;
             a.hold_ms = uint16_t(ms);
         }
-        if (consume || a.hold_ms) {
+        if (consume || a.hold_ms || !native.empty()) {
             if (a.pad < 0 || a.stick || (p->reserved & (1u << a.pad))) return 0;
             p->reserved |= 1u << a.pad;
         }
@@ -175,7 +180,7 @@ int Define(lua_State* L) {
         else if (!anchor.empty()) return 0;
         if (!(a.x >= 0 && a.x <= 1 && a.y >= 0 && a.y <= 1) ||
             !(a.radius == 0 || (a.radius >= .035f && a.radius <= .3f)) ||
-            (!a.radius && a.pad < 0) || (a.stick && a.drag)) return 0;
+            (!a.radius && a.pad < 0) || (a.stick && a.drag) || (!native.empty() && a.radius)) return 0;
         for (auto field : {"icon", "nub"}) {
             const float id = Number(L, field);
             if (id == 0) continue;
@@ -348,15 +353,15 @@ Profile Active() {
 void ResetInput() {
     std::lock_guard lock(mu);
     live = {};
-    if (active && active->exclusive) suppressed |= held;
-    else if (active) suppressed |= held & active->reserved;
+    if (active && active->exclusive) suppressed |= held & 0xcfff;
+    if (active) suppressed |= held & active->reserved;
 }
 
 bool CapturePad(input::Pad& p, bool gameplay, uint64_t now_ms) {
     std::lock_guard lock(mu);
     const bool enabled = gameplay && Gameplay();
     const uint16_t previous = held;
-    held = (p.buttons & 0xcfu) << 8;
+    held = (p.buttons & 0xefu) << 8;
     for (int i = 0; i < 8; ++i) {
         const uint8_t threshold = (i == 6 || i == 7) ? 0x30u : 0x40u;
         if (p.analog[i] > threshold) held |= 1u << i;
@@ -367,11 +372,12 @@ bool CapturePad(input::Pad& p, bool gameplay, uint64_t now_ms) {
     if (!active) return false;
     if (!enabled) {
         live = {};
-        if (active->exclusive) suppressed |= held;
-        else suppressed |= held & active->reserved;
+        if (active->exclusive) suppressed |= held & 0xcfff;
+        suppressed |= held & active->reserved;
         return false;
     }
     uint16_t native_taps = 0;
+    bool camera = false, city_map = false;
     for (size_t i = 0; i < active->actions.size(); ++i) {
         const auto& action = active->actions[i];
         const int key = action.pad;
@@ -387,17 +393,25 @@ bool CapturePad(input::Pad& p, bool gameplay, uint64_t now_ms) {
             }
             const bool down = held & bit;
             if (down && !h.deadline) h = {now_ms + action.hold_ms, 0};
-            if (h.deadline && !v.down && now_ms >= h.deadline) live.taps[i] = true;
+            if (h.deadline && !v.down && now_ms >= h.deadline) {
+                live.taps[i] = true;
+                if (action.city_map) h.tap_until = now_ms + 150;
+            }
             if (!down && h.deadline) {
                 // A connection check can poll first. Keep a short press visible to XInputGetState.
-                if (now_ms < h.deadline) h.tap_until = now_ms + 80;
+                if (!action.city_map && now_ms < h.deadline) h.tap_until = now_ms + 80;
                 h.deadline = 0;
             }
             v.down = down && now_ms >= h.deadline;
-            if (now_ms < h.tap_until) native_taps |= bit;
+            if (now_ms < h.tap_until) {
+                if (action.city_map) city_map = true;
+                else native_taps |= bit;
+            }
         } else if (key < 16) {
-            v.down = ((held & ~suppressed) >> key) & 1;
+            v.down = p.connected && (((held & ~suppressed) >> key) & 1);
             if (v.down && !(previous & (1u << key))) live.taps[i] = true;
+            camera |= action.camera && v.down;
+            city_map |= action.city_map && v.down;
         } else {
             float x = (key == 16 ? p.lx : p.rx) / 32767.f;
             float y = (key == 16 ? p.ly : p.ry) / 32767.f;
@@ -413,9 +427,12 @@ bool CapturePad(input::Pad& p, bool gameplay, uint64_t now_ms) {
         for (int i = 0; i < 8; ++i) {
             if (active->reserved & (1u << i)) p.analog[i] = native_taps & (1u << i) ? 255 : 0;
         }
+        if (camera) touch::PressCamera(p);
+        if (city_map) p.buttons |= 0x20u;
         return false;
     }
-    p.buttons &= 0x30u;  // Start and Back remain available for pause and map.
+    p.buttons &= 0x30u & ~(active->reserved >> 8);
+    if (city_map) p.buttons |= 0x20u;
     std::fill(std::begin(p.analog), std::end(p.analog), 0);
     p.lx = p.ly = p.rx = p.ry = 0;
     return true;

@@ -50,7 +50,7 @@ namespace {
 namespace fs = std::filesystem;
 using logx::Level;
 
-constexpr char kSdkVersion[] = "0.1.30";
+constexpr char kSdkVersion[] = "0.1.31";
 constexpr int kMaxInstructionsPerCall = 2000000;
 constexpr size_t kMaxButtonsTotal = 16u;
 constexpr size_t kMaxButtonsPerMod = 4u;
@@ -651,6 +651,257 @@ int LuaCarResetBloom(lua_State* L) {
     return 1;
 }
 
+bool ParseAppearanceColor(lua_State* L, int idx, std::array<float, 3>& color, std::string& error,
+                          const char* label) {
+    idx = lua_absindex(L, idx);
+    if (!lua_istable(L, idx)) {
+        error = std::string(label) + " must be a color table";
+        return false;
+    }
+    const char* names[] = {"r", "g", "b"};
+    float values[3]{};
+    bool byte_range = false;
+    for (int i = 0; i < 3; ++i) {
+        lua_pushstring(L, names[i]);
+        lua_rawget(L, idx);
+        if (lua_isnil(L, -1)) {
+            lua_pop(L, 1);
+            lua_rawgeti(L, idx, i + 1);
+        }
+        if (lua_type(L, -1) != LUA_TNUMBER) {
+            lua_pop(L, 1);
+            error = std::string(label) + " requires r, g and b numbers";
+            return false;
+        }
+        values[i] = static_cast<float>(lua_tonumber(L, -1));
+        lua_pop(L, 1);
+        if (!std::isfinite(values[i]) || values[i] < 0.0f || values[i] > 255.0f) {
+            error = std::string(label) + " values must be in 0..1 or 0..255";
+            return false;
+        }
+        byte_range = byte_range || values[i] > 1.0f;
+    }
+    if (byte_range) {
+        for (float& value : values) value /= 255.0f;
+    }
+    color = {values[0], values[1], values[2]};
+    return true;
+}
+
+bool ParseAppearanceDefinition(lua_State* L, int idx, cars::VehicleDef& def, std::string& error) {
+    idx = lua_absindex(L, idx);
+    if (lua_isnil(L, idx)) return true;
+    if (!lua_istable(L, idx)) {
+        error = "appearance must be a table";
+        return false;
+    }
+    auto field = [&](int table, const char* name) {
+        lua_pushstring(L, name);
+        return lua_rawget(L, table);
+    };
+    auto text = [&](int table, const char* name, const std::string& fallback = "") {
+        const int type = field(table,name);
+        size_t size = 0;
+        const char* value = type == LUA_TSTRING ? lua_tolstring(L, -1, &size) : nullptr;
+        if (type != LUA_TNIL && (!value || !size || size > 512 || std::memchr(value,0,size)))
+            error = std::string("invalid appearance ") + name;
+        std::string out = value && size <= 512 ? std::string(value, size) : fallback;
+        lua_pop(L, 1);
+        return out;
+    };
+    auto integer = [&](int table, const char* name, int fallback, int max = 255) {
+        const int type = field(table,name);
+        const auto value = lua_isinteger(L, -1) ? lua_tointeger(L, -1) : -1;
+        lua_pop(L, 1);
+        if (type == LUA_TNIL) return fallback;
+        if (value < 0 || value > max) {
+            error = std::string("invalid appearance ") + name;
+            return fallback;
+        }
+        return int(value);
+    };
+    auto flag = [&](int table, const char* name) {
+        auto type = field(table,name);
+        if (type != LUA_TBOOLEAN && type != LUA_TNIL) error = std::string(name) + " must be boolean";
+        bool value = lua_toboolean(L,-1);
+        lua_pop(L,1);
+        return value;
+    };
+    def.allow_nos = flag(idx,"nos");
+    def.secondary_material = integer(idx,"secondary_material",-1);
+    def.tertiary_material = integer(idx,"tertiary_material",-1);
+    def.secondary_name = text(idx,"secondary_name");
+    def.tertiary_name = text(idx,"tertiary_name");
+    if ((def.obj.empty() && (!def.secondary_name.empty() || !def.tertiary_name.empty())) ||
+        (!def.obj.empty() && (def.secondary_material >= 0 || def.tertiary_material >= 0)))
+        error = "use material names for OBJ, indices for mesh";
+    field(idx,"options");
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        return true;
+    }
+    if (!lua_istable(L, -1) || lua_rawlen(L, -1) > 64) {
+        lua_pop(L, 1);
+        error = "appearance.options must contain up to sixty-four entries";
+        return false;
+    }
+    const int options = lua_absindex(L, -1);
+    const auto count = lua_rawlen(L, options);
+    lua_pushnil(L);
+    while (lua_next(L, options)) {
+        if (!lua_isinteger(L, -2) || lua_tointeger(L, -2) < 1 || size_t(lua_tointeger(L, -2)) > count) {
+            lua_pop(L, 3);
+            error = "appearance.options must be a dense array";
+            return false;
+        }
+        lua_pop(L, 1);
+    }
+    for (size_t n = 1; n <= count; ++n) {
+        if (lua_rawgeti(L, options, n) != LUA_TTABLE) {
+            lua_pop(L, 2);
+            error = "appearance option must be a table";
+            return false;
+        }
+        const int option = lua_absindex(L, -1);
+        cars::AppearanceOption parsed;
+        parsed.category = text(option,"category");
+        parsed.id = text(option,"id");
+        parsed.name = text(option,"name",parsed.id);
+        parsed.price = integer(option,"price",0,1000000);
+        parsed.bottles = integer(option, "bottles", 0, 10);
+        parsed.stock = flag(option,"stock");
+        parsed.material = integer(option,"material",-1);
+        parsed.material_name = text(option,"material_name");
+        parsed.groups = text(option,"groups");
+        parsed.texture = text(option,"texture");
+        if (def.obj.empty() && (!parsed.material_name.empty() || !parsed.groups.empty() || !parsed.texture.empty()))
+            error = "groups, named materials and textures require OBJ";
+        if (!def.obj.empty() && parsed.material >= 0) error = "use material_name for OBJ options";
+        if (!parsed.texture.empty() && !IsSafeRelativePath(parsed.texture)) error = "invalid appearance texture path";
+        field(option,"color");
+        if (!lua_isnil(L, -1)) {
+            parsed.has_color = ParseAppearanceColor(L, -1, parsed.color, error, "appearance option color");
+        }
+        lua_pop(L, 1);
+        lua_pop(L, 1);
+        if (!error.empty() || parsed.category.empty() || parsed.id.empty()) {
+            if (error.empty()) error = "appearance option requires category and id";
+            lua_pop(L,1);
+            return false;
+        }
+        def.appearance_options.push_back(std::move(parsed));
+    }
+    lua_pop(L, 1);
+    return true;
+}
+
+int LuaCarGetAppearanceOptions(lua_State* L) {
+    auto* ctx = GetUpvalueContext(L, 1);
+    const char* vehicle = luaL_checkstring(L, 1);
+    std::vector<cars::AppearanceChoice> choices;
+    if (!ctx || !cars::GetAppearanceOptions(ctx->folder, vehicle, choices)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_createtable(L, int(choices.size()), 0);
+    int index = 1;
+    for (const auto& choice : choices) {
+        lua_createtable(L, 0, 7);
+        lua_pushstring(L, choice.category.c_str()); lua_setfield(L, -2, "category");
+        lua_pushstring(L, choice.id.c_str()); lua_setfield(L, -2, "id");
+        lua_pushstring(L, choice.name.c_str()); lua_setfield(L, -2, "name");
+        lua_pushinteger(L, choice.price); lua_setfield(L, -2, "price");
+        lua_pushinteger(L, choice.bottles); lua_setfield(L, -2, "bottles");
+        lua_pushboolean(L, choice.stock); lua_setfield(L, -2, "stock");
+        lua_pushboolean(L, choice.installed); lua_setfield(L, -2, "installed");
+        lua_rawseti(L, -2, index++);
+    }
+    return 1;
+}
+
+int LuaCarSetAppearance(lua_State* L) {
+    auto* ctx = GetUpvalueContext(L, 1);
+    const char* vehicle = luaL_checkstring(L, 1);
+    luaL_checktype(L, 2, LUA_TTABLE);
+    cars::AppearanceState appearance;
+    std::string error;
+    const char* categories[] = {"vinyls", "livery", "spoiler", "hood", "roof", "skirt", "exhaust",
+                                "wheels", "nitro", "front_bumper", "rear_bumper", "body_kit"};
+    auto select = [&] {
+        if (lua_type(L, -2) != LUA_TSTRING || lua_type(L, -1) != LUA_TSTRING ||
+            lua_rawlen(L, -2) > 32 || lua_rawlen(L, -1) > 32 || appearance.selections.size() >= 64 ||
+            !appearance.selections.emplace(std::string(lua_tostring(L, -2), lua_rawlen(L, -2)),
+                                           std::string(lua_tostring(L, -1), lua_rawlen(L, -1))).second)
+            error = "invalid or duplicate appearance option";
+    };
+    lua_pushnil(L);
+    while (lua_next(L, 2)) {
+        const auto name = lua_type(L, -2) == LUA_TSTRING && lua_rawlen(L, -2) <= 32
+            ? std::string(lua_tostring(L, -2), lua_rawlen(L, -2)) : std::string{};
+        if (name == "primary") {
+            appearance.has_primary = ParseAppearanceColor(L, -1, appearance.primary, error, "primary");
+        } else if (name == "secondary") {
+            appearance.has_secondary = ParseAppearanceColor(L, -1, appearance.secondary, error, "secondary");
+        } else if (name == "tertiary") {
+            appearance.has_tertiary = ParseAppearanceColor(L, -1, appearance.tertiary, error, "tertiary");
+        } else if (name == "nos" && lua_isinteger(L, -1) && lua_tointeger(L, -1) >= 0 && lua_tointeger(L, -1) <= 10) {
+            appearance.nos = int(lua_tointeger(L, -1));
+        } else if (name == "options" && lua_istable(L, -1)) {
+            lua_pushnil(L);
+            while (lua_next(L, -2)) {
+                select();
+                lua_pop(L, 1);
+                if (!error.empty()) { lua_pop(L, 1); break; }
+            }
+        } else if (std::find(std::begin(categories), std::end(categories), name) != std::end(categories)) {
+            select();
+        } else {
+            error = "invalid appearance field";
+        }
+        lua_pop(L, 1);
+        if (!error.empty()) { lua_pop(L, 1); break; }
+    }
+    lua_pushboolean(L, error.empty() && ctx && cars::SetAppearance(ctx->folder, vehicle, std::move(appearance)));
+    return 1;
+}
+
+int LuaCarGetAppearance(lua_State* L) {
+    auto* ctx = GetUpvalueContext(L, 1);
+    const char* vehicle = luaL_checkstring(L, 1);
+    cars::AppearanceState appearance;
+    if (!ctx || !cars::GetAppearance(ctx->folder, vehicle, appearance)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_createtable(L, 0, 7);
+    auto push_color = [&](const char* name, const std::array<float, 3>& color, bool present) {
+        if (!present) return;
+        lua_createtable(L, 0, 3);
+        lua_pushnumber(L, color[0]); lua_setfield(L, -2, "r");
+        lua_pushnumber(L, color[1]); lua_setfield(L, -2, "g");
+        lua_pushnumber(L, color[2]); lua_setfield(L, -2, "b");
+        lua_setfield(L, -2, name);
+    };
+    push_color("primary", appearance.primary, appearance.has_primary);
+    push_color("secondary", appearance.secondary, appearance.has_secondary);
+    push_color("tertiary", appearance.tertiary, appearance.has_tertiary);
+    lua_pushinteger(L, appearance.nos); lua_setfield(L, -2, "nos");
+    lua_newtable(L);
+    for (const auto& [category, option] : appearance.selections) {
+        lua_pushlstring(L, option.data(), option.size());
+        lua_setfield(L, -2, category.c_str());
+    }
+    lua_setfield(L, -2, "options");
+    return 1;
+}
+
+int LuaCarResetAppearance(lua_State* L) {
+    auto* ctx = GetUpvalueContext(L, 1);
+    const char* vehicle = luaL_checkstring(L, 1);
+    lua_pushboolean(L, ctx && cars::ResetAppearance(ctx->folder, vehicle));
+    return 1;
+}
+
 int LuaCarResetNitroFlames(lua_State* L) {
     auto* ctx = GetUpvalueContext(L, 1);
     const char* vehicle = luaL_checkstring(L, 1);
@@ -731,8 +982,15 @@ int LuaCarRegisterVehicle(lua_State* L) {
     if (!def.obj.empty() && (!IsSafeRelativePath(def.obj) || def.body_mesh || def.paint_material != -1))
         error = "use a relative obj path without body_mesh or paint_material";
     if (def.obj.empty() && !def.paint_name.empty()) error = "paint_name requires obj";
-    if (text("customization", "none") != (def.paint_material >= 0 || !def.paint_name.empty() ? "color" : "none"))
-        error = "use customization='color' with paint_material, or 'none' without it";
+    const std::string customization = text("customization", "none");
+    const bool appearance_declared = field(1, "appearance") != LUA_TNIL;
+    if (error.empty()) ParseAppearanceDefinition(L, -1, def, error);
+    lua_pop(L, 1);
+    const bool has_color = def.paint_material >= 0 || !def.paint_name.empty();
+    def.appearance_enabled = customization == "appearance";
+    if (error.empty() && (appearance_declared != def.appearance_enabled ||
+        (!appearance_declared && customization != (has_color ? "color" : "none"))))
+        error = "customization must be none, color, or appearance and match the supplied fields";
     int type = field(1, "wheels");
     if (type != LUA_TNIL && (type != LUA_TTABLE || lua_rawlen(L, -1) > 8)) error = "expected up to eight wheels";
     if (type == LUA_TTABLE && error.empty()) {
@@ -847,8 +1105,7 @@ int LuaCarRegisterVehicle(lua_State* L) {
     }
     lua_pop(L, 1);
     uint32_t number_id = 0;
-    if (!error.empty() || (!def.obj.empty() && !world::LoadCarObj(def, ctx->dir, error)) ||
-        !cars::Register(std::move(def), ctx->dir, error, number_id)) {
+    if (!error.empty() || !cars::Register(std::move(def), ctx->dir, error, number_id)) {
         WriteModLog(ctx->dir, Level::Warn, "register_vehicle: " + error);
         lua_pushnil(L);
         lua_pushlstring(L, error.data(), error.size());
@@ -1154,6 +1411,10 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     PushCtxFn(L, LuaCarSetBloom, ctx); lua_setfield(L, -2, "set_bloom");
     PushCtxFn(L, LuaCarGetBloom, ctx); lua_setfield(L, -2, "get_bloom");
     PushCtxFn(L, LuaCarResetBloom, ctx); lua_setfield(L, -2, "reset_bloom");
+    PushCtxFn(L, LuaCarSetAppearance, ctx); lua_setfield(L, -2, "set_appearance");
+    PushCtxFn(L, LuaCarGetAppearance, ctx); lua_setfield(L, -2, "get_appearance");
+    PushCtxFn(L, LuaCarGetAppearanceOptions, ctx); lua_setfield(L, -2, "get_appearance_options");
+    PushCtxFn(L, LuaCarResetAppearance, ctx); lua_setfield(L, -2, "reset_appearance");
     PushCtxFn(L, LuaCarRegisterVehicle, ctx); lua_setfield(L, -2, "register_vehicle");
     PushCtxFn(L, LuaCarSetSpecialMult, ctx);     lua_setfield(L, -2, "set_special_recharge_mult");
     PushCtxFn(L, LuaCarSetAiRatioMult, ctx);     lua_setfield(L, -2, "set_ai_ratio_mult");

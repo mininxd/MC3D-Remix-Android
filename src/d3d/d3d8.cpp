@@ -1402,7 +1402,7 @@ uint32_t g_push_begin = 0;
 namespace d3d {
 bool SubmitModTriangles(gpu::State& state, const void* vertices, uint32_t bytes, const uint16_t* indices, uint32_t count) {
     if (!g_backend || !bytes || bytes > kUpHalf || !count) return false;
-    state.streams[0] = {UpVertices(vertices, bytes), 24};
+    state.streams[0] = {UpVertices(vertices, bytes), state.vs_handle == 0x112 ? 32u : 24u};
     gpu::MarkStateDirty(gpu::kDirtyAll);
     g_backend->Draw(state, 5, 0, count, reinterpret_cast<const uint8_t*>(indices));
     gpu::MarkStateDirty(gpu::kDirtyAll);

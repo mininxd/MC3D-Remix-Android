@@ -3325,6 +3325,10 @@ bool WeightTransferHeld(const input::Pad& pad) {
     return PadMatchesBinding(pad, binding);
 }
 
+void PressCamera(input::Pad& pad) {
+    ApplyRemappedAction(pad, game::GameAction::Camera, 0, kAnalogBlack);
+}
+
 void CaptureModControls(input::Pad& pad, float steer, const input::Pad* exclusive_pad) {
     if (!game::mods::player::Active()) return;
     using game::GameAction;
@@ -3349,6 +3353,10 @@ void CaptureModControls(input::Pad& pad, float steer, const input::Pad* exclusiv
         input::Pad navigation{};
         navigation.buttons = pad.buttons & 0x30u;
         if (held(GameAction::Pause, kBit + 4)) ApplyRemappedAction(navigation, GameAction::Pause, 0, kBit + 4);
+        const auto layout = game::mods::controls::Active();
+        const bool custom_map = layout && std::any_of(layout->actions.begin(), layout->actions.end(),
+            [](const auto& a) { return a.city_map; });
+        if (custom_map) exclusive_pad = nullptr;
         if (held(GameAction::Map, kBit + 5)) ApplyRemappedAction(navigation, GameAction::Map, 0, kBit + 5);
         pad.buttons = navigation.buttons;
         std::copy(std::begin(navigation.analog), std::end(navigation.analog), std::begin(pad.analog));

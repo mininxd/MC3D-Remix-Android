@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <filesystem>
@@ -39,6 +40,8 @@ namespace {
 namespace fs = std::filesystem;
 constexpr size_t kMaxModelBytes = 112u << 20;
 constexpr size_t kMaxTextureBytes = 20u << 20;
+constexpr size_t kMaxCarTextureBytes = 16u << 20;
+std::atomic<size_t> car_texture_bytes{0};
 constexpr size_t kMaxSampleBytes = 48u << 20;
 constexpr size_t kMaxDraws = 32;
 constexpr size_t kMaxReplacements = 128 + 256 + 1;
@@ -50,16 +53,13 @@ struct Point { int16_t x, y, z; };
 struct Vertex { float x, y, z; uint32_t color; UV uv; };
 static_assert(sizeof(Vertex) == 24 && sizeof(Point) == 6);
 
-struct Model {
-    std::string owner;
-    std::vector<uint16_t> indices;
-    std::vector<UV> uv;
-    std::vector<uint32_t> colors;
-    std::vector<Point> positions;
+}  // namespace
+
+struct Texture {
     std::vector<uint32_t> pixels;
-    uint32_t side = 0, frames = 0;
+    uint32_t side = 0;
     uint32_t texture = 0, data = 0;
-    bool logged_draw = false, logged_error = false;
+    size_t car_bytes = 0;
 
     bool Upload() {
 #ifdef MC3DR_MOD_HOST_TEST
@@ -94,7 +94,8 @@ struct Model {
         return true;
     }
 
-    ~Model() {
+    ~Texture() {
+        if (car_bytes) car_texture_bytes.fetch_sub(car_bytes, std::memory_order_relaxed);
 #ifndef MC3DR_MOD_HOST_TEST
         if (mem::Base()) {
             if (texture) mem::FreeSystem(texture);
@@ -102,6 +103,41 @@ struct Model {
         }
 #endif
     }
+};
+
+std::shared_ptr<Texture> LoadCarTexture(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (path.extension() != ".bgra" || fs::is_symlink(path, ec) || !fs::is_regular_file(path, ec)) return {};
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const auto length = file.tellg();
+    for (uint32_t side = 1; side <= 1024; side *= 2) {
+        const size_t bytes = side * side * 4;
+        if (length != std::streamoff(bytes)) continue;
+        auto texture = std::make_shared<Texture>();
+        texture->car_bytes = bytes;
+        if (car_texture_bytes.fetch_add(bytes, std::memory_order_relaxed) > kMaxCarTextureBytes - bytes) return {};
+        texture->side = side;
+        texture->pixels.resize(side * side);
+        file.seekg(0);
+        if (!file.read(reinterpret_cast<char*>(texture->pixels.data()), bytes)) return {};
+        return texture;
+    }
+    return {};
+}
+
+uint32_t UploadTexture(const std::shared_ptr<Texture>& texture) {
+    return texture && texture->Upload() ? texture->texture : 0;
+}
+
+namespace {
+struct Model : Texture {
+    std::string owner;
+    std::vector<uint16_t> indices;
+    std::vector<UV> uv;
+    std::vector<uint32_t> colors;
+    std::vector<Point> positions;
+    uint32_t frames = 0;
+    bool logged_draw = false, logged_error = false;
 };
 
 struct Draw {

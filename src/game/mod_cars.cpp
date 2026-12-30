@@ -5,8 +5,14 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <locale>
 #include <memory>
 #include <mutex>
+#include <sstream>
+#include <string_view>
 #include <utility>
 
 #include "common/online_client.h"
@@ -28,10 +34,13 @@ X86_EXTERN_FUNC(__imp__sub_00150DE0);
 X86_EXTERN_FUNC(__imp__sub_00139540);
 X86_EXTERN_FUNC(__imp__sub_00139590);
 X86_EXTERN_FUNC(__imp__sub_001395E0);
+X86_EXTERN_FUNC(__imp__sub_001395F0);
 X86_EXTERN_FUNC(__imp__sub_00139690);
 X86_EXTERN_FUNC(__imp__sub_00139650);
 X86_EXTERN_FUNC(__imp__sub_00139520);
 X86_EXTERN_FUNC(__imp__sub_0014D4F0);
+X86_EXTERN_FUNC(__imp__sub_0014D180);
+X86_EXTERN_FUNC(__imp__sub_00146B90);
 X86_EXTERN_FUNC(__imp__sub_001519D0);
 X86_EXTERN_FUNC(__imp__sub_0014B9C0);
 X86_EXTERN_FUNC(__imp__sub_00113F20);
@@ -44,6 +53,7 @@ constexpr uint32_t kOwned = kProfile + 0x508, kShowroom = kProfile + 0x23F8;
 constexpr uint32_t kStride = 0x108, kCapacity = 30, kModels = 102;
 constexpr uint32_t kTable = 0x00557EB0, kModel = 0xE3, kNickname = 0xF9;
 constexpr uint32_t kGarage = 0x0050F12C;
+constexpr uint32_t kProfileManager = 0x00557F0C;
 constexpr uint32_t kGameMode = 0x0053F2D4, kCareer = 2;
 constexpr uint32_t kRaceSettings = 0x0053F2E0, kRaceSettingsShadow = 0x0053F2E4;
 constexpr uint32_t kApp = 0x00557ED0, kPlayers = 0x00558814;
@@ -51,6 +61,14 @@ constexpr uint32_t kApp = 0x00557ED0, kPlayers = 0x00558814;
 // a two-byte signature and a folder-scoped id in that same field.
 constexpr uint32_t kTag = kNickname - 6, kMagic = 0xC34D;
 static_assert(kOwned + kCapacity * kStride == kShowroom);
+
+struct GarageSelection {
+    uint32_t garage = 0, movie = 0, data = 0, row = 0;
+    const char* category = nullptr;
+    const AppearanceOption* option = nullptr;  // null on the implicit stock row
+
+    bool operator==(const GarageSelection&) const = default;
+};
 
 struct Entry {
     uint32_t number;
@@ -62,6 +80,8 @@ struct Entry {
     mutable bool has_custom_flames = false;
     mutable std::vector<ExhaustFlame> flame_positions;
     mutable BloomConfig bloom;
+    mutable AppearanceState appearance;
+    mutable GarageSelection preview;
 
     Entry(uint32_t number, VehicleDef vehicle, std::string path)
         : number(number), def(std::move(vehicle)), dir(std::move(path)),
@@ -152,6 +172,140 @@ bool ValidDetailId(const std::string& id) {
            id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == std::string::npos;
 }
 
+bool ValidAppearanceColor(const std::array<float, 3>& color) {
+    return std::all_of(color.begin(), color.end(), [](float value) {
+        return std::isfinite(value) && value >= 0.0f && value <= 1.0f;
+    });
+}
+
+std::filesystem::path AppearancePath(const std::string& dir, const VehicleDef& def) {
+    return std::filesystem::path(dir) / ("appearance-" + std::to_string(def.tag) + ".dat");
+}
+
+bool LoadAppearance(const VehicleDef& def, const std::string& dir, AppearanceState& out) {
+    out = {};
+    if (!def.appearance_enabled) return true;
+    const auto path = AppearancePath(dir, def);
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    if (status.type() == std::filesystem::file_type::not_found) return true;
+    if (ec || !std::filesystem::is_regular_file(status)) return false;
+    if (std::filesystem::file_size(path, ec) > (16u << 10) || ec) return false;
+    std::ifstream in(path);
+    std::string line;
+    if (!std::getline(in, line) || line != "v 1 " + def.id) return false;
+    bool has_nos = false;
+    while (std::getline(in, line)) {
+        std::istringstream values(line);
+        values.imbue(std::locale::classic());
+        std::string kind;
+        values >> kind;
+        if (kind == "p" || kind == "s" || kind == "t") {
+            std::array<float, 3> color{};
+            if (!(values >> color[0] >> color[1] >> color[2]) || !ValidAppearanceColor(color)) return false;
+            if ((kind == "p" && out.has_primary) || (kind == "s" && out.has_secondary) ||
+                (kind == "t" && out.has_tertiary)) return false;
+            if (kind == "p") { out.primary = color; out.has_primary = true; }
+            if (kind == "s") { out.secondary = color; out.has_secondary = true; }
+            if (kind == "t") { out.tertiary = color; out.has_tertiary = true; }
+        } else if (kind == "n") {
+            if (has_nos || !(values >> out.nos)) return false;
+            has_nos = true;
+        } else if (kind == "o") {
+            std::string category, option;
+            if (!(values >> category >> option) || !out.selections.emplace(category, option).second) return false;
+        } else return false;
+        if (values >> kind) return false;
+    }
+    return in.eof();
+}
+
+bool SaveAppearance(const Entry& car, const AppearanceState& appearance) {
+    const auto path = AppearancePath(car.dir, car.def);
+    const bool empty = !appearance.has_primary && !appearance.has_secondary && !appearance.has_tertiary &&
+                       appearance.nos == 0 && appearance.selections.empty();
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    const bool missing = status.type() == std::filesystem::file_type::not_found;
+    if (!missing && (ec || !std::filesystem::is_regular_file(status))) return false;
+    if (empty) {
+        return missing || std::filesystem::remove(path, ec);
+    }
+    const auto temp = path.parent_path() / ("." + path.filename().string() + ".tmp");
+    const auto pending = std::filesystem::symlink_status(temp, ec);
+    if (pending.type() != std::filesystem::file_type::not_found &&
+        (!std::filesystem::is_regular_file(pending) || !std::filesystem::remove(temp, ec))) return false;
+    std::ofstream out(temp, std::ios::trunc);
+    if (!out) return false;
+    out.imbue(std::locale::classic());
+    out.precision(std::numeric_limits<float>::max_digits10);
+    out << "v 1 " << car.def.id << '\n';
+    if (appearance.has_primary) out << "p " << appearance.primary[0] << ' ' << appearance.primary[1] << ' ' << appearance.primary[2] << "\n";
+    if (appearance.has_secondary) out << "s " << appearance.secondary[0] << ' ' << appearance.secondary[1] << ' ' << appearance.secondary[2] << "\n";
+    if (appearance.has_tertiary) out << "t " << appearance.tertiary[0] << ' ' << appearance.tertiary[1] << ' ' << appearance.tertiary[2] << "\n";
+    if (appearance.nos) out << "n " << appearance.nos << "\n";
+    for (const auto& [category, option] : appearance.selections) out << "o " << category << ' ' << option << "\n";
+    out.close();
+    if (!out) {
+        std::filesystem::remove(temp, ec);
+        return false;
+    }
+    std::filesystem::rename(temp, path, ec);
+    if (ec) {
+        std::filesystem::remove(temp, ec);
+        return false;
+    }
+    return true;
+}
+
+bool IsInstalled(const AppearanceOption& option, const AppearanceState& state) {
+    const auto selection = state.selections.find(option.category);
+    return selection == state.selections.end() ? option.stock : selection->second == option.id;
+}
+
+bool IsInstalled(const GarageSelection& choice, const AppearanceState& state) {
+    if (choice.option) return IsInstalled(*choice.option, state);
+    return !state.selections.contains(choice.category) &&
+           (std::string_view(choice.category) != "nitro" || !state.nos);
+}
+
+void SelectOption(AppearanceState& state, const GarageSelection& selection) {
+    const auto* option = selection.option;
+    if (!option || option->stock) state.selections.erase(selection.category);
+    else state.selections[selection.category] = option->id;
+    if (std::string_view(selection.category) == "nitro") state.nos = option ? option->bottles : 0;
+}
+
+GarageSelection Highlighted(const VehicleDef& def, uint32_t garage);
+bool InPaintEditor(uint32_t garage);
+
+bool ValidateAppearance(const VehicleDef& def, AppearanceState& appearance, std::string& error) {
+    if ((appearance.has_primary && def.paint_material < 0) ||
+        (appearance.has_secondary && def.secondary_material < 0) ||
+        (appearance.has_tertiary && def.tertiary_material < 0) ||
+        (appearance.nos && !def.allow_nos)) error = "unsupported appearance slot";
+    if (appearance.has_primary && !ValidAppearanceColor(appearance.primary)) error = "primary color must be in 0..1";
+    if (error.empty() && appearance.has_secondary && !ValidAppearanceColor(appearance.secondary)) error = "secondary color must be in 0..1";
+    if (error.empty() && appearance.has_tertiary && !ValidAppearanceColor(appearance.tertiary)) error = "tertiary color must be in 0..1";
+    if (error.empty() && (appearance.nos < 0 || appearance.nos > 10)) error = "nos must be in 0..10";
+    if (!error.empty()) return false;
+    for (auto it = appearance.selections.begin(); it != appearance.selections.end();) {
+        const auto& [category, option] = *it;
+        const auto found = std::find_if(def.appearance_options.begin(), def.appearance_options.end(),
+                                        [&](const AppearanceOption& value) {
+                                            return value.category == category && value.id == option;
+                                        });
+        if (found == def.appearance_options.end()) {
+            error = "unknown appearance option: " + category + "/" + option;
+            return false;
+        }
+        if (found->bottles || (found->stock && category == "nitro")) appearance.nos = found->bottles;
+        if (found->stock) it = appearance.selections.erase(it);
+        else ++it;
+    }
+    return true;
+}
+
 bool ValidateFlame(ExhaustFlame& flame, std::string& error) {
     if (!std::isfinite(flame.x) || !std::isfinite(flame.y) || !std::isfinite(flame.z) ||
         std::abs(flame.x) > 10.0f || std::abs(flame.y) > 10.0f || std::abs(flame.z) > 10.0f) {
@@ -233,7 +387,7 @@ void RemoveSlot(const X86Context& caller, uint8_t* base, uint32_t index) {
 
 }  // namespace
 
-bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32_t& number) {
+static bool RegisterLoaded(VehicleDef def, const std::string& dir, std::string& error, uint32_t& number) {
     for (auto& c : def.physics) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
     if (def.owner.empty() || !ValidText(def.name, 48) || !ValidText(def.id, 48) ||
         def.id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != std::string::npos) {
@@ -241,7 +395,9 @@ bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32
     } else if (def.type > 6 || (!def.physics.empty() && (!ValidText(def.physics, 15) || !def.physics.starts_with("vp_")))) {
         error = "expected a vehicle class and optional stock vp_ model (15 characters max)";
     } else if (!std::isfinite(def.offset_y) || std::abs(def.offset_y) > 5 ||
-               !world::ValidCarMesh(def.body_mesh, dir, def.paint_material)) {
+               !world::ValidCarMesh(def.body_mesh, dir, def.paint_material) ||
+               !world::ValidCarMesh(def.body_mesh, dir, def.secondary_material) ||
+               !world::ValidCarMesh(def.body_mesh, dir, def.tertiary_material)) {
         error = "invalid body mesh, paint material or vertical offset";
     } else if (def.wheels.size() > 8 || std::any_of(def.wheels.begin(), def.wheels.end(), [&](const Wheel& w) {
         return !world::ValidCarMesh(w.mesh, dir) || !(std::abs(w.x) <= 10 && std::abs(w.y) <= 10 &&
@@ -252,6 +408,29 @@ bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32
                !std::isfinite(def.rider.x) || !std::isfinite(def.rider.y) || !std::isfinite(def.rider.z) ||
                std::abs(def.rider.x) > 10 || std::abs(def.rider.y) > 10 || std::abs(def.rider.z) > 10)) {
         error = "invalid rider attachment mesh or position";
+    } else if (def.appearance_enabled && def.paint_material < 0 && def.secondary_material < 0 &&
+               def.tertiary_material < 0 && !def.allow_nos && def.appearance_options.empty()) {
+        error = "appearance requires a paint material, NOS or options";
+    } else if ((def.paint_material >= 0 && (def.paint_material == def.secondary_material ||
+                                            def.paint_material == def.tertiary_material)) ||
+               (def.secondary_material >= 0 && def.secondary_material == def.tertiary_material)) {
+        error = "paint channels must use different materials";
+    } else if (def.appearance_options.size() > 64) {
+        error = "appearance option limit is sixty-four";
+    } else if (std::any_of(def.appearance_options.begin(), def.appearance_options.end(), [&](const AppearanceOption& option) {
+        return !ValidDetailId(option.category) || !ValidDetailId(option.id) || !ValidText(option.name, 36) ||
+               option.price < 0 || option.price > 1000000 ||
+               (option.stock && (option.price || option.bottles)) ||
+               (option.bottles && (!def.allow_nos || option.category != "nitro" || option.bottles < 1 || option.bottles > 10)) ||
+               (!option.stock && option.meshes.empty() && !option.has_color && !option.image && !option.bottles) ||
+               ((option.has_color || !option.texture.empty()) != (option.material >= 0)) ||
+               (!option.texture.empty() && !option.image) ||
+               (option.category == "wheels" && !option.meshes.empty() && option.meshes.size() != def.wheels.size()) ||
+               std::any_of(option.meshes.begin(), option.meshes.end(), [&](auto mesh) { return !world::ValidCarMesh(mesh, dir); }) ||
+               !world::ValidCarMesh(def.body_mesh, dir, option.material) ||
+               (option.has_color && !ValidAppearanceColor(option.color));
+    })) {
+        error = "invalid appearance option";
     } else if (def.details.size() > 16) {
         error = "vehicle detail limit is sixteen";
     } else if (def.nitro_flames.size() > kMaxExhaustFlames) {
@@ -275,6 +454,16 @@ bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32
                 if (def.details[j].id == detail.id) error = detail.id + ": duplicate detail id";
             }
         }
+        for (size_t i = 0; i < def.appearance_options.size() && error.empty(); ++i) {
+            const auto& option = def.appearance_options[i];
+            for (size_t j = 0; j < i; ++j) {
+                if (def.appearance_options[j].category == option.category &&
+                    (def.appearance_options[j].id == option.id || (option.stock && def.appearance_options[j].stock))) {
+                    error = option.category + "/" + option.id + ": duplicate appearance option";
+                    break;
+                }
+            }
+        }
         for (size_t i = 0; i < def.nitro_flames.size() && error.empty(); ++i) {
             ValidateFlame(def.nitro_flames[i], error);
         }
@@ -291,11 +480,26 @@ bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32
         } else {
             number = kModels;
             while (std::any_of(registry.begin(), registry.end(), [&](const Car& c) { return c->number == number; })) ++number;
-            registry.push_back(std::make_shared<Entry>(number, std::move(def), dir));
+            auto entry = std::make_shared<Entry>(number, std::move(def), dir);
+            std::string saved_error;
+            if (!LoadAppearance(entry->def, dir, entry->appearance) ||
+                !ValidateAppearance(entry->def, entry->appearance, saved_error)) {
+                entry->appearance = {};
+                WriteModLog(dir, logx::Level::Warn, entry->def.id + ": ignored invalid saved appearance");
+            }
+            registry.push_back(std::move(entry));
             active.store(true, std::memory_order_release);
             return true;
         }
     }
+    return false;
+}
+
+bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32_t& number) {
+    std::vector<uint32_t> loaded;
+    if (!def.obj.empty() && !world::LoadCarObj(def, dir, error, loaded)) return false;
+    if (RegisterLoaded(std::move(def), dir, error, number)) return true;
+    if (!loaded.empty()) world::DiscardCarObj(loaded);
     return false;
 }
 
@@ -403,6 +607,70 @@ bool ResetBloom(const std::string& owner, const std::string& vehicle_id) {
     return SetBloom(owner, vehicle_id, {});
 }
 
+bool SetAppearance(const std::string& owner, const std::string& vehicle_id,
+                   AppearanceState appearance) {
+    std::string error;
+    std::lock_guard lock(registry_lock);
+    for (const auto& car : registry) {
+        if (!MatchesVehicle(*car, owner, vehicle_id)) continue;
+        std::lock_guard detail_lock(car->detail_lock);
+        if (!car->def.appearance_enabled || !ValidateAppearance(car->def, appearance, error) ||
+            !SaveAppearance(*car, appearance)) return false;
+        car->appearance = std::move(appearance);
+        car->preview = {};
+        return true;
+    }
+    return false;
+}
+
+bool GetAppearance(const std::string& owner, const std::string& vehicle_id,
+                   AppearanceState& out) {
+    std::lock_guard lock(registry_lock);
+    for (const auto& car : registry) {
+        if (!MatchesVehicle(*car, owner, vehicle_id)) continue;
+        std::lock_guard detail_lock(car->detail_lock);
+        if (!car->def.appearance_enabled) return false;
+        out = car->appearance;
+        return true;
+    }
+    return false;
+}
+
+bool ResetAppearance(const std::string& owner, const std::string& vehicle_id) {
+    return SetAppearance(owner, vehicle_id, {});
+}
+
+bool GetAppearanceOptions(const std::string& owner, const std::string& vehicle_id,
+                          std::vector<AppearanceChoice>& out) {
+    std::lock_guard lock(registry_lock);
+    for (const auto& car : registry) {
+        if (!MatchesVehicle(*car, owner, vehicle_id)) continue;
+        if (!car->def.appearance_enabled) return false;
+        std::lock_guard detail_lock(car->detail_lock);
+        out.clear();
+        for (const auto& option : car->def.appearance_options) {
+            out.push_back({option.category, option.id, option.name, option.price, option.bottles,
+                           option.stock, IsInstalled(option, car->appearance)});
+        }
+        return true;
+    }
+    return false;
+}
+
+int InstalledNos(uint32_t nitro) {
+    if (!HasVehicles() || !safe_mem::CanAccess(nitro, 0x14) || safe_mem::Read32(safe_mem::Read32(kApp) + 4) != 2 ||
+        cheats::IsOnlineCruiseActive() || online::IsInOnlineRaceSession() || cheats::IsNativeReplayPlaybackActive()) return 0;
+    const auto player = safe_mem::Read32(safe_mem::Read32(kPlayers) + 8);
+    const auto car = safe_mem::Read32(player + 0x14);
+    const auto simulation = safe_mem::Read32(car + 8);
+    if (!player || !car || !simulation || safe_mem::Read32(simulation + 0x180) != nitro) return 0;
+    auto data = safe_mem::Read32(player + 0x10);
+    auto entry = DrivingEntry(data);
+    if (!entry || !entry->def.allow_nos) return 0;
+    std::lock_guard lock(entry->detail_lock);
+    return entry->appearance.nos;
+}
+
 void Clear() {
     std::lock_guard lock(registry_lock);
     loaded = false;
@@ -422,6 +690,8 @@ bool UsesMesh(uint32_t id) {
         for (const auto& wheel : car->def.wheels) if (wheel.mesh == id) return true;
         if (car->def.has_rider && car->def.rider.mesh == id) return true;
         for (const auto& detail : car->def.details) if (detail.part.mesh == id) return true;
+        for (const auto& opt : car->def.appearance_options)
+            if (std::find(opt.meshes.begin(), opt.meshes.end(), id) != opt.meshes.end()) return true;
     }
     return false;
 }
@@ -787,11 +1057,44 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
     std::vector<world::CarPart> parts;
     parts.reserve(1 + def.wheels.size() + def.has_rider + def.details.size());
     parts.push_back({def.body_mesh, frame});
-    if (def.paint_material >= 0 && ReadPaint(data, model, parts.front().paint)) {
-        parts.front().paint_material = def.paint_material;
+    AppearanceState appearance;
+    std::array<std::array<float, 3>, 16> detail_positions;
+    BloomConfig bloom;
+    {
+        std::lock_guard lock(entry->detail_lock);
+        appearance = entry->appearance;
+        detail_positions = entry->detail_positions;
+        bloom = entry->bloom;
+        if (!driving && def.appearance_enabled) {
+            const auto garage = safe_mem::Read32(kGarage);
+            if (entry->preview.category && entry->preview.data == data && entry->preview == Highlighted(def, garage)) {
+                SelectOption(appearance, entry->preview);
+            } else if (appearance.has_primary && data == GarageData(garage) && InPaintEditor(garage)) {
+                appearance.has_primary = false;
+            }
+        }
     }
-    for (const auto& wheel : def.wheels) {
-        parts.push_back({wheel.mesh, WheelFrame(frame, wheel, driving ? motion.travel : 0.f, steer)});
+    if (def.paint_material >= 0 && (appearance.has_primary || ReadPaint(data, model, parts.front().paint))) {
+        parts.front().paint_material = def.paint_material;
+        if (appearance.has_primary) parts.front().paint = appearance.primary;
+    }
+    if (appearance.has_secondary && def.secondary_material >= 0) {
+        parts.front().material_overrides.push_back({def.secondary_material, appearance.secondary});
+    }
+    if (appearance.has_tertiary && def.tertiary_material >= 0) {
+        parts.front().material_overrides.push_back({def.tertiary_material, appearance.tertiary});
+    }
+    const AppearanceOption* rims = nullptr;
+    for (const auto& option : def.appearance_options) {
+        if (!IsInstalled(option, appearance)) continue;
+        if (option.has_color) parts.front().material_overrides.push_back({option.material, option.color});
+        if (option.image) parts.front().textures.push_back({option.material, option.image, option.category == "vinyls"});
+        if (option.category == "wheels" && !option.meshes.empty()) rims = &option;
+        else for (auto mesh : option.meshes) parts.push_back({mesh, frame});
+    }
+    for (size_t i = 0; i < def.wheels.size(); ++i) {
+        const auto& wheel = def.wheels[i];
+        parts.push_back({rims ? rims->meshes[i] : wheel.mesh, WheelFrame(frame, wheel, driving ? motion.travel : 0.f, steer)});
     }
     const uint32_t visual_model = safe_mem::Read32(car + 0x0Cu);
     const uint32_t simulation = safe_mem::Read32(car + 0x08u);
@@ -809,13 +1112,6 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
                                                    rider_steering, speed, brake)});
     }
     const uint32_t manual = entry->manual_details.load(std::memory_order_relaxed);
-    std::array<std::array<float, 3>, 16> detail_positions;
-    BloomConfig bloom;
-    {
-        std::lock_guard lock(entry->detail_lock);
-        detail_positions = entry->detail_positions;
-        bloom = entry->bloom;
-    }
     for (size_t i = 0; i < def.details.size(); ++i) {
         const auto& detail = def.details[i];
         const bool enabled = detail.state == "always" ||
@@ -828,13 +1124,14 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
         positioned.x = detail_positions[i][0];
         positioned.y = detail_positions[i][1];
         positioned.z = detail_positions[i][2];
-        parts.push_back({positioned.mesh, AttachmentFrame(frame, positioned), -1, {}, detail.emission});
+        parts.push_back({positioned.mesh, AttachmentFrame(frame, positioned)});
+        parts.back().emission = detail.emission;
     }
     for (auto& part : parts) {
         if (!scaling.Transform(part.matrix)) return false;
         part.bloom = bloom;
     }
-    motion.ready = def.obj.empty() ? world::DrawCarParts(ctx, base, parts) : world::DrawObjParts(parts);
+    motion.ready = def.obj.empty() ? world::DrawCarParts(ctx, base, parts) : world::DrawObjParts(parts, def.appearance_enabled);
     if (driving && !motion.ready) TraceDraw(256, entry->dir, [] { return "local vehicle OBJ submission failed"; });
     bool& reported = driving ? motion.reported_driving : motion.reported_garage;
     if (motion.ready && !reported) {
@@ -1004,10 +1301,95 @@ bool GarageMovie(uint32_t garage, uint32_t movie) {
     return movie && safe_mem::CanAccess(garage, 0x775) && kernel::R32(garage + 0x18) == movie;
 }
 
-// Root entries in the paint movie can vary by model. Read the name at the
-// same index as the status, so a vehicle with a different order stays safe.
-bool IsChoice(const X86Context& caller, uint8_t* base, uint32_t names, uint32_t index, const char* expected) {
-    if (index >= 128 || caller.esp < 0x1100 || !safe_mem::CanAccess(caller.esp - 0x1100, 0x1100)) return false;
+// sub_0013E8D0 selects the current movie arrays. Keep the internal Names
+// entries intact: sub_0014D950 uses them as navigation keys on the next tick.
+struct GarageRoute {
+    uint8_t shop;
+    const char* category;
+    std::string_view list;
+    std::array<std::string_view, 4> parents;
+};
+
+constexpr GarageRoute routes[] = {
+    {1, "front_bumper", "BodyUpgradeFrontBumperNames", {"Body Upgrades", "Front Bumper"}},
+    {1, "rear_bumper", "BodyUpgradeRearBumperNames", {"Body Upgrades", "Rear Bumpers"}},
+    {1, "skirt", "BodyUpgradeSideSkirtNames", {"Body Upgrades", "Side Parts"}},
+    {1, "spoiler", "BodyUpgradeSpoilerNames", {"Body Upgrades", "Spoiler"}},
+    {1, "hood", "BodyUpgradeHoodStyleNames", {"Body Upgrades", "Hoods", "Hood_Style"}},
+    {1, "roof", "BodyUpgradeChopTopNames", {"Body Upgrades", "Chop Top"}},
+    {1, "exhaust", "BodyUpgradeExhaustTipsNames", {"Body Upgrades", "Exhaust", "Exhaust_material"}},
+    {1, "body_kit", "BodyUpgradeOneShotKitNames", {"Body Upgrades", "OneShotKit"}},
+    {1, "wheels", "RimsNames", {"Wheels", "Rims"}},
+    {3, "nitro", "NitrousUpgradeNames", {"Power_Engine", "Nitrous_Level"}},
+    {4, "livery", "FullBodyVinylNames", {"Vinyls", "Vinyl_Style", "Fullbody"}},
+    {4, "vinyls", "ManufacturerVinylNames", {"Vinyls", "Vinyl_Style", "VinylManufacturer", "Manufacturer"}},
+};
+
+bool HasCategory(const VehicleDef& def, const GarageRoute& route) {
+    return def.appearance_enabled && std::any_of(def.appearance_options.begin(), def.appearance_options.end(),
+        [&](const auto& option) { return !option.stock && option.category == route.category; });
+}
+
+bool SupportsShop(const VehicleDef& def, uint32_t shop) {
+    if (shop == 2) return def.paint_material >= 0;
+    for (const auto& route : routes) if (route.shop == shop && HasCategory(def, route)) return true;
+    return false;
+}
+
+const GarageRoute* CurrentRoute(const VehicleDef& def, uint32_t garage) {
+    const auto shop = safe_mem::Read8(garage + 0x774);
+    const auto names = safe_mem::ReadSanitizedCString(garage + 0x3E4, 50);
+    for (const auto& route : routes) {
+        if (shop == route.shop && names == route.list && HasCategory(def, route)) return &route;
+    }
+    return nullptr;
+}
+
+// The movie's selectedN values are one-based. Row one restores the stock part,
+// even for categories for which the author supplied only upgrades.
+GarageSelection GarageRow(const VehicleDef& def, uint32_t garage, const GarageRoute& route, uint32_t row) {
+    if (!row || row > 65) return {};
+    GarageSelection selection{garage, safe_mem::Read32(garage + 0x18), GarageData(garage), row, route.category};
+    uint32_t next = 2;
+    for (const auto& option : def.appearance_options) {
+        if (option.category != route.category) continue;
+        if (row == (option.stock ? 1 : next++)) {
+            selection.option = &option;
+            return selection;
+        }
+    }
+    return row == 1 ? selection : GarageSelection{};
+}
+
+bool CanEdit(const VehicleDef& def, uint32_t garage) {
+    if (!def.appearance_enabled || !garage || garage != safe_mem::Read32(kGarage) ||
+        safe_mem::Read32(safe_mem::Read32(kApp) + 4) != 5 || !safe_mem::CanAccess(garage, 0x9FE) ||
+        safe_mem::Read8(garage + 0x730) || safe_mem::Read8(garage + 0x9FD) ||
+        cheats::IsOnlineCruiseActive() || online::IsInOnlineRaceSession() || cheats::IsNativeReplayPlaybackActive()) return false;
+    return TagAt(GarageData(garage)) == def.tag && TagAt(OwnedAt(safe_mem::Read8(garage + 0x731))) == def.tag;
+}
+
+bool InPaintEditor(uint32_t garage) {
+    return safe_mem::Read8(garage + 0x774) == 2 && safe_mem::Read32(garage + 0x448) >= 2 &&
+           safe_mem::ReadSanitizedCString(garage + 0x1C8, 40) == "Paint" &&
+           safe_mem::ReadSanitizedCString(garage + 0x1F0, 40) == "Gloss";
+}
+
+GarageSelection Highlighted(const VehicleDef& def, uint32_t garage) {
+    if (!CanEdit(def, garage)) return {};
+    const auto depth = safe_mem::Read32(garage + 0x448);
+    const auto* route = CurrentRoute(def, garage);
+    if (!route || !depth || depth > 6 || safe_mem::ReadSanitizedCString(garage + 0x416, 50) !=
+        std::string(route->list.substr(0, route->list.size() - 5)) + "Status") return {};
+    return GarageRow(def, garage, *route, safe_mem::Read32(garage + 0x48C + depth * 4));
+}
+
+bool MovieStack(const X86Context& ctx) {
+    return ctx.esp >= 0x1100 && safe_mem::CanAccess(ctx.esp - 0x1100, 0x1100);
+}
+
+std::string ChoiceName(const X86Context& caller, uint8_t* base, uint32_t names, uint32_t index) {
+    if (index >= 128 || !MovieStack(caller)) return {};
     X86Context ctx = caller;
     const auto result = (ctx.esp - 128) & ~15u;
     ctx.esp = result;
@@ -1018,7 +1400,111 @@ bool IsChoice(const X86Context& caller, uint8_t* base, uint32_t names, uint32_t 
     X86_PUSH32(names);
     X86_PUSH32(0);
     __imp__sub_00139650(ctx, base);
-    return (ctx.eax & 255) && safe_mem::ReadSanitizedCString(kernel::R32(result), 40) == expected;
+    return (ctx.eax & 255) ? safe_mem::ReadSanitizedCString(kernel::R32(result), 40) : std::string{};
+}
+
+void MovieText(X86Context ctx, uint8_t* base, uint32_t key, const std::string& text) {
+    if (!MovieStack(ctx) || text.size() >= 128) return;
+    ctx.esp -= 128;
+    const auto value = ctx.esp;
+    std::memcpy(base + value, text.c_str(), text.size() + 1);
+    X86_PUSH32(value);
+    X86_PUSH32(key);
+    X86_PUSH32(0);
+    __imp__sub_001395E0(ctx, base);
+}
+
+bool AvailableParent(const VehicleDef& def, uint8_t shop, const std::string& name) {
+    if (name.empty()) return false;
+    for (const auto& route : routes) {
+        if (route.shop == shop && std::find(route.parents.begin(), route.parents.end(), name) != route.parents.end() &&
+            HasCategory(def, route)) return true;
+    }
+    return false;
+}
+
+bool UpdateCatalog(const X86Context& caller, uint8_t* base) {
+    if (!HasVehicles()) return false;
+    const auto garage = caller.ecx;
+    const auto shop = safe_mem::Read8(garage + 0x774);
+    if (shop != 1 && shop != 3 && shop != 4) return false;
+    const auto car = Lookup(GarageData(garage));
+    if (!car) return false;
+    const auto& def = car->def;
+    {
+        std::lock_guard lock(car->detail_lock);
+        car->preview = {};
+    }
+    const auto movie = safe_mem::Read32(garage + 0x18);
+    if (!movie || !MovieStack(caller) || !CanEdit(def, garage)) return true;
+    const auto names = garage + 0x3E4, status = garage + 0x416;
+    const auto list = safe_mem::ReadSanitizedCString(names, 50);
+    if (!list.ends_with("Names") || safe_mem::ReadSanitizedCString(status, 50) != list.substr(0, list.size() - 5) + "Status")
+        return true;
+    X86Context ctx = caller;
+    ctx.ecx = movie;
+    ctx.esp -= 128;
+    X86_PUSH32(status);
+    X86_PUSH32(0);
+    __imp__sub_001395F0(ctx, base);
+    const auto count = ctx.eax;
+    if (!count || count > 128) return true;
+    const auto* route = CurrentRoute(def, garage);
+    auto preview = Highlighted(def, garage);
+    if (preview.row > count) preview = {};
+    AppearanceState installed;
+    {
+        std::lock_guard lock(car->detail_lock);
+        car->preview = preview;
+        installed = car->appearance;
+    }
+    auto movie_ctx = caller;
+    movie_ctx.ecx = movie;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t value = 5; // unavailable
+        if (route) {
+            const auto row = GarageRow(def, garage, *route, i + 1);
+            if (row.category) {
+                value = IsInstalled(row, installed) ? 4 : 1;
+            }
+        } else if (AvailableParent(def, shop, ChoiceName(movie_ctx, base, names, i))) {
+            value = 1;
+        }
+        ctx = movie_ctx;
+        ctx.esp -= 128;
+        X86_PUSH32(value);
+        X86_PUSH32(i);
+        X86_PUSH32(status);
+        X86_PUSH32(0);
+        __imp__sub_00139590(ctx, base);
+    }
+    if (preview.category) {
+        const auto* option = preview.option;
+        const auto price = option && !IsInstalled(preview, installed) && !cheats::IsZeroCostActive() ? option->price : 0;
+        MovieText(movie_ctx, base, 0x45B09C, option ? option->name : "Stock");
+        MovieText(movie_ctx, base, 0x45A1D4, "$" + std::to_string(price) + ".00");
+    }
+    return true;
+}
+
+bool Purchase(const Entry& car, uint32_t garage) {
+    const auto choice = Highlighted(car.def, garage);
+    if (!choice.category) return false;
+    std::lock_guard lock(car.detail_lock);
+    if (choice != car.preview) return false;
+    const auto* option = choice.option;
+    if (IsInstalled(choice, car.appearance)) return true;
+    const auto price = option && !cheats::IsZeroCostActive() ? uint32_t(option->price) : 0u;
+    const auto profile = safe_mem::Read32(safe_mem::Read32(kProfileManager) + 0x0C);
+    const auto cash = profile + 0xACC;
+    if (price && (!safe_mem::CanAccess(profile, 0xAD0) || static_cast<int32_t>(kernel::R32(cash)) < int(price))) return false;
+    auto next = car.appearance;
+    SelectOption(next, choice);
+    std::string error;
+    if (!ValidateAppearance(car.def, next, error) || !SaveAppearance(car, next)) return false;
+    if (price) kernel::W32(cash, kernel::R32(cash) - price);
+    car.appearance = std::move(next);
+    return true;
 }
 
 bool SuppressChoice(const X86Context& ctx, uint8_t* base) {
@@ -1030,10 +1516,10 @@ bool SuppressChoice(const X86Context& ctx, uint8_t* base) {
     const auto car = Lookup(GarageData(garage));
     if (!car) return false;
     const auto index = safe_mem::Read32(ctx.esp + 8);
-    if (key == "ShopStatus") return car->def.paint_material < 0 || index != 1;
+    if (key == "ShopStatus") return index >= 4 || !SupportsShop(car->def, index + 1);
     if (base[garage + 0x774] != 2) return false;
-    if (key == "UpgradeTypesStatus") return !IsChoice(ctx, base, 0x0045967C, index, "Paint");
-    return !IsChoice(ctx, base, 0x004591A8, index, "Gloss");
+    if (key == "UpgradeTypesStatus") return ChoiceName(ctx, base, 0x0045967C, index) != "Paint";
+    return ChoiceName(ctx, base, 0x004591A8, index) != "Gloss";
 }
 
 bool BlockEdit(uint32_t garage) {
@@ -1058,17 +1544,40 @@ bool BlockEdit(uint32_t garage) {
 bool BlockRequest(const X86Context& ctx) {
     const uint32_t pc = safe_mem::Read32(ctx.esp);
     if (pc != 0x14E341 && pc != 0x14E417 && pc != 0x14E46D && pc != 0x14E4B7 &&
-        pc != 0x14EBD9 && pc != 0x1533C9 && pc != 0x153400) return false;
+        pc != 0x14EBD9 && pc != 0x152789 && pc != 0x1533C9 && pc != 0x153400) return false;
     const auto garage = safe_mem::Read32(kGarage);
     if (!GarageMovie(garage, ctx.ecx)) return false;
     const auto data = GarageData(garage);
     if (pc == 0x14EBD9) {
         if (kernel::R32(garage + 0x1B0) != 0x56) return false;
         const auto car = Lookup(data);
-        return car && (car->def.paint_material < 0 || kernel::R32(garage + 0x490) != 2 ||
-                       kernel::R32(garage + 0x1B4) != 0x5A);
+        const auto shop = kernel::R32(garage + 0x490);
+        const auto name_id = kernel::R32(garage + 0x1B4);
+        constexpr uint32_t ids[] = {0x59, 0x5A, 0x5B, 0x6F};
+        return car && (!shop || shop > 4 || name_id != ids[shop - 1] || !SupportsShop(car->def, shop));
     }
-    if (pc == 0x1533C9 || pc == 0x153400) return BlockEdit(garage);
+    if (pc == 0x152789 || pc == 0x1533C9 || pc == 0x153400) {
+        const auto shop = safe_mem::Read8(garage + 0x774);
+        if (shop == 1 || shop == 3 || shop == 4) {
+            const auto car = Lookup(data);
+            // The stock movie's updateMoney writes the donor's price before
+            // gotoinstallation. Only the confirmed catalog row can debit cash.
+            return car && (pc != 0x1533C9 || !Purchase(*car, garage));
+        }
+        if (pc == 0x152789) return false;
+        if (BlockEdit(garage)) return true;
+        if (InPaintEditor(garage)) {
+            const auto car = Lookup(data);
+            if (!car || !car->def.appearance_enabled) return false;
+            std::lock_guard lock(car->detail_lock);
+            if (!car->appearance.has_primary) return false;
+            auto next = car->appearance;
+            next.has_primary = false;
+            if (!CanEdit(car->def, garage) || !SaveAppearance(*car, next)) return true;
+            car->appearance = std::move(next);
+        }
+        return false;
+    }
     const auto target = OwnedAt(kernel::R32(garage + 0x490) - 1);
     const auto current = OwnedAt(safe_mem::Read8(garage + 0x731));
     if (TagAt(data) || TagAt(target) || TagAt(current)) return true;
@@ -1097,11 +1606,13 @@ X86_FUNC(sub_00270AE0) {
     __imp__sub_00270AE0(ctx, base);
 }
 
-// A custom paint purchase normally sets an unlock bit and the donor's resale
-// price. The native per-car paint coordinates have already been applied here.
+// The native paint purchase and automatic visual/detail unlocks share the
+// donor's resale and parts record. Only per-car data belongs to a mod slot.
 X86_FUNC(sub_00273300) {
     using namespace game::mods::cars;
-    if (X86_MEM32(ctx.esp) == 0x14BBB7 && TagAt(GarageData(game::safe_mem::Read32(kGarage)))) {
+    const auto pc = X86_MEM32(ctx.esp);
+    if ((pc == 0x14BBB7 || pc == 0x1532CE || pc == 0x153385 || pc == 0x153390) &&
+        TagAt(GarageData(game::safe_mem::Read32(kGarage)))) {
         ctx.eax = 1;
         ctx.esp += 16;
         return;
@@ -1158,7 +1669,7 @@ X86_FUNC(sub_00139590) {
 
 X86_FUNC(sub_00139690) {
     const auto pc = game::safe_mem::Read32(ctx.esp);
-    if ((pc < 0x14E341 || pc > 0x14EBD9) && pc != 0x1533C9 && pc != 0x153400) {
+    if ((pc < 0x14E341 || pc > 0x14EBD9) && pc != 0x152789 && pc != 0x1533C9 && pc != 0x153400) {
         __imp__sub_00139690(ctx, base);
         return;
     }
@@ -1183,8 +1694,18 @@ X86_FUNC(sub_0014D4F0) {
 }
 
 X86_FUNC(sub_001519D0) {
-    if (game::mods::cars::BlockEdit(ctx.ecx)) { ctx.esp += 4; return; }
+    if (game::mods::cars::UpdateCatalog(ctx, base) || game::mods::cars::BlockEdit(ctx.ecx)) { ctx.esp += 4; return; }
     __imp__sub_001519D0(ctx, base);
+}
+
+X86_FUNC(sub_0014D180) {
+    if (game::mods::cars::BlockEdit(ctx.ecx)) { ctx.esp += 4; return; }
+    __imp__sub_0014D180(ctx, base);
+}
+
+X86_FUNC(sub_00146B90) {
+    if (game::mods::cars::UpdateCatalog(ctx, base) || game::mods::cars::BlockEdit(ctx.ecx)) { ctx.esp += 4; return; }
+    __imp__sub_00146B90(ctx, base);
 }
 
 X86_FUNC(sub_0014B9C0) {

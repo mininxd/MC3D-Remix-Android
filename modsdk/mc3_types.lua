@@ -143,6 +143,60 @@ mc3.car = {}
 ---@field dy? number Optional local direction Y (defaults to 0).
 ---@field dz? number Optional local direction Z (defaults to 1, rear-facing).
 
+---@class mc3.AppearanceColor
+---@field r number Channel value in 0..1 or 0..255.
+---@field g number
+---@field b number
+
+---@class mc3.AppearanceOption
+---@field category string GTA-style category or a mod-defined category.
+---@field id string Stable option identifier.
+---@field name? string
+---@field price? integer
+---@field bottles? integer Minimum bottles for a nitro option, 1..10.
+---@field stock? boolean Default when the category has no selection.
+---@field material? integer Zero-based body material to override.
+---@field material_name? string OBJ material to override.
+---@field groups? string Selectable OBJ geometry.
+---@field texture? string Relative square BGRA8 file.
+---@field color? mc3.AppearanceColor
+
+---@class mc3.AppearanceChoice
+---@field category string
+---@field id string
+---@field name string
+---@field price integer
+---@field bottles integer
+---@field stock boolean
+---@field installed boolean
+
+---@class mc3.AppearanceDefinition
+---@field nos? boolean
+---@field secondary_name? string
+---@field tertiary_name? string
+---@field secondary_material? integer
+---@field tertiary_material? integer
+---@field options? mc3.AppearanceOption[]
+
+---@class mc3.AppearanceState
+---@field primary? mc3.AppearanceColor
+---@field secondary? mc3.AppearanceColor
+---@field tertiary? mc3.AppearanceColor
+---@field nos? integer Minimum bottles on offline reset/refill, 0..10.
+---@field options? table<string, string>
+---@field vinyls? string
+---@field livery? string
+---@field spoiler? string
+---@field hood? string
+---@field roof? string
+---@field skirt? string
+---@field exhaust? string
+---@field wheels? string
+---@field front_bumper? string
+---@field rear_bumper? string
+---@field body_kit? string
+---@field nitro? string
+
 ---@class mc3.Vehicle
 ---@field id string Unique within the mod folder.
 ---@field name string Garage label, up to 48 printable ASCII characters.
@@ -159,8 +213,9 @@ mc3.car = {}
 ---@field details? mc3.VehicleDetail[] Up to sixteen lamps or other state-driven attachments.
 ---@field nitro_flames? mc3.NitroFlame[] Up to eight custom exhaust/NOS/backfire flame emitters.
 ---@field bloom? mc3.BloomConfig|boolean Optional per-car bloom override (`power = 0` or `false` disables car bloom).
----@field customization? 'color'|'none'
----@field paint_material? integer Zero-based body material for customization='color'.
+---@field customization? 'color'|'none'|'appearance'
+---@field paint_material? integer Zero-based primary paint material on a native mesh.
+---@field appearance? mc3.AppearanceDefinition
 
 ---@class mc3.VehicleAttachment
 ---@field mesh? integer Mesh handle for native-mesh vehicle definitions.
@@ -256,6 +311,27 @@ function mc3.car.get_bloom(vehicle_id) end
 ---@param vehicle_id string|integer
 ---@return boolean ok
 function mc3.car.reset_bloom(vehicle_id) end
+
+---Sets registered-vehicle colors and GTA-style material options and persists them by owner and vehicle ID.
+---@param vehicle_id string|integer
+---@param appearance mc3.AppearanceState
+---@return boolean
+function mc3.car.set_appearance(vehicle_id, appearance) end
+
+---Reads the persisted appearance for one registered vehicle.
+---@param vehicle_id string|integer
+---@return mc3.AppearanceState|nil
+function mc3.car.get_appearance(vehicle_id) end
+
+---Catalog in registration order. Installed flags exclude temporary garage previews.
+---@param vehicle_id string|integer
+---@return mc3.AppearanceChoice[]|nil
+function mc3.car.get_appearance_options(vehicle_id) end
+
+---Clears all custom appearance values and selections for one registered vehicle.
+---@param vehicle_id string|integer
+---@return boolean
+function mc3.car.reset_appearance(vehicle_id) end
 
 ---@return table|nil state `{headlights, tail_lights, brake_lights}` while driving.
 function mc3.car.get_light_state() end
@@ -468,10 +544,11 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field jitter? number
 ---@field grounded? boolean
 
----@alias mc3.PadControl "a"|"b"|"x"|"y"|"lb"|"rb"|"lt"|"rt"|"l3"|"r3"|"up"|"down"|"left"|"right"|"left_stick"|"right_stick"
+---@alias mc3.PadControl "a"|"b"|"x"|"y"|"lb"|"rb"|"lt"|"rt"|"l3"|"r3"|"up"|"down"|"left"|"right"|"select"|"left_stick"|"right_stick"
 ---@class mc3.ControlAction
 ---@field id string
 ---@field pad? mc3.PadControl
+---@field native? 'camera'|'city_map' Route a physical button to the native camera or full map.
 ---@field anchor? "left"|"right"
 ---@field x? number
 ---@field y? number
@@ -482,7 +559,7 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field gesture? boolean
 ---@field continuous? boolean
 ---@field consume? boolean Suppress only this gamepad button in an overlay.
----@field hold_ms? integer Overlay: native short press, mod hold (100..5000 ms), immediate touch. Omit consume.
+---@field hold_ms? integer 100..5000 ms. A city_map hold ignores taps and also works in exclusive mode.
 
 ---@class mc3.ControlState
 ---@field dx number

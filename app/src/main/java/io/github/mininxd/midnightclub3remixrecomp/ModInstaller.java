@@ -214,6 +214,16 @@ final class ModInstaller {
                 }
                 Files.copy(saves.toPath(), new File(root, "saves.dat").toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
+            if (replacing) {
+                File[] records = destination.listFiles((dir, name) -> name.matches("appearance-[0-9]{1,10}\\.dat"));
+                if (records == null) throw new IOException("Cannot read saved vehicle appearances.");
+                for (File record : records) {
+                    if (Files.isSymbolicLink(record.toPath()) || !record.isFile() || record.length() > 16384) {
+                        throw new IOException("Cannot preserve " + record.getName());
+                    }
+                    Files.copy(record.toPath(), new File(root, record.getName()).toPath(), StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
             File backup = new File(staging.getParentFile(), ".backup_" + UUID.randomUUID());
             if (replacing && !destination.renameTo(backup)) throw new IOException("Cannot back up mods/" + folder);
             if (!root.renameTo(destination)) {
@@ -391,7 +401,9 @@ final class ModInstaller {
         int slash = base.lastIndexOf('/');
         if (slash >= 0) base = base.substring(slash + 1);
         String baseLower = base.toLowerCase(Locale.ROOT);
-        return baseLower.equals(".ds_store") || baseLower.equals("thumbs.db");
+        return baseLower.equals(".ds_store") || baseLower.equals("thumbs.db")
+                || baseLower.matches("appearance-[0-9]{1,10}\\.dat")
+                || baseLower.matches("\\.appearance-[0-9]{1,10}\\.dat\\.tmp");
     }
 
     static String sanitizeFolderName(String name) {
