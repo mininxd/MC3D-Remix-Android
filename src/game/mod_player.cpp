@@ -124,11 +124,12 @@ struct VehicleHit {
 struct Entry {
     uint32_t token = 0, address = 0, type = 0, id = 0;
     float side = 0, age = 0;
+    float lateral = 1.38f, forward = .32f;
     Vec start{};
 };
 struct Stop { uint32_t address = 0, type = 0, id = 0; float seconds = 0; };
 struct Session {
-    std::string owner;
+    std::string owner, dir;
     uint32_t car = 0, event = 0, instance = 0, ambient = 0, model = 0;
     bool foot = true, parked_car = false, mute_radio = false;
     bool wheel_ground = false;
@@ -138,7 +139,7 @@ struct Session {
     bool tracking_speed = false;
     unsigned camera_log = 0;
     Vec feet{};
-    float yaw = 0, pitch = -.12f, distance = 3.5f, heading = 0;
+    float yaw = 0, pitch = -.12f, distance = 3.5f, heading = 0, zoom = 1;
     Matrix34 car_frame{}, personal_frame{};
     Entry target{};
     int vehicle_class = -1;
@@ -159,6 +160,7 @@ std::atomic<uint32_t> custom_engine{};
 std::array<std::atomic<uint32_t>, 8> traffic_engines{};
 std::array<std::atomic<uint32_t>, 8> stopped{};
 std::atomic<bool> foot{}, mute_radio{};
+std::atomic<float> camera_zoom{1};
 std::mutex input_mu, camera_mu, parking_mu;
 Matrix34 parked_frame{};
 uint32_t parked_id = 0, next_token = 0;
@@ -195,6 +197,7 @@ bool Status(lua_State* L, const char* reason, bool ready = false) {
 }
 
 void Release() {
+    camera_zoom = 1;
     custom_engine = 0;
     for (auto& a : traffic_engines) a = 0;
     media::CancelCruise();
@@ -247,7 +250,10 @@ bool Ray(Vec from, Vec to, Vec& hit, Vec* normal = nullptr) {
 
 Vec Feet() { return session.feet + Vec{0, session.lift, 0}; }
 float EyeHeight() { return session.crouch ? .94f : 1.4f; }
-Vec CameraPivot(float yaw) { return Feet() + Vec{0, EyeHeight(), 0} + Right(yaw) * .34f; }
+Vec CameraPivot(float yaw) {
+    const Vec eye = Feet() + Vec{0, EyeHeight(), 0};
+    return session.distance == 0 ? eye : eye + Right(yaw) * .34f;
+}
 
 void Track(Traffic& t, const std::vector<Traffic>& previous, bool pedestrian) {
     const auto it = std::find_if(previous.begin(),previous.end(),[&](const Traffic& last) {
@@ -460,6 +466,7 @@ bool Start(lua_State* L) {
             return Status(L, "no clear space beside vehicle; retrying");
         }
         session.owner = name;
+        session.dir = lua_tostring(L, lua_upvalueindex(2));
         session.event = event;
         session.car = car;
         session.instance = inst;
@@ -541,6 +548,7 @@ int State(lua_State* L) {
     Coordinates(L, session.foot ? Feet() : Position(session.car_frame));
     Number(L, "yaw", session.yaw);
     Number(L, "pitch", session.pitch);
+    Number(L, "zoom", CameraZoom());
     Number(L, "dt", dt);
     Number(L, "steer", controls.steer);
     Number(L, "forward", controls.forward);
@@ -548,6 +556,8 @@ int State(lua_State* L) {
     Number(L, "tilt", tilt);
     Number(L, "speed", Telemetry().speed_kmh.load());
     if (!session.foot) {
+        bool airborne;
+        if (vehicle::ReadAirborne(Read32(session.car + 8), airborne)) Flag(L, "airborne", airborne);
         const auto audio = Read32(session.car + 0x10);
         const float rev = audio ? ReadF32(audio + 0x18) : 0;
         if (audio && rev >= 0 && rev <= 1) Number(L, "engine_rev", rev);
@@ -669,7 +679,7 @@ int Replace(lua_State* L) {
     }
     matrix[10] += offset;
     const bool ok = media::ReplaceActor(lua_tostring(L,lua_upvalueindex(2)),luaL_checkinteger(L,2),
-        luaL_optnumber(L,3,0),matrix.data(),t->address+(ped ? 0x14 : 0x10));
+        luaL_optnumber(L,3,0),matrix.data(),t->address+(ped ? 0x14 : 0x10),t->id);
     lua_pushboolean(L,ok);
     return 1;
 }
@@ -683,10 +693,11 @@ int Engine(lua_State* L) {
     if (!(gain >= 0 && gain <= 1)) return 0;
     // Audio Options (sub_18F160): SFX for traffic, Player Vehicle for the driver.
     const float sfx = ReadF32(id ? 0x0053f5dc : 0x0053f5e8);
+    const bool one_shot = lua_toboolean(L,6);
     const bool ok = media::Engine(lua_tostring(L,lua_upvalueindex(2)),uint32_t(id),
         luaL_checkinteger(L,2),gain * (sfx >= 0 && sfx <= 1 ? sfx : 1),
-        luaL_optnumber(L,4,1),luaL_optnumber(L,5,0));
-    if (!id && ok) session.own_engine = true;
+        luaL_optnumber(L,4,1),luaL_optnumber(L,5,0),one_shot);
+    if (!id && ok && !one_shot) session.own_engine = true;
     if (t && ok) {
         for (auto& a : session.engine_cars) {
             if (a == t->address) break;
@@ -773,7 +784,8 @@ int Move(lua_State* L) {
     const float distance = luaL_optnumber(L, 4, 3.5);
     const float strafe = luaL_optnumber(L, 5, 0);
     if (!Available(L) || moved || !session.foot || !std::isfinite(yaw) ||
-        !(std::hypot(speed, strafe) <= 12 && std::abs(pitch) <= 1.4f && distance >= 1 && distance <= 12)) return 0;
+        !(std::hypot(speed, strafe) <= 12 && std::abs(pitch) <= 1.4f &&
+          (distance == 0 || (distance >= 1 && distance <= 12)))) return 0;
     moved = true;
     session.yaw = yaw;
     session.pitch = pitch;
@@ -797,6 +809,7 @@ int Move(lua_State* L) {
         return n >= lo && n <= hi ? n : fallback;
     };
     session.heading = scalar("heading", yaw, -6.283186f, 6.283186f);
+    session.zoom = scalar("zoom", 1, 1, 12);
     UpdateJump(option("jump"), scalar("jump_speed", 4.8f, 1, 9), scalar("gravity", 12, 6, 30));
     const auto step = (Forward(yaw, 0) * speed + Right(yaw) * strafe) * dt;
     const auto before = session.feet;
@@ -849,7 +862,7 @@ const char* Kind(const Entry& e) {
 }
 
 bool Resolve(const Entry& e, Approach& result) {
-    if (e.age > 4) return false;
+    if (e.age > 8) return false;
     if (e.address) {
         const auto* t = Find(e.address, e.type);
         if (!t || t->id != e.id || Read32(t->address + 0x13c) ||
@@ -866,7 +879,7 @@ bool Resolve(const Entry& e, Approach& result) {
     const Vec right = Right(yaw), forward = Forward(yaw, 0);
     const float side = delta.Dot(right) * e.side, along = delta.Dot(forward);
     if (side < -.25f || InsideVehicle(session.feet, m)) return false;
-    const auto door = center + right * (1.38f * e.side) + forward * .32f;
+    const auto door = center + right * (e.lateral * e.side) + forward * e.forward;
     // When approaching from the bumper, clear the corner before turning toward the seat.
     const bool corner = side < 1.21f && std::abs(along) > 2.34f;
     auto point = corner ? center + right * (1.42f * e.side) + forward * std::copysign(2.58f, along) : door;
@@ -929,6 +942,11 @@ int EntryTarget(lua_State* L) {
         if (!Select(false, a)) return 0;
     } else {
         if (!e.token || lua_tointeger(L, 1) != e.token) return 0;
+        const float lateral = luaL_optnumber(L, 2, e.lateral);
+        const float forward = luaL_optnumber(L, 3, e.forward);
+        if (!(lateral >= 1.21f && lateral <= 2.5f && std::abs(forward) <= 2)) return 0;
+        e.lateral = lateral;
+        e.forward = forward;
         if (!Resolve(e, a)) {
             e = {};
             return 0;
@@ -946,6 +964,7 @@ int EntryTarget(lua_State* L) {
     lua_setfield(L, -2, "kind");
     Number(L, "side", e.side);
     Number(L, "yaw", a.yaw);
+    Number(L, "vehicle_yaw", std::atan2(-a.frame[6], a.frame[8]));
     Number(L, "distance", a.distance);
     Flag(L, "ready", a.ready);
     return 1;
@@ -1217,7 +1236,7 @@ void UpdateCamera() {
     auto pivot = CameraPivot(yaw);
     auto pos = pivot + back * session.distance;
     Vec hit;
-    if (Ray(pivot, pos, hit)) pos = pivot + back * std::max(.12f, (hit - pivot).Length() - .15f);
+    if (session.distance && Ray(pivot, pos, hit)) pos = pivot + back * std::max(.12f, (hit - pivot).Length() - .15f);
     std::lock_guard lock(camera_mu);
     camera = {right.x,right.y,right.z, up.x,up.y,up.z, back.x,back.y,back.z, pos.x,pos.y,pos.z};
     // Map and camera getters return guest pointers which can both be live in one frame.
@@ -1248,9 +1267,9 @@ void Register(lua_State* L, const std::string& folder, const std::string& dir) {
     lua_setfield(L, -2, "player");
 }
 
+float CameraZoom() { return camera_zoom.load(std::memory_order_relaxed); }
+
 void BeginTick() {
-    previous_peds.swap(pedestrians);
-    pedestrians.clear();
     session.scanned_peds = session.own_engine = false;
     session.engine_cars = {};
     session.queries = session.ground_alignments = 0;
@@ -1261,7 +1280,7 @@ void BeginTick() {
     turn = tilt = 0;
     last_hit = casts = 0;
     const auto& tel = Telemetry();
-    paused = tel.in_game_pause || tel.in_city_map || g_focus_paused;
+    paused = tel.in_game_pause || tel.in_city_map || tel.in_save_screen || g_focus_paused;
     if (session.car && static_cast<UiContext>(tel.ui_context.load()) == UiContext::MainMenu) {
         const uint32_t mgr = Read32(0x00557ed0);
         const uint32_t state = mgr ? Read32(mgr + 4) : 0;
@@ -1277,6 +1296,10 @@ void BeginTick() {
             Read32(0x0053f2d4) != 2 || Opt().online_mode || cheats::IsOnlineCruiseActive() ||
             online::IsInOnlineRaceSession() || cheats::IsNativeReplayPlaybackActive()) Release();
     }
+    if (!paused) {
+        previous_peds.swap(pedestrians);
+        pedestrians.clear();
+    }
     dt = ReadF32(0x004b2d48);
     if (!(dt > 0 && dt <= .25f)) dt = 1.f / 60;
     dt = std::min(dt, .1f);
@@ -1286,10 +1309,12 @@ void BeginTick() {
 
 void EndTick() {
     ticking = false;
+    camera_zoom = claimed && moved && session.foot ? session.zoom : 1;
     custom_engine = claimed && session.own_engine && !session.foot ? Read32(session.car+0x10) : 0;
     for (size_t i = 0; i < traffic_engines.size(); ++i)
         traffic_engines[i] = claimed ? session.engine_cars[i] : 0;
     if (!claimed) {
+        if (paused && session.car && session.foot) media::KeepPausedFrame(session.dir);
         if (!paused && session.car) Release();
         return;
     }
@@ -1353,6 +1378,17 @@ bool ReplacingEngine(uint32_t sound) {
     return audio && sound && (Read32(audio+0x50)==sound || Read32(audio+0x54)==sound || Read32(audio+0x58)==sound);
 }
 bool OnFoot() { return foot.load(); }
+bool PausedView() {
+    if (!OnFoot() || g_focus_paused || Opt().online_mode || cheats::IsNativeReplayPlaybackActive()) return false;
+    const auto& t = Telemetry();
+    if (t.in_city_map || t.in_save_screen || t.race_intro || t.race_countdown) return false;
+    const auto ui = static_cast<UiContext>(t.ui_context.load());
+    if (ui == UiContext::Gameplay) return t.in_game_pause.load();
+    if (ui != UiContext::MainMenu) return false;
+    // in_game_pause only covers pages where the native pause camera accepts input.
+    const auto app = Read32(0x00557ed0);
+    return t.in_game_pause || (app && Read32(app + 4) == 2 && Read32(0x0053f2d4) == 2);
+}
 bool RadioMuted() { return mute_radio.load(std::memory_order_relaxed); }
 uint32_t MapFrame(uint32_t player, uint32_t original) {
     if (!OnFoot() || Opt().online_mode || cheats::IsNativeReplayPlaybackActive()) return original;
@@ -1378,12 +1414,13 @@ bool Camera(float* matrix) {
 uint32_t CameraForView(uint32_t manager, uint32_t view) {
     if (!OnFoot() || g_focus_paused || Opt().online_mode || cheats::IsNativeReplayPlaybackActive()) return 0;
     const auto& tel = Telemetry();
-    if (tel.in_game_pause || tel.in_city_map || tel.in_save_screen || tel.race_intro || tel.race_countdown ||
-        static_cast<UiContext>(tel.ui_context.load()) != UiContext::Gameplay) return 0;
+    const bool pause_view = PausedView();
+    if (!pause_view && (tel.in_city_map || tel.in_save_screen || tel.race_intro || tel.race_countdown ||
+        static_cast<UiContext>(tel.ui_context.load()) != UiContext::Gameplay)) return 0;
     const auto players = Read32(0x00558814);
     const auto local = players ? Read32(players + 8) : 0;
     const auto mgr = local ? Read32(local + 0x54) : 0;
-    if ((!manager && !view) || !mgr || safe_mem::Read8(mgr + 0x68) || (manager && manager != mgr) ||
+    if ((!manager && !view) || !mgr || (!pause_view && safe_mem::Read8(mgr + 0x68)) || (manager && manager != mgr) ||
         (view && view != Read32(mgr + 0x0c))) return 0;
     std::lock_guard lock(camera_mu);
     if (camera_va) camera_passes.fetch_or(manager ? 1u : 2u);

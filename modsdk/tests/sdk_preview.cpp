@@ -30,12 +30,27 @@ static size_t triangles;
 static float first_actor_x;
 static size_t actor_draws;
 static bool saw_blended_actor, saw_sprite_batch;
+static bool saw_screen, saw_attachment;
 namespace d3d {
 gpu::State& State() { static gpu::State s; return s; }
 bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint16_t* indices, uint32_t count) {
     assert(v && bytes && bytes <= (2u<<20) && count && count%3==0);
     if (s.vs_handle == 0x142) {
-        assert(s.rs[gpu::kRsCullMode] == 0 && s.rs[gpu::kRsZEnable] == 1);
+        assert(s.rs[gpu::kRsCullMode] == 0);
+        const bool screen = !s.rs[gpu::kRsZEnable];
+        const auto& world = s.transforms[256];
+        if (screen) {
+            assert(s.transforms[2] == s.transforms[3] && s.transforms[2][15] == 1);
+            assert(!s.simple[gpu::kMZWriteEnable >> 2] && s.simple[gpu::kMBlendEnable >> 2]);
+            if (bytes == 3 * 24) {
+                assert(world[12] == -.5f && world[13] == .5f && world[14] == .5f);
+                assert(world[0] == .5625f && world[5] == 1);
+                saw_screen = true;
+            }
+        } else {
+            assert(s.transforms[2] == State().transforms[2] && s.transforms[3] == State().transforms[3]);
+            if (bytes == 3 * 24 && world[12] == 12 && world[14] == 11) saw_attachment = true;
+        }
         const bool transparent = s.simple[gpu::kMBlendEnable >> 2];
         const bool tinted = transparent && s.simple[gpu::kMZWriteEnable >> 2];
         if (tinted) assert(s.tss[0][gpu::kTssColorOp] == 4);
@@ -55,7 +70,7 @@ bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint
                     saw_sprite_batch = true;
                 }
             }
-            if (bytes == 3 * 24 && !tinted) {
+            if (bytes == 3 * 24 && !tinted && !screen) {
                 float x;
                 std::memcpy(&x, v, sizeof(x));
                 assert(x == .375f && static_cast<const uint8_t*>(v)[15] == 128);
@@ -88,6 +103,8 @@ static std::string native_log;
 static bool ground_probe_enabled;
 static float ground_probe_y;
 static size_t ground_probe_calls;
+constexpr uint32_t kTrafficPool = 0x37000, kTrafficStride = 0x21c, kTrafficCount = 13;
+constexpr uint32_t kPedPool = 0x39000, kPedStride = 0x190;
 static bool wall, side_wall, seam, camera_allocated;
 static Matrix34 rendered_view;
 extern "C" void sub_00138750(X86Context&, uint8_t*);
@@ -156,7 +173,9 @@ void SyncModTraffic(X86Context&, uint8_t* base, uint32_t addr, const float* matr
 }
 bool ProbeWorldGroundY(X86Context&, uint8_t*, float, float z, float top_y, float bot_y, float& out_y,
                        uint32_t exclude) {
-    assert(!exclude || exclude == 0x14000);
+    const auto offset = exclude - (kTrafficPool + 0x24);
+    assert(!exclude || exclude == 0x14000 || exclude == 0x30024 ||
+           (offset % kTrafficStride == 0 && offset / kTrafficStride < kTrafficCount));
     if (exclude && player::IgnoreProbe(exclude, 0x40000)) return false;
     ++ground_probe_calls;
     if (seam && std::abs(z - 9.85f) < .03f) return false;
@@ -1100,7 +1119,7 @@ static void check_traffic() {
         local p = mc3.player
         local model = assert(mc3.actor.load("car.m3a"))
         local sound = assert(mc3.sfx.load("loop.pcm"))
-        local car_id, ped_id
+        local car_id, ped_id, approach
         assert(not p.traffic() and not p.pedestrians() and not p.engine_sound(0,sound))
         assert(not p.set_population(0,0))
         mc3.on("tick", function()
@@ -1114,19 +1133,44 @@ static void check_traffic() {
             assert(not p.traffic(151) and not p.pedestrians(10,65))
             assert(not p.engine_sound(123456,sound))
             if s.on_foot then assert(not p.engine_sound(0,sound)) end
+            if s.look_back then
+                local cars, peds = p.traffic(80,13), p.pedestrians(60,12)
+                assert(#cars == 13 and #peds == 12)
+                for i = 1, 12 do
+                    assert(cars[i].distance < cars[i+1].distance)
+                    assert(p.replace_actor(cars[i].id,model,0,nil,0,true))
+                    assert(p.replace_actor(peds[i].id,model))
+                    assert(p.engine_sound(cars[i].id,sound,.125) == (i <= 8))
+                end
+                assert(not p.replace_actor(cars[13].id,model))
+                assert(p.engine_sound(0,sound))
+                return
+            end
             if s.handbrake then
                 local ped = assert(p.pedestrians()[1])
                 assert(car.id ~= ped.id and not p.replace_actor(car.id,model,-1))
-                assert(p.replace_actor(car.id,model) and not p.replace_actor(car.id,model))
+                assert(not mc3.actor.draw(model,0,0,0,0,0,1,{attach=car.id}))
+                assert(p.replace_actor(car.id,model,0,nil,0,true) and not p.replace_actor(car.id,model))
+                assert(not mc3.actor.draw(model,0,0,0,0,0,1,{screen=true,attach=car.id}))
+                assert(mc3.actor.draw(model,0,.25,.25,0,0,.5,{screen=true}))
+                assert(mc3.actor.draw(model,0,2,0,4,0,1,{attach=car.id}))
                 assert(p.replace_actor(ped.id,model,0,ped.yaw))
                 assert(not p.engine_sound(ped.id,sound))
+                assert(not p.engine_sound(car.id,sound,1,1,0,true))
                 assert(not p.engine_sound(car.id,sound,2))
                 assert(p.engine_sound(car.id,sound,1,.5,1))
                 if car_id then
+                    local door = assert(p.entry_target(approach.token,1.65,-.4))
+                    assert(door.vehicle_yaw == 0 and math.abs(door.x-8.35)<.001 and math.abs(door.z-10.4)<.001)
+                    assert(s.zoom == 4)
                     assert(car.id == car_id and ped.id == ped_id and car.held)
                     assert(car.stopped and car.ai_stopped and math.abs(ped.vx-2)<.001)
                     assert(p.hold_traffic(car.id,0))
                 else
+                    approach = assert(p.entry_target())
+                    assert(approach.kind == "personal" and not p.move(0,0,0,.5))
+                    local pos = assert(p.move(0,0,0,0,0,{zoom=4}))
+                    assert(pos.aim_origin.x == pos.x and pos.aim_origin.z == pos.z)
                     assert(not car.held and p.hold_traffic(car.id,2))
                 end
                 car_id, ped_id = car.id, ped.id
@@ -1137,6 +1181,9 @@ static void check_traffic() {
             end
             if not s.on_foot and s.gas then
                 assert(p.engine_sound(0,sound,.5,1,-1))
+            end
+            if not s.on_foot and s.brake then
+                assert(p.engine_sound(0,sound,1,1,0,true))
             end
             if s.steer == 0 and s.forward == 0 then
                 assert(not hit)
@@ -1199,6 +1246,7 @@ static void check_traffic() {
     assert(media::Replaced(0x30010) && media::Replaced(0x34014));
     assert(player::ReplacingTrafficEngine(0x30000) && !player::ReplacingEngine(0x36000));
     media::Render();
+    assert(saw_screen && saw_attachment && player::CameraZoom() == 4);
     float pcm[6]{};
     media::MixInto(pcm,3,2);
     assert(pcm[0]==0 && pcm[1]==.25f && pcm[3]==0 && pcm[5]==-.25f);
@@ -1206,6 +1254,7 @@ static void check_traffic() {
     memory[0x300b2] = 1;
     put(0x34108,10.1f);
     tick({.handbrake=true});
+    assert(player::CameraZoom() == 1);
     media::MixInto(pcm,1,2);
     assert(pcm[1]==.25f && !player::OwnsTraffic(0x30000));
     kernel::W16(0x3002c,1);
@@ -1276,6 +1325,46 @@ static void check_traffic() {
     car(0, 2, 20);
     tick();
 
+    kernel::W32(0x2d130,kTrafficPool);
+    kernel::W16(0x2d12c,kTrafficCount);
+    kernel::W16(0x311a4,12);
+    for (uint32_t i = 0; i < kTrafficCount; ++i) {
+        const auto a = kTrafficPool + i*kTrafficStride;
+        const auto m = Scale3{}.World(0, 10, 1.4f, 15+i);
+        kernel::W16(a+0x2c,i);
+        kernel::W32(a+0xfc,0x24000);
+        kernel::W32(a+0x138,0x25000);
+        std::memcpy(memory+a+0x34,m.data(),sizeof(m));
+        if (i == 12) break;
+        const auto p = kPedPool + i*kPedStride;
+        kernel::W32(0x33000+4*i,p);
+        kernel::W32(p+0x14,0x46e95c);
+        std::memcpy(memory+p+0xe4,m.data(),sizeof(m));
+    }
+    tick({.look_back=true});
+    actor_draws = 0;
+    media::Render();
+    assert(actor_draws == 24 && player::ReplacingEngine(0x36000));
+    for (uint32_t i = 0; i < kTrafficCount; ++i) {
+        const auto a = kTrafficPool + i*kTrafficStride;
+        assert(media::Replaced(a+0x10) == (i < 12));
+        assert(player::ReplacingTrafficEngine(a) == (i < 8));
+        if (i < 12) assert(media::Replaced(kPedPool+i*kPedStride+0x14));
+    }
+    float mix[2]{};
+    media::MixInto(mix,1,2);
+    assert(mix[0] == .375f && mix[1] == .375f);
+    game::Telemetry().in_city_map = true;
+    tick();
+    assert(!media::Replaced(kTrafficPool+0x10) && !media::Replaced(kPedPool+0x14));
+    assert(!player::ReplacingEngine(0x36000) && !player::ReplacingTrafficEngine(kTrafficPool));
+    media::MixInto(mix,1,2);
+    assert(mix[0] == .375f && mix[1] == .375f);
+    game::Telemetry().in_city_map = false;
+    kernel::W32(0x2d130,0x30000);
+    kernel::W16(0x2d12c,1);
+    kernel::W16(0x311a4,0);
+
     kernel::W32(0x53891c, 0x31000);
     kernel::W32(0x31000, 0x31100);
     kernel::W32(0x3111c, 0x31200);
@@ -1301,6 +1390,12 @@ static void check_traffic() {
     put(0x3215c, 12);
     tick({.brake=true});
     assert(!player::ReplacingEngine(0x36000));
+    float tail[6]{};
+    media::MixInto(tail,3,2);
+    assert(tail[0] == .125f && tail[2] == -.125f && tail[4] == 0);
+    tick({.brake=true});
+    media::MixInto(tail,1,2);
+    assert(tail[0] == .125f);
     assert(memory[0x31201] == 7 && memory[0x31204] == 8);
     assert(game::safe_mem::ReadF32(0x32128) == 3.5f && game::safe_mem::ReadF32(0x3215c) == 12);
     kernel::W16(0x31120, 0xffff);
@@ -1716,7 +1811,7 @@ static void check_player(const fs::path& external = {}) {
     assert(parked_intact());
     tick({.gas=!external.empty(), .look_back=true});
     // Real mods target a door, auto-walk toward it, and enter once ready.
-    for (int i = 0; i < 120 && player::OnFoot(); ++i) tick();
+    for (int i = 0; i < 180 && player::OnFoot(); ++i) tick();
     assert(!player::OnFoot() && player::HideVehicle(0x13000) && !player::Camera(view.data()));
     {
         game::aspect_fix::ScopedCityMapDraw map;
@@ -1793,7 +1888,7 @@ static void check_player(const fs::path& external = {}) {
         tick();
         tick({.look_back=true});
         assert(player::OnFoot() && controls::Active() == profile);
-        for (int i = 0; i < 120 && player::OnFoot(); ++i) tick({.look_back=true});
+        for (int i = 0; i < 180 && player::OnFoot(); ++i) tick({.look_back=true});
         assert(!player::OnFoot() && controls::Active() == overlay);
         // Holding the original entry button past the threshold cannot trigger the new layout.
         for (int i = 0; i < 16; ++i) tick({.look_back=true});
@@ -1821,11 +1916,37 @@ static void check_player(const fs::path& external = {}) {
     for (int i = 0; i < (external.empty() ? 90 : 160); ++i) tick({.gas=true});
     check_camera(true);
     assert(view[11] < start_z - 10);
-    game::Telemetry().in_game_pause = true;
+    const auto frozen_view = view;
+    const auto frozen_draws = actor_draws;
+    auto& tel = game::Telemetry();
+    tel.in_game_pause = true;
+    tel.ui_context = static_cast<uint8_t>(game::UiContext::MainMenu);
+    memory[0x27068] = 1;
+    for (int i = 0; i < 3; ++i) {
+        tick({.gas=true, .look_back=true});
+        check_camera(true);
+        assert(view == frozen_view && frozen_draws > 0 && actor_draws == frozen_draws);
+        assert(player::OnFoot() && !controls::Active());
+    }
+    tel.in_city_map = true;
     tick();
     check_camera(false);
-    assert(player::OnFoot() && !controls::Active());
-    game::Telemetry().in_game_pause = false;
+    assert(!actor_draws);
+    tel.in_city_map = false;
+    tel.in_save_screen = true;
+    tick();
+    check_camera(false);
+    assert(!actor_draws);
+    tel.in_save_screen = false;
+    tel.in_game_pause = false;
+    kernel::W32(0x557ed0, 0x37000);
+    kernel::W32(0x37004, 2);
+    tick();
+    check_camera(true);
+    assert(actor_draws == frozen_draws && view == frozen_view);
+    kernel::W32(0x557ed0, 0);
+    memory[0x27068] = 0;
+    tel.ui_context = static_cast<uint8_t>(game::UiContext::Gameplay);
     tick();
     assert(player::Camera(view.data()) && view[9] < 10);
     assert(controls::Active());

@@ -14,6 +14,7 @@
 #include "core/diag.h"
 #include "d3d/gpu_frame.h"
 #include "game/aspect_fix.h"
+#include "game/mod_player.h"
 #include "game/object_logger.h"
 #include "game/rt_tracker.h"
 #include "game/touch_context.h"
@@ -886,9 +887,15 @@ HLE_STDCALL(D3DDevice_SetTransform, 2) {
     gpu::MarkStateDirty(t < 2 ? gpu::kDirtyTransformVP
                         : (t < 6 ? gpu::kDirtyTransformTex : gpu::kDirtyTransformW));
     if (t < 2 && g_state.viewport.w >= 320u && g_state.viewport.h >= 200u) {
-        const float* p = g_state.transforms[3].data();
+        float* p = g_state.transforms[3].data();
         if (std::fabs(p[15]) < 0.01f && std::fabs(p[11]) > 0.5f &&
             std::fabs(p[0]) > 0.1f && std::fabs(p[5]) > 0.1f) {
+            // Only scale fresh perspective matrices. The guest and its UI keep their own projections.
+            const float zoom = game::mods::player::CameraZoom();
+            if (t == 1 && zoom != 1 && !game::Opt().online_mode && game::aspect_fix::IsMainBackbuffer()) {
+                p[0] *= zoom;
+                p[5] *= zoom;
+            }
             if (game::Opt().online_mode) {
                 online::SetCameraMatrices(g_state.transforms[2].data(), p);
             }

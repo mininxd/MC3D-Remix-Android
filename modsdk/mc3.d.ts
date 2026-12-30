@@ -254,6 +254,9 @@ declare namespace mc3 {
     traffic_id?: number;
     /** Normalized native engine audio input while driving, when available. */
     engine_rev?: number;
+    /** No wheels touching ground, when the local simulation is available. */
+    airborne?: boolean;
+    zoom: number;
     /** Vehicle class ID, or -1 when unavailable. */
     vehicle_class: number;
     dt: number;
@@ -288,6 +291,7 @@ declare namespace mc3 {
     /** -1 for the left door, +1 for the right door. */
     side: number;
     yaw: number;
+    vehicle_yaw: number;
     distance: number;
     ready: boolean;
   }
@@ -295,6 +299,7 @@ declare namespace mc3 {
   interface MoveResult extends Vec3 {
     distance: number;
     airborne: boolean;
+    aim_origin: Vec3;
   }
 
   interface TraceResult extends Vec3 {
@@ -367,14 +372,15 @@ declare namespace mc3 {
     function replace_actor(id: number, model: number, frame?: number, yaw?: number, offsetY?: number,
                            alignGround?: boolean): boolean | undefined;
     /** Renew each tick. ID zero selects the vehicle being driven. */
-    function engine_sound(id: number, sample: number, gain?: number, rate?: number, pan?: number): boolean | undefined;
+    function engine_sound(id: number, sample: number, gain?: number, rate?: number, pan?: number,
+                          one_shot?: boolean): boolean | undefined;
     /** Scale pedestrian and NPC car spawn targets from 0 to 1. Omit both to restore. */
     function set_population(pedestrians?: number, cars?: number): LuaMultiReturn<[boolean | undefined, boolean | undefined]>;
     function move(speed: number, yaw: number, pitch: number, cameraDistance?: number, strafe?: number,
                   options?: {jump?: boolean; crouch?: boolean; look_back?: boolean;
-                            jump_speed?: number; gravity?: number; heading?: number}): MoveResult | undefined;
+                            jump_speed?: number; gravity?: number; heading?: number; zoom?: number}): MoveResult | undefined;
     /** Start or refresh an entry approach. Pass the token to keep tracking it. */
-    function entry_target(token?: number): EntryTarget | undefined;
+    function entry_target(token?: number, lateral?: number, forward?: number): EntryTarget | undefined;
     /** Enter the targeted vehicle when ready, or use the legacy boolean personal/nearest selector. */
     function enter(token?: number | boolean): "personal" | "traffic" | undefined;
     function exit(): true | undefined;
@@ -392,7 +398,8 @@ declare namespace mc3 {
     function load(path: string): number | undefined;
     /** Draw one frame of a textured M3A model. Fractional frames interpolate. */
     function draw(id: number, frame: number, x: number, y: number, z: number, yaw?: number, scale?: number,
-                  options?: {from_frame?: number; blend?: number; pitch?: number; opacity?: number; additive?: boolean}): boolean;
+                  options?: {from_frame?: number; blend?: number; pitch?: number; opacity?: number;
+                             additive?: boolean; screen?: boolean; attach?: number}): boolean;
     /** Up to 512 groups of x, y, z, width, height, rotation in radians, ARGB multiplier. */
     function sprites(id: number, yaw: number, pitch: number, additive: boolean, values: number[]): boolean;
   }

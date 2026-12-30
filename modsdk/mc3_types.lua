@@ -363,6 +363,10 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field started boolean First tick of this session.
 ---@field on_foot boolean
 ---@field traffic boolean Driving a hijacked traffic vehicle.
+---@field traffic_id? integer Controlled or parked traffic vehicle.
+---@field engine_rev? number Native engine input, 0..1 while driving.
+---@field airborne? boolean All wheels off the ground while driving.
+---@field zoom number Last camera magnification, default 1.
 ---@field vehicle_class integer Vehicle class ID, or -1 when unavailable.
 ---@field dt number Simulation seconds.
 ---@field yaw number Radians.
@@ -374,7 +378,7 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field speed number Vehicle speed in km/h.
 ---@field nearest number Distance to nearest traffic in meters.
 ---@field contact_speed number Speed of overlapping traffic in m/s.
----@field vehicle_hit? {vx:number,vz:number,speed:number} New on-foot impact, horizontal vehicle velocity and speed in m/s.
+---@field vehicle_hit? {id:integer,vx:number,vz:number,speed:number} New on-foot impact, horizontal vehicle velocity and speed in m/s.
 ---@field gas boolean
 ---@field brake boolean
 ---@field handbrake boolean
@@ -384,6 +388,8 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 
 ---@class mc3.EntryTarget: mc3.Vec3
 ---@field token integer Token to pass back to entry_target and enter.
+---@field id? integer Traffic vehicle, absent for the personal car.
+---@field vehicle_yaw number Vehicle heading in radians.
 ---@field kind '"personal"'|'"traffic"'
 ---@field side number -1 for left door, +1 for right door.
 ---@field yaw number Radians.
@@ -402,7 +408,30 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field distance number
 ---@field hit boolean
 ---@field vehicle boolean
----@field target? mc3.Vec3 Center of the traffic vehicle hit by this trace.
+---@field target? mc3.TrafficTarget Center of the traffic vehicle hit by this trace.
+
+---@class mc3.TrafficTarget: mc3.Vec3
+---@field id integer
+
+---@class mc3.NearbyActor: mc3.TrafficTarget
+---@field yaw number
+---@field distance number
+---@field speed number
+---@field vx number
+---@field vz number
+
+---@class mc3.TrafficCar: mc3.NearbyActor
+---@field acceleration number
+---@field vehicle_class integer
+---@field stopped boolean
+---@field slowing boolean
+---@field ai_stopped boolean
+---@field crashing boolean
+---@field held boolean
+---@field controlled boolean
+---@field parked boolean
+---@field hit_player boolean
+---@field wheel_phase number
 
 ---@alias mc3.PadControl "a"|"b"|"x"|"y"|"lb"|"rb"|"lt"|"rt"|"l3"|"r3"|"up"|"down"|"left"|"right"|"left_stick"|"right_stick"
 ---@class mc3.ControlAction
@@ -448,6 +477,39 @@ mc3.player = {}
 ---@return mc3.CruiseState|nil
 function mc3.player.cruise(options) end
 
+---@param radius? number Meters, up to 150.
+---@param limit? integer 1..64, nearest first.
+---@return mc3.TrafficCar[]|nil
+function mc3.player.traffic(radius, limit) end
+
+---@param radius? number Meters, up to 150.
+---@param limit? integer 1..64, nearest first.
+---@return mc3.NearbyActor[]|nil
+function mc3.player.pedestrians(radius, limit) end
+
+---@param id integer
+---@param seconds number 0 to release, up to 30 to hold.
+---@return true|nil
+function mc3.player.hold_traffic(id, seconds) end
+
+---@param id integer
+---@param model integer
+---@param frame? number
+---@param yaw? number
+---@param offsetY? number
+---@param alignGround? boolean
+---@return boolean|nil
+function mc3.player.replace_actor(id, model, frame, yaw, offsetY, alignGround) end
+
+---@param id integer Zero for the vehicle being driven, otherwise a traffic ID.
+---@param sample integer
+---@param gain? number
+---@param rate? number
+---@param pan? number
+---@param one_shot? boolean Renew a separate non-looping voice on vehicle zero.
+---@return boolean|nil
+function mc3.player.engine_sound(id, sample, gain, rate, pan, one_shot) end
+
 --- Scale spawn targets once per claimed Cruise tick. Omit both arguments to restore.
 ---@param pedestrians? number 0..1, default 1.
 ---@param cars? number 0..1, default 1.
@@ -458,16 +520,18 @@ function mc3.player.set_population(pedestrians, cars) end
 ---@param speed number
 ---@param yaw number
 ---@param pitch number
----@param cameraDistance? number
+---@param cameraDistance? number 0 for first person, or 1..12 meters.
 ---@param strafe? number Rightward speed in m/s
----@param options? {jump?:boolean,crouch?:boolean,look_back?:boolean,jump_speed?:number,gravity?:number,heading?:number}
+---@param options? {jump?:boolean,crouch?:boolean,look_back?:boolean,jump_speed?:number,gravity?:number,heading?:number,zoom?:number}
 ---@return mc3.MoveResult|nil
 function mc3.player.move(speed, yaw, pitch, cameraDistance, strafe, options) end
 
 --- Start or refresh an entry approach. Pass the token to keep tracking it.
 ---@param token? integer
+---@param lateral? number Distance from center toward selected door, 1.21..2.5 m.
+---@param forward? number Offset along vehicle heading, -2..2 m.
 ---@return mc3.EntryTarget|nil
-function mc3.player.entry_target(token) end
+function mc3.player.entry_target(token, lateral, forward) end
 
 --- Enter the targeted vehicle when ready, or use the legacy boolean personal/nearest selector.
 ---@param token? integer|boolean
@@ -532,6 +596,8 @@ function mc3.actor.load(path) end
 ---@field pitch? number Radians around local X. Positive tilts forward (-Z) upwards.
 ---@field opacity? number Enable alpha blending with this opacity, 0..1.
 ---@field additive? boolean Add light using the texture alpha and opacity.
+---@field attach? integer Draw relative to an actor replaced by this mod this tick.
+---@field screen? boolean Viewport fractions from top left. Scale in screen heights. Excludes attach.
 
 ---@param id integer
 ---@param frame number Zero-based, interpolated.

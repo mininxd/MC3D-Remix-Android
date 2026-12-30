@@ -15,9 +15,13 @@ extern "C" {
 #include "lua.h"
 }
 
+#ifndef MC3DR_MOD_HOST_TEST
+#include "common/aspect.h"
+#endif
 #include "common/options.h"
 #include "game/mod_log.h"
 #include "game/mod_lua_bindings.h"
+#include "game/mod_player.h"
 #include "game/touch_context.h"
 #include "gpu/state.h"
 #include "gpu/texture.h"
@@ -107,6 +111,8 @@ struct Draw {
     std::vector<Vertex> sprites{};
     uint32_t drawable = 0;
     std::array<float,12> world{};
+    uint32_t actor = 0;
+    bool screen = false;
 };
 
 struct Sound {
@@ -126,7 +132,8 @@ struct EngineVoice {
     uint32_t vehicle = 0;
     float cursor = 0, gain = 0, rate = 1, pan = 0;
 };
-std::array<EngineVoice, 9> engines{}, next_engines{};
+constexpr size_t kTail = 9;
+std::array<EngineVoice, kTail + 1> engines{}, next_engines{};
 
 // Loads and submissions are serialized by the Lua lock. The renderer and
 // mixer only see complete frames and immutable, fully decoded samples.
@@ -134,6 +141,7 @@ std::vector<std::shared_ptr<Model>> models;
 std::vector<std::unique_ptr<Sound>> sounds;
 std::mutex render_mu, mix_mu;
 std::vector<Draw> pending, visible;
+std::string paused_owner;
 std::array<Voice, 16> voices{};
 size_t model_bytes = 0, texture_bytes = 0, sample_bytes = 0;
 bool collecting = false;
@@ -204,7 +212,8 @@ int Submit(lua_State* L) {
     const float x = luaL_checknumber(L, 3), y = luaL_checknumber(L, 4), z = luaL_checknumber(L, 5);
     const float yaw = luaL_optnumber(L, 6, 0), scale = luaL_optnumber(L, 7, 1);
     float from = frame, blend = 1, pitch = 0, opacity = 1;
-    bool transparent = false, additive = false;
+    bool transparent = false, additive = false, screen = false;
+    lua_Integer attach = 0;
     if (!lua_isnoneornil(L, 8)) {
         luaL_checktype(L, 8, LUA_TTABLE);
         auto field = [L](const char* name, float fallback) {
@@ -217,23 +226,42 @@ int Submit(lua_State* L) {
         from = field("from_frame", frame);
         blend = field("blend", 1);
         pitch = field("pitch", 0);
+        lua_pushliteral(L, "screen");
+        lua_rawget(L, 8);
+        screen = lua_toboolean(L, -1);
+        lua_pop(L, 1);
+        lua_pushliteral(L, "attach");
+        lua_rawget(L, 8);
+        attach = luaL_optinteger(L, -1, 0);
+        lua_pop(L, 1);
         lua_pushliteral(L, "additive");
         lua_rawget(L, 8);
         additive = lua_toboolean(L, -1);
         lua_pop(L, 1);
         lua_pushliteral(L, "opacity");
-        transparent = lua_rawget(L, 8) != LUA_TNIL || additive;
+        transparent = lua_rawget(L, 8) != LUA_TNIL || additive || screen;
         opacity = luaL_optnumber(L, -1, 1);
         lua_pop(L, 1);
     }
-    const bool ok = collecting && pending.size() < kMaxDraws + replacements && id > 0 && size_t(id) <= models.size() &&
+    const auto parent = !attach ? pending.end() : std::find_if(pending.begin(), pending.end(), [&](const Draw& d) {
+        return d.drawable && d.actor == attach && d.model->owner == Owner(L);
+    });
+    const bool ok = (!attach || (!screen && parent != pending.end())) &&
+        collecting && pending.size() < kMaxDraws + replacements && id > 0 && size_t(id) <= models.size() &&
         models[id-1]->owner == Owner(L) && frame >= 0 && frame <= models[id-1]->frames - 1 &&
         from >= 0 && from <= models[id-1]->frames - 1 && blend >= 0 && blend <= 1 &&
         std::isfinite(pitch) && opacity >= 0 && opacity <= 1 &&
         std::abs(x) <= 1e5f && std::abs(y) <= 1e5f && std::abs(z) <= 1e5f &&
         std::isfinite(yaw) && scale > 0 && scale <= 100;
-    if (ok && opacity > 0) pending.push_back({models[id-1], frame, x, y, z, yaw, scale,
-                                              from, blend, pitch, opacity, transparent, additive});
+    if (ok && opacity > 0) {
+        Draw draw{models[id-1], frame, x, y, z, yaw, scale, from, blend, pitch, opacity, transparent, additive};
+        draw.screen = screen;
+        if (attach) {
+            draw.actor = parent->actor;
+            draw.world = parent->world;
+        }
+        pending.push_back(std::move(draw));
+    }
     lua_pushboolean(L, ok);
     return 1;
 }
@@ -328,37 +356,45 @@ int Play(lua_State* L) {
 
 }  // namespace
 
-bool ReplaceActor(const char* dir, int64_t id, float frame, const float matrix[12], uint32_t drawable) {
+bool ReplaceActor(const char* dir, int64_t id, float frame, const float matrix[12], uint32_t drawable, uint32_t actor) {
     if (!collecting || !drawable || id <= 0 || size_t(id) > models.size() ||
         models[id-1]->owner != dir || !(frame >= 0 && frame <= models[id-1]->frames - 1) ||
         replacements >= kMaxReplacements ||
         std::any_of(pending.begin(), pending.end(), [=](const Draw& d) { return d.drawable == drawable; })) return false;
     Draw draw{models[id-1],frame,0,0,0,0,1,frame,1,0,1,false,false};
     draw.drawable = drawable;
+    draw.actor = actor;
     std::copy_n(matrix,12,draw.world.begin());
     pending.push_back(std::move(draw));
     ++replacements;
     return true;
 }
 
+static bool WorldVisible() {
+    const auto& t = Telemetry();
+    if (t.in_city_map || t.in_save_screen) return false;
+    return static_cast<UiContext>(t.ui_context.load()) == UiContext::Gameplay || player::PausedView();
+}
+
 bool Replaced(uint32_t drawable) {
-    if (!drawable || static_cast<UiContext>(Telemetry().ui_context.load()) != UiContext::Gameplay) return false;
+    if (!drawable || !WorldVisible()) return false;
     std::lock_guard lock(render_mu);
     return std::any_of(visible.begin(), visible.end(), [=](const Draw& d) {
         return d.drawable == drawable && !d.model->logged_error && d.model->Upload();
     });
 }
 
-bool Engine(const char* dir, uint32_t vehicle, int64_t id, float gain, float rate, float pan) {
+bool Engine(const char* dir, uint32_t vehicle, int64_t id, float gain, float rate, float pan, bool one_shot) {
     if (!collecting || id <= 0 || size_t(id) > sounds.size() || sounds[id-1]->owner != dir ||
         !(gain >= 0 && gain <= 1 && rate >= .25f && rate <= 4 && std::abs(pan) <= 1)) return false;
     // Slot zero stays available for the local car even in dense traffic.
-    auto slot = next_engines.begin();
+    if (one_shot && vehicle) return false;
+    auto slot = next_engines.begin() + (one_shot ? kTail : 0);
     if (vehicle) {
-        slot = std::find_if(slot+1, next_engines.end(), [=](const auto& v) {
+        slot = std::find_if(slot+1, next_engines.begin()+kTail, [=](const auto& v) {
             return !v.sound || v.vehicle == vehicle;
         });
-        if (slot == next_engines.end()) return false;
+        if (slot == next_engines.begin()+kTail) return false;
     }
     *slot = {sounds[id-1].get(),vehicle,0,gain/32768.f,rate,pan};
     return true;
@@ -367,9 +403,9 @@ bool Engine(const char* dir, uint32_t vehicle, int64_t id, float gain, float rat
 void CancelCruise() {
     next_engines = {};
     replacements = 0;
-    std::erase_if(pending, [](const Draw& d) { return d.drawable; });
+    std::erase_if(pending, [](const Draw& d) { return d.actor; });
     std::lock_guard lock(render_mu);
-    std::erase_if(visible, [](const Draw& d) { return d.drawable; });
+    std::erase_if(visible, [](const Draw& d) { return d.actor; });
     std::lock_guard audio(mix_mu);
     engines = {};
 }
@@ -411,14 +447,16 @@ void MixInto(float* out, uint32_t frames, uint32_t channels) {
         const auto& pcm = v.sound->pcm;
         const float left = v.gain * std::min(1.f,1-v.pan);
         const float right = v.gain * std::min(1.f,1+v.pan);
+        const bool loop = &v != &engines[kTail];
         for (uint32_t i=0; i<frames; ++i) {
+            if (v.cursor >= pcm.size()) break;
             const auto at = size_t(v.cursor);
-            const float a = pcm[at], b = pcm[at+1 == pcm.size() ? 0 : at+1];
+            const float a = pcm[at], b = at+1 < pcm.size() ? pcm[at+1] : loop ? pcm[0] : 0;
             const float sample = a + (b-a)*(v.cursor-at);
             out[i*channels] += sample * (channels == 1 ? v.gain : left);
             if (channels > 1) out[i*channels+1] += sample * right;
             v.cursor += v.rate;
-            while (v.cursor >= pcm.size()) v.cursor -= pcm.size();
+            while (loop && v.cursor >= pcm.size()) v.cursor -= pcm.size();
         }
     }
 }
@@ -426,8 +464,15 @@ void MixInto(float* out, uint32_t frames, uint32_t channels) {
 void BeginTick() {
     replacements = 0;
     next_engines = {};
+    paused_owner.clear();
     pending.clear();
     collecting = true;
+}
+
+void KeepPausedFrame(const std::string& dir) {
+    // The Cruise script gets nil during pause. Keep its last world-space pose,
+    // including attached parts, without re-running Lua or advancing simulation.
+    paused_owner = dir;
 }
 
 void EndTick() {
@@ -436,13 +481,27 @@ void EndTick() {
         std::lock_guard lock(mix_mu);
         for (auto& v : next_engines) {
             if (!v.sound) continue;
-            for (const auto& old : engines)
+            for (const auto& old : engines) {
+                if ((&old == &engines[kTail]) != (&v == &next_engines[kTail])) continue;
                 if (old.vehicle == v.vehicle && old.sound == v.sound) v.cursor = old.cursor;
+            }
         }
         engines = next_engines;
     }
     std::lock_guard lock(render_mu);
-    visible.swap(pending);
+    if (paused_owner.empty()) {
+        visible.swap(pending);
+    } else {
+        std::erase_if(visible, [](const Draw& d) { return d.screen || d.model->owner != paused_owner; });
+        size_t draws = std::count_if(visible.begin(), visible.end(), [](const Draw& d) { return !d.drawable; });
+        for (auto& draw : pending) {
+            if (draws == kMaxDraws) break;
+            if (draw.screen || draw.model->owner == paused_owner) continue;
+            visible.push_back(std::move(draw));
+            ++draws;
+        }
+        pending.clear();
+    }
 }
 
 void Clear() {
@@ -463,7 +522,8 @@ void Clear() {
 
 void Render() {
     std::lock_guard lock(render_mu);
-    if (visible.empty() || static_cast<UiContext>(Telemetry().ui_context.load()) != UiContext::Gameplay) return;
+    if (visible.empty() || !WorldVisible()) return;
+    const bool paused = player::PausedView();
     auto state = std::make_unique<gpu::State>(d3d::State());
     auto& s = *state;
     s.vs.reset();
@@ -493,7 +553,9 @@ void Render() {
     s.simple[gpu::kMColorWriteEnable >> 2] = 0x00010101;
     std::vector<Vertex> vertices;
     std::vector<uint16_t> quads;
+    const auto view = s.transforms[2], projection = s.transforms[3];
     for (const auto& draw : visible) {
+        if (paused && draw.screen) continue;
         auto& m = *draw.model;
         if (!m.Upload()) {
             if (!m.logged_error) WriteModLog(m.owner, logx::Level::Warn, "actor: texture allocation failed");
@@ -501,6 +563,9 @@ void Render() {
             continue;
         }
         s.textures[0] = m.texture;
+        s.rs[gpu::kRsZEnable] = !draw.screen;
+        s.transforms[2] = view;
+        s.transforms[3] = projection;
         const bool tinted = !m.colors.empty() && draw.sprites.empty();
         s.simple[gpu::kMBlendEnable >> 2] = draw.transparent || tinted;
         s.simple[gpu::kMDestBlend >> 2] = draw.additive ? 1 : 0x303;
@@ -528,6 +593,26 @@ void Render() {
         if (draw.drawable) {
             const auto& w = draw.world;
             s.transforms[256] = {w[0],w[1],w[2],0,w[3],w[4],w[5],0,w[6],w[7],w[8],0,w[9],w[10],w[11],1};
+        } else if (draw.actor) {
+            const auto& w = draw.world;
+            const auto local = s.transforms[256];
+            for (int row = 0; row < 4; ++row) {
+                const auto i = 4*row;
+                for (int j = 0; j < 3; ++j) {
+                    s.transforms[256][i+j] = local[i]*w[j] + local[i+1]*w[3+j] +
+                                             local[i+2]*w[6+j] + (row == 3 ? w[9+j] : 0);
+                }
+            }
+        } else if (draw.screen) {
+#ifdef MC3DR_MOD_HOST_TEST
+            const float aspect = 16.f / 9.f;
+#else
+            const float aspect = Aspect();
+#endif
+            s.transforms[2] = s.transforms[3] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+            // XY in viewport fractions, model units in screen heights. Flatten depth.
+            s.transforms[256] = {2*c/aspect,-2*r,0,0, 2*r/aspect,2*c,0,0,
+                                 0,0,0,0, 2*draw.x-1,1-2*draw.y,.5f,1};
         }
         vertices.resize(m.uv.size());
         auto sample = [&](float pose, float weight) {
