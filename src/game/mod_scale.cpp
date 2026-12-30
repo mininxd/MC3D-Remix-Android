@@ -136,6 +136,19 @@ Scale3 GetScale() {
     return g_scale;
 }
 
+// vehCarModel::Draw tests car+0x20 before the rider pass at 0xFE7FB.
+// Detach only for this draw. Simulation and garage selection still own the rider.
+class RiderScope {
+    uint32_t car, rider;
+public:
+    explicit RiderScope(uint32_t id) : car(id), rider(safe_mem::Read32(id+0x20)) {
+        if (rider) kernel::W32(car+0x20,0);
+    }
+    ~RiderScope() {
+        if (rider && !safe_mem::Read32(car+0x20)) kernel::W32(car+0x20,rider);
+    }
+};
+
 void DrawCarModel(X86Context& ctx, uint8_t* base) {
     const uint32_t car = ctx.ecx >= 4 ? safe_mem::Read32(ctx.ecx - 4) : 0;
     if (!current_draw && player::Active() && media::Replaced(car)) {
@@ -152,7 +165,8 @@ void DrawCarModel(X86Context& ctx, uint8_t* base) {
         ctx.esp += 8; // vehCarModel::Draw returns with ret 4.
         return;
     }
-    if (!current_draw && !hidden && !g_enabled.load(std::memory_order_acquire)) {
+    const bool rider = !current_draw && player::Active() && media::HideRider(car);
+    if (!rider && !current_draw && !hidden && !g_enabled.load(std::memory_order_acquire)) {
         __imp__sub_000FDC60(ctx, base);
         return;
     }
@@ -173,7 +187,12 @@ void DrawCarModel(X86Context& ctx, uint8_t* base) {
         draw.transform.scale = GetScale();
         current_draw = &draw;
     }
-    __imp__sub_000FDC60(ctx, base);
+    if (rider) {
+        RiderScope draw_without_rider(car);
+        __imp__sub_000FDC60(ctx, base);
+    } else {
+        __imp__sub_000FDC60(ctx, base);
+    }
     current_draw = previous;
     if (draw.changed) RestoreWorld(draw, ctx, base);
 }

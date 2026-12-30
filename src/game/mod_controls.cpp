@@ -45,7 +45,8 @@ struct PadHold {
 };
 struct State {
     std::array<Value, kMaxActions> touch{}, pad{};
-    std::array<bool, kMaxActions> taps{};
+    std::array<bool, kMaxActions> taps{}, pressed{}, released{}, dragged{};
+    std::array<float,kMaxActions> travel{};
     std::array<Value, kMaxActions> gestures{};
     std::array<PadHold, kMaxActions> holds{};
     float dx = 0, dy = 0;
@@ -203,8 +204,39 @@ int Indicate(lua_State* L) {
     for (size_t i=0; i<requested->actions.size(); ++i) {
         const auto& a = requested->actions[i];
         if (a.id != name || !a.radius || a.stick) continue;
-        pending_icons[i] = {int(icon)-1,int(arrow)-1,angle};
+        auto& indicator = pending_icons[i];
+        indicator.icon = int(icon)-1;
+        indicator.arrow = int(arrow)-1;
+        indicator.angle = angle;
         lua_pushboolean(L,true);
+        return 1;
+    }
+    return 0;
+}
+
+// Read the original pointer even after it leaves its button. Hiding a stick
+// only changes touch routing, so the controller can still aim with that stick.
+int Capture(lua_State* L) {
+    if (!ticking || !requested || requested->owner != lua_tostring(L,lua_upvalueindex(2))) return 0;
+    const std::string_view name = luaL_checkstring(L,1);
+    for (size_t i=0; i<requested->actions.size(); ++i) {
+        const auto& a = requested->actions[i];
+        if (a.id != name || !a.radius) continue;
+        pending_icons[i].hidden = lua_toboolean(L,2);
+        pending_icons[i].latched = lua_toboolean(L,3);
+        const bool current = requested == active;
+        lua_createtable(L,0,7);
+        auto flag = [&](const char* key, bool value) {
+            lua_pushboolean(L,current && value);
+            lua_setfield(L,-2,key);
+        };
+        flag("down",snapshot.touch[i].down);
+        flag("pressed",snapshot.pressed[i]);
+        flag("released",snapshot.released[i]);
+        flag("dragged",snapshot.dragged[i]);
+        flag("pad",snapshot.pad[i].down);
+        lua_pushnumber(L,current ? snapshot.gestures[i].x : 0); lua_setfield(L,-2,"dx");
+        lua_pushnumber(L,current ? snapshot.gestures[i].y : 0); lua_setfield(L,-2,"dy");
         return 1;
     }
     return 0;
@@ -252,7 +284,7 @@ int Use(lua_State* L) {
 
 void Register(lua_State* L, const std::string& folder, const std::string& dir) {
     static const luaL_Reg functions[] = {
-        {"icon", Icon}, {"define", Define}, {"use", Use}, {"indicate",Indicate}, {nullptr, nullptr}
+        {"icon", Icon}, {"define", Define}, {"use", Use}, {"indicate",Indicate}, {"capture",Capture}, {nullptr, nullptr}
     };
     lua_newtable(L);
     lua_pushlstring(L, dir.data(), dir.size());
@@ -270,6 +302,7 @@ void BeginTick() {
     snapshot = live;
     live.dx = live.dy = 0;
     live.taps = {};
+    live.pressed = live.released = {};
     live.gestures = {};
 }
 
@@ -284,6 +317,12 @@ void EndTick() {
     std::lock_guard lock(mu);
     SetProfile(requested);
     active_icons = pending_icons;
+    for (size_t i=0; i<active_icons.size(); ++i) {
+        if (active_icons[i].hidden) {
+            live.touch[i] = {};
+            live.taps[i] = live.pressed[i] = live.released[i] = false;
+        }
+    }
 }
 
 void Cancel(const std::string& folder) {
@@ -389,11 +428,12 @@ Circle Action::Bounds(float w, float h) const {
 }
 
 int Hit(const Layout& layout, float x, float y, float w, float h) {
+    std::lock_guard lock(mu);
     int best = -1;
     float limit = 1.07f;
     for (size_t i = 0; i < layout.actions.size(); ++i) {
         const auto& a = layout.actions[i];
-        if (!a.radius) continue;
+        if (!a.radius || (&layout == active.get() && active_icons[i].hidden)) continue;
         auto b = a.Bounds(w, h);
         const float distance = std::hypot(x-b.x, y-b.y) / b.r;
         if (distance < limit) { limit = distance; best = int(i); }
@@ -405,7 +445,13 @@ void Touch(const Profile& p, size_t i, bool down, float x, float y) {
     std::lock_guard lock(mu);
     if (!p || p != active || i >= p->actions.size()) return;
     auto& v = live.touch[i];
-    if (down && !v.down) live.taps[i] = true;
+    if (active_icons[i].hidden) return;
+    if (down && !v.down) {
+        live.taps[i] = live.pressed[i] = true;
+        live.travel[i] = 0;
+        live.dragged[i] = false;
+    }
+    if (!down && v.down) live.released[i] = true;
     const float m = std::max(1.f, std::hypot(x,y));
     v = down ? Value{true, x/m, y/m} : Value{};
 }
@@ -415,12 +461,12 @@ void Drag(const Profile& p, float dx, float dy, int action) {
     if (!p || p != active) return;
     if (action >= 0) {
         if (size_t(action) >= p->actions.size() || !live.touch[action].down) return;
-        if (p->actions[action].gesture) {
-            auto& g = live.gestures[action];
-            g.x += dx;
-            g.y += dy;
-            return;
-        }
+        auto& delta = live.gestures[action];
+        delta.x += dx;
+        delta.y += dy;
+        live.travel[action] += std::hypot(dx,dy);
+        if (live.travel[action] >= .012f) live.dragged[action] = true;
+        if (p->actions[action].gesture) return;
         if (!p->actions[action].drag) return;
     }
     live.dx += dx;

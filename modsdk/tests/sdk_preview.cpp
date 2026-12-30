@@ -46,6 +46,9 @@ bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint
             if (bytes == 3 * 24) {
                 assert(world[12] == -.5f && world[13] == .5f && world[14] == .5f);
                 assert(world[0] == .5625f && world[5] == 1);
+                uint32_t color;
+                std::memcpy(&color,static_cast<const uint8_t*>(v)+12,sizeof(color));
+                assert((color & 0xff00ff) == 0 && (color & 0xff00) != 0);
                 saw_screen = true;
             }
         } else {
@@ -351,7 +354,7 @@ static void check_lua() {
     std::ofstream(mods / "alpha/music/02_track_two.flac") << "fake";
     std::ofstream(mods / "alpha/music/ignore_me.txt") << "note";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.29' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.30' and mc3.car.get_scale().x == 1)
         assert(mc3.mod.load_saves() == nil)
         assert(mc3.mod.save_saves('{"shuffle":true}'))
         assert(mc3.mod.load_saves() == '{"shuffle":true}')
@@ -1222,6 +1225,50 @@ static void check_traffic() {
             assert(not p.traffic(151) and not p.pedestrians(10,257) and not p.traffic(10,129))
             assert(not p.engine_sound(123456,sound))
             if s.on_foot then assert(not p.engine_sound(0,sound)) end
+            if s.look_back and s.handbrake and s.gas and s.brake then
+                assert(math.abs(s.animation_dt-2*s.dt)<.00001)
+                local ok,v=p.replace_actor(car.id,model,0,nil,0,true,.045)
+                assert(ok and v and math.abs(v.y-1)<.001)
+                if s.flash then
+                    assert(v.z==car.z and car.jitter==nil)
+                else
+                    assert(car.grounded and math.abs(v.z-car.z)>.001 and math.abs(v.z-car.z)<.21)
+                    assert(math.abs(v.yaw)<.09 and (car.visual_wheel>.9 or car.visual_wheel<.1))
+                end
+                return
+            end
+            if s.look_back and s.handbrake and s.gas then
+                local ped=assert(p.pedestrians()[1])
+                assert(ped.native_state==5 and not ped.held and not ped.scripted)
+                local path=assert(p.pedestrian_path(ped.id))
+                assert(path.x==10 and path.z==20 and path.distance>2)
+                assert(not p.pedestrian_path(car.id) and not p.remove_pedestrian(ped.id))
+                assert(not p.pedestrian_move(ped.id,99,0) and not p.pedestrian_task(ped.id,'walk',1,0,20))
+                assert(not p.pedestrian_blocked(ped.id,1,0))
+                assert(p.pedestrian_event('aim',ped.x,ped.y,ped.z,10,ped.id)==1)
+                assert(p.pedestrian_state(ped.id).event.kind=='aim')
+                assert(p.pedestrian_look_at(ped.id,12,20,1))
+                assert(p.pedestrian_move(ped.id,1,0) and not p.pedestrian_move(ped.id,1,0))
+                assert(p.pedestrian_state(ped.id).x>ped.x and p.pedestrian_task(ped.id,'wait',.2))
+                assert(p.pedestrian_state(ped.id).task=='wait' and p.pedestrian_task(ped.id,'native'))
+                assert(not p.spawn_pedestrian(9999,0,0,0))
+                local id=assert(p.spawn_pedestrian(12,1,18,0))
+                assert(p.pedestrian_state(id).scripted and not p.pedestrian_path(id))
+                assert(p.pedestrian_task(id,'flee',.75,2,0) and p.remove_pedestrian(id))
+                assert(not p.pedestrian_state(id))
+                local pos=assert(p.move(0,0,0,0))
+                local q=assert(p.world_to_screen(pos.x,pos.y+1.4,pos.z-20))
+                assert(math.abs(q.x-.5)<.001 and math.abs(q.y-.5)<.001 and math.abs(q.depth-20)<.001)
+                assert(not p.world_to_screen(pos.x,pos.y,pos.z+1))
+                assert(not p.world_to_screen(pos.x+11,pos.y,pos.z-10))
+                local side=assert(p.world_to_screen(pos.x+5,pos.y+6.4,pos.z-10))
+                assert(math.abs(side.x-.75)<.001 and math.abs(side.y-.25)<.001)
+                assert(not p.personal_rider())
+                assert(not p.replace_actor(car.id,model,0,nil,0,true,.3))
+                local ok,v=p.replace_actor(car.id,model,0,nil,0,true,.05,0,.5)
+                assert(ok and v and v.z==car.z and v.y==1)
+                return
+            end
             if s.look_back and s.handbrake then
                 local list = assert(p.pedestrians(150,256))
                 assert(#list == 1)
@@ -1298,7 +1345,8 @@ static void check_traffic() {
                 assert(not mc3.actor.draw(model,0,0,0,0,0,1,{attach=car.id}))
                 assert(p.replace_actor(car.id,model,0,nil,0,true) and not p.replace_actor(car.id,model))
                 assert(not mc3.actor.draw(model,0,0,0,0,0,1,{screen=true,attach=car.id}))
-                assert(mc3.actor.draw(model,0,.25,.25,0,0,.5,{screen=true}))
+                assert(not mc3.actor.draw(model,0,.25,.25,0,0,.5,{screen=true,tint=0x1000000}))
+                assert(mc3.actor.draw(model,0,.25,.25,0,0,.5,{screen=true,tint=0x00ff00}))
                 assert(mc3.actor.draw(model,0,2,0,4,0,1,{attach=car.id}))
                 assert(p.replace_actor(ped.id,model,0,ped.yaw))
                 assert(not p.engine_sound(ped.id,sound))
@@ -1395,6 +1443,7 @@ static void check_traffic() {
     assert(media::Replaced(0x30010) && media::Replaced(0x34014));
     assert(player::ReplacingTrafficEngine(0x30000) && !player::ReplacingEngine(0x36000));
     check_occupant_order = true;
+    d3d::State().transforms[3] = {1,0,0,0, 0,1,0,0, 0,0,1,1, 0,0,0,0};
     media::Render();
     assert(saw_screen && saw_attachment && !check_occupant_order && player::CameraZoom() == 4);
     float pcm[6]{};
@@ -1420,6 +1469,28 @@ static void check_traffic() {
     kernel::W32(0x33100,0x34000);
     kernel::W16(0x311c8,1);
     const auto victim = Scale3{}.World(0, 8.35f, 1, 23);
+    std::memcpy(memory+0x340e4,victim.data(),sizeof(victim));
+    kernel::W32(0x34168,5);
+    kernel::W32(0x340d0,0x34600);
+    kernel::W32(0x34600,0x34000);
+    kernel::W32(0x34608,0x34108);
+    kernel::W32(0x34610,0x34614);
+    put(0x34614,10); put(0x34618,1); put(0x3461c,20);
+    d3d::State().transforms[3] = {1,0,0,0, 0,1,0,0, 0,0,1,1, 0,0,0,0};
+    media::Render();
+    for (float hz : {30.f,60.f,120.f}) {
+        put(0x4b2d48,1/hz);
+        put(0x4b2d4c,2/hz);
+        for (int i=0;i<20;++i) {
+            const float d = i%2 ? -.1f : .1f;
+            kernel::W16(0x30140,i%2 ? 1 : 127);
+            car(0,hz/4+d,0,d*.8f);
+            tick({.gas=true,.brake=true,.handbrake=true,.look_back=true,.flash=i==0});
+        }
+    }
+    put(0x4b2d48,.05f); put(0x4b2d4c,0);
+    car(0,16,12);
+    tick({.gas=true,.handbrake=true,.look_back=true});
     std::memcpy(memory+0x340e4,victim.data(),sizeof(victim));
     car(0,15.6f,12);
     tick({.handbrake=true,.look_back=true});

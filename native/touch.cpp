@@ -2006,6 +2006,8 @@ void FingerMove(SDL_FingerID id, float x, float y) {
         f.y = y;
         if (f.role == Role::Custom || f.role == Role::CustomLook) {
             if (!g_profile) continue;
+            if (f.role == Role::Custom && custom::GetIndicator(g_profile,f.button).hidden)
+                f.role = Role::CustomLook;
             if (f.role == Role::CustomLook || g_profile->actions[f.button].drag ||
                 g_profile->actions[f.button].gesture) {
                 custom::Drag(g_profile, (x-f.last_x)/h, (f.last_y-y)/h,
@@ -3613,11 +3615,12 @@ static void DrawProfile(std::vector<Quad>& out, float w, float h, float fade) {
         const auto& a = g_profile->actions[i];
         if (!a.radius) continue;
         auto b = a.Bounds(w,h);
-        const auto v = custom::Feedback(g_profile, i);
-        const float alpha = fade * std::min(1.f, g_opacity + (v.down ? .55f : .20f));
         const auto indicator = custom::GetIndicator(g_profile,i);
+        if (indicator.hidden) continue;
+        const auto v = custom::Feedback(g_profile, i);
+        const float alpha = fade * std::min(1.f, g_opacity + (v.down || indicator.latched ? .55f : .20f));
         const auto slot = indicator.icon >= 0 ? indicator.icon : a.icon;
-        icon(slot, b.x, b.y, b.r * (v.down && !a.stick ? .92f : 1.f), alpha);
+        icon(slot, b.x, b.y, b.r * ((v.down || indicator.latched) && !a.stick ? .92f : 1.f), alpha);
         if (indicator.arrow >= 0 && g_skin_ready.load()) {
             const float r = b.r*.29f;
             const float x = std::clamp(b.x + b.r*.88f*std::sin(indicator.angle), r, w-r);

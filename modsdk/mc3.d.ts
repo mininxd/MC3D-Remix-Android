@@ -260,6 +260,8 @@ declare namespace mc3 {
     /** Vehicle class ID, or -1 when unavailable. */
     vehicle_class: number;
     dt: number;
+    /** Scaled seconds before the simulation step is capped. */
+    animation_dt: number;
     yaw: number;
     pitch: number;
     steer: number;
@@ -286,6 +288,7 @@ declare namespace mc3 {
 
   interface EntryPreview extends Vec3 {
     vehicle_x: number;
+    vehicle_y: number;
     vehicle_z: number;
     bike: boolean;
     id?: number;
@@ -331,8 +334,24 @@ declare namespace mc3 {
     vz: number;
   }
 
-  interface Pedestrian extends NearbyActor {
+  type PedestrianTask = "native" | "wait" | "talk" | "recover" | "walk" | "flee" | "avoid" | "handsup" | "cower";
+  type PedestrianEvent = "aim" | "shot" | "blast" | "traffic" | "hijack";
+  interface PedestrianState extends Vec3 {
+    id: number;
+    yaw: number;
+    speed: number;
+    vx: number;
+    vz: number;
     held: boolean;
+    scripted: boolean;
+    task: PedestrianTask | "move";
+    remaining: number;
+    look_yaw?: number;
+    native_state?: number;
+    native_reaction?: number;
+    event?: Vec3 & {kind: PedestrianEvent};
+  }
+  interface Pedestrian extends NearbyActor, PedestrianState {
     /** ID zero identifies the personal car. */
     vehicle_hit?: { id: number; vx: number; vz: number; speed: number };
   }
@@ -349,6 +368,9 @@ declare namespace mc3 {
     parked: boolean;
     hit_player: boolean;
     wheel_phase: number;
+    visual_wheel: number;
+    jitter?: number;
+    grounded?: boolean;
   }
 
   type PadControl = "a" | "b" | "x" | "y" | "lb" | "rb" | "lt" | "rt" | "l3" | "r3"
@@ -376,7 +398,18 @@ declare namespace mc3 {
     [action: string]: boolean | number | { x: number; y: number }
       | { down: boolean; pressed: boolean; dx: number; dy: number };
   }
+  interface TouchCapture {
+    down: boolean;
+    pressed: boolean;
+    released: boolean;
+    dragged: boolean;
+    pad: boolean;
+    dx: number;
+    dy: number;
+  }
   namespace controls {
+    /** Touch edges and displacement for this action. Visibility and feedback last one tick. */
+    function capture(action: string, hidden?: boolean, latched?: boolean): TouchCapture | undefined;
     /** Load a 128x128 RGBA8 icon relative to the mod directory. */
     function icon(path: string): number | undefined;
     function define(layout: { exclusive?: boolean; actions: ControlAction[] }): number | undefined;
@@ -394,10 +427,22 @@ declare namespace mc3 {
     function pedestrians(radius?: number, limit?: number): Pedestrian[] | undefined;
     function hold_traffic(id: number, seconds: number): true | undefined;
     function hold_pedestrian(id: number, seconds: number): true | undefined;
+    function pedestrian_state(id: number): PedestrianState | undefined;
+    function pedestrian_task(id: number, task: PedestrianTask, seconds?: number, vx?: number, vz?: number): true | undefined;
+    function pedestrian_look_at(id: number, x: number, z: number, seconds: number): number | undefined;
+    function pedestrian_move(id: number, vx: number, vz: number): true | undefined;
+    function pedestrian_path(id: number): (Vec3 & {distance: number}) | undefined;
+    function pedestrian_blocked(id: number, dx: number, dz: number): boolean | undefined;
+    function pedestrian_event(kind: PedestrianEvent, x: number, y: number, z: number, radius: number, id?: number): number | undefined;
+    function spawn_pedestrian(x: number, y: number, z: number, yaw: number): number | undefined;
+    function remove_pedestrian(id: number): true | undefined;
+    function personal_rider(): true | undefined;
+    function world_to_screen(x: number, y: number, z: number): {x: number; y: number; depth: number} | undefined;
     /** ID zero is the personal vehicle. Dimensions are half-extents in meters. */
     function vehicle_bounds(id: number, width: number, length: number, bike?: boolean): true | undefined;
     function replace_actor(id: number, model: number, frame?: number, yaw?: number, offsetY?: number,
-                           alignGround?: boolean, smoothingSeconds?: number): boolean | undefined;
+                           alignGround?: boolean, smoothingSeconds?: number, fromFrame?: number, blend?: number):
+                           LuaMultiReturn<[boolean | undefined, (Vec3 & {yaw: number}) | undefined]>;
     /** Renew each tick. ID zero selects the vehicle being driven. */
     function engine_sound(id: number, sample: number, gain?: number, rate?: number, pan?: number,
                           one_shot?: boolean): boolean | undefined;
@@ -428,7 +473,7 @@ declare namespace mc3 {
     /** Draw one frame of a textured M3A model. Fractional frames interpolate. */
     function draw(id: number, frame: number, x: number, y: number, z: number, yaw?: number, scale?: number,
                   options?: {from_frame?: number; blend?: number; pitch?: number; opacity?: number;
-                             additive?: boolean; screen?: boolean; attach?: number}): boolean;
+                             additive?: boolean; screen?: boolean; attach?: number; tint?: number}): boolean;
     /** Up to 512 groups of x, y, z, width, height, rotation in radians, ARGB multiplier. */
     function sprites(id: number, yaw: number, pitch: number, additive: boolean, values: number[]): boolean;
   }

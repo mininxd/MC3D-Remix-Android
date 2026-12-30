@@ -114,6 +114,7 @@ struct Draw {
     std::array<float,12> world{};
     uint32_t actor = 0;
     bool screen = false;
+    uint32_t tint = 0xffffff;
 };
 
 struct Sound {
@@ -142,7 +143,10 @@ std::vector<std::shared_ptr<Model>> models;
 std::vector<std::unique_ptr<Sound>> sounds;
 std::mutex render_mu, mix_mu;
 std::vector<Draw> pending, visible;
-std::string paused_owner;
+std::string paused_owner, rider_owner;
+std::array<float,12> rider_frame{};
+uint32_t rider_car = 0, visible_rider = 0;
+float projection_x = 0, projection_y = 0;
 std::array<Voice, 16> voices{};
 size_t model_bytes = 0, texture_bytes = 0, sample_bytes = 0;
 bool collecting = false;
@@ -214,7 +218,7 @@ int Submit(lua_State* L) {
     const float yaw = luaL_optnumber(L, 6, 0), scale = luaL_optnumber(L, 7, 1);
     float from = frame, blend = 1, pitch = 0, opacity = 1;
     bool transparent = false, additive = false, screen = false;
-    lua_Integer attach = 0;
+    lua_Integer attach = 0, tint = 0xffffff;
     if (!lua_isnoneornil(L, 8)) {
         luaL_checktype(L, 8, LUA_TTABLE);
         auto field = [L](const char* name, float fallback) {
@@ -231,6 +235,10 @@ int Submit(lua_State* L) {
         lua_rawget(L, 8);
         screen = lua_toboolean(L, -1);
         lua_pop(L, 1);
+        lua_pushliteral(L, "tint");
+        lua_rawget(L,8);
+        tint = luaL_optinteger(L,-1,0xffffff);
+        lua_pop(L,1);
         lua_pushliteral(L, "attach");
         if (lua_rawget(L, 8) != LUA_TNIL) {
             attach = luaL_checkinteger(L,-1);
@@ -249,7 +257,8 @@ int Submit(lua_State* L) {
     const auto parent = !attach ? pending.end() : std::find_if(pending.begin(), pending.end(), [&](const Draw& d) {
         return d.drawable && d.actor == attach && d.model->owner == Owner(L);
     });
-    const bool ok = (!attach || (!screen && parent != pending.end())) &&
+    const bool rider = attach == UINT32_MAX && rider_car && rider_owner == Owner(L);
+    const bool ok = tint >= 0 && tint <= 0xffffff && (!attach || (!screen && (rider || parent != pending.end()))) &&
         collecting && (attach ? attachments < kMaxAttachments : pending.size() < kMaxDraws + replacements + attachments) &&
         id > 0 && size_t(id) <= models.size() &&
         models[id-1]->owner == Owner(L) && frame >= 0 && frame <= models[id-1]->frames - 1 &&
@@ -260,14 +269,15 @@ int Submit(lua_State* L) {
     if (ok && opacity > 0) {
         Draw draw{models[id-1], frame, x, y, z, yaw, scale, from, blend, pitch, opacity, transparent, additive};
         draw.screen = screen;
+        draw.tint = uint32_t(tint);
         if (attach) {
             ++attachments;
-            draw.actor = parent->actor;
-            draw.world = parent->world;
+            draw.actor = rider ? UINT32_MAX : parent->actor;
+            draw.world = rider ? rider_frame : parent->world;
         }
         // A tinted replacement writes depth even for glass. Draw solid
         // occupants first so the glass blends over them, not an empty seat.
-        if (attach && !transparent && !parent->model->colors.empty())
+        if (attach && !rider && !transparent && !parent->model->colors.empty())
             pending.insert(parent, std::move(draw));
         else
             pending.push_back(std::move(draw));
@@ -366,12 +376,13 @@ int Play(lua_State* L) {
 
 }  // namespace
 
-bool ReplaceActor(const char* dir, int64_t id, float frame, const float matrix[12], uint32_t drawable, uint32_t actor) {
-    if (!collecting || !drawable || id <= 0 || size_t(id) > models.size() ||
+bool ReplaceActor(const char* dir, int64_t id, float frame, const float matrix[12], uint32_t drawable, uint32_t actor, float from, float blend) {
+    if (!collecting || (!drawable && !actor) || id <= 0 || size_t(id) > models.size() ||
         models[id-1]->owner != dir || !(frame >= 0 && frame <= models[id-1]->frames - 1) ||
+        !(from >= 0 && from <= models[id-1]->frames - 1 && blend >= 0 && blend <= 1) ||
         replacements >= kMaxReplacements ||
-        std::any_of(pending.begin(), pending.end(), [=](const Draw& d) { return d.drawable == drawable; })) return false;
-    Draw draw{models[id-1],frame,0,0,0,0,1,frame,1,0,1,false,false};
+        std::any_of(pending.begin(), pending.end(), [=](const Draw& d) { return drawable ? d.drawable == drawable : d.actor == actor; })) return false;
+    Draw draw{models[id-1],frame,0,0,0,0,1,from,blend,0,1,false,false};
     draw.drawable = drawable;
     draw.actor = actor;
     std::copy_n(matrix,12,draw.world.begin());
@@ -384,6 +395,26 @@ static bool WorldVisible() {
     const auto& t = Telemetry();
     if (t.in_city_map || t.in_save_screen) return false;
     return static_cast<UiContext>(t.ui_context.load()) == UiContext::Gameplay || player::PausedView();
+}
+
+void RiderAnchor(const char* owner, const float matrix[12], uint32_t car) {
+    rider_owner = owner;
+    rider_car = car;
+    std::copy_n(matrix,12,rider_frame.begin());
+}
+
+bool HideRider(uint32_t car) {
+    if (!car || !WorldVisible()) return false;
+    std::lock_guard lock(render_mu);
+    return car == visible_rider;
+}
+
+bool Project(float right, float up, float depth, float zoom, float& x, float& y) {
+    std::lock_guard lock(render_mu);
+    if (!(depth > .01f && projection_x > 0 && projection_y > 0)) return false;
+    x = .5f + right*projection_x*zoom/(2*depth);
+    y = .5f - up*projection_y*zoom/(2*depth);
+    return x >= 0 && x <= 1 && y >= 0 && y <= 1;
 }
 
 bool Replaced(uint32_t drawable) {
@@ -415,6 +446,7 @@ void CancelCruise() {
     replacements = attachments = 0;
     std::erase_if(pending, [](const Draw& d) { return d.actor; });
     std::lock_guard lock(render_mu);
+    visible_rider = rider_car = 0;
     std::erase_if(visible, [](const Draw& d) { return d.actor; });
     std::lock_guard audio(mix_mu);
     engines = {};
@@ -475,6 +507,7 @@ void BeginTick() {
     replacements = attachments = 0;
     next_engines = {};
     paused_owner.clear();
+    rider_car = 0;
     pending.clear();
     collecting = true;
 }
@@ -500,6 +533,7 @@ void EndTick() {
     }
     std::lock_guard lock(render_mu);
     if (paused_owner.empty()) {
+        visible_rider = rider_car;
         visible.swap(pending);
     } else {
         std::erase_if(visible, [](const Draw& d) { return d.screen || d.model->owner != paused_owner; });
@@ -517,6 +551,8 @@ void EndTick() {
 void Clear() {
     {
         std::lock_guard lock(render_mu);
+        visible_rider = rider_car = 0;
+        projection_x = projection_y = 0;
         visible.clear();
         pending.clear();
         models.clear();
@@ -532,8 +568,15 @@ void Clear() {
 
 void Render() {
     std::lock_guard lock(render_mu);
-    if (visible.empty() || !WorldVisible()) return;
+    if (!WorldVisible()) return;
     const bool paused = player::PausedView();
+    const auto& lens = d3d::State().transforms[3];
+    if (!paused && std::abs(lens[11]) > .5f && std::abs(lens[15]) < .01f) {
+        const float scale = std::abs(lens[11])*player::CameraZoom();
+        projection_x = std::abs(lens[0])/scale;
+        projection_y = std::abs(lens[5])/scale;
+    }
+    if (visible.empty()) return;
     auto state = std::make_unique<gpu::State>(d3d::State());
     auto& s = *state;
     s.vs.reset();
@@ -581,7 +624,7 @@ void Render() {
         s.simple[gpu::kMDestBlend >> 2] = draw.additive ? 1 : 0x303;
         s.simple[gpu::kMZWriteEnable >> 2] = !draw.transparent;
         t[gpu::kTssAlphaOp] = draw.transparent || tinted ? 4 : 2;
-        t[gpu::kTssColorOp] = tinted || !draw.sprites.empty() ? 4 : 2;
+        t[gpu::kTssColorOp] = tinted || draw.tint != 0xffffff || !draw.sprites.empty() ? 4 : 2;
         if (!draw.sprites.empty()) {
             s.transforms[256] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
             const auto count = draw.sprites.size() / 4 * 6;
@@ -595,7 +638,7 @@ void Render() {
             }
             continue;
         }
-        const auto color = (uint32_t(std::lround(draw.opacity * 255)) << 24) | 0xffffffu;
+        const auto color = (uint32_t(std::lround(draw.opacity * 255)) << 24) | draw.tint;
         const float c = std::cos(draw.yaw) * draw.scale, r = std::sin(draw.yaw) * draw.scale;
         const float cp = std::cos(draw.pitch), sp = std::sin(draw.pitch);
         s.transforms[256] = {c,0,r,0, -r*sp,draw.scale*cp,c*sp,0, -r*cp,-draw.scale*sp,c*cp,0,
@@ -647,7 +690,15 @@ void Render() {
             for (size_t i = 0; i < vertices.size(); ++i) {
                 const auto rgba = m.colors[i];
                 const auto alpha = uint32_t(std::lround((rgba >> 24) * draw.opacity));
-                vertices[i].color = (alpha << 24) | (rgba & 0xffffff);
+                uint32_t rgb = rgba & 0xffffff;
+                if (draw.tint != 0xffffff) {
+                    rgb = 0;
+                    for (int shift : {0,8,16}) {
+                        const auto channel = ((rgba >> shift) & 255) * ((draw.tint >> shift) & 255);
+                        rgb |= ((channel+127)/255) << shift;
+                    }
+                }
+                vertices[i].color = (alpha << 24) | rgb;
             }
         }
         const bool ok = d3d::SubmitModTriangles(s, vertices.data(), vertices.size() * sizeof(Vertex),

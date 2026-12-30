@@ -33,7 +33,7 @@ struct Layout {
 };
 using Profile = std::shared_ptr<const Layout>;
 struct Value { bool down = false; float x = 0, y = 0; };
-struct Indicator { int icon = -1, arrow = -1; float angle = 0; };
+struct Indicator { int icon = -1, arrow = -1; float angle = 0; bool hidden = false, latched = false; };
 Indicator GetIndicator(const Profile& p, size_t i);
 
 void Register(lua_State* L, const std::string& folder, const std::string& dir);

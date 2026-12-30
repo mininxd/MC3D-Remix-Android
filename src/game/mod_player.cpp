@@ -78,6 +78,16 @@ struct Traffic {
     bool crashing = false;
     float hold = 0;
     Vec visual{};
+    Matrix34 rendered{};
+    bool filtered = false, supported = false;
+    float ground_offset = 0, wheel = 0, smoothing = 0, correction = 0;
+    bool scripted = false, stepped = false;
+    const char* task = "native";
+    float task_time = 0, look_time = 0, look_yaw = 0;
+    Vec command{};
+    const char* stimulus = nullptr;
+    Vec source{};
+    float event_time = 0;
 };
 
 // These are per-district spawn targets, separate from the saved race options.
@@ -163,7 +173,10 @@ struct Session {
     bool tracking_feet = false, population_set = false;
     bool own_engine = false, scanned_peds = false;
     std::array<uint32_t, 8> engine_cars{};
-    unsigned queries = 0, ground_alignments = 0;
+    unsigned queries = 0, ground_alignments = 0, projections = 0;
+    unsigned steps = 0, events = 0, inspections = 0, spawned = 0;
+    Matrix34 view{};
+    bool view_valid = false;
 };
 
 // Only the Lua thread mutates a session. Hooks observe published IDs and matrices.
@@ -284,6 +297,28 @@ void Track(Traffic& t, const std::vector<Traffic>& previous, bool pedestrian) {
             std::max(std::abs(t.speed),std::abs(it->speed))*2+2;
         if (travel.Length() <= .75f+dt*limit) {
             t.id = it->id;
+            if (pedestrian) {
+                t.task_time = std::max(0.f,it->task_time-dt);
+                if (t.task_time) { t.task = it->task; t.command = it->command; }
+                t.look_yaw = it->look_yaw;
+                t.look_time = std::max(0.f,it->look_time-dt);
+                t.event_time = std::max(0.f,it->event_time-dt);
+                if (t.event_time) { t.stimulus = it->stimulus; t.source = it->source; }
+            }
+            t.rendered = it->rendered;
+            t.filtered = it->filtered;
+            t.supported = it->supported;
+            t.ground_offset = it->ground_offset;
+            t.wheel = it->wheel;
+            t.smoothing = it->smoothing;
+            t.correction = it->correction;
+            if (!pedestrian && t.smoothing > 0) {
+                // Filter the current phase before Lua chooses the wheel frame. Use
+                // the shortest interval across the native counter's 127 -> 0 wrap.
+                const float phase = (safe_mem::Read16(t.address+0x140)&127)/128.f;
+                t.wheel += std::remainder(phase-t.wheel,1.f)*(1-std::exp(-dt/t.smoothing));
+                t.wheel -= std::floor(t.wheel);
+            }
             t.bounds = it->bounds;
             t.hold = std::max(0.f,it->hold-dt);
             t.velocity = travel*(1.f/dt);
@@ -327,12 +362,31 @@ void ScanTraffic() {
     }
 }
 
+void RunPedTask(Traffic& t);
+
 void ScanPedestrians() {
     if (session.scanned_peds) return;
     session.scanned_peds = true;
     pedestrians.clear();
+    const auto origin = session.foot ? Feet() : Position(session.car_frame);
+    for (const auto& previous : previous_peds) {
+        if (!previous.scripted || (Position(previous.matrix)-origin).Length() > 150) continue;
+        auto& t = pedestrians.emplace_back(previous);
+        t.hold = std::max(0.f,t.hold-dt);
+        t.task_time = std::max(0.f,t.task_time-dt);
+        if (!t.task_time) t.task = "native";
+        t.look_time = std::max(0.f,t.look_time-dt);
+        t.event_time = std::max(0.f,t.event_time-dt);
+        if (!t.event_time) t.stimulus = nullptr;
+        t.stepped = false;
+        t.velocity = {};
+        t.speed = 0;
+    }
     const auto mgr = Read32(Read32(0x0053891c));
-    if (!CanAccess(mgr,0x100) || !safe_mem::Read8(mgr+0xfc) || !safe_mem::Read8(mgr+0xfd)) return;
+    if (!CanAccess(mgr,0x100) || !safe_mem::Read8(mgr+0xfc) || !safe_mem::Read8(mgr+0xfd)) {
+        for (auto& p : pedestrians) RunPedTask(p);
+        return;
+    }
     // sub_00226260 updates both lists. A pedestrian can change lists
     // without changing its drawable or character.
     for (auto offset : {0xa0u, 0xc4u}) {
@@ -350,6 +404,7 @@ void ScanPedestrians() {
             pedestrians.push_back(t);
         }
     }
+    for (auto& p : pedestrians) RunPedTask(p);
 }
 
 // Sweep the relative motion of the player's feet through the car's local
@@ -470,7 +525,7 @@ bool Start(lua_State* L) {
     const auto mgr = Read32(0x00558814);
     const auto p = mgr ? Read32(mgr + 8) : 0;
     const auto car = p ? Read32(p + 0x14) : 0;
-    if (!CanAccess(car, 0x20)) return Status(L, "waiting for local vehicle");
+    if (!CanAccess(car, 0x24)) return Status(L, "waiting for local vehicle");
     const auto inst = Read32(car + 0x1c), sim = Read32(car + 8);
     if (!CanAccess(inst, 0x40) || !CanAccess(sim, 0x184) || Read32(sim + 4) != car)
         return Status(L, "waiting for vehicle instance and simulation");
@@ -586,6 +641,9 @@ int State(lua_State* L) {
     Number(L, "pitch", session.pitch);
     Number(L, "zoom", CameraZoom());
     Number(L, "dt", dt);
+    // sub_20B6F0 saves the complete scaled frame before capping the physics step.
+    const float frame = ReadF32(0x004b2d4c);
+    Number(L,"animation_dt",frame > 0 && frame <= .25f ? frame : dt);
     Number(L, "steer", controls.steer);
     Number(L, "forward", controls.forward);
     Number(L, "turn", turn);
@@ -676,10 +734,98 @@ int HoldPedestrian(lua_State* L) {
     ScanPedestrians();
     for (auto& t : pedestrians) if (t.id == id) {
         t.hold = seconds;
+        if (seconds > 0) { t.task_time = 0; t.task = "native"; t.look_time = 0; }
         lua_pushboolean(L,true);
         return 1;
     }
     return 0;
+}
+
+Traffic* Ped(lua_State* L) {
+    if (!Available(L) || session.inspections >= 2048) return nullptr;
+    ++session.inspections;
+    ScanPedestrians();
+    const auto id = luaL_checkinteger(L,1);
+    for (auto& p : pedestrians) if (p.id == id) return &p;
+    return nullptr;
+}
+
+void PedFields(lua_State* L, const Traffic& t) {
+    Flag(L,"held",t.hold > 0);
+    Flag(L,"scripted",t.scripted);
+    lua_pushstring(L,t.task); lua_setfield(L,-2,"task");
+    Number(L,"remaining",t.task_time);
+    if (t.look_time > 0) Number(L,"look_yaw",t.look_yaw);
+    if (t.stimulus) {
+        lua_createtable(L,0,4);
+        lua_pushstring(L,t.stimulus); lua_setfield(L,-2,"kind");
+        Coordinates(L,t.source);
+        lua_setfield(L,-2,"event");
+    }
+    if (!t.scripted) {
+        // sub_2248A0 dispatches movement and reaction states; expose their raw codes.
+        Number(L,"native_state",Read32(t.address+0x168));
+        Number(L,"native_reaction",Read32(t.address+0x170));
+    }
+}
+
+int PedState(lua_State* L) {
+    auto* t = Ped(L);
+    if (!t) return 0;
+    lua_createtable(L,0,16);
+    Number(L,"id",t->id);
+    Coordinates(L,Position(t->matrix));
+    Number(L,"speed",t->speed); Number(L,"vx",t->velocity.x); Number(L,"vz",t->velocity.z);
+    Number(L,"yaw",std::atan2(-t->matrix[6],t->matrix[8]));
+    PedFields(L,*t);
+    return 1;
+}
+
+int PedPath(lua_State* L) {
+    auto* t = Ped(L);
+    if (!t || t->scripted) return 0;
+    // sub_22AE30 advances the position at +8 toward the waypoint at +10.
+    const auto path = Read32(t->address+0xd0);
+    if (!CanAccess(path,0x50) || Read32(path) != t->address || Read32(path+8) != t->address+0x108) return 0;
+    const auto goal = Read32(path+0x10);
+    if ((goal != path+0x14 && goal != path+0x38) || !CanAccess(goal,12)) return 0;
+    Vec dest{ReadF32(goal),ReadF32(goal+4),ReadF32(goal+8)};
+    const float distance = (dest-Position(t->matrix)).Length();
+    if (!(distance > .01f && distance < 150)) return 0;
+    lua_createtable(L,0,4);
+    Coordinates(L,dest); Number(L,"distance",distance);
+    return 1;
+}
+
+int PedLook(lua_State* L) {
+    auto* t = Ped(L);
+    const float x = luaL_checknumber(L,2), z = luaL_checknumber(L,3), seconds = luaL_checknumber(L,4);
+    if (!t || !(seconds >= 0 && seconds <= 30 && std::abs(x)<1e5 && std::abs(z)<1e5)) return 0;
+    t->look_yaw = std::atan2(x-t->matrix[9],t->matrix[11]-z);
+    t->look_time = seconds;
+    lua_pushnumber(L,t->look_yaw);
+    return 1;
+}
+
+int PedEvent(lua_State* L) {
+    if (!Available(L) || session.events >= 16) return 0;
+    static const char* const kinds[] = {"aim","shot","blast","traffic","hijack",nullptr};
+    const int kind = luaL_checkoption(L,1,nullptr,kinds);
+    const Vec pos{float(luaL_checknumber(L,2)),float(luaL_checknumber(L,3)),float(luaL_checknumber(L,4))};
+    const float radius = luaL_checknumber(L,5);
+    const auto select = luaL_optinteger(L,6,0);
+    if (!(radius > 0 && radius <= 150 && (pos-(session.foot ? Feet() : Position(session.car_frame))).Length() <= 250)) return 0;
+    ++session.events;
+    ScanPedestrians();
+    int count = 0;
+    for (auto& t : pedestrians) {
+        if ((select && select != t.id) || (Position(t.matrix)-pos).Length() > radius) continue;
+        if (t.stimulus && kind==0 && std::strcmp(t.stimulus,"aim")) continue;
+        t.stimulus = kinds[kind]; t.source = pos; t.event_time = .35f;
+        ++count;
+    }
+    lua_pushinteger(L,count);
+    return 1;
 }
 
 int Nearby(lua_State* L, bool peds) {
@@ -712,7 +858,7 @@ int Nearby(lua_State* L, bool peds) {
         Number(L,"vx",t.velocity.x);
         Number(L,"vz",t.velocity.z);
         if (peds) {
-            Flag(L,"held",t.hold>0);
+            PedFields(L,t);
             const auto hit = PedestrianImpact(t);
             if (hit.speed > 0) {
                 lua_createtable(L,0,4);
@@ -734,7 +880,13 @@ int Nearby(lua_State* L, bool peds) {
             Flag(L,"controlled",t.address==session.ambient);
             Flag(L,"parked",t.address==session.ambient && session.foot);
             Flag(L,"hit_player",session.hit.id==t.id);
-            Number(L,"wheel_phase",(safe_mem::Read16(t.address+0x140)&127)/128.f);
+            const float phase = (safe_mem::Read16(t.address+0x140)&127)/128.f;
+            Number(L,"wheel_phase",phase);
+            Number(L,"visual_wheel",t.filtered ? t.wheel : phase);
+            if (t.filtered) {
+                Number(L,"jitter",t.correction);
+                Flag(L,"grounded",t.supported);
+            }
             Flag(L,"held",std::any_of(session.stops.begin(),session.stops.end(),
                 [&](const Stop& s){return s.address == t.address;}));
         }
@@ -761,6 +913,47 @@ int VehicleBounds(lua_State* L) {
     return 1;
 }
 
+// Filter the pose only after probing the road. Preserve the last ground
+// offset over a missed triangle, and re-orthogonalize the blended axes.
+void FilterVehicle(Traffic& t, Matrix34& m, float seconds) {
+    const auto source = Position(m);
+    if (t.filtered && seconds > 0) {
+        const float k = std::exp(-dt/seconds);
+        auto blend = [&](int i) {
+            Vec a{m[i],m[i+1],m[i+2]}, b{t.rendered[i],t.rendered[i+1],t.rendered[i+2]};
+            return a+(b-a)*k;
+        };
+        auto cross = [](Vec a,Vec b) { return Vec{a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x}; };
+        auto up = blend(3), back = blend(6), right = cross(up,back);
+        auto pos = blend(9);
+        if (right.Length() > .1f && back.Length() > .1f) {
+            right = right*(1/right.Length());
+            back = back*(1/back.Length());
+            up = cross(back,right);
+            m = {right.x,right.y,right.z, up.x,up.y,up.z, back.x,back.y,back.z,pos.x,pos.y,pos.z};
+        }
+    }
+    t.correction = (source-Position(m)).Length();
+    t.rendered = m;
+    t.smoothing = seconds;
+    t.filtered = seconds > 0;
+}
+
+int Rider(lua_State* L) {
+    if (!Available(L) || !PersonalBounds(session.vehicle_class).bike) return 0;
+    auto frame = session.parked_car ? session.personal_frame : session.car_frame;
+    Vec pos = Position(frame);
+    const auto sim = Read32(session.car+8);
+    const auto collider = Read32(sim+0x68);
+    float clearance = cheats::ReadVehInstRestClearance(sim,collider);
+    if (!(clearance >= 0 && clearance <= 2)) clearance = 0;
+    for (int i=0; i<3; ++i) frame[9+i] -= clearance*frame[3+i];
+    if (session.parked_car && Ground(pos,.8f,2.5f,collider_inst.load())) frame[10] = pos.y;
+    media::RiderAnchor(session.dir.c_str(),frame.data(),session.car);
+    lua_pushboolean(L,true);
+    return 1;
+}
+
 int Replace(lua_State* L) {
     if (!Available(L)) return 0;
     const auto id = luaL_checkinteger(L,1);
@@ -770,9 +963,9 @@ int Replace(lua_State* L) {
     if (ped && !(t=Actor(id,pedestrians))) return 0;
     auto matrix = t ? t->matrix : session.parked_car ? session.personal_frame : session.car_frame;
     if (t && !ped && session.ambient == t->address && !session.foot) matrix = session.car_frame;
+    const float seconds = luaL_optnumber(L,7,0);
+    if (!(seconds >= 0 && seconds <= .25f)) return 0;
     if (ped) {
-        const float seconds = luaL_optnumber(L,7,0);
-        if (!(seconds >= 0 && seconds <= .25f)) return 0;
         auto& visual = pedestrians[t-pedestrians.data()].visual;
         const auto pos = Position(matrix);
         visual = seconds > 0 && !t->hold ? pos + (visual-pos)*std::exp(-dt/seconds) : pos;
@@ -780,24 +973,45 @@ int Replace(lua_State* L) {
         matrix[10] = visual.y;
         matrix[11] = visual.z;
     }
-    if (!lua_isnoneornil(L,4)) {
-        const float yaw = luaL_checknumber(L,4);
+    if (!lua_isnoneornil(L,4) || (ped && t->look_time > 0)) {
+        const float yaw = luaL_optnumber(L,4,t ? t->look_yaw : 0);
         if (!std::isfinite(yaw)) return 0;
         matrix = Scale3{}.World(-yaw,matrix[9],matrix[10],matrix[11]);
     }
     const float offset = luaL_optnumber(L,5,0);
     if (!(std::abs(offset)<=3)) return 0;
+    auto* car = t && !ped ? &traffic[t-traffic.data()] : nullptr;
+    const bool filter = car && car->address != session.ambient && seconds > 0;
     if (lua_toboolean(L,6) && session.ground_alignments < 129) {
         ++session.ground_alignments;
         Vec pos = Position(matrix);
-        if (Ground(pos, .8f, 2.5f, !t ? collider_inst.load() : ped ? 0 : t->address+0x24)) matrix[10] = pos.y;
+        bool hit = Ground(pos, .8f, 2.5f, !t ? collider_inst.load() : ped ? 0 : t->address+0x24);
+        if (filter) {
+            if (hit) {
+                const float delta = pos.y-matrix[10];
+                car->ground_offset = car->supported ? car->ground_offset +
+                    std::clamp(delta-car->ground_offset,-dt*2,dt*2) : delta;
+                car->supported = true;
+            }
+            if (car->supported) matrix[10] += car->ground_offset;
+        } else if (hit) matrix[10] = pos.y;
+    } else if (car) car->supported = false;
+    if (car) {
+        if (!filter || !car->filtered) car->wheel = (safe_mem::Read16(car->address+0x140)&127)/128.f;
+        if (!filter) car->supported = false;
+        FilterVehicle(*car,matrix,filter ? seconds : 0);
     }
     matrix[10] += offset;
+    const float frame = luaL_optnumber(L,3,0);
     const bool ok = media::ReplaceActor(lua_tostring(L,lua_upvalueindex(2)),luaL_checkinteger(L,2),
-        luaL_optnumber(L,3,0),matrix.data(),t ? t->address+(ped ? 0x14 : 0x10) : session.car,
-        t ? t->id : UINT32_MAX);
+        frame,matrix.data(),t ? (t->scripted ? 0 : t->address+(ped ? 0x14 : 0x10)) : session.car,
+        t ? t->id : UINT32_MAX,luaL_optnumber(L,8,frame),luaL_optnumber(L,9,1));
     lua_pushboolean(L,ok);
-    return 1;
+    if (!ok || !car || !filter) return 1;
+    lua_createtable(L,0,4);
+    Coordinates(L,Position(matrix));
+    Number(L,"yaw",std::atan2(-matrix[6],matrix[8]));
+    return 2;
 }
 
 int Engine(lua_State* L) {
@@ -865,6 +1079,101 @@ bool WalkableGround(Vec& to, Vec delta) {
     return false;
 }
 
+int SpawnPed(lua_State* L) {
+    if (!Available(L) || session.spawned >= 4) return 0;
+    ScanPedestrians();
+    if (pedestrians.size() >= 256 || std::count_if(pedestrians.begin(),pedestrians.end(),
+        [](const Traffic& p){return p.scripted;}) >= 16) return 0;
+    Vec point{float(luaL_checknumber(L,1)),float(luaL_checknumber(L,2)),float(luaL_checknumber(L,3))};
+    const float yaw = luaL_checknumber(L,4);
+    if (!std::isfinite(yaw) || !((point-(session.foot ? Feet() : Position(session.car_frame))).Length() < 30)) return 0;
+    ++session.spawned;
+    if (!Ground(point,1.2f,2.5f,collider_inst.load())) return 0;
+    Traffic p{0,0,0,Scale3{}.World(-yaw,point.x,point.y,point.z),0};
+    p.visual = point; p.scripted = true;
+    if (!++next_actor) ++next_actor;
+    p.id = next_actor;
+    pedestrians.push_back(p);
+    lua_pushinteger(L,p.id);
+    return 1;
+}
+
+int RemovePed(lua_State* L) {
+    auto* t = Ped(L);
+    if (!t || !t->scripted) return 0;
+    pedestrians.erase(pedestrians.begin()+(t-pedestrians.data()));
+    lua_pushboolean(L,true);
+    return 1;
+}
+
+bool PedStep(Traffic& t, Vec velocity) {
+    if (t.stepped || t.hold || session.steps >= 64) return false;
+    const Vec from = Position(t.matrix), delta = velocity*dt;
+    if (!(delta.Length() > .00001f && delta.Length() <= .8f)) return false;
+    ++session.steps;
+    t.stepped = true;
+    const Vec chest = from+Vec{0,.85f,0};
+    Vec hit, to = from+delta;
+    if (!CanWalkTo(from,to,hit) || Ray(chest,chest+delta*(1+.22f/delta.Length()),hit)) return false;
+    for (const auto& other : pedestrians) {
+        if (other.id == t.id) continue;
+        const auto rel = Position(other.matrix)-from;
+        if (rel.Dot(delta)>0 && (rel-delta).Length()<.52f) return false;
+    }
+    if (!WalkableGround(to,delta)) return false;
+    if (!t.scripted) {
+        if (Read32(t.address+0xc8)!=t.type || Read32(t.address+0x14)!=0x46e95c || (Read32(t.address+0x148)&0x30)) return false;
+        // The route controller observes the translation of the pedestrian's
+        // own matrix. Leave its destination and waypoint links alone.
+        std::memcpy(kernel::HostPtr(t.address+0x108),&to,sizeof(to));
+    }
+    t.matrix = Scale3{}.World(-std::atan2(velocity.x,-velocity.z),to.x,to.y,to.z);
+    t.velocity = velocity;
+    t.speed = velocity.Length();
+    return true;
+}
+
+void RunPedTask(Traffic& t) {
+    if (t.hold || t.stepped || t.task_time <= 0 || t.command.Length() == 0) return;
+    if (!PedStep(t,t.command)) t.speed = 0;
+}
+
+int PedBlocked(lua_State* L) {
+    auto* p = Ped(L);
+    Vec d{float(luaL_checknumber(L,2)),0,float(luaL_checknumber(L,3))};
+    if (!p || session.steps >= 64 || !(d.Length() > .01f && d.Length() <= 2)) return 0;
+    ++session.steps;
+    Vec pos = Position(p->matrix), hit;
+    const auto chest = pos+Vec{0,.85f,0};
+    lua_pushboolean(L,!CanWalkTo(pos,pos+d,hit) || Ray(chest,chest+d,hit));
+    return 1;
+}
+
+int PedMove(lua_State* L) {
+    auto* t = Ped(L);
+    const Vec v{float(luaL_checknumber(L,2)),0,float(luaL_checknumber(L,3))};
+    if (!t || !(v.Length() <= 8) || !PedStep(*t,v)) return 0;
+    t->task = "move"; t->command = {}; t->task_time = dt;
+    lua_pushboolean(L,true);
+    return 1;
+}
+
+int PedTask(lua_State* L) {
+    auto* p = Ped(L);
+    static const char* const tasks[] = {"native","wait","talk","recover","walk","flee","avoid","handsup","cower",nullptr};
+    const int kind = luaL_checkoption(L,2,nullptr,tasks);
+    const float seconds = luaL_optnumber(L,3,0);
+    const Vec v{float(luaL_optnumber(L,4,0)),0,float(luaL_optnumber(L,5,0))};
+    if (!p || p->hold || !(seconds >= 0 && seconds <= 30 && v.Length() <= 8)) return 0;
+    const bool moving = kind >= 4 && kind <= 6;
+    if (kind && (!seconds || (moving && !v.Length()))) return 0;
+    p->task = tasks[kind]; p->task_time = kind ? seconds : 0;
+    p->command = moving ? v : Vec{};
+    if (!kind) p->look_time = 0;
+    lua_pushboolean(L,true);
+    return 1;
+}
+
 const char* WalkStep(Vec delta, Vec& normal) {
     const Vec from = session.feet;
     Vec to = from + delta, hit;
@@ -903,6 +1212,7 @@ int Move(lua_State* L) {
         !(std::hypot(speed, strafe) <= 12 && std::abs(pitch) <= 1.4f &&
           (distance == 0 || (distance >= 1 && distance <= 12)))) return 0;
     moved = true;
+    session.view_valid = false;
     session.yaw = yaw;
     session.pitch = pitch;
     session.distance = distance;
@@ -979,7 +1289,7 @@ const char* Kind(const Entry& e) {
 }
 
 bool Resolve(const Entry& e, Approach& result) {
-    if (e.age > 8) return false;
+    if (e.age > 16) return false;
     if (e.address) {
         const auto* t = Find(e.address, e.type);
         if (!t || t->id != e.id || Read32(t->address + 0x13c) ||
@@ -1085,6 +1395,7 @@ int Target(lua_State* L, bool preview) {
         lua_setfield(L, -2, "token");
     }
     Number(L,"vehicle_x",a.frame[9]);
+    Number(L,"vehicle_y",a.frame[10]);
     Number(L,"vehicle_z",a.frame[11]);
     Flag(L,"bike",a.bounds.bike);
     if (e.address) {
@@ -1371,7 +1682,8 @@ int StopTrafficNear(lua_State* L) {
     return 1;
 }
 
-void UpdateCamera() {
+const Matrix34& ViewFrame() {
+    if (session.view_valid) return session.view;
     const float yaw = session.yaw + (session.look_back ? 3.14159265f : 0.f), pitch = session.pitch;
     auto right = Right(yaw), back = Forward(yaw, pitch) * -1;
     const Vec up{-std::sin(yaw)*std::sin(pitch), std::cos(pitch), std::cos(yaw)*std::sin(pitch)};
@@ -1379,8 +1691,30 @@ void UpdateCamera() {
     auto pos = pivot + back * session.distance;
     Vec hit;
     if (session.distance && Ray(pivot, pos, hit)) pos = pivot + back * std::max(.12f, (hit - pivot).Length() - .15f);
+    session.view = {right.x,right.y,right.z, up.x,up.y,up.z, back.x,back.y,back.z, pos.x,pos.y,pos.z};
+    session.view_valid = true;
+    return session.view;
+}
+
+int WorldToScreen(lua_State* L) {
+    if (!Available(L) || !session.foot || session.projections >= 128) return 0;
+    ++session.projections;
+    Vec v{float(luaL_checknumber(L,1)),float(luaL_checknumber(L,2)),float(luaL_checknumber(L,3))};
+    const auto& view = ViewFrame();
+    const Vec delta = v-Position(view);
+    auto axis = [&](int k) { return delta.Dot({view[k],view[k+1],view[k+2]}); };
+    float x,y;
+    const float depth = -axis(6);
+    if (!media::Project(axis(0),axis(3),depth,session.zoom,x,y)) return 0;
+    lua_createtable(L,0,3);
+    Number(L,"x",x); Number(L,"y",y); Number(L,"depth",depth);
+    return 1;
+}
+
+void UpdateCamera() {
+    const auto& view = ViewFrame();
     std::lock_guard lock(camera_mu);
-    camera = {right.x,right.y,right.z, up.x,up.y,up.z, back.x,back.y,back.z, pos.x,pos.y,pos.z};
+    camera = view;
     // Map and camera getters return guest pointers which can both be live in one frame.
     if (!camera_va) camera_va = mem::AllocSystem(2 * sizeof(Matrix34));
     if (camera_va) {
@@ -1396,8 +1730,11 @@ void UpdateCamera() {
 void Register(lua_State* L, const std::string& folder, const std::string& dir) {
     static const luaL_Reg bindings[] = {
         {"cruise",State}, {"move",Move}, {"entry_target",EntryTarget}, {"enter",Enter}, {"exit",Exit},
+        {"world_to_screen",WorldToScreen}, {"personal_rider",Rider},
         {"entry_preview",Preview}, {"vehicle_bounds",VehicleBounds},
-        {"hold_pedestrian",HoldPedestrian},
+        {"hold_pedestrian",HoldPedestrian}, {"pedestrian_task",PedTask}, {"pedestrian_state",PedState},
+        {"pedestrian_blocked",PedBlocked}, {"pedestrian_path",PedPath}, {"pedestrian_move",PedMove}, {"pedestrian_event",PedEvent},
+        {"pedestrian_look_at",PedLook}, {"spawn_pedestrian",SpawnPed}, {"remove_pedestrian",RemovePed},
         {"handling",Handling}, {"set_population",SetPopulation},
         {"traffic",Cars}, {"pedestrians",People}, {"replace_actor",Replace},
         {"hold_traffic",HoldCar}, {"engine_sound",Engine},
@@ -1414,10 +1751,11 @@ void Register(lua_State* L, const std::string& folder, const std::string& dir) {
 float CameraZoom() { return camera_zoom.load(std::memory_order_relaxed); }
 
 void BeginTick() {
-    session.previewed = false;
+    session.steps = session.events = session.inspections = session.spawned = 0;
+    session.previewed = session.view_valid = false;
     session.scanned_peds = session.own_engine = false;
     session.engine_cars = {};
-    session.queries = session.ground_alignments = 0;
+    session.queries = session.ground_alignments = session.projections = 0;
     ticking = true;
     claimed = moved = transitioned = adjusted = false;
     started = tried_start = tried_traffic = tried_exit = false;
@@ -1466,9 +1804,9 @@ void EndTick() {
     }
     auto& s = session;
     s.swept_car = !s.foot && !transitioned;
-    if (held_count && !s.scanned_peds) ScanPedestrians();
+    if (!s.scanned_peds && (held_count || !previous_peds.empty())) ScanPedestrians();
     unsigned count = 0;
-    for (const auto& ped : pedestrians) if (ped.hold > 0)
+    for (const auto& ped : pedestrians) if (!ped.scripted && (ped.hold > 0 || ped.task_time > 0))
         held_peds[count++] = (uint64_t(ped.type) << 32) | ped.address;
     held_count = count;
     const auto p = s.feet;

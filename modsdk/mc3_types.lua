@@ -369,6 +369,7 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field zoom number Last camera magnification, default 1.
 ---@field vehicle_class integer Vehicle class ID, or -1 when unavailable.
 ---@field dt number Simulation seconds.
+---@field animation_dt number Scaled seconds before the physics cap.
 ---@field yaw number Radians.
 ---@field pitch number Radians.
 ---@field steer number
@@ -388,6 +389,7 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 
 ---@class mc3.EntryPreview: mc3.Vec3
 ---@field vehicle_x number
+---@field vehicle_y number
 ---@field vehicle_z number
 ---@field bike boolean
 ---@field id? integer Traffic vehicle, absent for the personal car.
@@ -430,8 +432,24 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field vx number
 ---@field vz number
 
----@class mc3.Pedestrian: mc3.NearbyActor
+---@alias mc3.PedestrianTask "native"|"wait"|"talk"|"recover"|"walk"|"flee"|"avoid"|"handsup"|"cower"
+---@alias mc3.PedestrianEvent "aim"|"shot"|"blast"|"traffic"|"hijack"
+---@class mc3.PedestrianState: mc3.TrafficTarget
+---@field yaw number
+---@field speed number
+---@field vx number
+---@field vz number
 ---@field held boolean
+---@field scripted boolean
+---@field task mc3.PedestrianTask|"move"
+---@field remaining number
+---@field look_yaw? number
+---@field native_state? integer
+---@field native_reaction? integer
+---@field event? {kind:mc3.PedestrianEvent,x:number,y:number,z:number}
+
+---@class mc3.Pedestrian: mc3.PedestrianState
+---@field distance number
 ---@field vehicle_hit? {id:integer,vx:number,vz:number,speed:number} ID zero identifies the personal car.
 
 ---@class mc3.TrafficCar: mc3.NearbyActor
@@ -446,6 +464,9 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field parked boolean
 ---@field hit_player boolean
 ---@field wheel_phase number
+---@field visual_wheel number
+---@field jitter? number
+---@field grounded? boolean
 
 ---@alias mc3.PadControl "a"|"b"|"x"|"y"|"lb"|"rb"|"lt"|"rt"|"l3"|"r3"|"up"|"down"|"left"|"right"|"left_stick"|"right_stick"
 ---@class mc3.ControlAction
@@ -493,6 +514,12 @@ function mc3.controls.use(layout) end
 ---@return true|nil
 function mc3.controls.indicate(action, icon, arrow, angle) end
 
+---@param action string
+---@param hidden? boolean
+---@param latched? boolean
+---@return {down:boolean,pressed:boolean,released:boolean,dragged:boolean,pad:boolean,dx:number,dy:number}|nil
+function mc3.controls.capture(action, hidden, latched) end
+
 ---@class mc3.player
 mc3.player = {}
 
@@ -521,6 +548,70 @@ function mc3.player.hold_traffic(id, seconds) end
 ---@return true|nil
 function mc3.player.hold_pedestrian(id, seconds) end
 
+---@param id integer
+---@return mc3.PedestrianState|nil
+function mc3.player.pedestrian_state(id) end
+
+---@param id integer
+---@param task mc3.PedestrianTask
+---@param seconds? number
+---@param vx? number
+---@param vz? number
+---@return true|nil
+function mc3.player.pedestrian_task(id, task, seconds, vx, vz) end
+
+---@param id integer
+---@param x number
+---@param z number
+---@param seconds number
+---@return number|nil
+function mc3.player.pedestrian_look_at(id, x, z, seconds) end
+
+---@param id integer
+---@param vx number
+---@param vz number
+---@return true|nil
+function mc3.player.pedestrian_move(id, vx, vz) end
+
+---@param id integer
+---@return {x:number,y:number,z:number,distance:number}|nil
+function mc3.player.pedestrian_path(id) end
+
+---@param id integer
+---@param dx number
+---@param dz number
+---@return boolean|nil
+function mc3.player.pedestrian_blocked(id, dx, dz) end
+
+---@param kind mc3.PedestrianEvent
+---@param x number
+---@param y number
+---@param z number
+---@param radius number
+---@param id? integer
+---@return integer|nil
+function mc3.player.pedestrian_event(kind, x, y, z, radius, id) end
+
+---@param x number
+---@param y number
+---@param z number
+---@param yaw number
+---@return integer|nil
+function mc3.player.spawn_pedestrian(x, y, z, yaw) end
+
+---@param id integer
+---@return true|nil
+function mc3.player.remove_pedestrian(id) end
+
+---@return true|nil
+function mc3.player.personal_rider() end
+
+---@param x number
+---@param y number
+---@param z number
+---@return {x:number,y:number,depth:number}|nil
+function mc3.player.world_to_screen(x, y, z) end
+
 ---@param id integer Zero for the personal vehicle, otherwise a traffic ID.
 ---@param width number Half-width in meters, 0.4..2.
 ---@param length number Half-length in meters, 0.75..5.
@@ -534,9 +625,12 @@ function mc3.player.vehicle_bounds(id, width, length, bike) end
 ---@param yaw? number
 ---@param offsetY? number
 ---@param alignGround? boolean
----@param smoothingSeconds? number Pedestrian position smoothing, 0..0.25.
----@return boolean|nil
-function mc3.player.replace_actor(id, model, frame, yaw, offsetY, alignGround, smoothingSeconds) end
+---@param smoothingSeconds? number Pedestrian position or traffic pose smoothing, 0..0.25.
+---@param fromFrame? number
+---@param blend? number 0 uses fromFrame, 1 uses frame.
+---@return boolean|nil ok
+---@return {x:number,y:number,z:number,yaw:number}|nil smoothedTrafficPose
+function mc3.player.replace_actor(id, model, frame, yaw, offsetY, alignGround, smoothingSeconds, fromFrame, blend) end
 
 ---@param id integer Zero for the vehicle being driven, otherwise a traffic ID.
 ---@param sample integer
@@ -639,6 +733,7 @@ function mc3.actor.load(path) end
 ---@field opacity? number Enable alpha blending with this opacity, 0..1.
 ---@field additive? boolean Add light using the texture alpha and opacity.
 ---@field attach? integer Draw relative to an actor replaced by this mod this tick.
+---@field tint? integer RGB multiplier, 0x000000..0xffffff.
 ---@field screen? boolean Viewport fractions from top left. Scale in screen heights. Excludes attach.
 
 ---@param id integer

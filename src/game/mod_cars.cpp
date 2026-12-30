@@ -14,6 +14,7 @@
 #include "game/cheats_hook.h"
 #include "game/guest_mem_safe.h"
 #include "game/mod_log.h"
+#include "game/mod_media.h"
 #include "game/mod_world.h"
 #include "game/touch_context.h"
 
@@ -797,7 +798,7 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
     const bool headlights = driving && visual_model && safe_mem::Read8(visual_model + 0x132u) != 0;
     const float brake_value = driving && simulation ? safe_mem::ReadF32(simulation + 0x74u, 0.0f) : 0.0f;
     const float brake = std::isfinite(brake_value) ? std::clamp(brake_value, 0.0f, 1.0f) : 0.0f;
-    if (def.has_rider) {
+    if (def.has_rider && !(driving && media::HideRider(car))) {
         const float steer_value = driving
             ? std::clamp(Telemetry().steer_axis.load(std::memory_order_relaxed), -1.0f, 1.0f)
             : 0.0f;
