@@ -262,6 +262,8 @@ declare namespace mc3 {
     speed: number;
     nearest: number;
     contact_speed: number;
+    /** New on-foot traffic impact. Horizontal vehicle velocity and speed in m/s. */
+    vehicle_hit?: { vx: number; vz: number; speed: number };
     gas: boolean;
     brake: boolean;
     handbrake: boolean;
@@ -329,6 +331,8 @@ declare namespace mc3 {
   namespace player {
     /** Claim offline Career Cruise for this tick. Starts on foot. */
     function cruise(options?: CruiseOptions): CruiseState | undefined;
+    /** Scale pedestrian and NPC car spawn targets from 0 to 1. Omit both to restore. */
+    function set_population(pedestrians?: number, cars?: number): LuaMultiReturn<[boolean | undefined, boolean | undefined]>;
     function move(speed: number, yaw: number, pitch: number, cameraDistance?: number, strafe?: number,
                   options?: {jump?: boolean; crouch?: boolean; look_back?: boolean;
                             jump_speed?: number; gravity?: number; heading?: number}): MoveResult | undefined;

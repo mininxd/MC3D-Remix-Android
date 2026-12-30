@@ -51,17 +51,70 @@ Vec Forward(float yaw, float pitch) {
     return {std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch)};
 }
 
+constexpr float kHalfWidth = 1.12f, kHalfLength = 2.35f;
+
 bool InsideVehicle(Vec pos, const Matrix34& frame) {
     const Vec d = pos - Position(frame);
     return std::abs(d.y) < 1.6f &&
-           std::abs(d.x * frame[0] + d.z * frame[2]) < 1.12f &&
-           std::abs(d.x * frame[6] + d.z * frame[8]) < 2.35f;
+           std::abs(d.x * frame[0] + d.z * frame[2]) < kHalfWidth &&
+           std::abs(d.x * frame[6] + d.z * frame[8]) < kHalfLength;
 }
 
 struct Traffic {
     uint32_t address, type, instance;
     Matrix34 matrix;
     float speed;
+};
+
+// These are per-district spawn targets, separate from the saved race options.
+// Both managers can replace their tables when the city changes.
+struct Population {
+    struct Target { float original, applied; };
+    uint32_t manager = 0, table = 0;
+    std::vector<Target> targets;
+
+    bool Set(bool pedestrians, float scale) {
+        const auto root = Read32(pedestrians ? 0x0053891c : 0x005587e0);
+        const auto mgr = pedestrians && root ? Read32(root) : root;
+        const unsigned field = pedestrians ? 0x1c : 0x2c;
+        if (!CanAccess(mgr, 0x30)) return false;
+        const auto count = safe_mem::Read16(mgr + (pedestrians ? 0x20 : 0x28));
+        const auto data = Read32(mgr + field);
+        // sub_222770 stores the rounded, capped ped target in byte 1.
+        // sub_2B93C0 stores the road length times density at +0x28.
+        const unsigned stride = pedestrians ? 3 : 0x34;
+        if (!count || count > 4096 || !CanAccess(data, count * stride)) return false;
+        if (mgr != manager || data != table || count != targets.size()) {
+            if (scale == 1) { targets.clear(); return true; }
+            manager = mgr;
+            table = data;
+            targets.assign(count, {-1, -1});
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            auto& target = targets[i];
+            const auto address = data + stride*i + (pedestrians ? 1 : 0x28);
+            const float value = pedestrians ? float(safe_mem::Read8(address)) : ReadF32(address);
+            if (!(value >= 0 && value <= (pedestrians ? 127.f : 10000.f))) continue;
+            // Preserve a new target written by the game since our last change.
+            if (value != target.applied) target.original = value;
+            const float scaled = target.original * scale;
+            target.applied = pedestrians ? std::round(scaled) : scaled;
+            if (value == target.applied) continue;
+            if (pedestrians) {
+                const auto amount = static_cast<uint8_t>(target.applied);
+                std::memcpy(kernel::HostPtr(address), &amount, sizeof(amount));
+            } else {
+                std::memcpy(kernel::HostPtr(address), &target.applied, sizeof(float));
+            }
+        }
+        if (scale == 1) targets.clear();
+        return true;
+    }
+};
+
+struct VehicleHit {
+    Vec velocity{};
+    float speed = 0;
 };
 struct Entry {
     uint32_t token = 0, address = 0, type = 0, instance = 0;
@@ -85,6 +138,10 @@ struct Session {
     Entry target{};
     int vehicle_class = -1;
     std::array<Stop, 8> stops{};
+    Population pedestrians, vehicles;
+    VehicleHit hit{};
+    Vec last_feet{};
+    bool tracking_feet = false, population_set = false;
 };
 
 // Only the Lua thread mutates a session. Hooks observe published IDs and matrices.
@@ -103,7 +160,7 @@ bool ticking = false, claimed = false, paused = false, moved = false, transition
 bool started = false, tried_start = false, tried_traffic = false, tried_exit = false, adjusted = false;
 float dt, turn, tilt;
 int casts;
-std::vector<Traffic> traffic;
+std::vector<Traffic> traffic, previous_traffic;
 uint32_t last_hit = 0;
 std::string last_status, last_owner;
 
@@ -126,6 +183,8 @@ bool Status(lua_State* L, const char* reason, bool ready = false) {
 }
 
 void Release() {
+    if (!session.pedestrians.targets.empty()) session.pedestrians.Set(true, 1);
+    if (!session.vehicles.targets.empty()) session.vehicles.Set(false, 1);
     session = {};
     foot = false;
     mute_radio = false;
@@ -138,6 +197,7 @@ void Release() {
     for (auto& id : stopped) id = 0;
     claimed = false;
     traffic.clear();
+    previous_traffic.clear();
 }
 
 bool ValidFrame(uint32_t address, Matrix34& out) {
@@ -173,6 +233,7 @@ float EyeHeight() { return session.crouch ? .94f : 1.4f; }
 Vec CameraPivot(float yaw) { return Feet() + Vec{0, EyeHeight(), 0} + Right(yaw) * .34f; }
 
 void ScanTraffic() {
+    previous_traffic.swap(traffic);
     traffic.clear();
     const auto root = Read32(0x0050152c);
     const auto mgr = root ? Read32(root + 8) : 0;
@@ -192,6 +253,58 @@ void ScanTraffic() {
         if (!ValidFrame(a + 0x34, t.matrix) || !(std::abs(t.speed) < 300)) continue;
         traffic.push_back(t);
     }
+}
+
+// Sweep the relative motion of the player's feet through the car's local
+// bounds. A fast car can cross the entire player between two Cruise ticks.
+bool CrossesVehicle(Vec start, Vec finish, const Matrix34& prev, const Matrix34& now, Vec travel) {
+    float enter = 0, leave = 1;
+    bool approaching = false;
+    auto slab = [&](float a, float b, float low, float high, float motion) {
+        if (std::abs(b-a) < .00001f) return a >= low && a <= high;
+        const float u = (low-a)/(b-a), v = (high-a)/(b-a);
+        if (std::min(u,v) > enter) {
+            enter = std::min(u,v);
+            // The car must move into the player on the face they cross.
+            approaching = (a-b) * motion > 0;
+        }
+        leave = std::min(leave, std::max(u,v));
+        return enter <= leave;
+    };
+    auto horizontal = [&](int i, float extent) {
+        const Vec a{prev[i], 0, prev[i+2]}, b{now[i], 0, now[i+2]};
+        return slab(start.Dot(a), finish.Dot(b), -extent, extent, travel.Dot(b));
+    };
+    return slab(start.y, finish.y, -1.6f, 1.22f, 0) &&
+           horizontal(0, kHalfWidth) && horizontal(6, kHalfLength) && approaching;
+}
+
+void DetectVehicleHit() {
+    auto& s = session;
+    s.hit = {};
+    const auto feet = Feet();
+    if (s.foot && s.tracking_feet && !transitioned) {
+        auto old = previous_traffic.begin();
+        for (const auto& t : traffic) {
+            while (old != previous_traffic.end() && old->address < t.address) ++old;
+            if (old == previous_traffic.end() || old->address != t.address ||
+                old->instance != t.instance || old->type != t.type || t.address == s.ambient) continue;
+            const Vec travel = Position(t.matrix) - Position(old->matrix);
+            const float speed = std::max(std::abs(t.speed), std::abs(old->speed));
+            // Reject pool recycling and teleports. Use the measured direction
+            // for reversing cars, turns and sideways movement after a crash.
+            if (speed == 0 || travel.Length() > .75f + dt * (speed * 2 + 2)) continue;
+            const Vec before = s.last_feet - Position(old->matrix);
+            const Vec after = feet - Position(t.matrix);
+            if (!CrossesVehicle(before,after,old->matrix,t.matrix,travel)) continue;
+            const Vec v{travel.x / dt, 0, travel.z / dt};
+            const float horizontal = v.Length();
+            if (horizontal <= s.hit.speed || horizontal >= 300) continue;
+            s.hit = {v, horizontal};
+        }
+    }
+    s.last_feet = feet;
+    s.tracking_feet = s.foot;
 }
 
 Traffic* Find(uint32_t address, uint32_t type) {
@@ -316,6 +429,7 @@ bool Start(lua_State* L) {
         }
         session.ambient = 0;
     }
+    DetectVehicleHit();
     session.target.age += dt;
     for (auto& s : session.stops) {
         if (!s.address) continue;
@@ -398,14 +512,32 @@ int State(lua_State* L) {
     }
     Number(L, "nearest", nearby);
     Number(L, "contact_speed", session.foot ? impact : 0);
+    if (session.foot && !transitioned && session.hit.speed > 0) {
+        lua_createtable(L, 0, 3);
+        Number(L, "vx", session.hit.velocity.x);
+        Number(L, "vz", session.hit.velocity.z);
+        Number(L, "speed", session.hit.speed);
+        lua_setfield(L, -2, "vehicle_hit");
+    }
     return 1;
+}
+
+int SetPopulation(lua_State* L) {
+    if (!Available(L) || session.population_set) return 0;
+    const float peds = luaL_optnumber(L, 1, 1);
+    const float cars = luaL_optnumber(L, 2, 1);
+    if (!(peds >= 0 && peds <= 1 && cars >= 0 && cars <= 1)) return 0;
+    session.population_set = true;
+    lua_pushboolean(L, session.pedestrians.Set(true, peds));
+    lua_pushboolean(L, session.vehicles.Set(false, cars));
+    return 2;
 }
 
 bool CanWalkTo(Vec from, Vec to, Vec& normal) {
     auto blocks = [&](const Matrix34& m) {
         if (!InsideVehicle(to, m) || InsideVehicle(from, m)) return false;
         const Vec side{m[0], 0, m[2]}, end{m[6], 0, m[8]};
-        normal = std::abs((from - Position(m)).Dot(side)) >= 1.12f ? side : end;
+        normal = std::abs((from - Position(m)).Dot(side)) >= kHalfWidth ? side : end;
         return true;
     };
     if (session.parked_car && blocks(session.personal_frame)) return false;
@@ -910,7 +1042,7 @@ void UpdateCamera() {
 void Register(lua_State* L, const std::string& folder, const std::string& dir) {
     static const luaL_Reg bindings[] = {
         {"cruise",State}, {"move",Move}, {"entry_target",EntryTarget}, {"enter",Enter}, {"exit",Exit},
-        {"handling",Handling},
+        {"handling",Handling}, {"set_population",SetPopulation},
         {"ground_y",GroundY}, {"trace",Trace}, {"stop_traffic",StopTraffic}, {"stop_traffic_near",StopTrafficNear},
         {nullptr,nullptr}
     };
@@ -925,6 +1057,7 @@ void BeginTick() {
     ticking = true;
     claimed = moved = transitioned = adjusted = false;
     started = tried_start = tried_traffic = tried_exit = false;
+    session.population_set = false;
     turn = tilt = 0;
     last_hit = casts = 0;
     const auto& tel = Telemetry();
@@ -938,6 +1071,7 @@ void BeginTick() {
     paused = paused || app::MenuOpen();
 #endif
     if (paused && session.car) {
+        session.tracking_feet = false;
         const uint32_t city = Read32(0x00533e24);
         if (!city || Read32(city + 4) != session.event || Read32(session.event + 0x10) != 1 ||
             Read32(0x0053f2d4) != 2 || Opt().online_mode || cheats::IsOnlineCruiseActive() ||

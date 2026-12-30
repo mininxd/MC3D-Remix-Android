@@ -374,6 +374,7 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field speed number Vehicle speed in km/h.
 ---@field nearest number Distance to nearest traffic in meters.
 ---@field contact_speed number Speed of overlapping traffic in m/s.
+---@field vehicle_hit? {vx:number,vz:number,speed:number} New on-foot impact, horizontal vehicle velocity and speed in m/s.
 ---@field gas boolean
 ---@field brake boolean
 ---@field handbrake boolean
@@ -446,6 +447,13 @@ mc3.player = {}
 ---@param options? mc3.CruiseOptions
 ---@return mc3.CruiseState|nil
 function mc3.player.cruise(options) end
+
+--- Scale spawn targets once per claimed Cruise tick. Omit both arguments to restore.
+---@param pedestrians? number 0..1, default 1.
+---@param cars? number 0..1, default 1.
+---@return boolean|nil pedestriansApplied
+---@return boolean|nil carsApplied
+function mc3.player.set_population(pedestrians, cars) end
 
 ---@param speed number
 ---@param yaw number

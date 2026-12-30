@@ -192,7 +192,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.26"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.27"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -446,6 +446,8 @@ The returned table contains `started` (first tick), `on_foot`, `traffic` (drivin
 | Call | Behavior |
 | --- | --- |
 | `mc3.player.move(speed, yaw, pitch, cameraDistance?, strafe?, options?)` | Move once per tick. Forward and rightward speed are signed m/s (combined limit 12). `strafe` requires 0.1.20. Pitch is ±1.4 radians, camera distance is 1 to 12 m (default 3.5). Returns `{x,y,z,distance,airborne,aim_origin}` or `nil`. Zero yaw faces -Z and positive yaw turns toward +X. |
+| `cruise().vehicle_hit` | SDK 0.1.27. On a new on-foot traffic impact, `{vx, vz, speed}` gives the car's measured horizontal world velocity and speed in m/s. The sweep includes cars that cross between ticks. The fastest hit wins. Repeated reads in one tick return the same impact. Continued overlap, parked vehicles and driving give `nil`. |
+| `set_population(pedestrians?, cars?)` | SDK 0.1.27. Scale the current district spawn targets independently from 0 to 1. Each argument defaults to 1 (restore). Pedestrian counts round to whole people. Call once per tick after claiming Cruise to keep the scales active across game updates. Returns two booleans in argument order; `false` means that table is unavailable. Invalid scales, a second call or no claim give `nil`. |
 | `move` option `heading` | SDK 0.1.26. On foot, the radar and city map use the player's position. Set `heading` to the actor's facing in radians (±2π) when the camera turns independently. Defaults to `yaw`. Driving restores the native vehicle marker. |
 | `mc3.player.entry_target(token?)` | Start or refresh an entry approach to the nearest accessible vehicle within 3.7 m. Returns `{token,kind,side,x,y,z,yaw,distance,ready}` or `nil`. `kind` is `"personal"` or `"traffic"`; `side` is `-1` for the left door and `+1` for the right door. Pass the token back to refresh it. Targets expire after 4 seconds, if the vehicle moves away, or if the approach is blocked. |
 | `mc3.player.enter(token?)` | Enter the targeted vehicle once `entry_target` reports `ready` and the target has aged at least 0.12 s. Returns `"personal"`, `"traffic"` or `nil`. The legacy boolean form `enter(true)` selects only the personal car and `enter(false)` selects the nearest accessible vehicle. Entering a traffic vehicle keeps its appearance and uses the player's driving physics; the personal car stays visible at its parked transform. |
@@ -455,6 +457,8 @@ The returned table contains `started` (first tick), `on_foot`, `traffic` (drivin
 | `mc3.player.trace(yaw, pitch, range, radius?, originX?, originY?, originZ?)` | Trace from shoulder height (or an optional muzzle origin within 100 m of the player) against static geometry, the personal car and traffic, up to 500 m and 16 calls per tick. Radius expands the traffic bounds by 0 to 3 m. Returns `{x,y,z,distance,hit,vehicle}` including the endpoint on a miss, or `nil` on invalid input. A traffic hit also returns `target={x,y,z}` at the vehicle center. |
 | `mc3.player.stop_traffic_near(x, y, z, radius, seconds)` | On foot, stop visible traffic within 12 m of a point (up to 100 m from the player) for up to 30 seconds. Returns the count stopped, or `nil` if unavailable. Uses one trace plus one per candidate from the 16 per tick budget. Up to eight vehicles can be held at once. |
 | `mc3.player.stop_traffic(seconds)` | Stop the vehicle from the last successful traffic trace this tick, for up to 30 seconds. Up to eight simultaneous stops. Returns `true` or `nil`. |
+
+For example, `mc3.player.set_population(1, 0.5)` keeps pedestrian targets at their original levels and halves NPC car targets. Changes affect future spawning. They leave existing vehicles, pedestrians and saved settings alone. `mc3.player.set_population()` restores the targets. Ending the session also restores targets that the game has not since changed.
 
 SDK 0.1.21 adds the optional movement table and `airborne` result. Pass `jump=true` for one tick at takeoff, then keep calling `move` each tick through landing, even at zero speed. `crouch=true` lowers the camera and trace origin while grounded. `look_back=true` reverses the view and preserves movement direction. The returned position includes jump height. `distance` measures travel along the ground. Supply the corresponding actor animations from your mod.
 
