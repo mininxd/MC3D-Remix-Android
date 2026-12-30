@@ -33,10 +33,12 @@ namespace game::mods::media {
 namespace {
 
 namespace fs = std::filesystem;
-constexpr size_t kMaxModelBytes = 32u << 20;
-constexpr size_t kMaxTextureBytes = 8u << 20;
-constexpr size_t kMaxSampleBytes = 24u << 20;
+constexpr size_t kMaxModelBytes = 56u << 20;
+constexpr size_t kMaxTextureBytes = 14u << 20;
+constexpr size_t kMaxSampleBytes = 32u << 20;
 constexpr size_t kMaxDraws = 32;
+constexpr size_t kMaxReplacements = 24;
+size_t replacements = 0;
 
 struct UV { float u, v; };
 struct Point { int16_t x, y, z; };
@@ -47,6 +49,7 @@ struct Model {
     std::string owner;
     std::vector<uint16_t> indices;
     std::vector<UV> uv;
+    std::vector<uint32_t> colors;
     std::vector<Point> positions;
     std::vector<uint32_t> pixels;
     uint32_t side = 0, frames = 0;
@@ -102,6 +105,8 @@ struct Draw {
     float from, blend, pitch, opacity;
     bool transparent, additive;
     std::vector<Vertex> sprites{};
+    uint32_t drawable = 0;
+    std::array<float,12> world{};
 };
 
 struct Sound {
@@ -115,6 +120,13 @@ struct Voice {
     float gain = 0;
     int channel = 0;
 };
+
+struct EngineVoice {
+    const Sound* sound = nullptr;
+    uint32_t vehicle = 0;
+    float cursor = 0, gain = 0, rate = 1, pan = 0;
+};
+std::array<EngineVoice, 9> engines{}, next_engines{};
 
 // Loads and submissions are serialized by the Lua lock. The renderer and
 // mixer only see complete frames and immutable, fully decoded samples.
@@ -162,19 +174,20 @@ int LoadModel(lua_State* L) {
     const auto size = f.tellg();
     f.seekg(0);
     uint32_t h[5]{};
-    if (!f.read(reinterpret_cast<char*>(h), sizeof(h)) || h[0] != 0x3141334d) return 0;
+    if (!f.read(reinterpret_cast<char*>(h), sizeof(h)) || (h[0] != 0x3141334d && h[0] != 0x3241334d)) return 0;
     const auto [magic, n, count, frames, side] = h;
     if (!n || n > 65535 || !count || count % 3 || count > 196608 ||
         !frames || frames > 1024 || !std::has_single_bit(side) || side > 1024) return 0;
     const size_t pixels = side * side;
-    const size_t expected = sizeof(h) + count * 2 + n * sizeof(UV) + n * frames * sizeof(Point) + pixels * 4;
+    const size_t colors = magic == 0x3241334d ? n : 0;
+    const size_t expected = sizeof(h) + count * 2 + n * sizeof(UV) + colors * 4 + n * frames * sizeof(Point) + pixels * 4;
     if (size != std::streamoff(expected) || model_bytes + expected > kMaxModelBytes ||
         texture_bytes + pixels * 4 > kMaxTextureBytes) return 0;
     auto m = std::make_shared<Model>();
     m->owner = Owner(L);
     m->side = side;
     m->frames = frames;
-    if (!Read(f, m->indices, count) || !Read(f, m->uv, n) ||
+    if (!Read(f, m->indices, count) || !Read(f, m->uv, n) || (colors && !Read(f, m->colors, colors)) ||
         !Read(f, m->positions, n * frames) || !Read(f, m->pixels, pixels)) return 0;
     for (auto i : m->indices) if (i >= n) return 0;
     for (auto uv : m->uv) if (!(std::abs(uv.u) <= 1024 && std::abs(uv.v) <= 1024)) return 0;
@@ -213,7 +226,7 @@ int Submit(lua_State* L) {
         opacity = luaL_optnumber(L, -1, 1);
         lua_pop(L, 1);
     }
-    const bool ok = collecting && pending.size() < kMaxDraws && id > 0 && size_t(id) <= models.size() &&
+    const bool ok = collecting && pending.size() < kMaxDraws + replacements && id > 0 && size_t(id) <= models.size() &&
         models[id-1]->owner == Owner(L) && frame >= 0 && frame <= models[id-1]->frames - 1 &&
         from >= 0 && from <= models[id-1]->frames - 1 && blend >= 0 && blend <= 1 &&
         std::isfinite(pitch) && opacity >= 0 && opacity <= 1 &&
@@ -234,7 +247,7 @@ int SubmitSprites(lua_State* L) {
     const bool additive = lua_toboolean(L, 4);
     luaL_checktype(L, 5, LUA_TTABLE);
     const size_t len = lua_rawlen(L, 5);
-    if (!collecting || pending.size() >= kMaxDraws || id <= 0 || size_t(id) > models.size() ||
+    if (!collecting || pending.size() >= kMaxDraws + replacements || id <= 0 || size_t(id) > models.size() ||
         models[id-1]->owner != Owner(L) || !std::isfinite(yaw) || !std::isfinite(pitch) ||
         !len || len % kFields || len > kFields * kMaxSprites) {
         lua_pushboolean(L, false);
@@ -275,7 +288,7 @@ int SubmitSprites(lua_State* L) {
 
 int LoadSound(lua_State* L) {
     const auto path = Asset(L, ".pcm");
-    if (path.empty() || sounds.size() >= 256) return 0;
+    if (path.empty() || sounds.size() >= 320) return 0;
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     const std::streamoff bytes = f.tellg();
     if (bytes <= 0 || bytes % 2 || bytes > 48000 * 2 * 10 || sample_bytes + bytes > kMaxSampleBytes) return 0;
@@ -315,6 +328,52 @@ int Play(lua_State* L) {
 
 }  // namespace
 
+bool ReplaceActor(const char* dir, int64_t id, float frame, const float matrix[12], uint32_t drawable) {
+    if (!collecting || !drawable || id <= 0 || size_t(id) > models.size() ||
+        models[id-1]->owner != dir || !(frame >= 0 && frame <= models[id-1]->frames - 1) ||
+        replacements >= kMaxReplacements ||
+        std::any_of(pending.begin(), pending.end(), [=](const Draw& d) { return d.drawable == drawable; })) return false;
+    Draw draw{models[id-1],frame,0,0,0,0,1,frame,1,0,1,false,false};
+    draw.drawable = drawable;
+    std::copy_n(matrix,12,draw.world.begin());
+    pending.push_back(std::move(draw));
+    ++replacements;
+    return true;
+}
+
+bool Replaced(uint32_t drawable) {
+    if (!drawable || static_cast<UiContext>(Telemetry().ui_context.load()) != UiContext::Gameplay) return false;
+    std::lock_guard lock(render_mu);
+    return std::any_of(visible.begin(), visible.end(), [=](const Draw& d) {
+        return d.drawable == drawable && !d.model->logged_error && d.model->Upload();
+    });
+}
+
+bool Engine(const char* dir, uint32_t vehicle, int64_t id, float gain, float rate, float pan) {
+    if (!collecting || id <= 0 || size_t(id) > sounds.size() || sounds[id-1]->owner != dir ||
+        !(gain >= 0 && gain <= 1 && rate >= .25f && rate <= 4 && std::abs(pan) <= 1)) return false;
+    // Slot zero stays available for the local car even in dense traffic.
+    auto slot = next_engines.begin();
+    if (vehicle) {
+        slot = std::find_if(slot+1, next_engines.end(), [=](const auto& v) {
+            return !v.sound || v.vehicle == vehicle;
+        });
+        if (slot == next_engines.end()) return false;
+    }
+    *slot = {sounds[id-1].get(),vehicle,0,gain/32768.f,rate,pan};
+    return true;
+}
+
+void CancelCruise() {
+    next_engines = {};
+    replacements = 0;
+    std::erase_if(pending, [](const Draw& d) { return d.drawable; });
+    std::lock_guard lock(render_mu);
+    std::erase_if(visible, [](const Draw& d) { return d.drawable; });
+    std::lock_guard audio(mix_mu);
+    engines = {};
+}
+
 void Register(lua_State* L, const std::string& dir) {
     auto bind = [&](const char* name, lua_CFunction fn) {
         lua_pushlstring(L, dir.data(), dir.size());
@@ -347,15 +406,41 @@ void MixInto(float* out, uint32_t frames, uint32_t channels) {
         }
         if (v.index == samples.size()) v = {};
     }
+    for (auto& v : engines) {
+        if (!v.sound) continue;
+        const auto& pcm = v.sound->pcm;
+        const float left = v.gain * std::min(1.f,1-v.pan);
+        const float right = v.gain * std::min(1.f,1+v.pan);
+        for (uint32_t i=0; i<frames; ++i) {
+            const auto at = size_t(v.cursor);
+            const float a = pcm[at], b = pcm[at+1 == pcm.size() ? 0 : at+1];
+            const float sample = a + (b-a)*(v.cursor-at);
+            out[i*channels] += sample * (channels == 1 ? v.gain : left);
+            if (channels > 1) out[i*channels+1] += sample * right;
+            v.cursor += v.rate;
+            while (v.cursor >= pcm.size()) v.cursor -= pcm.size();
+        }
+    }
 }
 
 void BeginTick() {
+    replacements = 0;
+    next_engines = {};
     pending.clear();
     collecting = true;
 }
 
 void EndTick() {
     collecting = false;
+    {
+        std::lock_guard lock(mix_mu);
+        for (auto& v : next_engines) {
+            if (!v.sound) continue;
+            for (const auto& old : engines)
+                if (old.vehicle == v.vehicle && old.sound == v.sound) v.cursor = old.cursor;
+        }
+        engines = next_engines;
+    }
     std::lock_guard lock(render_mu);
     visible.swap(pending);
 }
@@ -371,6 +456,7 @@ void Clear() {
     }
     std::lock_guard lock(mix_mu);
     voices = {};
+    engines = next_engines = {};
     sounds.clear();
     sample_bytes = 0;
 }
@@ -415,11 +501,12 @@ void Render() {
             continue;
         }
         s.textures[0] = m.texture;
-        s.simple[gpu::kMBlendEnable >> 2] = draw.transparent;
+        const bool tinted = !m.colors.empty() && draw.sprites.empty();
+        s.simple[gpu::kMBlendEnable >> 2] = draw.transparent || tinted;
         s.simple[gpu::kMDestBlend >> 2] = draw.additive ? 1 : 0x303;
         s.simple[gpu::kMZWriteEnable >> 2] = !draw.transparent;
-        t[gpu::kTssAlphaOp] = draw.transparent ? 4 : 2; // Texture alpha times vertex opacity.
-        t[gpu::kTssColorOp] = draw.sprites.empty() ? 2 : 4;
+        t[gpu::kTssAlphaOp] = draw.transparent || tinted ? 4 : 2;
+        t[gpu::kTssColorOp] = tinted || !draw.sprites.empty() ? 4 : 2;
         if (!draw.sprites.empty()) {
             s.transforms[256] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
             const auto count = draw.sprites.size() / 4 * 6;
@@ -438,6 +525,10 @@ void Render() {
         const float cp = std::cos(draw.pitch), sp = std::sin(draw.pitch);
         s.transforms[256] = {c,0,r,0, -r*sp,draw.scale*cp,c*sp,0, -r*cp,-draw.scale*sp,c*cp,0,
                              draw.x,draw.y,draw.z,1};
+        if (draw.drawable) {
+            const auto& w = draw.world;
+            s.transforms[256] = {w[0],w[1],w[2],0,w[3],w[4],w[5],0,w[6],w[7],w[8],0,w[9],w[10],w[11],1};
+        }
         vertices.resize(m.uv.size());
         auto sample = [&](float pose, float weight) {
             const auto frame = static_cast<uint32_t>(pose);
@@ -457,6 +548,13 @@ void Render() {
         };
         if (draw.blend < 1) sample(draw.from, 1);
         if (draw.blend > 0) sample(draw.frame, draw.blend);
+        if (tinted) {
+            for (size_t i = 0; i < vertices.size(); ++i) {
+                const auto rgba = m.colors[i];
+                const auto alpha = uint32_t(std::lround((rgba >> 24) * draw.opacity));
+                vertices[i].color = (alpha << 24) | (rgba & 0xffffff);
+            }
+        }
         const bool ok = d3d::SubmitModTriangles(s, vertices.data(), vertices.size() * sizeof(Vertex),
                                                m.indices.data(), m.indices.size());
         if (ok && !m.logged_draw && Opt().verbose_logs) {

@@ -17,6 +17,7 @@
 #include "game/mod_scale.h"
 #include "game/mod_vehicle.h"
 #include "game/mod_player.h"
+#include "game/mod_media.h"
 #include "game/mp_spawn_logger.h"
 #include "game/object_logger.h"
 #include "game/online_session_state.h"
@@ -84,6 +85,10 @@ X86_EXTERN_FUNC(__imp__sub_0001F400);
 X86_EXTERN_FUNC(__imp__sub_0006CC90);
 X86_EXTERN_FUNC(__imp__sub_00080C10);
 X86_EXTERN_FUNC(__imp__sub_00080D10);
+X86_EXTERN_FUNC(__imp__sub_00073FF0);
+X86_EXTERN_FUNC(__imp__sub_00223ED0);
+X86_EXTERN_FUNC(__imp__sub_0012AB00);
+X86_EXTERN_FUNC(__imp__sub_0021A710);
 X86_EXTERN_FUNC(__imp__sub_000BFFB0);
 X86_EXTERN_FUNC(__imp__sub_00113500);
 X86_EXTERN_FUNC(__imp__sub_00122A80);
@@ -6754,6 +6759,50 @@ X86_FUNC(sub_00080D10) {
         return;
     }
     __imp__sub_00080D10(ctx, base);
+}
+
+// Both visibility callbacks receive a drawable subobject and one pass argument.
+X86_FUNC(sub_00073FF0) {
+    if (game::mods::player::Active() && game::mods::media::Replaced(ctx.ecx)) {
+        ctx.esp += 8;
+        return;
+    }
+    __imp__sub_00073FF0(ctx, base);
+}
+
+X86_FUNC(sub_00223ED0) {
+    if (game::mods::player::Active() && game::mods::media::Replaced(ctx.ecx)) {
+        ctx.esp += 8;
+        return;
+    }
+    __imp__sub_00223ED0(ctx, base);
+}
+
+// The rev mixer reads +0x0c to set its band gains. Keep native pitch and
+// playback advancing so releasing the override can resume mid-rev.
+X86_FUNC(sub_0012AB00) {
+    const uint32_t sound = ctx.ecx;
+    if (!game::mods::player::ReplacingEngine(sound) || !game::safe_mem::CanAccess(sound + 12, 4)) {
+        __imp__sub_0012AB00(ctx, base);
+        return;
+    }
+    const auto gain = game::safe_mem::Read32(sound + 12);
+    kernel::W32(sound + 12, 0);
+    __imp__sub_0012AB00(ctx, base);
+    kernel::W32(sound + 12, gain);
+}
+
+X86_FUNC(sub_0021A710) {
+    if (game::mods::player::Active()) {
+        // Only the four continuous speed bands in sub_0006DD30. The other
+        // callers include horns, skids, impacts, UI and music.
+        const auto caller = game::safe_mem::Read32(ctx.esp);
+        if ((caller == 0x6de2f || caller == 0x6df3a || caller == 0x6e04f || caller == 0x6e158) &&
+            game::mods::player::ReplacingTrafficEngine(game::safe_mem::Read32(ctx.esi + 4))) {
+            kernel::W32(ctx.esp + 4, 0);
+        }
+    }
+    __imp__sub_0021A710(ctx, base);
 }
 
 // Tuned street-racer single-vehicle update (__thiscall void sub_001EE1A0() [ret 0]):

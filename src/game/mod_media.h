@@ -11,6 +11,10 @@ namespace game::mods::media {
 // First argument is a relative file name and upvalue 1 is the owning mod directory.
 std::filesystem::path Asset(lua_State* L, const char* suffix);
 void Register(lua_State* L, const std::string& dir);
+bool ReplaceActor(const char* dir, int64_t model, float frame, const float matrix[12], uint32_t drawable);
+bool Replaced(uint32_t drawable);
+bool Engine(const char* dir, uint32_t vehicle, int64_t sample, float gain, float rate, float pan);
+void CancelCruise();
 void BeginTick();
 void EndTick();
 void Render();

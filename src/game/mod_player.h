@@ -19,6 +19,8 @@ void EndTick();
 void Clear();
 void Capture(Input input);
 bool Active();
+bool ReplacingEngine(uint32_t sound);
+bool ReplacingTrafficEngine(uint32_t ambient);
 bool OnFoot();
 bool RadioMuted();
 bool HideVehicle(uint32_t car);

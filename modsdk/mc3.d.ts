@@ -250,6 +250,10 @@ declare namespace mc3 {
     on_foot: boolean;
     /** Driving a hijacked traffic vehicle. */
     traffic: boolean;
+    /** Current hijacked or parked NPC vehicle. */
+    traffic_id?: number;
+    /** Normalized native engine audio input while driving, when available. */
+    engine_rev?: number;
     /** Vehicle class ID, or -1 when unavailable. */
     vehicle_class: number;
     dt: number;
@@ -263,7 +267,7 @@ declare namespace mc3 {
     nearest: number;
     contact_speed: number;
     /** New on-foot traffic impact. Horizontal vehicle velocity and speed in m/s. */
-    vehicle_hit?: { vx: number; vz: number; speed: number };
+    vehicle_hit?: { id: number; vx: number; vz: number; speed: number };
     gas: boolean;
     brake: boolean;
     handbrake: boolean;
@@ -279,6 +283,7 @@ declare namespace mc3 {
 
   interface EntryTarget extends Vec3 {
     token: number;
+    id?: number;
     kind: "personal" | "traffic";
     /** -1 for the left door, +1 for the right door. */
     side: number;
@@ -296,6 +301,30 @@ declare namespace mc3 {
     distance: number;
     hit: boolean;
     vehicle: boolean;
+    target?: Vec3 & { id: number };
+  }
+
+  interface NearbyActor extends Vec3 {
+    id: number;
+    yaw: number;
+    distance: number;
+    speed: number;
+    vx: number;
+    vz: number;
+  }
+
+  interface TrafficCar extends NearbyActor {
+    acceleration: number;
+    vehicle_class: number;
+    stopped: boolean;
+    slowing: boolean;
+    ai_stopped: boolean;
+    crashing: boolean;
+    held: boolean;
+    controlled: boolean;
+    parked: boolean;
+    hit_player: boolean;
+    wheel_phase: number;
   }
 
   type PadControl = "a" | "b" | "x" | "y" | "lb" | "rb" | "lt" | "rt" | "l3" | "r3"
@@ -331,6 +360,14 @@ declare namespace mc3 {
   namespace player {
     /** Claim offline Career Cruise for this tick. Starts on foot. */
     function cruise(options?: CruiseOptions): CruiseState | undefined;
+    /** Nearest first; radius in meters. IDs are valid only while tracked. */
+    function traffic(radius?: number, limit?: number): TrafficCar[] | undefined;
+    function pedestrians(radius?: number, limit?: number): NearbyActor[] | undefined;
+    function hold_traffic(id: number, seconds: number): true | undefined;
+    function replace_actor(id: number, model: number, frame?: number, yaw?: number, offsetY?: number,
+                           alignGround?: boolean): boolean | undefined;
+    /** Renew each tick. ID zero selects the vehicle being driven. */
+    function engine_sound(id: number, sample: number, gain?: number, rate?: number, pan?: number): boolean | undefined;
     /** Scale pedestrian and NPC car spawn targets from 0 to 1. Omit both to restore. */
     function set_population(pedestrians?: number, cars?: number): LuaMultiReturn<[boolean | undefined, boolean | undefined]>;
     function move(speed: number, yaw: number, pitch: number, cameraDistance?: number, strafe?: number,

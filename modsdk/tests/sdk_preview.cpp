@@ -37,7 +37,10 @@ bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint
     if (s.vs_handle == 0x142) {
         assert(s.rs[gpu::kRsCullMode] == 0 && s.rs[gpu::kRsZEnable] == 1);
         const bool transparent = s.simple[gpu::kMBlendEnable >> 2];
-        assert(s.simple[gpu::kMZWriteEnable >> 2] == !transparent && s.simple[gpu::kMZFunc >> 2] == 0x203);
+        const bool tinted = transparent && s.simple[gpu::kMZWriteEnable >> 2];
+        if (tinted) assert(s.tss[0][gpu::kTssColorOp] == 4);
+        else assert(s.simple[gpu::kMZWriteEnable >> 2] == !transparent);
+        assert(s.simple[gpu::kMZFunc >> 2] == 0x203);
         assert(!s.simple[gpu::kMSolidOffsetEnable >> 2]);
         if (transparent) {
             assert(s.tss[0][gpu::kTssAlphaOp] == 4 && s.simple[gpu::kMSrcBlend >> 2] == 0x302);
@@ -52,7 +55,7 @@ bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint
                     saw_sprite_batch = true;
                 }
             }
-            if (bytes == 3 * 24) {
+            if (bytes == 3 * 24 && !tinted) {
                 float x;
                 std::memcpy(&x, v, sizeof(x));
                 assert(x == .375f && static_cast<const uint8_t*>(v)[15] == 128);
@@ -317,7 +320,7 @@ static void check_lua() {
     std::ofstream(mods / "alpha/music/02_track_two.flac") << "fake";
     std::ofstream(mods / "alpha/music/ignore_me.txt") << "note";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.27' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.28' and mc3.car.get_scale().x == 1)
         assert(mc3.mod.load_saves() == nil)
         assert(mc3.mod.save_saves('{"shuffle":true}'))
         assert(mc3.mod.load_saves() == '{"shuffle":true}')
@@ -1077,14 +1080,64 @@ static void check_traffic() {
     setup_cruise();
     const auto dir = root / "mods/traffic";
     fs::create_directories(dir);
+    {
+        std::ofstream model(dir / "car.m3a", std::ios::binary);
+        const uint32_t header[] = {0x3241334d, 3, 3, 1, 1};
+        const uint16_t indices[] = {0,1,2};
+        const float uv[6]{};
+        const uint32_t colors[] = {0xff123456, 0xffffffff, 0x80000000};
+        const int16_t xyz[] = {0,0,0, 4096,0,0, 0,4096,0};
+        const uint32_t pixel = 0xffffffff;
+        model.write((const char*)header, sizeof(header));
+        model.write((const char*)indices, sizeof(indices));
+        model.write((const char*)uv, sizeof(uv));
+        model.write((const char*)colors, sizeof(colors));
+        model.write((const char*)xyz, sizeof(xyz));
+        model.write((const char*)&pixel, sizeof(pixel));
+        std::ofstream(dir / "loop.pcm", std::ios::binary).write("\x00\x40\x00\xc0", 4);
+    }
     std::ofstream(dir / "main.lua") << R"lua(
         local p = mc3.player
+        local model = assert(mc3.actor.load("car.m3a"))
+        local sound = assert(mc3.sfx.load("loop.pcm"))
+        local car_id, ped_id
+        assert(not p.traffic() and not p.pedestrians() and not p.engine_sound(0,sound))
         assert(not p.set_population(0,0))
         mc3.on("tick", function()
             assert(not p.set_population(0,0))
             local s = p.cruise()
             if not s then return end
             local hit = s.vehicle_hit
+            local car = assert(p.traffic(60,1)[1])
+            assert(car.id > 0 and car.hit_player == (hit ~= nil))
+            assert(not hit or hit.id == car.id)
+            assert(not p.traffic(151) and not p.pedestrians(10,65))
+            assert(not p.engine_sound(123456,sound))
+            if s.on_foot then assert(not p.engine_sound(0,sound)) end
+            if s.handbrake then
+                local ped = assert(p.pedestrians()[1])
+                assert(car.id ~= ped.id and not p.replace_actor(car.id,model,-1))
+                assert(p.replace_actor(car.id,model) and not p.replace_actor(car.id,model))
+                assert(p.replace_actor(ped.id,model,0,ped.yaw))
+                assert(not p.engine_sound(ped.id,sound))
+                assert(not p.engine_sound(car.id,sound,2))
+                assert(p.engine_sound(car.id,sound,1,.5,1))
+                if car_id then
+                    assert(car.id == car_id and ped.id == ped_id and car.held)
+                    assert(car.stopped and car.ai_stopped and math.abs(ped.vx-2)<.001)
+                    assert(p.hold_traffic(car.id,0))
+                else
+                    assert(not car.held and p.hold_traffic(car.id,2))
+                end
+                car_id, ped_id = car.id, ped.id
+            elseif car_id then
+                assert(car_id ~= car.id and not p.hold_traffic(car_id,1))
+                assert(not p.replace_actor(ped_id,model))
+                car_id, ped_id = nil, nil
+            end
+            if not s.on_foot and s.gas then
+                assert(p.engine_sound(0,sound,.5,1,-1))
+            end
             if s.steer == 0 and s.forward == 0 then
                 assert(not hit)
             else
@@ -1130,6 +1183,38 @@ static void check_traffic() {
     };
     tick();
     assert(player::OnFoot());
+    kernel::W32(0x53891c, 0x31000);
+    kernel::W32(0x31000, 0x31100);
+    memory[0x311fc] = memory[0x311fd] = 1;
+    kernel::W32(0x311a0, 0x33000);
+    kernel::W16(0x311a4, 1);
+    kernel::W32(0x33000, 0x34000);
+    kernel::W32(0x34014, 0x46e95c);
+    std::memcpy(memory + 0x340e4, memory + 0x30034, sizeof(Matrix34));
+    put(0x53f5dc,.5f);
+    put(0x53f5e8,.25f);
+    kernel::W32(0x13010,0x35000);
+    kernel::W32(0x35050,0x36000);
+    tick({.handbrake=true});
+    assert(media::Replaced(0x30010) && media::Replaced(0x34014));
+    assert(player::ReplacingTrafficEngine(0x30000) && !player::ReplacingEngine(0x36000));
+    media::Render();
+    float pcm[6]{};
+    media::MixInto(pcm,3,2);
+    assert(pcm[0]==0 && pcm[1]==.25f && pcm[3]==0 && pcm[5]==-.25f);
+    kernel::W32(0x300fc, 0x24100);
+    memory[0x300b2] = 1;
+    put(0x34108,10.1f);
+    tick({.handbrake=true});
+    media::MixInto(pcm,1,2);
+    assert(pcm[1]==.25f && !player::OwnsTraffic(0x30000));
+    kernel::W16(0x3002c,1);
+    memory[0x34148] = 0x10;
+    tick();
+    assert(!media::Replaced(0x30010) && !media::Replaced(0x34014));
+    assert(!player::ReplacingTrafficEngine(0x30000));
+    memory[0x300b2] = 0;
+    kernel::W32(0x300fc, 0x24000);
     for (const float hz : {30.f,60.f,120.f}) {
         put(0x4b2d48, 1/hz);
         for (const float sign : {-1.f, 1.f}) {
@@ -1173,7 +1258,7 @@ static void check_traffic() {
     tick();
     kernel::W32(0x300fc, 0x24100);
     car(0, 2, 20);
-    tick();
+    tick({.forward=-20.f/128,.flash=true});
     car(0, 3, 20);
     tick();
     game::Telemetry().in_city_map = true;
@@ -1205,12 +1290,17 @@ static void check_traffic() {
     put(0x3215c, 16);
     for (int i=0; i<3; ++i) {
         tick({.gas=true});
+        assert(player::ReplacingEngine(0x36000) && !player::ReplacingEngine(0x36004));
+        float loop[2]{};
+        media::MixInto(loop,1,2);
+        assert(std::abs(loop[0]) == .0625f && loop[1] == 0);
         assert(memory[0x31201] == 4 && memory[0x31202] == 13 && memory[0x31204] == 5);
         assert(game::safe_mem::ReadF32(0x32128) == .875f && game::safe_mem::ReadF32(0x3215c) == 4);
     }
     memory[0x31204] = 8;
     put(0x3215c, 12);
     tick({.brake=true});
+    assert(!player::ReplacingEngine(0x36000));
     assert(memory[0x31201] == 7 && memory[0x31204] == 8);
     assert(game::safe_mem::ReadF32(0x32128) == 3.5f && game::safe_mem::ReadF32(0x3215c) == 12);
     kernel::W16(0x31120, 0xffff);

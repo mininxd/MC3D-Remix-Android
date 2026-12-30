@@ -22,6 +22,7 @@ extern "C" {
 #include "game/guest_mem_safe.h"
 #include "game/mod_cars.h"
 #include "game/mod_log.h"
+#include "game/mod_media.h"
 #include "game/mod_lua_bindings.h"
 #include "game/mod_scale.h"
 #include "game/mod_vehicle.h"
@@ -61,9 +62,12 @@ bool InsideVehicle(Vec pos, const Matrix34& frame) {
 }
 
 struct Traffic {
-    uint32_t address, type, instance;
+    uint32_t address, type, slot;
     Matrix34 matrix;
     float speed;
+    uint32_t id = 0;
+    Vec velocity{};
+    float acceleration = 0;
 };
 
 // These are per-district spawn targets, separate from the saved race options.
@@ -115,13 +119,14 @@ struct Population {
 struct VehicleHit {
     Vec velocity{};
     float speed = 0;
+    uint32_t id = 0;
 };
 struct Entry {
-    uint32_t token = 0, address = 0, type = 0, instance = 0;
+    uint32_t token = 0, address = 0, type = 0, id = 0;
     float side = 0, age = 0;
     Vec start{};
 };
-struct Stop { uint32_t address = 0, type = 0, instance = 0; float seconds = 0; };
+struct Stop { uint32_t address = 0, type = 0, id = 0; float seconds = 0; };
 struct Session {
     std::string owner;
     uint32_t car = 0, event = 0, instance = 0, ambient = 0, model = 0;
@@ -142,11 +147,16 @@ struct Session {
     VehicleHit hit{};
     Vec last_feet{};
     bool tracking_feet = false, population_set = false;
+    bool own_engine = false, scanned_peds = false;
+    std::array<uint32_t, 8> engine_cars{};
+    unsigned queries = 0, ground_alignments = 0;
 };
 
 // Only the Lua thread mutates a session. Hooks observe published IDs and matrices.
 Session session;
 std::atomic<uint32_t> hidden{}, occupied{}, local_inst{}, collider_inst{};
+std::atomic<uint32_t> custom_engine{};
+std::array<std::atomic<uint32_t>, 8> traffic_engines{};
 std::array<std::atomic<uint32_t>, 8> stopped{};
 std::atomic<bool> foot{}, mute_radio{};
 std::mutex input_mu, camera_mu, parking_mu;
@@ -161,6 +171,8 @@ bool started = false, tried_start = false, tried_traffic = false, tried_exit = f
 float dt, turn, tilt;
 int casts;
 std::vector<Traffic> traffic, previous_traffic;
+std::vector<Traffic> pedestrians, previous_peds;
+uint32_t next_actor = 0;
 uint32_t last_hit = 0;
 std::string last_status, last_owner;
 
@@ -183,6 +195,9 @@ bool Status(lua_State* L, const char* reason, bool ready = false) {
 }
 
 void Release() {
+    custom_engine = 0;
+    for (auto& a : traffic_engines) a = 0;
+    media::CancelCruise();
     if (!session.pedestrians.targets.empty()) session.pedestrians.Set(true, 1);
     if (!session.vehicles.targets.empty()) session.vehicles.Set(false, 1);
     session = {};
@@ -198,6 +213,8 @@ void Release() {
     claimed = false;
     traffic.clear();
     previous_traffic.clear();
+    pedestrians.clear();
+    previous_peds.clear();
 }
 
 bool ValidFrame(uint32_t address, Matrix34& out) {
@@ -232,6 +249,25 @@ Vec Feet() { return session.feet + Vec{0, session.lift, 0}; }
 float EyeHeight() { return session.crouch ? .94f : 1.4f; }
 Vec CameraPivot(float yaw) { return Feet() + Vec{0, EyeHeight(), 0} + Right(yaw) * .34f; }
 
+void Track(Traffic& t, const std::vector<Traffic>& previous, bool pedestrian) {
+    const auto it = std::find_if(previous.begin(),previous.end(),[&](const Traffic& last) {
+        return last.address == t.address && last.type == t.type && last.slot == t.slot;
+    });
+    if (it != previous.end()) {
+        const auto travel = Position(t.matrix)-Position(it->matrix);
+        const float limit = pedestrian ? 15 : std::max(std::abs(t.speed),std::abs(it->speed))*2+2;
+        if (travel.Length() <= .75f+dt*limit) {
+            t.id = it->id;
+            t.velocity = travel*(1.f/dt);
+            if (pedestrian) t.speed = std::hypot(t.velocity.x,t.velocity.z);
+            t.acceleration = (std::abs(t.speed)-std::abs(it->speed))/dt;
+            return;
+        }
+    }
+    if (!++next_actor) ++next_actor;
+    t.id = next_actor;
+}
+
 void ScanTraffic() {
     previous_traffic.swap(traffic);
     traffic.clear();
@@ -249,9 +285,31 @@ void ScanTraffic() {
         if (idx == 0xffff || safe_mem::Read8(states + idx, 255) > 2 || !Read32(a + 0xfc)) continue;
         const auto model = Read32(a + 0x138);
         if (!CanAccess(model, 0x298) || Read32(model + 0x294) == 6 || Read32(a + 0xec)) continue;
-        Traffic t{a, model, Read32(a + 0xfc), {}, ReadF32(a + 0xe0)};
+        // +FC is the current lane. The physics slot survives lane changes.
+        Traffic t{a, model, idx, {}, ReadF32(a + 0xe0)};
         if (!ValidFrame(a + 0x34, t.matrix) || !(std::abs(t.speed) < 300)) continue;
+        Track(t,previous_traffic,false);
         traffic.push_back(t);
+    }
+}
+
+void ScanPedestrians() {
+    if (session.scanned_peds) return;
+    session.scanned_peds = true;
+    pedestrians.clear();
+    const auto mgr = Read32(Read32(0x0053891c));
+    if (!CanAccess(mgr,0x100) || !safe_mem::Read8(mgr+0xfc) || !safe_mem::Read8(mgr+0xfd)) return;
+    // First active list in sub_2224A0 -> sub_226260 -> sub_226100.
+    const auto list = Read32(mgr+0xa0);
+    const auto count = safe_mem::Read16(mgr+0xa4);
+    if (!count || count > 256 || !CanAccess(list,count*4)) return;
+    for (unsigned i=0; i<count; ++i) {
+        const auto a = Read32(list+4*i);
+        if (!CanAccess(a,0x190) || Read32(a+0x14) != 0x46e95c || (Read32(a+0x148)&0x30)) continue;
+        Traffic t{a,Read32(a+0xc8),0,{},0};
+        if (!ValidFrame(a+0xe4,t.matrix)) continue;
+        Track(t,previous_peds,true);
+        pedestrians.push_back(t);
     }
 }
 
@@ -288,19 +346,19 @@ void DetectVehicleHit() {
         for (const auto& t : traffic) {
             while (old != previous_traffic.end() && old->address < t.address) ++old;
             if (old == previous_traffic.end() || old->address != t.address ||
-                old->instance != t.instance || old->type != t.type || t.address == s.ambient) continue;
+                old->id != t.id || t.address == s.ambient) continue;
             const Vec travel = Position(t.matrix) - Position(old->matrix);
             const float speed = std::max(std::abs(t.speed), std::abs(old->speed));
             // Reject pool recycling and teleports. Use the measured direction
             // for reversing cars, turns and sideways movement after a crash.
-            if (speed == 0 || travel.Length() > .75f + dt * (speed * 2 + 2)) continue;
+            if (speed == 0 && !Read32(t.address + 0x13c)) continue;
             const Vec before = s.last_feet - Position(old->matrix);
             const Vec after = feet - Position(t.matrix);
             if (!CrossesVehicle(before,after,old->matrix,t.matrix,travel)) continue;
-            const Vec v{travel.x / dt, 0, travel.z / dt};
+            const Vec v{t.velocity.x, 0, t.velocity.z};
             const float horizontal = v.Length();
             if (horizontal <= s.hit.speed || horizontal >= 300) continue;
-            s.hit = {v, horizontal};
+            s.hit = {v, horizontal, t.id};
         }
     }
     s.last_feet = feet;
@@ -435,7 +493,7 @@ bool Start(lua_State* L) {
         if (!s.address) continue;
         s.seconds -= dt;
         const auto* t = Find(s.address, s.type);
-        if (s.seconds <= 0 || !t || t->instance != s.instance) s = {};
+        if (s.seconds <= 0 || !t || t->id != s.id || Read32(s.address + 0x13c)) s = {};
     }
     if (session.foot) {
         const auto passes = camera_passes.load();
@@ -489,9 +547,18 @@ int State(lua_State* L) {
     Number(L, "turn", turn);
     Number(L, "tilt", tilt);
     Number(L, "speed", Telemetry().speed_kmh.load());
+    if (!session.foot) {
+        const auto audio = Read32(session.car + 0x10);
+        const float rev = audio ? ReadF32(audio + 0x18) : 0;
+        if (audio && rev >= 0 && rev <= 1) Number(L, "engine_rev", rev);
+    }
     Flag(L, "started", started);
     Flag(L, "on_foot", session.foot);
     Flag(L, "traffic", !session.foot && session.ambient);
+    if (const auto* car = Find(session.ambient, session.model)) {
+        lua_pushinteger(L, car->id);
+        lua_setfield(L, -2, "traffic_id");
+    }
     Number(L, "vehicle_class", session.vehicle_class);
     Flag(L, "gas", controls.gas);
     Flag(L, "brake", controls.brake);
@@ -513,12 +580,120 @@ int State(lua_State* L) {
     Number(L, "nearest", nearby);
     Number(L, "contact_speed", session.foot ? impact : 0);
     if (session.foot && !transitioned && session.hit.speed > 0) {
-        lua_createtable(L, 0, 3);
+        lua_createtable(L, 0, 4);
+        lua_pushinteger(L, session.hit.id);
+        lua_setfield(L, -2, "id");
         Number(L, "vx", session.hit.velocity.x);
         Number(L, "vz", session.hit.velocity.z);
         Number(L, "speed", session.hit.speed);
         lua_setfield(L, -2, "vehicle_hit");
     }
+    return 1;
+}
+
+const Traffic* Actor(lua_Integer id, const std::vector<Traffic>& list) {
+    for (const auto& t : list) if (id == t.id) return &t;
+    return nullptr;
+}
+
+int Nearby(lua_State* L, bool peds) {
+    const float radius = luaL_optnumber(L,1,50);
+    const auto limit = luaL_optinteger(L,2,16);
+    if (!Available(L) || !(radius > 0 && radius <= 150) || limit < 1 || limit > 64 ||
+        session.queries >= 8) return 0;
+    ++session.queries;
+    if (peds) ScanPedestrians();
+    const Vec origin = session.foot ? Feet() : Position(session.car_frame);
+    std::array<std::pair<float,size_t>,256> distances;
+    const auto& list = peds ? pedestrians : traffic;
+    size_t n = 0;
+    for (size_t i=0; i<list.size(); ++i) {
+        const float distance = (Position(list[i].matrix)-origin).Length();
+        if (distance <= radius) distances[n++] = {distance,i};
+    }
+    const auto take = std::min(n,size_t(limit));
+    std::partial_sort(distances.begin(),distances.begin()+take,distances.begin()+n);
+    lua_createtable(L,int(take),0);
+    for (size_t i=0; i<take; ++i) {
+        const auto& t = list[distances[i].second];
+        lua_createtable(L,0,peds ? 8 : 16);
+        lua_pushinteger(L,t.id);
+        lua_setfield(L,-2,"id");
+        Coordinates(L,Position(t.matrix));
+        Number(L,"distance",distances[i].first);
+        Number(L,"yaw",std::atan2(-t.matrix[6],t.matrix[8]));
+        Number(L,"speed",t.speed);
+        Number(L,"vx",t.velocity.x);
+        Number(L,"vz",t.velocity.z);
+        if (!peds) {
+            Number(L,"acceleration",t.acceleration);
+            Number(L,"vehicle_class",Read32(t.type+0x294));
+            // The native update checks this threshold before consulting +B2.
+            Flag(L,"stopped",std::abs(t.speed) < .1f);
+            Flag(L,"slowing",t.acceleration < 0);
+            Flag(L,"ai_stopped",safe_mem::Read8(t.address+0xb2)!=0);
+            Flag(L,"crashing",Read32(t.address+0x13c)!=0);
+            Flag(L,"controlled",t.address==session.ambient);
+            Flag(L,"parked",t.address==session.ambient && session.foot);
+            Flag(L,"hit_player",session.hit.id==t.id);
+            Number(L,"wheel_phase",(safe_mem::Read16(t.address+0x140)&127)/128.f);
+            Flag(L,"held",std::any_of(session.stops.begin(),session.stops.end(),
+                [&](const Stop& s){return s.address == t.address;}));
+        }
+        lua_rawseti(L,-2,i+1);
+    }
+    return 1;
+}
+int Cars(lua_State* L) { return Nearby(L,false); }
+int People(lua_State* L) { return Nearby(L,true); }
+
+int Replace(lua_State* L) {
+    if (!Available(L)) return 0;
+    const auto id = luaL_checkinteger(L,1);
+    const auto* t = Actor(id,traffic);
+    const bool ped = !t;
+    if (!t && !(t=Actor(id,pedestrians))) return 0;
+    auto matrix = t->matrix;
+    if (!ped && session.ambient == t->address && !session.foot) matrix = session.car_frame;
+    if (!lua_isnoneornil(L,4)) {
+        const float yaw = luaL_checknumber(L,4);
+        if (!std::isfinite(yaw)) return 0;
+        matrix = Scale3{}.World(-yaw,matrix[9],matrix[10],matrix[11]);
+    }
+    const float offset = luaL_optnumber(L,5,0);
+    if (!(std::abs(offset)<=3)) return 0;
+    if (lua_toboolean(L,6) && session.ground_alignments < 12) {
+        ++session.ground_alignments;
+        Vec pos = Position(matrix);
+        if (Ground(pos, .6f, 1.6f, ped ? 0 : t->address+0x24)) matrix[10] = pos.y;
+    }
+    matrix[10] += offset;
+    const bool ok = media::ReplaceActor(lua_tostring(L,lua_upvalueindex(2)),luaL_checkinteger(L,2),
+        luaL_optnumber(L,3,0),matrix.data(),t->address+(ped ? 0x14 : 0x10));
+    lua_pushboolean(L,ok);
+    return 1;
+}
+
+int Engine(lua_State* L) {
+    if (!Available(L)) return 0;
+    const auto id = luaL_checkinteger(L,1);
+    const auto* t = Actor(id,traffic);
+    if (id == 0 ? session.foot : (!t || t->address == session.ambient)) return 0;
+    const float gain = luaL_optnumber(L,3,1);
+    if (!(gain >= 0 && gain <= 1)) return 0;
+    // Audio Options (sub_18F160): SFX for traffic, Player Vehicle for the driver.
+    const float sfx = ReadF32(id ? 0x0053f5dc : 0x0053f5e8);
+    const bool ok = media::Engine(lua_tostring(L,lua_upvalueindex(2)),uint32_t(id),
+        luaL_checkinteger(L,2),gain * (sfx >= 0 && sfx <= 1 ? sfx : 1),
+        luaL_optnumber(L,4,1),luaL_optnumber(L,5,0));
+    if (!id && ok) session.own_engine = true;
+    if (t && ok) {
+        for (auto& a : session.engine_cars) {
+            if (a == t->address) break;
+            if (!a) { a = t->address; break; }
+        }
+    }
+    lua_pushboolean(L,ok);
     return 1;
 }
 
@@ -677,7 +852,7 @@ bool Resolve(const Entry& e, Approach& result) {
     if (e.age > 4) return false;
     if (e.address) {
         const auto* t = Find(e.address, e.type);
-        if (!t || t->instance != e.instance || Read32(t->address + 0x13c) ||
+        if (!t || t->id != e.id || Read32(t->address + 0x13c) ||
             std::abs(t->speed) > 1.8f || (Position(t->matrix) - e.start).Length() > 1.5f) return false;
         result.frame = t->matrix;
     } else {
@@ -725,7 +900,7 @@ bool Select(bool personal, Approach& result) {
         if (t) {
             e.address = t->address;
             e.type = t->type;
-            e.instance = t->instance;
+            e.id = t->id;
         }
         Approach a;
         if (!Resolve(e, a)) return;
@@ -763,6 +938,10 @@ int EntryTarget(lua_State* L) {
     Coordinates(L, a.point);
     lua_pushinteger(L, e.token);
     lua_setfield(L, -2, "token");
+    if (e.address) {
+        lua_pushinteger(L, e.id);
+        lua_setfield(L, -2, "id");
+    }
     lua_pushstring(L, Kind(e));
     lua_setfield(L, -2, "kind");
     Number(L, "side", e.side);
@@ -966,6 +1145,8 @@ int Trace(lua_State* L) {
     if (target) {
         lua_createtable(L, 0, 3);
         Coordinates(L, Position(target->matrix) + Vec{0,.44f,0});
+        lua_pushinteger(L, target->id);
+        lua_setfield(L, -2, "id");
         lua_setfield(L, -2, "target");
     }
     return 1;
@@ -979,9 +1160,21 @@ bool HoldTraffic(const Traffic& t, float seconds) {
         if (!s.address) slot = &s;
     }
     if (!slot) return false;
-    *slot = {t.address, t.type, t.instance, std::max(seconds, slot->seconds)};
+    *slot = {t.address, t.type, t.id, std::max(seconds, slot->seconds)};
     cheats::SyncModTraffic(*tl_guest_ctx, tl_guest_base, t.address, t.matrix.data(), 0, dt);
     return true;
+}
+
+int HoldCar(lua_State* L) {
+    if (!Available(L)) return 0;
+    const auto* t = Actor(luaL_checkinteger(L,1),traffic);
+    const float seconds = luaL_checknumber(L,2);
+    if (!t || t->address == session.ambient || !(seconds >= 0 && seconds <= 30)) return 0;
+    if (!seconds) {
+        for (auto& stop : session.stops) if (stop.address == t->address) stop = {};
+    } else if (!HoldTraffic(*t,seconds)) return 0;
+    lua_pushboolean(L,true);
+    return 1;
 }
 
 int StopTraffic(lua_State* L) {
@@ -1043,6 +1236,8 @@ void Register(lua_State* L, const std::string& folder, const std::string& dir) {
     static const luaL_Reg bindings[] = {
         {"cruise",State}, {"move",Move}, {"entry_target",EntryTarget}, {"enter",Enter}, {"exit",Exit},
         {"handling",Handling}, {"set_population",SetPopulation},
+        {"traffic",Cars}, {"pedestrians",People}, {"replace_actor",Replace},
+        {"hold_traffic",HoldCar}, {"engine_sound",Engine},
         {"ground_y",GroundY}, {"trace",Trace}, {"stop_traffic",StopTraffic}, {"stop_traffic_near",StopTrafficNear},
         {nullptr,nullptr}
     };
@@ -1054,6 +1249,11 @@ void Register(lua_State* L, const std::string& folder, const std::string& dir) {
 }
 
 void BeginTick() {
+    previous_peds.swap(pedestrians);
+    pedestrians.clear();
+    session.scanned_peds = session.own_engine = false;
+    session.engine_cars = {};
+    session.queries = session.ground_alignments = 0;
     ticking = true;
     claimed = moved = transitioned = adjusted = false;
     started = tried_start = tried_traffic = tried_exit = false;
@@ -1086,6 +1286,9 @@ void BeginTick() {
 
 void EndTick() {
     ticking = false;
+    custom_engine = claimed && session.own_engine && !session.foot ? Read32(session.car+0x10) : 0;
+    for (size_t i = 0; i < traffic_engines.size(); ++i)
+        traffic_engines[i] = claimed ? session.engine_cars[i] : 0;
     if (!claimed) {
         if (!paused && session.car) Release();
         return;
@@ -1139,6 +1342,16 @@ void Capture(Input input) {
 }
 
 bool Active() { return local_inst.load() != 0; }
+bool ReplacingTrafficEngine(uint32_t ambient) {
+    if (!ambient) return false;
+    if (custom_engine.load() && occupied.load() == ambient) return true;
+    for (const auto& a : traffic_engines) if (a.load() == ambient) return true;
+    return false;
+}
+bool ReplacingEngine(uint32_t sound) {
+    const auto audio = custom_engine.load();
+    return audio && sound && (Read32(audio+0x50)==sound || Read32(audio+0x54)==sound || Read32(audio+0x58)==sound);
+}
 bool OnFoot() { return foot.load(); }
 bool RadioMuted() { return mute_radio.load(std::memory_order_relaxed); }
 uint32_t MapFrame(uint32_t player, uint32_t original) {
