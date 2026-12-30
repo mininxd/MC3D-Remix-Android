@@ -30,7 +30,7 @@ static size_t triangles;
 static float first_actor_x;
 static size_t actor_draws;
 static bool saw_blended_actor, saw_sprite_batch;
-static bool saw_screen, saw_attachment;
+static bool saw_screen, saw_attachment, check_occupant_order;
 namespace d3d {
 gpu::State& State() { static gpu::State s; return s; }
 bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint16_t* indices, uint32_t count) {
@@ -50,6 +50,10 @@ bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint
         } else {
             assert(s.transforms[2] == State().transforms[2] && s.transforms[3] == State().transforms[3]);
             if (bytes == 3 * 24 && world[12] == 12 && world[14] == 11) saw_attachment = true;
+            if (check_occupant_order && bytes == 3 * 24 && world[12] == 10 && world[14] == 7) {
+                assert(saw_attachment);
+                check_occupant_order = false;
+            }
         }
         const bool transparent = s.simple[gpu::kMBlendEnable >> 2];
         const bool tinted = transparent && s.simple[gpu::kMZWriteEnable >> 2];
@@ -1245,8 +1249,9 @@ static void check_traffic() {
     tick({.handbrake=true});
     assert(media::Replaced(0x30010) && media::Replaced(0x34014));
     assert(player::ReplacingTrafficEngine(0x30000) && !player::ReplacingEngine(0x36000));
+    check_occupant_order = true;
     media::Render();
-    assert(saw_screen && saw_attachment && player::CameraZoom() == 4);
+    assert(saw_screen && saw_attachment && !check_occupant_order && player::CameraZoom() == 4);
     float pcm[6]{};
     media::MixInto(pcm,3,2);
     assert(pcm[0]==0 && pcm[1]==.25f && pcm[3]==0 && pcm[5]==-.25f);

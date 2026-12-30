@@ -260,7 +260,12 @@ int Submit(lua_State* L) {
             draw.actor = parent->actor;
             draw.world = parent->world;
         }
-        pending.push_back(std::move(draw));
+        // A tinted replacement writes depth even for glass. Draw solid
+        // occupants first so the glass blends over them, not an empty seat.
+        if (attach && !transparent && !parent->model->colors.empty())
+            pending.insert(parent, std::move(draw));
+        else
+            pending.push_back(std::move(draw));
     }
     lua_pushboolean(L, ok);
     return 1;
