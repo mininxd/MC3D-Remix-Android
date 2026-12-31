@@ -193,7 +193,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.33"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.34"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -311,7 +311,9 @@ assert(mc3.car.set_appearance("coupe", style))
 * Textures: use `material_name` with a relative `.bgra` file containing square, row-major BGRA8 pixels. Each side must be a power of two from 1 through 1024. The vehicle texture budget is 16 MiB across registrations. Reusing the same path within a car shares its texture. A `vinyls` texture blends over the livery or paint using its alpha. OBJ `vt` coordinates use the usual bottom-left origin.
 * Base textures (SDK 0.1.32): `appearance.textures` maps up to 256 OBJ material names to relative BGRA8 paths. Every face using a mapped material needs UVs. These maps apply to the body, wheels and attachments without using any of the 64 option slots. A selected livery replaces the base map on that material. Restoring stock brings the base map back. Vinyls blend over either map.
 * Nitrous: `appearance.nos=true` accepts a `nos` minimum of 0 to 10 bottles. A `nitro` option with `bottles` sets that minimum when installed. It applies to the local vehicle at offline reset and refill. It preserves higher native levels.
-* Garage: the visual shop uses `front_bumper`, `rear_bumper`, `skirt`, `spoiler`, `hood`, `roof` (Chop Top), `body_kit`, `exhaust` and `wheels`. The detail shop uses Fullbody for `livery` and Manufacturer for `vinyls`. The mechanical shop uses Nitrous for `nitro`. The native movie determines which lists and how many rows exist for the donor. The first row restores stock, followed by upgrades in declaration order. The garage previews the highlighted row and charges its `price` (integer 0 to 1,000,000, default 0) on successful installation. Reinstalling the current option costs nothing. Use `options` for additional script-only categories.
+* Garage: the visual shop uses `front_bumper`, `rear_bumper`, `skirt`, `spoiler`, `hood`, `roof` (Chop Top), `body_kit`, `exhaust` and `wheels`. The first row restores stock, followed by upgrades in declaration order. The donor's shop determines the available lists and row counts. Use `options` for additional script-only categories.
+* In SDK 0.1.34, open the detail shop's **Vinyls > Style** list. **Modern** or **Fullbody** selects a `livery`. **Flames** or **Manufacturer** selects a `vinyls` overlay. The mechanical shop offers `nitro` under **Power > Nitrous**. Auto Upgrade cannot change a registered vehicle's donor parts.
+* Highlight a row to preview it. Confirm with **OK** to save it and pay its `price` (integer 0 to 1,000,000, default 0). Back cancels the preview. Reinstalling the current option costs nothing.
 
 #### Separate mesh handles
 

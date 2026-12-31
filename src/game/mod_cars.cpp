@@ -66,6 +66,8 @@ struct GarageSelection {
     uint32_t garage = 0, movie = 0, data = 0, row = 0;
     const char* category = nullptr;
     const AppearanceOption* option = nullptr;  // null on the implicit stock row
+    uint32_t shop = 0, depth = 0;
+    std::array<uint32_t, 6> parents{};
 
     bool operator==(const GarageSelection&) const = default;
 };
@@ -1372,7 +1374,11 @@ constexpr GarageRoute routes[] = {
     {1, "wheels", "RimsNames", {"Wheels", "Rims"}},
     {3, "nitro", "NitrousUpgradeNames", {"Power_Engine", "Nitrous_Level"}},
     {4, "livery", "FullBodyVinylNames", {"Vinyls", "Vinyl_Style", "Fullbody"}},
+    // The stock detail movies offer Modern and Flames even when they omit
+    // Fullbody or provide only two non-stock Manufacturer slots.
+    {4, "livery", "ModernVinylNames", {"Vinyls", "Vinyl_Style", "Modern"}},
     {4, "vinyls", "ManufacturerVinylNames", {"Vinyls", "Vinyl_Style", "VinylManufacturer", "Manufacturer"}},
+    {4, "vinyls", "FlamesVinylNames", {"Vinyls", "Vinyl_Style", "Flames"}},
 };
 
 bool HasCategory(const VehicleDef& def, const GarageRoute& route) {
@@ -1431,7 +1437,31 @@ GarageSelection Highlighted(const VehicleDef& def, uint32_t garage) {
     const auto* route = CurrentRoute(def, garage);
     if (!route || !depth || depth > 6 || safe_mem::ReadSanitizedCString(garage + 0x416, 50) !=
         std::string(route->list.substr(0, route->list.size() - 5)) + "Status") return {};
-    return GarageRow(def, garage, *route, safe_mem::Read32(garage + 0x48C + depth * 4));
+    auto selection = GarageRow(def, garage, *route, safe_mem::Read32(garage + 0x48C + depth * 4));
+    if (!selection.category) return {};
+    selection.shop = route->shop;
+    selection.depth = depth;
+    for (uint32_t i = 0; i < depth; ++i) selection.parents[i] = safe_mem::Read32(garage + 0x48C + i * 4);
+    return selection;
+}
+
+// The shop movie clears choiceN on OK before the garage reads gotoinstallation.
+// sub_00144950 still reads selectedN, and sub_00144AD0 keeps the previous frame
+// until after the request. Only accept a collapse of this exact list and row.
+bool ConfirmedPreview(const VehicleDef& def, uint32_t garage, const GarageSelection& preview) {
+    if (!preview.category || preview.garage != garage || !CanEdit(def, garage) ||
+        preview.movie != safe_mem::Read32(garage + 0x18) || preview.data != GarageData(garage) ||
+        preview.shop != safe_mem::Read8(garage + 0x774)) return false;
+    const auto depth = safe_mem::Read32(garage + 0x448);
+    if (depth >= preview.depth) return preview == Highlighted(def, garage);
+    if (preview.depth >= 6 || safe_mem::Read32(garage + 0x474 + depth * 4)) return false;
+    for (uint32_t i = 0; i <= preview.depth; ++i) {
+        const auto row = i == preview.depth ? preview.row : preview.parents[i];
+        if (!row || safe_mem::Read32(garage + 0x48C + i * 4) != row ||
+            safe_mem::Read32(garage + 0x4BC + i * 4) != row) return false;
+        if (i < preview.depth && safe_mem::Read32(garage + 0x4A4 + i * 4) != row) return false;
+    }
+    return true;
 }
 
 bool MovieStack(const X86Context& ctx) {
@@ -1464,6 +1494,28 @@ void MovieText(X86Context ctx, uint8_t* base, uint32_t key, const std::string& t
     __imp__sub_001395E0(ctx, base);
 }
 
+void MovieInt(X86Context ctx, uint8_t* base, uint32_t key, uint32_t value) {
+    if (!MovieStack(ctx)) return;
+    ctx.esp -= 128;
+    X86_PUSH32(value);
+    X86_PUSH32(key);
+    X86_PUSH32(0);
+    __imp__sub_00139520(ctx, base);
+}
+
+void MoviePrice(X86Context ctx, uint8_t* base, const std::string& key, uint32_t index, const std::string& price) {
+    if (!MovieStack(ctx) || key.size() >= 64 || price.size() >= 64) return;
+    ctx.esp -= 128;
+    const auto name = ctx.esp, value = name + 64;
+    std::memcpy(base + name, key.c_str(), key.size() + 1);
+    std::memcpy(base + value, price.c_str(), price.size() + 1);
+    X86_PUSH32(value);
+    X86_PUSH32(index);
+    X86_PUSH32(name);
+    X86_PUSH32(0);
+    __imp__sub_00139540(ctx, base);
+}
+
 bool AvailableParent(const VehicleDef& def, uint8_t shop, const std::string& name) {
     if (name.empty()) return false;
     for (const auto& route : routes) {
@@ -1487,6 +1539,16 @@ bool UpdateCatalog(const X86Context& caller, uint8_t* base) {
     }
     const auto movie = safe_mem::Read32(garage + 0x18);
     if (!movie || !MovieStack(caller) || !CanEdit(def, garage)) return true;
+    auto movie_ctx = caller;
+    movie_ctx.ecx = movie;
+    if (shop == 3 && !safe_mem::Read32(garage + 0x448) &&
+        safe_mem::ReadSanitizedCString(garage + 0x1C8, 40) == "autoupgrade") {
+        // The performance movie opens Auto Upgrade even for disabled rows.
+        // It waits for showsummary: 1 buys donor parts, 2 shows a dismissible result.
+        MovieText(movie_ctx, base, 0x45A214, "Auto Upgrade unavailable. Select Power > Nitrous.");
+        MovieInt(movie_ctx, base, 0x45B0F4, 0);
+        MovieInt(movie_ctx, base, 0x45A1C8, 2);
+    }
     const auto names = garage + 0x3E4, status = garage + 0x416;
     const auto list = safe_mem::ReadSanitizedCString(names, 50);
     if (!list.ends_with("Names") || safe_mem::ReadSanitizedCString(status, 50) != list.substr(0, list.size() - 5) + "Status")
@@ -1508,14 +1570,23 @@ bool UpdateCatalog(const X86Context& caller, uint8_t* base) {
         car->preview = preview;
         installed = car->appearance;
     }
-    auto movie_ctx = caller;
-    movie_ctx.ecx = movie;
+    const auto prices = list.substr(0, list.size() - 5) + "Price";
+    const bool free = cheats::IsZeroCostActive();
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t value = 5; // unavailable
         if (route) {
             const auto row = GarageRow(def, garage, *route, i + 1);
             if (row.category) {
-                value = IsInstalled(row, installed) ? 4 : 1;
+                const bool owned = IsInstalled(row, installed);
+                const auto price = !owned && row.option && !free ? row.option->price : 0;
+                value = owned ? 4 : price ? 2 : 1;
+                // The confirmation dialog reads the Price array, not Description.
+                const auto text = "$" + std::to_string(price) + ".00";
+                MoviePrice(movie_ctx, base, prices, i, text);
+                if (preview.row == i + 1) {
+                    MovieText(movie_ctx, base, 0x45B09C, row.option ? row.option->name : "Stock");
+                    MovieText(movie_ctx, base, 0x45A1D4, text);
+                }
             }
         } else if (AvailableParent(def, shop, ChoiceName(movie_ctx, base, names, i))) {
             value = 1;
@@ -1528,20 +1599,13 @@ bool UpdateCatalog(const X86Context& caller, uint8_t* base) {
         X86_PUSH32(0);
         __imp__sub_00139590(ctx, base);
     }
-    if (preview.category) {
-        const auto* option = preview.option;
-        const auto price = option && !IsInstalled(preview, installed) && !cheats::IsZeroCostActive() ? option->price : 0;
-        MovieText(movie_ctx, base, 0x45B09C, option ? option->name : "Stock");
-        MovieText(movie_ctx, base, 0x45A1D4, "$" + std::to_string(price) + ".00");
-    }
     return true;
 }
 
 bool Purchase(const Entry& car, uint32_t garage) {
-    const auto choice = Highlighted(car.def, garage);
-    if (!choice.category) return false;
     std::lock_guard lock(car.detail_lock);
-    if (choice != car.preview) return false;
+    const auto& choice = car.preview;
+    if (!ConfirmedPreview(car.def, garage, choice)) return false;
     const auto* option = choice.option;
     if (IsInstalled(choice, car.appearance)) return true;
     const auto price = option && !cheats::IsZeroCostActive() ? uint32_t(option->price) : 0u;

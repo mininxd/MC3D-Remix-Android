@@ -15,9 +15,9 @@ pending = {'00271E20', '0026BD10', '00272010'}
 seen = set()
 with open(sys.argv[1], 'w') as out:
     print('#include "x86_recomp_shared.h"', file=out)
-    # Exercise the actual camera, view submission and NOS reset/refill routines through their hooks.
+    # Include the garage's end-of-frame choice and selection snapshot.
     for unit, addr in [(41, '002C4230'), (17, '00138750'), (41, '002C84D0'), (41, '002BD910'),
-                       (16, '00128BE0'), (16, '00128C20')]:
+                       (16, '00128BE0'), (16, '00128C20'), (18, '00144AD0')]:
         camera = Path(f'generated/game/x86_recomp.{unit}.cpp').read_text()
         start = camera.index('X86_FUNC(__imp__sub_' + addr + ')')
         end = camera.index('X86_WEAK_FUNC(sub_' + addr, start)

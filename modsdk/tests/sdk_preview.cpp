@@ -389,7 +389,7 @@ static void check_lua() {
     std::ofstream(mods / "alpha/music/02_track_two.flac") << "fake";
     std::ofstream(mods / "alpha/music/ignore_me.txt") << "note";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.33' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.34' and mc3.car.get_scale().x == 1)
         assert(mc3.mod.load_saves() == nil)
         assert(mc3.mod.save_saves('{"shuffle":true}'))
         assert(mc3.mod.load_saves() == '{"shuffle":true}')
@@ -599,10 +599,13 @@ X86_EXTERN_FUNC(sub_00139540);
 X86_EXTERN_FUNC(sub_0014B9C0);
 X86_EXTERN_FUNC(sub_001519D0);
 X86_EXTERN_FUNC(sub_00146B90);
+X86_EXTERN_FUNC(sub_00144AD0);
 static int purchased, cleared;
 static std::string display;
-static std::string part_name, part_price;
+static std::string part_name, part_price, price_key, upgrade_message;
+static uint32_t auto_upgrade, show_summary;
 static std::array<uint32_t, 65> menu_status;
+static std::array<std::string, 65> menu_prices;
 static uint32_t menu_rows = 3;
 X86_EXTERN_FUNC(sub_001395E0);
 X86_EXTERN_FUNC(sub_00273300);
@@ -611,6 +614,7 @@ X86_FUNC(__imp__sub_001395E0) {
     display = game::safe_mem::ReadSanitizedCString(kernel::R32(ctx.esp + 8));
     if (kernel::R32(ctx.esp + 4) == 0x45B09C) part_name = display;
     if (kernel::R32(ctx.esp + 4) == 0x45A1D4) part_price = display;
+    if (kernel::R32(ctx.esp + 4) == 0x45A214) upgrade_message = display;
     ctx.esp += 12;
 }
 X86_FUNC(__imp__sub_00273300) { kernel::W32(ctx.ecx + 4, 123); ctx.esp += 16; }
@@ -622,11 +626,24 @@ X86_FUNC(__imp__sub_00139690) {
     ctx.esp += 8;
 }
 X86_FUNC(__imp__sub_00139520) {
-    assert(kernel::R32(ctx.esp + 4) == 0x72000 && kernel::R32(ctx.esp + 8) == 0);
-    ++cleared;
+    const auto key = kernel::R32(ctx.esp + 4), value = kernel::R32(ctx.esp + 8);
+    if (key == 0x45B0F4) auto_upgrade = value;
+    else if (key == 0x45A1C8) show_summary = value;
+    else {
+        assert(key == 0x72000 && !value);
+        ++cleared;
+    }
     ctx.esp += 12;
 }
-X86_FUNC(__imp__sub_00139540) { status = kernel::R32(ctx.esp + 12); ctx.esp += 16; }
+X86_FUNC(__imp__sub_00139540) {
+    const auto key = game::safe_mem::ReadSanitizedCString(kernel::R32(ctx.esp + 4));
+    const auto value = kernel::R32(ctx.esp + 12);
+    if (key.ends_with("Price")) {
+        price_key = key;
+        menu_prices.at(kernel::R32(ctx.esp + 8)) = game::safe_mem::ReadSanitizedCString(value);
+    } else status = value;
+    ctx.esp += 16;
+}
 X86_FUNC(__imp__sub_00139590) {
     const auto index = kernel::R32(ctx.esp + 8);
     assert(index < menu_status.size());
@@ -708,6 +725,20 @@ static void write_appearance_fixture(const fs::path& dir) {
     )";
 }
 
+// The detail and performance movies close their choices before the native
+// garage checks gotoinstallation. The selected rows remain in the movie.
+static void close_catalog(X86Context ctx, uint32_t parent_depth) {
+    const auto garage = ctx.ecx, depth = kernel::R32(garage + 0x448);
+    assert(depth > parent_depth && depth < 6);
+    sub_00144AD0(ctx, memory);
+    assert(ctx.esp == kStack + 4);
+    for (uint32_t i = parent_depth; i < depth; ++i) kernel::W32(garage + 0x474 + 4*i, 0);
+    kernel::W32(garage + 0x448, parent_depth);
+    const auto name = parent_depth ? (memory[garage + 0x774] == 3 ? "PowerUpgrade" : "VinylChoice") : "UpgradeTypes";
+    std::strcpy(reinterpret_cast<char*>(memory + garage + 0x3E4), (std::string(name) + "Names").c_str());
+    std::strcpy(reinterpret_cast<char*>(memory + garage + 0x416), (std::string(name) + "Status").c_str());
+}
+
 // Exercise the real catalog hooks with a movie large enough for every declared
 // option. The actual row counts depend on the selected donor in the game.
 static void check_external_catalog(const cars::GarageStatus& car, const X86Context& ctx) {
@@ -724,22 +755,31 @@ static void check_external_catalog(const cars::GarageStatus& car, const X86Conte
         {"spoiler", {1,"BodyUpgradeSpoiler"}}, {"roof", {1,"BodyUpgradeChopTop"}},
         {"exhaust", {1,"BodyUpgradeExhaustTips"}}, {"body_kit", {1,"BodyUpgradeOneShotKit"}},
         {"hood", {1,"BodyUpgradeHoodStyle"}}, {"nitro", {3,"NitrousUpgrade"}},
-        {"livery", {4,"FullBodyVinyl"}}, {"vinyls", {4,"ManufacturerVinyl"}}
+        {"livery", {4,"ModernVinyl"}}, {"vinyls", {4,"FlamesVinyl"}}
     };
     auto catalog = [&](const std::string& category, unsigned row) {
         const auto& [shop, list] = lists.at(category);
         memory[garage + 0x774] = shop;
-        kernel::W32(garage + 0x448, 2);
-        kernel::W32(garage + 0x494, row);
+        const unsigned depth = shop == 4 ? 3 : 2;
+        kernel::W32(garage + 0x448, depth);
+        for (unsigned i = 0; i < depth; ++i) {
+            const auto parent = i == 0 ? (shop == 4 ? 4 : 1) : (shop == 3 ? 7 : i);
+            kernel::W32(garage + 0x474 + i*4, parent);
+            kernel::W32(garage + 0x48C + i*4, parent);
+        }
+        kernel::W32(garage + 0x474 + depth*4, 0);
+        kernel::W32(garage + 0x48C + depth*4, row);
         std::strcpy(reinterpret_cast<char*>(memory + garage + 0x3E4), (list + "Names").c_str());
         std::strcpy(reinterpret_cast<char*>(memory + garage + 0x416), (list + "Status").c_str());
         auto c = ctx;
         menu_status = {};
         if (shop == 3) sub_00146B90(c, memory);
         else sub_001519D0(c, memory);
-        assert(c.esp == kStack + 4 && menu_status.at(row-1) == 1);
+        assert(c.esp == kStack + 4 && (menu_status.at(row-1) == 1 || menu_status.at(row-1) == 2));
+        assert(price_key == list + "Price" && menu_prices.at(row-1) == part_price);
     };
     auto purchase = [&] {
+        close_catalog(ctx, memory[garage + 0x774] == 1 ? 0 : 1);
         auto c = ctx;
         c.ecx = kernel::R32(garage + 0x18);
         kernel::W32(kStack, 0x1533C9);
@@ -872,7 +912,7 @@ static void check_cars(const fs::path& external = {}) {
                             appearance={textures={body='paint.bgra'}}}))
             d.appearance.textures = {trim='paint.bgra'}
             d.appearance.options = {
-                {category='livery',id='race',material_name='body',texture='paint.bgra'},
+                {category='livery',id='race',price=100,material_name='body',texture='paint.bgra'},
                 {category='vinyls',id='stripe',material_name='body',texture='stripe.bgra'},
                 {category='spoiler',id='base',stock=true,groups='original'},
                 {category='spoiler',id='sport',name='Sport wing',price=250,groups='kit'},
@@ -1130,7 +1170,7 @@ static void check_cars(const fs::path& external = {}) {
         catalog(1, "BodyUpgrade", 1);
         assert(menu_status[0] == 1 && menu_status[1] == 5);
         catalog(1, "BodyUpgradeSpoiler", 2);
-        assert(menu_status[0] == 4 && menu_status[1] == 1 && menu_status[2] == 5);
+        assert(menu_status[0] == 4 && menu_status[1] == 2 && menu_status[2] == 5);
         assert(part_name == "Sport wing" && part_price == "$250.00");
         const Matrix34 parked{1,0,0, 0,1,0, 0,0,1, 10,20,30};
         std::memcpy(memory + kModel + 0x98, parked.data(), sizeof(parked));
@@ -1178,12 +1218,59 @@ static void check_cars(const fs::path& external = {}) {
         catalog(1, "BodyUpgradeSpoiler", 2);
         assert(request(0x1533C9) && kernel::R32(cash) == 150 && part_price == "$0.00");
         zero_cost = false;
+        // Auto Upgrade bypasses the status array and waits for a summary.
+        memory[garage + 0x774] = 3;
+        kernel::W32(garage + 0x448, 0);
+        put(garage + 0x1C8, "autoupgrade");
+        put(garage + 0x3E4, "UpgradeTypesNames");
+        put(garage + 0x416, "UpgradeTypesStatus");
+        put(0x71000, "Power_Engine"); put(0x71040, "autoupgrade");
+        auto_upgrade = 1;
+        auto perf = ctx;
+        sub_00146B90(perf, memory);
+        assert(perf.esp == kStack + 4 && !auto_upgrade && show_summary == 2 && !upgrade_message.empty());
+        assert(menu_status[0] == 1 && menu_status[1] == 5 && !request(0x1533C9));
+        assert(kernel::R32(cash) == 150 && kernel::R32(donor + 4) == 35000);
+        put(garage + 0x1C8, "Power_Engine");
+        put(0x71000, "Nitrous_Level"); put(0x71040, "Engine_Upgrade");
+        catalog(3, "PowerUpgrade", 1);
+        assert(menu_status[0] == 1 && menu_status[1] == 5);
+        kernel::W32(garage + 0x474, 1); kernel::W32(garage + 0x478, 7);
+        kernel::W32(garage + 0x48C, 1); kernel::W32(garage + 0x490, 7);
         catalog(3, "NitrousUpgrade", 2);
+        close_catalog(ctx, 1);
         assert(request(0x1533C9));
+        put(0x71000, "Modern"); put(0x71040, "Flames");
+        catalog(4, "VinylUpgrades", 1);
+        assert(menu_status[0] == 1 && menu_status[1] == 1);
+        kernel::W32(garage + 0x474, 4); kernel::W32(garage + 0x478, 1);
+        kernel::W32(garage + 0x48C, 4); kernel::W32(garage + 0x490, 1);
+        catalog(4, "ModernVinyl", 2);
+        assert(menu_status[1] == 2 && price_key == "ModernVinylPrice" && menu_prices[1] == "$100.00");
+        close_catalog(ctx, 1);
+        kernel::W32(garage + 0x494, 1);
+        assert(!request(0x1533C9));
+        kernel::W32(garage + 0x494, 2);
+        kernel::W32(garage + 0x490, 2);
+        assert(!request(0x1533C9));
+        kernel::W32(garage + 0x490, 1);
+        memory[garage + 0x774] = 3;
+        assert(!request(0x1533C9));
+        memory[garage + 0x774] = 4;
+        assert(!request(0x152789) && kernel::R32(cash) == 150);
+        assert(request(0x1533C9) && request(0x1533C9) && kernel::R32(cash) == 50);
+        assert(cars::GetAppearance("racer", "d", loaded_appearance) && loaded_appearance.selections.at("livery") == "race");
+        catalog(4, "ModernVinyl", 2);
+        assert(menu_status[1] == 4 && menu_prices[1] == "$0.00");
+        catalog(4, "FullBodyVinyl", 1);
+        close_catalog(ctx, 1);
+        catalog(4, "VinylChoice", 1); // Back, without OK, expires the preview.
+        assert(!request(0x1533C9) && kernel::R32(cash) == 50);
         catalog(4, "ManufacturerVinyl", 2);
         assert(request(0x1533C9));
         assert(cars::GetAppearance("racer", "d", loaded_appearance) && loaded_appearance.nos == 2 &&
-               loaded_appearance.selections.at("vinyls") == "stripe" && loaded_appearance.selections.at("spoiler") == "sport");
+               loaded_appearance.selections.at("vinyls") == "stripe" && loaded_appearance.selections.at("spoiler") == "sport" &&
+               loaded_appearance.selections.at("livery") == "race");
         loaded_appearance.has_primary = true;
         assert(cars::SetAppearance("racer", "d", loaded_appearance));
         memory[garage + 0x774] = 2;

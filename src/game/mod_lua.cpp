@@ -50,7 +50,7 @@ namespace {
 namespace fs = std::filesystem;
 using logx::Level;
 
-constexpr char kSdkVersion[] = "0.1.33";
+constexpr char kSdkVersion[] = "0.1.34";
 constexpr const char* kVehicleClasses[] = {"Tuner", "Luxury", "Exotic", "SUV", "Muscle", "Chopper", "SportBike"};
 constexpr int kMaxInstructionsPerCall = 2000000;
 constexpr size_t kMaxButtonsTotal = 16u;
