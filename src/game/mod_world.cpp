@@ -1124,6 +1124,18 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
     std::vector<Vec2> uvs;
     std::unordered_map<std::string, std::shared_ptr<media::Texture>> images;
     std::unordered_set<std::string> textured_materials, missing_groups;
+    auto load_texture = [&](auto& layer) {
+        if (layer.material_name.empty()) return fail("texture requires material_name");
+        textured_materials.insert(layer.material_name);
+        auto& image = images[layer.texture];
+        if (!image) {
+            image = media::LoadCarTexture(local_file(layer.texture));
+            if (!image) return fail("invalid BGRA texture or vehicle texture budget exceeded: " + layer.texture);
+        }
+        layer.image = image;
+        return true;
+    };
+    for (auto& layer : def.base_textures) if (!load_texture(layer)) return false;
     for (auto& option : def.appearance_options) {
         size_t part;
         if (!option.groups.empty()) {
@@ -1142,15 +1154,7 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
                 option.meshes.resize(1);
             }
         }
-        if (option.texture.empty()) continue;
-        if (option.material_name.empty()) return fail("texture requires material_name");
-        textured_materials.insert(option.material_name);
-        auto& image = images[option.texture];
-        if (!image) {
-            image = media::LoadCarTexture(local_file(option.texture));
-            if (!image) return fail("invalid BGRA texture or vehicle texture budget exceeded: " + option.texture);
-        }
-        option.image = image;
+        if (!option.texture.empty() && !load_texture(option)) return false;
     }
     std::vector<Vec3> positions, normals;
     std::vector<std::string> materials;
@@ -1300,6 +1304,7 @@ bool LoadCarObj(cars::VehicleDef& def, const std::string& dir, std::string& erro
     };
     if (!resolve(def.paint_name, def.paint_material) || !resolve(def.secondary_name, def.secondary_material) ||
         !resolve(def.tertiary_name, def.tertiary_material)) return false;
+    for (auto& layer : def.base_textures) if (!resolve(layer.material_name, layer.material)) return false;
     for (auto& option : def.appearance_options) if (!resolve(option.material_name, option.material)) return false;
     std::vector<MaterialDef> mats;
     for (const auto& name : materials) mats.push_back(library.contains(name) ? library.at(name) : MaterialDef{});

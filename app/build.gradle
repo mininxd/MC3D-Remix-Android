@@ -51,7 +51,7 @@ android {
         buildConfigField "String", "S3_MOD_ACCESS_KEY", "\"${s3ModAccessKey}\""
         buildConfigField "String", "S3_MOD_SECRET_ACCESS_KEY", "\"${s3ModSecretKey}\""
         buildConfigField "String", "S3_BUCKET", "\"${s3Bucket}\""
-        buildConfigField "String", "MOD_SDK_VERSION", "\"0.1.31\""
+        buildConfigField "String", "MOD_SDK_VERSION", "\"0.1.32\""
         buildConfigField "String", "MOD_SDK_SHORT_VERSION", "\"1.20\""
         ndk {
             abiFilters "arm64-v8a"

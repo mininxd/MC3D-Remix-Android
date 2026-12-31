@@ -172,6 +172,7 @@ mc3.car = {}
 
 ---@class mc3.AppearanceDefinition
 ---@field nos? boolean
+---@field textures? table<string, string> Permanent BGRA8 paths keyed by OBJ material name (SDK 0.1.32).
 ---@field secondary_name? string
 ---@field tertiary_name? string
 ---@field secondary_material? integer
@@ -247,6 +248,21 @@ function mc3.car.register_vehicle(vehicle) end
 
 ---@return integer|nil vehicle_id Selected profile car, for this session.
 function mc3.car.current_vehicle_id() end
+
+---@class mc3.GarageStatus
+---@field id string
+---@field name string
+---@field class string
+---@field vehicle_id integer
+---@field status 'pending'|'no_donor'|'full'|'owned'
+---@field slot? integer One-based slot, only while owned.
+---@field selected boolean
+---@field physics? string Assigned donor or requested physics key.
+
+---Read-only snapshot for a vehicle registered by this mod (SDK 0.1.32).
+---@param vehicle_id string|integer
+---@return mc3.GarageStatus|nil
+function mc3.car.get_garage_status(vehicle_id) end
 
 ---Sets visibility for a manual detail attached to a vehicle owned by this mod.
 ---@param vehicle_id string|integer

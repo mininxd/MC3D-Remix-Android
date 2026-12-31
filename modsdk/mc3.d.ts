@@ -169,6 +169,8 @@ declare namespace mc3 {
 
     interface AppearanceDefinition {
       nos?: boolean;
+      /** Permanent BGRA8 maps keyed by OBJ material name (SDK 0.1.32). */
+      textures?: Record<string, string>;
       secondary_name?: string;
       tertiary_name?: string;
       secondary_material?: number;
@@ -211,7 +213,7 @@ declare namespace mc3 {
     } & (({ body_mesh: number; obj?: never; wheels?: Wheel[];
             rider?: Rider<MeshAttachment>; details?: Detail<MeshAttachment>[] } &
           ({ customization: "color"; paint_material: number } | { customization?: "none"; paint_material?: never } |
-           { customization: "appearance"; paint_material?: number; appearance: AppearanceDefinition })) |
+           { customization: "appearance"; paint_material?: number; appearance: AppearanceDefinition & { textures?: never } })) |
          ({ obj: string; body_mesh?: never; units?: number; axes?: string;
             wheels?: (Omit<Wheel, "mesh"> & { groups: string })[];
             rider?: Rider<ObjAttachment>;
@@ -222,6 +224,20 @@ declare namespace mc3 {
     function register_vehicle(vehicle: Vehicle): LuaMultiReturn<[true | undefined, string | undefined, number | undefined]>;
     /** ID of the selected profile car for this SDK session. */
     function current_vehicle_id(): number | undefined;
+
+    interface GarageStatus {
+      id: string;
+      name: string;
+      class: Vehicle["class"];
+      vehicle_id: number;
+      status: "pending" | "no_donor" | "full" | "owned";
+      /** One-based garage slot, only while owned. */
+      slot?: number;
+      selected: boolean;
+      physics?: string;
+    }
+    /** Read-only snapshot for a vehicle registered by this mod (SDK 0.1.32). */
+    function get_garage_status(vehicleId: string | number): GarageStatus | undefined;
     /** Toggle a detail whose registered state is manual. */
     function set_detail(vehicleId: string | number, detailId: string, enabled: boolean): boolean;
     /** Move a registered detail attachment relative to its vehicle origin, in meters. */

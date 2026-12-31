@@ -50,7 +50,8 @@ namespace {
 namespace fs = std::filesystem;
 using logx::Level;
 
-constexpr char kSdkVersion[] = "0.1.31";
+constexpr char kSdkVersion[] = "0.1.32";
+constexpr const char* kVehicleClasses[] = {"Tuner", "Luxury", "Exotic", "SUV", "Muscle", "Chopper", "SportBike"};
 constexpr int kMaxInstructionsPerCall = 2000000;
 constexpr size_t kMaxButtonsTotal = 16u;
 constexpr size_t kMaxButtonsPerMod = 4u;
@@ -735,6 +736,34 @@ bool ParseAppearanceDefinition(lua_State* L, int idx, cars::VehicleDef& def, std
     if ((def.obj.empty() && (!def.secondary_name.empty() || !def.tertiary_name.empty())) ||
         (!def.obj.empty() && (def.secondary_material >= 0 || def.tertiary_material >= 0)))
         error = "use material names for OBJ, indices for mesh";
+    field(idx, "textures");
+    if (!lua_isnil(L, -1)) {
+        if (def.obj.empty() || !lua_istable(L, -1)) {
+            lua_pop(L, 1);
+            error = "appearance.textures requires an OBJ and a material-to-path table";
+            return false;
+        }
+        lua_pushnil(L);
+        while (lua_next(L, -2)) {
+            if (lua_type(L, -2) != LUA_TSTRING || lua_type(L, -1) != LUA_TSTRING ||
+                !lua_rawlen(L, -2) || lua_rawlen(L, -2) > 512 || lua_rawlen(L, -1) > 512 ||
+                def.base_textures.size() >= 256) {
+                error = "expected up to 256 OBJ texture paths keyed by material name";
+            } else {
+                std::string name(lua_tostring(L, -2), lua_rawlen(L, -2));
+                std::string path(lua_tostring(L, -1), lua_rawlen(L, -1));
+                if (name.find('\0') != std::string::npos || !IsSafeRelativePath(path))
+                    error = "invalid appearance texture name or path";
+                else def.base_textures.push_back({std::move(name), std::move(path)});
+            }
+            if (!error.empty()) {
+                lua_pop(L, 3);
+                return false;
+            }
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
     field(idx,"options");
     if (lua_isnil(L, -1)) {
         lua_pop(L, 1);
@@ -793,6 +822,30 @@ bool ParseAppearanceDefinition(lua_State* L, int idx, cars::VehicleDef& def, std
     }
     lua_pop(L, 1);
     return true;
+}
+
+int LuaCarGetGarageStatus(lua_State* L) {
+    auto* ctx = GetUpvalueContext(L, 1);
+    const char* vehicle = luaL_checkstring(L, 1);
+    cars::GarageStatus garage;
+    if (!ctx || !cars::GetGarageStatus(ctx->folder, vehicle, garage)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_createtable(L, 0, 8);
+    lua_pushstring(L, garage.id.c_str()); lua_setfield(L, -2, "id");
+    lua_pushstring(L, garage.name.c_str()); lua_setfield(L, -2, "name");
+    lua_pushstring(L, kVehicleClasses[garage.type]); lua_setfield(L, -2, "class");
+    lua_pushinteger(L, garage.vehicle_id); lua_setfield(L, -2, "vehicle_id");
+    lua_pushstring(L, garage.status); lua_setfield(L, -2, "status");
+    lua_pushboolean(L, garage.selected); lua_setfield(L, -2, "selected");
+    if (garage.slot) {
+        lua_pushinteger(L, garage.slot); lua_setfield(L, -2, "slot");
+    }
+    if (!garage.physics.empty()) {
+        lua_pushstring(L, garage.physics.c_str()); lua_setfield(L, -2, "physics");
+    }
+    return 1;
 }
 
 int LuaCarGetAppearanceOptions(lua_State* L) {
@@ -969,8 +1022,7 @@ int LuaCarRegisterVehicle(lua_State* L) {
     def.name = text("name");
     def.physics = text("physics");
     const std::string cls = text("class");
-    constexpr const char* types[] = {"Tuner", "Luxury", "Exotic", "SUV", "Muscle", "Chopper", "SportBike"};
-    def.type = std::find(std::begin(types), std::end(types), cls) - std::begin(types);
+    def.type = std::find(std::begin(kVehicleClasses), std::end(kVehicleClasses), cls) - std::begin(kVehicleClasses);
     def.obj = text("obj");
     def.axes = text("axes", "x y z");
     def.units = number(1, "units", 1);
@@ -1402,6 +1454,7 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     lua_newtable(L);
     RegisterCarFunctions(L);
     lua_pushcfunction(L, LuaCurrentVehicleId); lua_setfield(L, -2, "current_vehicle_id");
+    PushCtxFn(L, LuaCarGetGarageStatus, ctx); lua_setfield(L, -2, "get_garage_status");
     PushCtxFn(L, LuaCarSetDetail, ctx); lua_setfield(L, -2, "set_detail");
     PushCtxFn(L, LuaCarSetDetailPosition, ctx); lua_setfield(L, -2, "set_detail_position");
     PushCtxFn(L, LuaCarSetExhaustPosition, ctx); lua_setfield(L, -2, "set_exhaust_position");

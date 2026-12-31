@@ -193,7 +193,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.31"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.32"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -261,6 +261,15 @@ assert(ok, reason)
 
 `register_vehicle` returns `true, nil, vehicle_id` on success. Compare this session ID with `mc3.car.current_vehicle_id()` to identify the selected profile car. IDs 0–101 are reserved for native models. New definitions receive IDs starting at 102. Registration order can change on reload. Save identity uses the mod folder and string `id`. The game still uses the stock model number for physics and collision lookup.
 
+Register the car when `main.lua` loads, before entering the garage. SDK 0.1.32 adds `mc3.car.get_garage_status(id)` for checking whether a registered vehicle has reached the owned list. Pass the string or session ID. The result is `nil` for an unknown vehicle or another mod's car. Otherwise it includes `id`, `name`, `class`, `vehicle_id`, `selected`, and `status`. `physics` gives the assigned donor if owned or the requested key if specified. Reading this snapshot never changes the profile.
+
+| `status` | Meaning |
+|---|---|
+| `pending` | Waiting for a valid profile with a first car, the model list, or the next garage sync. |
+| `owned` | The car has a one-based `slot` in the current garage. `selected` indicates the active profile vehicle. |
+| `full` | All 30 slots are occupied. Free a slot and reenter the garage. |
+| `no_donor` | No eligible showroom record matches the class and optional `physics` key. |
+
 During driving, MC3DR probes the static road surface beneath each configured wheel and raises the rendered custom vehicle by at most 1 meter when a wheel would intersect that surface. Vehicles without wheel attachments use the lowest point in the body mesh. This keeps the visible model above roads while leaving the donor vehicle's handling and physical collision unchanged. Binary `.mesh` files do not expose a ground point to the SDK, so automatic body alignment for those meshes is unavailable.
 
 #### Vehicle appearance (SDK 0.1.31)
@@ -273,6 +282,7 @@ local ok, reason = mc3.car.register_vehicle({
     customization="appearance", paint_name="paint",
     appearance={
         secondary_name="trim", nos=true,
+        textures={paint="body.bgra"}, -- SDK 0.1.32: base texture under the livery or vinyl
         options={
             {category="spoiler", id="original", stock=true, groups="stock_wing"},
             {category="spoiler", id="sport", name="Sport wing", price=250, groups="sport_wing"},
@@ -299,6 +309,7 @@ assert(mc3.car.set_appearance("coupe", style))
 * Paint: use `paint_name` on the vehicle and `secondary_name` / `tertiary_name` inside `appearance` for distinct OBJ materials. Native meshes take zero-based `paint_material`, `secondary_material` and `tertiary_material` indices instead. A color accepts `{r,g,b}` or named channels. If any channel exceeds 1, the SDK divides all three by 255. Getters return normalized values. A selected option's `color` overrides the corresponding channel. Later declarations win ties on the same material.
 * Parts: use up to 64 options. Category and option IDs accept 1 to 32 ASCII letters, digits, dots, underscores or hyphens. Each category can have one free `stock=true` option. Give each part its own space-separated OBJ `groups`. Only the active groups draw. A `wheels` replacement needs one group per wheel, in axle order, and inherits each wheel's steering and rotation.
 * Textures: use `material_name` with a relative `.bgra` file containing square, row-major BGRA8 pixels. Each side must be a power of two from 1 through 1024. The vehicle texture budget is 16 MiB across registrations. Reusing the same path within a car shares its texture. A `vinyls` texture blends over the livery or paint using its alpha. OBJ `vt` coordinates use the usual bottom-left origin.
+* Base textures (SDK 0.1.32): `appearance.textures` maps up to 256 OBJ material names to relative BGRA8 paths. Every face using a mapped material needs UVs. These maps apply to the body, wheels and attachments without using any of the 64 option slots. A selected livery replaces the base map on that material. Restoring stock brings the base map back. Vinyls blend over either map.
 * Nitrous: `appearance.nos=true` accepts a `nos` minimum of 0 to 10 bottles. A `nitro` option with `bottles` sets that minimum when installed. It applies to the local vehicle at offline reset and refill. It preserves higher native levels.
 * Garage: the visual shop uses `front_bumper`, `rear_bumper`, `skirt`, `spoiler`, `hood`, `roof` (Chop Top), `body_kit`, `exhaust` and `wheels`. The detail shop uses Fullbody for `livery` and Manufacturer for `vinyls`. The mechanical shop uses Nitrous for `nitro`. The native movie determines which lists and how many rows exist for the donor. The first row restores stock, followed by upgrades in declaration order. The garage previews the highlighted row and charges its `price` (integer 0 to 1,000,000, default 0) on successful installation. Reinstalling the current option costs nothing. Use `options` for additional script-only categories.
 
@@ -377,6 +388,8 @@ The game asset map contains named rider model families such as CJ, Cop, Enzo, Go
 Enable the mod, restart and open the garage on a profile that owns at least one car. Select the added car from the owned list and exit to drive. Each car uses one of the 30 native slots. A full garage or missing physics model leaves the car pending. Check `mods/<folder>.log` and reenter the garage after freeing space. Up to 30 definitions can register across all mods.
 
 The save stores a valid stock model and a marker after its name. Saving through the game preserves paint. Disabling or removing a mod clears its marked slots on profile load or garage entry. A sole remaining car falls back to its stock model. Sale, duplication, deletion and renaming are blocked for mod cars. Back up a profile before testing new car mods. Custom geometry is local to the garage and offline driving; online play, replays and failed mesh builds use stock rendering.
+
+From a source checkout, run `MC3_TEST_CAR=/absolute/path/to/mod bash modsdk/tests/sdk_preview.sh` to test a single registered OBJ car. The host preview simulates an eligible donor and enough menu rows to exercise the declared shop options, verifies the owned slot and name, then previews, purchases, reloads and resets each category on a temporary profile. Check the actual donor's menu layout in the game.
 
 ### Vehicles, Bikes & Gameplay Multipliers (`mc3.car`)
 

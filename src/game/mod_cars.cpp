@@ -409,8 +409,8 @@ static bool RegisterLoaded(VehicleDef def, const std::string& dir, std::string& 
                std::abs(def.rider.x) > 10 || std::abs(def.rider.y) > 10 || std::abs(def.rider.z) > 10)) {
         error = "invalid rider attachment mesh or position";
     } else if (def.appearance_enabled && def.paint_material < 0 && def.secondary_material < 0 &&
-               def.tertiary_material < 0 && !def.allow_nos && def.appearance_options.empty()) {
-        error = "appearance requires a paint material, NOS or options";
+               def.tertiary_material < 0 && !def.allow_nos && def.appearance_options.empty() && def.base_textures.empty()) {
+        error = "appearance requires paint, textures, NOS or options";
     } else if ((def.paint_material >= 0 && (def.paint_material == def.secondary_material ||
                                             def.paint_material == def.tertiary_material)) ||
                (def.secondary_material >= 0 && def.secondary_material == def.tertiary_material)) {
@@ -496,6 +496,10 @@ static bool RegisterLoaded(VehicleDef def, const std::string& dir, std::string& 
 }
 
 bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32_t& number) {
+    if (!def.base_textures.empty() && (!def.appearance_enabled || def.obj.empty() || def.base_textures.size() > 256)) {
+        error = "base textures require an appearance OBJ with up to 256 materials";
+        return false;
+    }
     std::vector<uint32_t> loaded;
     if (!def.obj.empty() && !world::LoadCarObj(def, dir, error, loaded)) return false;
     if (RegisterLoaded(std::move(def), dir, error, number)) return true;
@@ -719,13 +723,45 @@ int CurrentVehicleId() {
     return native < kModels ? static_cast<int>(native) : -1;
 }
 
-void SyncGarage(const X86Context& caller, uint8_t* base) {
-    if (!base || !safe_mem::CanAccess(kCount, 4 + kCapacity * kStride) ||
-        !base[kCount] || base[kCount] > kCapacity || base[kCurrent] >= base[kCount] ||
-        caller.esp < 8192 || !safe_mem::CanAccess(caller.esp - 8192, 8192)) return;
+static bool GarageReady(uint32_t table, uint32_t count) {
+    const auto owned = safe_mem::Read8(kCount);
+    return owned && owned <= kCapacity && safe_mem::Read8(kCurrent) < owned &&
+           safe_mem::CanAccess(kCount, 4 + kCapacity * kStride) && count && count <= kModels &&
+           safe_mem::CanAccess(table, count * 0x28) && safe_mem::CanAccess(kShowroom, count * kStride);
+}
+
+bool GetGarageStatus(const std::string& owner, const std::string& vehicle_id, GarageStatus& out) {
+    Car car;
+    {
+        std::lock_guard lock(registry_lock);
+        for (const auto& entry : registry) {
+            if (MatchesVehicle(*entry, owner, vehicle_id)) { car = entry; break; }
+        }
+    }
+    if (!car) return false;
+    const auto& def = car->def;
+    out = {def.id, def.name, def.physics, car->number, def.type};
     const uint32_t table = safe_mem::Read32(kTable), count = safe_mem::Read16(kTable + 4);
-    if (!count || count > kModels || !safe_mem::CanAccess(table, count * 0x28) ||
-        !safe_mem::CanAccess(kShowroom, count * kStride)) return;
+    if (!GarageReady(table, count)) return true;
+    const auto owned = safe_mem::Read8(kCount);
+    for (uint32_t i = 0; i < owned; ++i) {
+        const auto data = kOwned + i * kStride;
+        if (TagAt(data) != def.tag) continue;
+        out.status = "owned";
+        out.slot = i + 1;
+        out.selected = i == safe_mem::Read8(kCurrent);
+        out.physics = safe_mem::ReadSanitizedCString(data + kModel, kTag - kModel);
+        return true;
+    }
+    if (Donor(def, table, count) == kModels) out.status = "no_donor";
+    else if (owned == kCapacity) out.status = "full";
+    return true;
+}
+
+void SyncGarage(const X86Context& caller, uint8_t* base) {
+    if (!base || caller.esp < 8192 || !safe_mem::CanAccess(caller.esp - 8192, 8192)) return;
+    const uint32_t table = safe_mem::Read32(kTable), count = safe_mem::Read16(kTable + 4);
+    if (!GarageReady(table, count)) return;
     std::vector<Car> cars;
     {
         std::lock_guard lock(registry_lock);
@@ -1085,6 +1121,9 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
         parts.front().material_overrides.push_back({def.tertiary_material, appearance.tertiary});
     }
     const AppearanceOption* rims = nullptr;
+    for (const auto& base_texture : def.base_textures) {
+        parts.front().textures.push_back({base_texture.material, base_texture.image, false});
+    }
     for (const auto& option : def.appearance_options) {
         if (!IsInstalled(option, appearance)) continue;
         if (option.has_color) parts.front().material_overrides.push_back({option.material, option.color});

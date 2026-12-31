@@ -80,6 +80,19 @@ struct AppearanceChoice {
     bool stock, installed;
 };
 
+struct BaseTexture {
+    std::string material_name, texture;
+    int material = -1;
+    std::shared_ptr<media::Texture> image;
+};
+
+struct GarageStatus {
+    std::string id, name, physics;
+    uint32_t vehicle_id = 0, type = 0, slot = 0;
+    bool selected = false;
+    const char* status = "pending";
+};
+
 constexpr size_t kMaxExhaustFlames = 8;
 
 struct VehicleDef {
@@ -93,6 +106,7 @@ struct VehicleDef {
     std::string secondary_name, tertiary_name;
     int secondary_material = -1;
     int tertiary_material = -1;
+    std::vector<BaseTexture> base_textures;
     std::vector<AppearanceOption> appearance_options;
     float offset_y = 0;
     std::vector<Wheel> wheels;
@@ -107,6 +121,7 @@ struct VehicleDef {
 };
 
 bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32_t& number);
+bool GetGarageStatus(const std::string& owner, const std::string& vehicle_id, GarageStatus& out);
 bool SetDetail(const std::string& owner, const std::string& vehicle_id,
                const std::string& detail_id, bool enabled);
 bool SetDetailPosition(const std::string& owner, const std::string& vehicle_id,

@@ -169,6 +169,28 @@ def validate_appearance(table: str, mod_dir: pathlib.Path, materials: set[str] |
                 errors.append(f"{source}: missing OBJ paint material {name!r}")
         if len(set(filter(None, channels))) != sum(bool(name) for name in channels):
             errors.append(f"{source}: paint channels must use different materials")
+
+    def check_texture(label: str, material: str | None, texture: str | None) -> None:
+        if materials is not None and material is not None and material not in materials:
+            errors.append(f"{label}: missing OBJ material {material!r}")
+        if texture is None:
+            return
+        path = mod_dir / texture
+        if not is_safe_rel(texture) or ".." in texture or path.suffix != ".bgra" or not path.is_file():
+            errors.append(f"{label}: invalid vehicle texture {texture!r}")
+        if material in missing_uvs:
+            errors.append(f"{label}: missing texture coordinates on {material!r}")
+
+    textures = table_after(definition, r"\btextures\s*=")
+    if textures:
+        if re.search(r"\bbody_mesh\s*=", table):
+            errors.append(f"{source}: appearance.textures requires an OBJ")
+        bindings = re.findall(r'''(?:\[\s*["']([^"']+)["']\s*\]|(\w+))\s*=\s*["']([^"']*)["']''',
+                              re.sub(r"--[^\n]*", "", textures[0]))
+        if len(bindings) > 256:
+            errors.append(f"{source}: maximum is 256 base textures")
+        for quoted, key, path in bindings:
+            check_texture(f"{source}: base texture", quoted or key, path)
     options = table_after(definition, r"\boptions\s*=")
     if not options:
         return
@@ -202,16 +224,7 @@ def validate_appearance(table: str, mod_dir: pathlib.Path, materials: set[str] |
         check_attachment(row, f"appearance option {index}")
         if category == "wheels" and groups and wheels and len(groups.split()) != len(top_level_tables(wheels[0])):
             errors.append(f"{label}: expected one group per replacement wheel")
-        material = literal_field(row, "material_name")
-        if materials is not None and material is not None and material not in materials:
-            errors.append(f"{label}: missing OBJ material {material!r}")
-        texture = literal_field(row, "texture")
-        if texture is not None:
-            path = mod_dir / texture
-            if not is_safe_rel(texture) or ".." in texture or path.suffix != ".bgra" or not path.is_file():
-                errors.append(f"{label}: invalid vehicle texture {texture!r}")
-            if material in missing_uvs:
-                errors.append(f"{label}: missing texture coordinates on {material!r}")
+        check_texture(label, literal_field(row, "material_name"), literal_field(row, "texture"))
 
 
 def validate_vehicle_scripts(mod_dir: pathlib.Path, scripts: list[pathlib.Path]) -> tuple[list[str], list[str]]:

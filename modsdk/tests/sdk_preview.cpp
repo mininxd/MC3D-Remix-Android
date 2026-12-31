@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "app/app.h"
@@ -386,7 +387,7 @@ static void check_lua() {
     std::ofstream(mods / "alpha/music/02_track_two.flac") << "fake";
     std::ofstream(mods / "alpha/music/ignore_me.txt") << "note";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.31' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.32' and mc3.car.get_scale().x == 1)
         assert(mc3.mod.load_saves() == nil)
         assert(mc3.mod.save_saves('{"shuffle":true}'))
         assert(mc3.mod.load_saves() == '{"shuffle":true}')
@@ -599,7 +600,8 @@ X86_EXTERN_FUNC(sub_00146B90);
 static int purchased, cleared;
 static std::string display;
 static std::string part_name, part_price;
-static std::array<uint32_t, 3> menu_status;
+static std::array<uint32_t, 65> menu_status;
+static uint32_t menu_rows = 3;
 X86_EXTERN_FUNC(sub_001395E0);
 X86_EXTERN_FUNC(sub_00273300);
 X86_EXTERN_FUNC(sub_00270AE0);
@@ -629,7 +631,7 @@ X86_FUNC(__imp__sub_00139590) {
     menu_status[index] = kernel::R32(ctx.esp + 12);
     ctx.esp += 16;
 }
-X86_FUNC(__imp__sub_001395F0) { ctx.eax = menu_status.size(); ctx.esp += 8; }
+X86_FUNC(__imp__sub_001395F0) { ctx.eax = menu_rows; ctx.esp += 8; }
 X86_FUNC(__imp__sub_00139650) {
     kernel::W32(kernel::R32(ctx.esp + 12), kernel::R32(ctx.esp + 8) == 0 ? 0x71000 : 0x71040);
     ctx.eax = 1;
@@ -690,7 +692,7 @@ static void write_appearance_fixture(const fs::path& dir) {
         usemtl body
         f 1/-3 2/2 3/3
         usemtl trim
-        f 1 2 3
+        f 1/1 2/2 3/3
         usemtl accent
         f 1 2 3
         g original
@@ -702,6 +704,86 @@ static void write_appearance_fixture(const fs::path& dir) {
         g rim
         f 4 1 3
     )";
+}
+
+// Exercise the real catalog hooks with a movie large enough for every declared
+// option. The actual row counts depend on the selected donor in the game.
+static void check_external_catalog(const cars::GarageStatus& car, const X86Context& ctx) {
+    std::vector<cars::AppearanceChoice> options;
+    if (!cars::GetAppearanceOptions("racer", car.id, options)) return;
+    const auto garage = ctx.ecx;
+    constexpr uint32_t cash = 0x90000 + 0xACC;
+    kernel::W32(0x557F0C, 0x8F000);
+    kernel::W32(0x8F00C, 0x90000);
+    kernel::W32(cash, 64000000);
+    const std::map<std::string, std::pair<int, std::string>> lists = {
+        {"wheels", {1,"Rims"}}, {"front_bumper", {1,"BodyUpgradeFrontBumper"}},
+        {"rear_bumper", {1,"BodyUpgradeRearBumper"}}, {"skirt", {1,"BodyUpgradeSideSkirt"}},
+        {"spoiler", {1,"BodyUpgradeSpoiler"}}, {"roof", {1,"BodyUpgradeChopTop"}},
+        {"exhaust", {1,"BodyUpgradeExhaustTips"}}, {"body_kit", {1,"BodyUpgradeOneShotKit"}},
+        {"hood", {1,"BodyUpgradeHoodStyle"}}, {"nitro", {3,"NitrousUpgrade"}},
+        {"livery", {4,"FullBodyVinyl"}}, {"vinyls", {4,"ManufacturerVinyl"}}
+    };
+    auto catalog = [&](const std::string& category, unsigned row) {
+        const auto& [shop, list] = lists.at(category);
+        memory[garage + 0x774] = shop;
+        kernel::W32(garage + 0x448, 2);
+        kernel::W32(garage + 0x494, row);
+        std::strcpy(reinterpret_cast<char*>(memory + garage + 0x3E4), (list + "Names").c_str());
+        std::strcpy(reinterpret_cast<char*>(memory + garage + 0x416), (list + "Status").c_str());
+        auto c = ctx;
+        menu_status = {};
+        if (shop == 3) sub_00146B90(c, memory);
+        else sub_001519D0(c, memory);
+        assert(c.esp == kStack + 4 && menu_status.at(row-1) == 1);
+    };
+    auto purchase = [&] {
+        auto c = ctx;
+        c.ecx = kernel::R32(garage + 0x18);
+        kernel::W32(kStack, 0x1533C9);
+        kernel::W32(kStack + 4, 0x72000);
+        sub_00139690(c, memory);
+        assert(c.eax && c.esp == kStack + 8);
+    };
+    auto draw = [&] {
+        auto c = ctx;
+        c.ecx = kModel;
+        kernel::W32(kStack + 4, 0x100);
+        assert(cars::Draw(c, memory));
+    };
+    cars::AppearanceState initial, state;
+    assert(cars::GetAppearance("racer", car.id, initial) && cars::ResetAppearance("racer", car.id));
+    std::map<std::string, unsigned> rows;
+    std::map<std::string, std::string> selected;
+    unsigned total = 0;
+    menu_rows = menu_status.size();
+    for (const auto& item : options) {
+        if (item.stock || !lists.contains(item.category)) continue;
+        catalog(item.category, 1 + ++rows[item.category]);
+        assert(part_name == item.name && part_price == "$" + std::to_string(item.price) + ".00");
+        draw();
+        assert(cars::GetAppearance("racer", car.id, state) && state.selections == selected);
+        const auto funds = kernel::R32(cash);
+        purchase();
+        assert(kernel::R32(cash) == funds - item.price);
+        selected[item.category] = item.id;
+        ++total;
+    }
+    Reload();
+    cars::SyncGarage(ctx, memory);
+    assert(cars::GetAppearance("racer", car.id, state) && state.selections == selected);
+    draw();
+    for (const auto& [category, id] : selected) {
+        catalog(category, 1);
+        purchase();
+    }
+    assert(cars::GetAppearance("racer", car.id, state) && state.selections.empty() && !state.nos);
+    kernel::W32(garage + 0x448, 0);
+    memory[garage + 0x774] = 5;
+    menu_rows = 3;
+    assert(cars::SetAppearance("racer", car.id, initial));
+    std::printf("%s: owned slot %u, %u purchases in %zu garage lists, reload and stock reset passed\n",
+                car.name.c_str(), car.slot, total, selected.size());
 }
 
 static void check_cars(const fs::path& external = {}) {
@@ -773,12 +855,20 @@ static void check_cars(const fs::path& external = {}) {
             reject({{category='roof', id='bad', groups='wheel'}})
             reject({{category='wheels', id='bad', groups='kit rim'}})
             reject({{category='livery', id='bad', material_name='body', texture='bad.bgra'}})
-            reject({{category='livery', id='bad', material_name='trim', texture='paint.bgra'}})
+            reject({{category='livery', id='bad', material_name='accent', texture='paint.bgra'}})
             reject({{category='livery', id='bad', material_name='missing', texture='paint.bgra'}})
             reject({{category='livery', id='bad', material_name='body', texture='../paint.bgra'}})
             reject({{category='nitro', id='bad', bottles=11}})
             reject({{category='roof', id='one', stock=true}, {category='roof', id='two', stock=true}})
             reject({[3]={category='roof', id='bad', groups='kit'}})
+            for _,maps in ipairs({false, {'paint.bgra'}, {trim=3}, {missing='paint.bgra'},
+                               {trim='../paint.bgra'}, {trim='bad.bgra'}, {accent='paint.bgra'}}) do
+                d.appearance.textures = maps
+                reject({})
+            end
+            assert(not add({id='no-obj',name='No OBJ',class='Tuner',body_mesh=mesh,customization='appearance',
+                            appearance={textures={body='paint.bgra'}}}))
+            d.appearance.textures = {trim='paint.bgra'}
             d.appearance.options = {
                 {category='livery',id='race',material_name='body',texture='paint.bgra'},
                 {category='vinyls',id='stripe',material_name='body',texture='stripe.bgra'},
@@ -788,6 +878,9 @@ static void check_cars(const fs::path& external = {}) {
                 {category='nitro',id='twin',bottles=2}
             }
             assert(add(d))
+            local garage = assert(mc3.car.get_garage_status('d'))
+            assert(garage.class=='Exotic' and garage.id=='d' and garage.name=='Racer D' and garage.vehicle_id==105)
+            assert(mc3.car.get_garage_status(105).id=='d' and not mc3.car.get_garage_status('absent'))
             assert(not add(d))
             mc3.world.clear_meshes()
             local choices = mc3.car.get_appearance_options('d')
@@ -834,27 +927,26 @@ static void check_cars(const fs::path& external = {}) {
         fs::remove(record);
         fs::rename(temp, record);
     }
+    cars::GarageStatus info;
+    auto inspect = [&] {
+        assert(cars::GetGarageStatus("racer", "102", info));
+        return std::string_view(info.status);
+    };
+    assert(!cars::GetGarageStatus("other-mod", "102", info));
+    inspect();
     const int stock_count = external.empty() ? 3 : 4;
     const int added = external.empty() ? 4 : 1;
-    const bool external_chopper = !external.empty() &&
-        fs::exists(external / "main.lua") &&
-        [&] {
-            std::ifstream main(external / "main.lua");
-            std::string source((std::istreambuf_iterator<char>(main)), std::istreambuf_iterator<char>());
-            return source.find("class='Chopper'") != std::string::npos ||
-                   source.find("class = 'Chopper'") != std::string::npos ||
-                   source.find("class=\"Chopper\"") != std::string::npos ||
-                   source.find("class = \"Chopper\"") != std::string::npos;
-        }();
+    // Use the registered class and optional physics key even for modular or generated Lua.
+    const std::string external_model = info.physics.empty() ? "vp_fixture" : info.physics;
     auto put = [](uint32_t p, const char* value) { std::strcpy(reinterpret_cast<char*>(memory+p), value); };
     const uint32_t table = 0x55000;
     kernel::W32(0x557EB0, table);
     kernel::W16(0x557EB4, stock_count);
     for (int i = 0; i < stock_count; ++i) {
         kernel::W32(table + 40*i, 0x57000 + i*64);
-        const uint32_t type = i == 0 ? 4 : i == 1 ? 2 : i == 2 ? 6 : 5;
+        const uint32_t type = i == 3 ? info.type : external.empty() ? (i == 0 ? 4 : i == 1 ? 2 : 6) : (info.type+1)%7;
         const char* model = i == 0 ? "vp_muscle" : i == 1 ? "vp_test" :
-                            i == 2 ? "vp_ninja_03" : "vp_chopper_test";
+                            i == 2 ? "vp_ninja_03" : external_model.c_str();
         kernel::W32(table + 40*i + 8, type);
         put(0x57000+i*64, model);
         put(showroom + i*stride + 0xE3, model);
@@ -869,19 +961,23 @@ static void check_cars(const fs::path& external = {}) {
     const auto sync = [&] { cars::SyncGarage(ctx, memory); assert(ctx.esp == kStack && ctx.ecx == garage); };
     memory[count] = 0;
     sync();
-    assert(!memory[count]);
+    assert(!memory[count] && inspect()=="pending" && !info.slot && !info.selected);
+    memory[count] = 1;
+    kernel::W32(table + 40*(external.empty() ? 1 : 3) + 0x18, 1);
+    assert(inspect()=="no_donor");
+    kernel::W32(table + 40*(external.empty() ? 1 : 3) + 0x18, 0);
     memory[count] = 30;
     kernel::W32(showroom, 0xaabbccdd);
     sync();
-    assert(memory[count] == 30 && kernel::R32(showroom) == 0xaabbccdd);
+    assert(memory[count] == 30 && kernel::R32(showroom) == 0xaabbccdd && inspect()=="full");
     memory[count] = 1;
     sync(); sync();
     const auto custom = owned + stride;
     assert(memory[count] == 1 + added && !memory[count+1] && cars::IsRegisteredCar(custom));
     assert(!cars::IsRegisteredCar(owned) && !cars::IsRegisteredCar(showroom + stride));
-    const uint32_t expected_donor = external.empty() ? 1 : external_chopper ? 3 : 2;
-    const char* expected_model = external.empty() ? "vp_test" :
-                                 external_chopper ? "vp_chopper_test" : "vp_ninja_03";
+    const uint32_t expected_donor = external.empty() ? 1 : 3;
+    const char* expected_model = external.empty() ? "vp_test" : external_model.c_str();
+    assert(inspect()=="owned" && info.slot==2 && !info.selected && info.physics==expected_model);
     assert(kernel::R32(custom + 4) == expected_donor && memory[custom + 0xE2] == 1);
     assert(std::strcmp(reinterpret_cast<char*>(memory+custom+0xE3), expected_model) == 0);
     assert(!cars::IgnoreOwnershipComparison(owned + 0xE3));
@@ -889,7 +985,7 @@ static void check_cars(const fs::path& external = {}) {
     if (added >= 2) assert(kernel::R32(custom+0xF5) != kernel::R32(custom+stride+0xF5));
     assert(cars::CurrentVehicleId() == 1);
     memory[count+1] = 1;
-    assert(cars::CurrentVehicleId() == 102);
+    assert(cars::CurrentVehicleId() == 102 && inspect()=="owned" && info.selected);
     if (added >= 2) {
         memory[count+1] = 2;
         assert(cars::CurrentVehicleId() == 103);
@@ -946,7 +1042,7 @@ static void check_cars(const fs::path& external = {}) {
     sub_001395E0(label, memory);
     assert(label.esp == kStack + 12);
     if (external.empty()) assert(display == "Racer A");
-    else assert(!display.empty());
+    else assert(display == info.name);
     for (auto pc : {0x142A91, 0x14390C, 0x1559CC}) {
         auto lookup = ctx;
         lookup.ecx = custom;
@@ -1123,6 +1219,7 @@ static void check_cars(const fs::path& external = {}) {
     draw_ready = false;
     if (external.empty()) draw(false);
     draw_ready = true;
+    if (!external.empty()) check_external_catalog(info, ctx);
     triangles = 0;
     for (const auto pass : {0x80u, 4u, 0x200u}) {
         kernel::W32(kStack + 4, pass);
@@ -1305,7 +1402,7 @@ static void check_cars(const fs::path& external = {}) {
         draw_options();
         assert(car_batches[0].base_op == 4 && car_batches[0].overlay_op == 14);
         assert(car_batches[0].diffuse == style.primary && car_batches[1].diffuse == style.secondary);
-        assert(car_batches[1].base_op == 1 && car_batches[2].diffuse[1] == 1);
+        assert(car_batches[1].base_op == 4 && car_batches[2].diffuse[1] == 1);
         assert(car_batches[3].x == 2 && car_batches[4].x == 1 && car_batches[4].world_x == 11);
         assert(car_batches[4].roll != 1 && car_batches[4].steer != 1);
         game::Telemetry().steer_axis.store(0);
@@ -1313,6 +1410,7 @@ static void check_cars(const fs::path& external = {}) {
         assert(cars::SetAppearance("racer", "d", style));
         draw_options();
         assert(car_batches[0].base_op == 14 && car_batches[0].overlay_op == 1);
+        assert(car_batches[1].base_op == 4 && car_batches[1].overlay_op == 1);
         assert(car_batches[2].diffuse == style.tertiary && car_batches[3].x == 0 && car_batches[4].x == 0);
         assert(cars::ResetAppearance("racer", "d"));
         capture_car = false;

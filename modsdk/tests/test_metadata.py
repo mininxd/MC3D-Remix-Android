@@ -23,7 +23,7 @@ class ModIdTests(unittest.TestCase):
             mod.mkdir()
             (mod / "metadata.json").write_text(json.dumps({
                 "mod_id": "racer", "mod_name": "Racer", "author": "Test",
-                "description": "Appearance fixture", "version": "1.0.0", "sdk_ver": "0.1.31",
+                "description": "Appearance fixture", "version": "1.0.0", "sdk_ver": "0.1.32",
             }))
             (mod / "car.obj").write_text(
                 "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nusemtl body\nf 1/1 2/1 3/1\n"
@@ -32,7 +32,7 @@ class ModIdTests(unittest.TestCase):
             source = """mc3.car.register_vehicle({
                 id='racer', name='Racer', class='Tuner', obj='car.obj',
                 customization='appearance', paint_name='body', wheels={{groups='wheel',radius=.5}},
-                appearance={secondary_name='trim',nos=true,options={
+                appearance={secondary_name='trim',nos=true,textures={body='race.bgra'},options={
                     {category='wheels',id='sport',groups='rim'},
                     {category='spoiler',id='wing',groups='kit',price=300},
                     {category='nitro',id='race',bottles=3},
@@ -46,6 +46,9 @@ class ModIdTests(unittest.TestCase):
                 ("groups='kit'", "groups='kit lost'", "missing OBJ group"),
                 ("groups='kit'", "groups='rim'", "duplicate attachment"),
                 ("groups='rim'", "groups='rim kit'", "one group per replacement wheel"),
+                ("textures={body=", "textures={['trim']=", "missing texture coordinates"),
+                ("textures={body=", "textures={['missing']=", "missing OBJ material"),
+                ("body='race.bgra'", "body='absent.bgra'", "invalid vehicle texture"),
                 ("material_name='body'", "material_name='trim'", "missing texture coordinates"),
                 ("material_name='body'", "material_name='missing'", "missing OBJ material"),
                 ("secondary_name='trim'", "secondary_name='body'", "different materials"),
