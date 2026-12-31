@@ -459,7 +459,16 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field engine_rev? number Native engine input, 0..1 while driving.
 ---@field airborne? boolean All wheels off the ground while driving.
 ---@field zoom number Last camera magnification, default 1.
----@field vehicle_class integer Vehicle class ID, or -1 when unavailable.
+---@field vehicle_class integer Driven class, or the personal class on foot. -1 if unknown.
+---@field personal_class integer Class of the garage vehicle, including its optional override.
+---@field bike boolean
+---@field profiled boolean Driving with a vehicle profile.
+---@field weight_transfer boolean
+---@field forward_speed? number Signed m/s while driving.
+---@field vehicle_pitch? number Radians, nose up positive.
+---@field vehicle_roll? number Radians, right lean positive.
+---@field wheelie? boolean
+---@field stoppie? boolean
 ---@field dt number Simulation seconds.
 ---@field animation_dt number Scaled seconds before the physics cap.
 ---@field yaw number Radians.
@@ -499,6 +508,26 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@field side number Signed lateral offset in meters.
 ---@field forward number Signed forward offset in meters.
 ---@field yaw number Vehicle heading in radians.
+---@field carry boolean Velocity available for move({carry=true}).
+---@field vehicle_x number
+---@field vehicle_y number
+---@field vehicle_z number
+---@field vehicle_pitch number
+---@field vehicle_roll number
+
+---@class mc3.VehicleProfile
+---@field vehicle_class 0|1|2|3|4|5|6|9|10
+---@field top number 18..504 km/h.
+---@field accel number 0.1..60 m/s².
+---@field brake number 0.1..40 m/s².
+---@field drag number 0..0.02.
+---@field grip number 0.05..3.
+---@field loss number 0.05..1.
+---@field half_width? number 0.4..2 m.
+---@field half_length? number 0.75..5 m.
+---@field wheelbase? number 0.75 m to twice half_length.
+---@field steering? number Steering lock in degrees, 5..65.
+---@field traffic_speed? number Optional NPC speed ceiling, km/h. Zero disables it.
 
 ---@class mc3.CruiseOptions
 ---@field mute_radio? boolean Silence native and custom radio on foot while preserving station timing.
@@ -547,6 +576,9 @@ function mc3.car.set_bike_nos_bonus(bonus) end
 ---@class mc3.TrafficCar: mc3.NearbyActor
 ---@field acceleration number
 ---@field vehicle_class integer
+---@field native_class integer
+---@field bike boolean
+---@field profiled boolean
 ---@field stopped boolean
 ---@field slowing boolean
 ---@field ai_stopped boolean
@@ -712,6 +744,13 @@ function mc3.player.world_to_screen(x, y, z) end
 ---@return true|nil
 function mc3.player.vehicle_bounds(id, width, length, bike) end
 
+--- Get a copy with one argument. Pass a profile to replace it, or explicit nil to clear it.
+---@overload fun(id:integer|"active"):mc3.VehicleProfile|nil
+---@param id integer|"active" Zero for personal, traffic ID for a tracked car, or "active" while driving.
+---@param profile mc3.VehicleProfile|nil
+---@return true|nil
+function mc3.player.vehicle_profile(id, profile) end
+
 ---@param id integer
 ---@param model integer
 ---@param frame? number
@@ -746,7 +785,7 @@ function mc3.player.set_population(pedestrians, cars) end
 ---@param pitch number
 ---@param cameraDistance? number 0 for first person, or 1..12 meters.
 ---@param strafe? number Rightward speed in m/s
----@param options? {jump?:boolean,crouch?:boolean,look_back?:boolean,jump_speed?:number,gravity?:number,heading?:number,zoom?:number}
+---@param options? {jump?:boolean,crouch?:boolean,look_back?:boolean,carry?:boolean,jump_speed?:number,gravity?:number,heading?:number,zoom?:number}
 ---@return mc3.MoveResult|nil
 function mc3.player.move(speed, yaw, pitch, cameraDistance, strafe, options) end
 
@@ -766,9 +805,10 @@ function mc3.player.entry_target(token, lateral, forward) end
 ---@return "personal"|"traffic"|nil
 function mc3.player.enter(token) end
 
+---@param options? {bail?:boolean}
 ---@return true|nil
 ---@return mc3.ExitLanding|nil
-function mc3.player.exit() end
+function mc3.player.exit(options) end
 
 --- Apply custom grounded driving handling once per tick.
 ---@param top number Top speed in km/h (18..504).
@@ -823,6 +863,7 @@ function mc3.actor.load(path) end
 ---@field from_frame? number Previous pose, fractional frames allowed.
 ---@field blend? number Weight of the new pose, 0..1 (default 1).
 ---@field pitch? number Radians around local X. Positive tilts forward (-Z) upwards.
+---@field roll? number Radians around local forward, positive tips to the right.
 ---@field opacity? number Enable alpha blending with this opacity, 0..1.
 ---@field additive? boolean Add light using the texture alpha and opacity.
 ---@field attach? integer Draw relative to an actor replaced by this mod this tick.

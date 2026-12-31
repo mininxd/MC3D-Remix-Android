@@ -13,6 +13,7 @@
 #include "game/guest_mem_safe.h"
 #include "game/mod_air_control.h"
 #include "game/mod_cars.h"
+#include "game/mod_player.h"
 #include "game/touch_context.h"
 
 X86_EXTERN_FUNC(__imp__sub_003423D0);
@@ -130,7 +131,8 @@ X86_FUNC(sub_003423D0) {
 
 X86_FUNC(sub_00344350) {
     auto& step = game::mods::vehicle::air_step;
-    if (!step.ics || ctx.ecx != step.ics) {
+    const bool air = step.ics && ctx.ecx == step.ics;
+    if (!air && !game::mods::player::HasDriveRotation(ctx.ecx)) {
         __imp__sub_00344350(ctx, base);
         return;
     }
@@ -141,7 +143,7 @@ X86_FUNC(sub_00344350) {
     }
     float original[3];
     std::memcpy(original, base + axis, sizeof(original));
-    const float scale = game::Telemetry().weight_transfer_held.load(std::memory_order_relaxed) ? step.scale : 1.0f;
+    const float scale = air && game::Telemetry().weight_transfer_held.load(std::memory_order_relaxed) ? step.scale : 1.0f;
     float delta[3];
     for (int i = 0; i < 3; ++i) {
         delta[i] = original[i] * scale;
@@ -150,11 +152,14 @@ X86_FUNC(sub_00344350) {
             return;
         }
     }
-    const bool changed = scale != 1.0f || game::mods::vehicle::AdjustIntegratedTurn(ctx, delta);
+    const float seconds = game::mods::vehicle::RotationStepSeconds(game::safe_mem::Read32(ctx.esp), ctx,
+                                                                   game::safe_mem::ReadF32(0x004B2D48u));
+    const bool changed = game::mods::player::AdjustDriveRotation(ctx.ecx, seconds, delta) || scale != 1.0f ||
+                         (air && game::mods::vehicle::AdjustIntegratedTurn(ctx, delta));
     if (changed) std::memcpy(base + axis, delta, sizeof(delta));
     __imp__sub_00344350(ctx, base);
     if (changed) std::memcpy(base + axis, original, sizeof(original));
-    for (int i = 0; i < 3; ++i) step.delta[i] += delta[i];
+    if (air) for (int i = 0; i < 3; ++i) step.delta[i] += delta[i];
 }
 
 namespace {
@@ -168,7 +173,7 @@ bool IsLocalPlayerBikeAndGetNitro(uint32_t& out_nitro_va) {
     const uint32_t veh_p4c = veh_p14 ? game::safe_mem::Read32(veh_p14 + 0x4Cu, 0u) : 0u;
     const uint32_t veh_p08 = veh_p4c ? game::safe_mem::Read32(veh_p4c + 0x08u, 0u) : 0u;
     const bool is_bike = (veh_p08 != 0u) && (game::safe_mem::Read32(veh_p08 + 0x3808u, 0u) == 2u);
-    if (!is_bike) return false;
+    if (!is_bike || !game::mods::player::DrivingBike(true)) return false;
     const uint32_t veh_phys = veh_p14 ? game::safe_mem::Read32(veh_p14 + 0x08u, 0u) : 0u;
     const uint32_t nitro = veh_phys ? game::safe_mem::Read32(veh_phys + 0x180u, 0u) : 0u;
     if (!nitro || !game::safe_mem::CanAccess(nitro + 0x04u, 0x14u)) return false;

@@ -227,6 +227,38 @@ def validate_appearance(table: str, mod_dir: pathlib.Path, materials: set[str] |
         check_texture(label, literal_field(row, "material_name"), literal_field(row, "texture"))
 
 
+def validate_drive_profiles(text: str, path: pathlib.Path) -> list[str]:
+    # Only check literal calls. Lua expressions and aliases are resolved at runtime.
+    calls = re.compile(r'''\bmc3\.player\.vehicle_profile\s*\(\s*(\d+|\w+(?:\.\w+)*|["']active["'])\s*,\s*\{''')
+    number = re.compile(r'\s*(\w+)\s*=\s*(-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*')
+    limits = {'top': (18, 504), 'accel': (.1, 60), 'brake': (.1, 40), 'drag': (0, .02),
+              'grip': (.05, 3), 'loss': (.05, 1), 'steering': (5, 65),
+              'half_width': (.4, 2), 'half_length': (.75, 5)}
+    errors = []
+    for call in calls.finditer(text):
+        if '--' in text[text.rfind('\n', 0, call.start())+1:call.start()]:
+            continue
+        end = matching_brace(text, call.end()-1)
+        if end is None:
+            continue
+        parts = re.split('[,;]', text[call.end():end])
+        fields = [number.fullmatch(part) for part in parts if part.strip()]
+        if not all(fields):
+            continue
+        h = {m[1]: float(m[2]) for m in fields}
+        prefix = f'{path}:{text.count(chr(10), 0, call.start())+1}: vehicle_profile'
+        if h.get('vehicle_class') not in (0, 1, 2, 3, 4, 5, 6, 9, 10):
+            errors.append(f'{prefix}: invalid or missing vehicle_class')
+        length = h.get('half_length', 1.4 if h.get('vehicle_class') in (5, 6, 10) else 2.35)
+        ranges = dict(limits, wheelbase=(.75, 2*length), traffic_speed=(0, 0 if call[1]=='0' else h.get('top', 504)))
+        for key, (low, high) in ranges.items():
+            if key not in h and key not in ('top', 'accel', 'brake', 'drag', 'grip', 'loss'):
+                continue
+            if not low <= h.get(key, math.nan) <= high:
+                errors.append(f'{prefix}: expected {key} in {low}..{high}')
+    return errors
+
+
 def validate_vehicle_scripts(mod_dir: pathlib.Path, scripts: list[pathlib.Path]) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -236,6 +268,7 @@ def validate_vehicle_scripts(mod_dir: pathlib.Path, scripts: list[pathlib.Path])
 
     for script_path in scripts:
         text = script_path.read_text(encoding="utf-8", errors="replace")
+        errors.extend(validate_drive_profiles(text, script_path.relative_to(mod_dir)))
         for call in calls.finditer(text):
             opening = text.find("{", call.start())
             closing = matching_brace(text, opening)

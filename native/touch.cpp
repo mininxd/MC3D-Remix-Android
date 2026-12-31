@@ -3338,6 +3338,16 @@ void CaptureModControls(input::Pad& pad, float steer, const input::Pad* exclusiv
         return PadMatchesBinding(pad, binding) || (exclusive_pad && PadMatchesBinding(*exclusive_pad, binding));
     };
     const bool foot = game::mods::player::OnFoot();
+    auto pressure = [&](GameAction action, int fallback) {
+        input::Pad binding{};
+        ApplyRemappedAction(binding, action, 0, fallback);
+        if (binding.buttons) return 0.f;
+        for (int i=0; i<8; ++i) if (binding.analog[i]) {
+            const float value = pad.analog[i]/255.f;
+            return value > .05f ? value : 0.f;
+        }
+        return 0.f;
+    };
     if (foot && exclusive_pad) {
         game::mods::player::Capture({});
     } else {
@@ -3345,8 +3355,26 @@ void CaptureModControls(input::Pad& pad, float steer, const input::Pad* exclusiv
             steer, std::clamp(float(pad.ly) / 32767.0f, -1.0f, 1.0f),
             held(GameAction::Gas, kAnalogRT), held(GameAction::Brake, kAnalogLT),
             held(GameAction::Handbrake, kAnalogA), held(GameAction::LookBack, kAnalogY),
-            held(GameAction::Camera, kAnalogBlack), held(GameAction::FlashLights, kAnalogWhite)
+            held(GameAction::Camera, kAnalogBlack), held(GameAction::FlashLights, kAnalogWhite),
+            pressure(GameAction::Gas, kAnalogRT), pressure(GameAction::Brake, kAnalogLT)
         });
+    }
+    if (!foot && game::mods::player::DrivingProfiledCar()) {
+        // The profile consumes these inputs above. Don't run the garage bike's
+        // engine, steering and weight-transfer controllers a second time.
+        input::Pad used{};
+        ApplyRemappedAction(used, GameAction::Gas, 0, kAnalogRT);
+        ApplyRemappedAction(used, GameAction::Brake, 0, kAnalogLT);
+        ApplyRemappedAction(used, GameAction::Handbrake, 0, kAnalogA);
+        ApplyRemappedAction(used, GameAction::WeightTransfer, 0, kAnalogB);
+        ApplyRemappedAction(used, GameAction::SteerAxis, -1, kSteerLeft);
+        ApplyRemappedAction(used, GameAction::SteerAxis, 1, kSteerRight);
+        pad.buttons &= static_cast<uint16_t>(~used.buttons);
+        for (int i=0; i<8; ++i) if (used.analog[i]) pad.analog[i] = 0;
+        if (used.lx) pad.lx = 0;
+        if (used.rx) pad.rx = 0;
+        if (used.ry) pad.ry = 0;
+        pad.ly = 0;
     }
     if (foot) {
         // Keep navigation from both touch and remapped physical buttons.

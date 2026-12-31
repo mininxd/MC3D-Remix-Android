@@ -193,7 +193,7 @@ All runtime globals live inside the sandboxed `mc3` table (`mc3.d.ts` for TypeSc
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `mc3.version` | `string` | SDK runtime version string (`"0.1.32"`). |
+| `mc3.version` | `string` | SDK runtime version string (`"0.1.33"`). |
 | `mc3.log` | `mc3.log(...args)` | Logs an info line tagged with the mod's folder name. |
 | `mc3.warn` | `mc3.warn(...args)` | Logs a warning line tagged with the mod's folder name. |
 | `mc3.error` | `mc3.error(...args)` | Logs an error line tagged with the mod's folder name. |
@@ -519,6 +519,7 @@ The returned table contains `started` (first tick), `on_foot`, `traffic` (drivin
 | `hold_traffic(id, seconds)` | Stop one NPC car for up to 30 seconds, or pass 0 to release it. Shares eight slots with the other stop calls. Returns `true` on success, `nil` for unavailable IDs, crash physics, a player-controlled car or a full pool. |
 | `hold_pedestrian(id, seconds)` | SDK 0.1.29. Suspend a tracked pedestrian's movement for up to 30 seconds. Pass 0 to release. Returns `true` on success, `nil` for invalid IDs or durations. Use this while playing a knockdown and recovery animation. |
 | `vehicle_bounds(id, width, length, bike?)` | SDK 0.1.29. Set half-width (0.4..2 m), half-length (0.75..5 m) and motorcycle clearance for a tracked car or the personal vehicle (ID 0). Affects SDK collision queries, entry and exit until tracking ends. Native driving physics stay unchanged. Returns `true` or `nil`. |
+| `vehicle_profile(id, profile?)` | SDK 0.1.33. Read a copy, replace the driving profile, or pass explicit `nil` to clear it. Use a tracked traffic ID, `0` for the personal vehicle, or `"active"` while driving. |
 | `world_to_screen(x,y,z)` | SDK 0.1.30. On foot, project a world point into viewport fractions `{x,y,depth}` with the current camera and zoom. Call after `move`. Returns `nil` if outside the view, behind the camera or before a perspective pass. Up to 128 points per tick. Use `trace` separately for visibility. |
 | `personal_rider()` | SDK 0.1.30. On a personal motorcycle, hide the native rider for this tick and anchor `actor.draw` with `{attach=0}` to the bike at road level. The bike, wheels and physics stay native. Returns `true` or `nil`. |
 | `replace_actor(id, model, frame?, yaw?, offsetY?, alignGround?, smoothingSeconds?, fromFrame?, blend?)` | Substitute an owned `actor.load` model for this tick while preserving native movement and collision. The default is frame 0 at the full native transform. A yaw in radians overrides orientation. Ground alignment probes the road for the first 129 requests and falls back to the native height. Vertical offset in meters, ±3, applies last. SDK 0.1.29 accepts ID 0 for the personal vehicle, allows 385 distinct replacements per tick separately from regular draws, and supports optional pedestrian position smoothing (0..0.25 s, default 0, suspended during holds). |
@@ -527,8 +528,8 @@ The returned table contains `started` (first tick), `on_foot`, `traffic` (drivin
 | `move` option `heading` | SDK 0.1.26. On foot, the radar and city map use the player's position. Set `heading` to the actor's facing in radians (±2π) when the camera turns independently. Defaults to `yaw`. Driving restores the native vehicle marker. |
 | `mc3.player.entry_preview()` | SDK 0.1.29. Preview the closest accessible vehicle less than 8 m away once per tick. Returns the same fields as `entry_target` except `token`, or `nil`. This leaves the current approach and the tick's selection attempt intact. |
 | `mc3.player.entry_target(token?, lateral?, forward?)` | Start or refresh an approach. Returns `{token,kind,side,x,y,z,yaw,vehicle_yaw,vehicle_x,vehicle_y,vehicle_z,bike,distance,ready,id?}` or `nil`. `kind` is `"personal"` or `"traffic"`; `side` is `-1` left or `+1` right. `x,y,z` mark the next waypoint. `vehicle_x,vehicle_z` give the center for a direction indicator. `yaw` faces the door; `vehicle_yaw` follows the vehicle. Refresh with the token and optional lateral distance (0.49..2.5 m, at least half-width + 0.085) and forward offset (±2 m). Approaches expire after 16 seconds (8 before SDK 0.1.30), beyond 9 m, on obstruction or when traffic moves over 1.5 m, exceeds 1.8 m/s or crashes. |
-| `mc3.player.enter(token?)` | Enter the targeted vehicle once `entry_target` reports `ready` and the target has aged at least 0.12 s. Returns `"personal"`, `"traffic"` or `nil`. The legacy boolean form `enter(true)` selects only the personal car and `enter(false)` selects the nearest accessible vehicle. Entering a traffic vehicle keeps its appearance and uses the player's driving physics; the personal car stays visible at its parked transform. |
-| `mc3.player.exit()` | Return to a clear spot beside or beyond either end of the vehicle. SDK 0.1.29 returns `true, {x,y,z,side,forward,yaw}` on success. `side` and `forward` are signed offsets in meters at the vehicle's heading `yaw`. Failure returns `nil`. One vehicle transition per tick. |
+| `mc3.player.enter(token?)` | Enter the targeted vehicle once `entry_target` reports `ready` and the target has aged at least 0.12 s. Returns `"personal"`, `"traffic"` or `nil`. The legacy boolean form `enter(true)` selects only the personal car and `enter(false)` selects the nearest accessible vehicle. A takeover uses the tracked vehicle's profile if present. The personal vehicle stays visible at its parked transform. |
+| `mc3.player.exit(options?)` | Return to a clear spot beside or beyond either end of the vehicle. SDK 0.1.29 returns `true, {x,y,z,side,forward,yaw}` on success. `side` and `forward` are signed offsets in meters at the vehicle's heading `yaw`. SDK 0.1.33 adds `{bail=true}` and the departure pose below. Failure returns `nil`. One vehicle transition per tick. |
 | `mc3.player.handling(top, accel, brake, drag, grip, loss)` | Apply custom handling once per tick while driving on the ground. `top` is km/h (18 to 504), `accel` 0.1 to 60 m/s², `brake` 0.1 to 40 m/s², `drag` 0 to 0.02, `grip` 0.05 to 3, and `loss` 0.05 to 1. Returns `true` or `nil` when unavailable, repeated, or invalid. |
 | `mc3.player.ground_y(x, y, z, above, below)` | SDK 0.1.25. On foot, probe world ground between `y + above` and `y - below` within 100 m of the player. Both distances must be nonnegative and span up to 30 m. Returns the ground height or `nil`. Shares the 16-query budget with traces; preserves the last traffic hit. |
 | `mc3.player.trace(yaw, pitch, range, radius?, originX?, originY?, originZ?)` | Trace from shoulder height (or an optional muzzle origin within 100 m of the player) against static geometry, the personal car and traffic, up to 500 m and 16 calls per tick. Radius expands the traffic bounds by 0 to 3 m. Returns `{x,y,z,distance,hit,vehicle}` including the endpoint on a miss, or `nil` on invalid input. A traffic hit also returns `target={id,x,y,z}` at the vehicle center. |
@@ -574,7 +575,37 @@ In SDK 0.1.23, `move` returns `aim_origin={x,y,z}` on the forward camera's cente
 
 Movement follows slopes, checks for support on both sides of road seams and slides along walls and parked vehicles. With verbose logs enabled, `player.move` records requested and actual displacement and the blocking surface at most once every two seconds. `player.camera` reports use of the on-foot matrix by the city and player view passes.
 
+### Cruise vehicle profiles and dismounts (SDK 0.1.33)
+
+After `mc3.player.cruise()` succeeds, the session owner can assign handling to a traffic ID, the personal vehicle (`0`), or the vehicle being driven (`"active"`). The active selector returns `nil` on foot. A traffic profile follows its tracked ID through parking and re-entry. Losing that ID or ending Cruise clears it. The garage record and its upgrades stay intact.
+
+```lua
+local p = mc3.player
+-- In a claimed tick, after selecting a traffic record from p.traffic():
+if not car.profiled then
+    p.vehicle_profile(car.id, {vehicle_class=1, top=180, accel=5, brake=9,
+        drag=.0013, grip=.8, loss=.75, steering=35, wheelbase=3.2,
+        half_width=1.2, half_length=2.8, traffic_speed=65})
+end
+-- Later, while driving it:
+local h = p.vehicle_profile("active")
+if h then
+    h.top = 190
+    p.vehicle_profile("active", h)
+end
+```
+
+The one-argument form reads a copy or returns `nil`. Writes replace the complete profile and return `true` on success. Invalid values leave the previous profile intact. Pass `vehicle_profile(id, nil)` to restore the default bounds and native controls. Use `handling()` only on vehicles without profiles.
+
+* Required: `vehicle_class` (0 Tuner, 1 Luxury, 2 Exotic, 3 SUV/Truck, 4 Muscle, 5 Chopper, 6 Sport Bike, 9 Police Car, 10 Police Bike), `top` (18..504 km/h), `accel` (0.1..60 m/s²), `brake` (0.1..40 m/s²), `drag` (0..0.02), `grip` (0.05..3) and `loss` (0.05..1, grip multiplier while sliding).
+* Optional: `half_width` (0.4..2 m), `half_length` (0.75..5 m), `wheelbase` (0.75 m to twice `half_length`, default 1.2 times `half_length`), `steering` (5..65 degrees, default 35). `traffic_speed` limits NPC lane speed in km/h up to `top`. Zero disables it. Native AI still handles traffic lights, stops and routing.
+* A profile controls grounded acceleration, reverse, braking, drag, lateral grip and steering. The native body still supplies collision geometry, mass, suspension, wheel contacts and airborne physics. Dimensions affect SDK queries, entry and exit. `traffic()` reports `native_class`, effective `vehicle_class`, `bike` and `profiled`.
+* `cruise()` reports `personal_class` separately from `vehicle_class` (driven vehicle, personal on foot), `bike`, `profiled` and `weight_transfer`. While driving, `forward_speed` is signed m/s; `speed` is km/h. `vehicle_pitch` is positive nose up and `vehicle_roll` positive right, both in radians. For a two-wheel simulation, `wheelie` and `stoppie` use single-wheel contact and pitch. `personal_rider()` attachments follow the live model at render time.
+* `exit({bail=true})` searches up to 6 m below the vehicle for a safe landing. On success the landing table includes the departure anchor `vehicle_x`, `vehicle_y`, `vehicle_z`, `vehicle_pitch`, `vehicle_roll` and `carry`. Use this pose to start a dismount. When `carry` is true, pass `{carry=true}` in `move` options during the slide. The SDK adds decaying horizontal vehicle velocity (up to 70 m/s) for up to 0.75 seconds on the animation clock, checking collisions along the path. A blocked step or skipping carry ends it. The normal movement input limit stays at 12 m/s.
+
 ### Animated actors and sound effects (`mc3.actor`, `mc3.sfx`)
+
+SDK 0.1.33 adds `roll` to `actor.draw` options. Positive radians tilt right around the local forward axis. `pitch` and `roll` are relative to the parent pose for attachments.
 
 Load files once using paths relative to the mod folder. Each loader returns an integer handle scoped to the calling mod, or `nil` on failure. Reloading clears all handles. Limits below are shared across loaded mods.
 

@@ -723,6 +723,17 @@ int CurrentVehicleId() {
     return native < kModels ? static_cast<int>(native) : -1;
 }
 
+int CurrentVehicleClass() {
+    const auto data = OwnedAt(safe_mem::Read8(kCurrent, 0xff));
+    if (!data) return -1;
+    if (auto car = Lookup(data)) return static_cast<int>(car->def.type);
+    const auto id = safe_mem::Read32(data + 4, ~0u);
+    const uint32_t table = safe_mem::Read32(kTable);
+    if (id >= kModels || id >= safe_mem::Read16(kTable+4) || !safe_mem::CanAccess(table, (id+1)*0x28)) return -1;
+    const auto type = safe_mem::Read32(table+id*0x28+8);
+    return type <= 10 ? int(type) : -1;
+}
+
 static bool GarageReady(uint32_t table, uint32_t count) {
     const auto owned = safe_mem::Read8(kCount);
     return owned && owned <= kCapacity && safe_mem::Read8(kCurrent) < owned &&

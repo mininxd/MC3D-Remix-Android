@@ -151,6 +151,7 @@ struct Draw {
     uint32_t actor = 0;
     bool screen = false;
     uint32_t tint = 0xffffff;
+    float roll = 0;
 };
 
 struct Sound {
@@ -179,9 +180,10 @@ std::vector<std::shared_ptr<Model>> models;
 std::vector<std::unique_ptr<Sound>> sounds;
 std::mutex render_mu, mix_mu;
 std::vector<Draw> pending, visible;
-std::string paused_owner, rider_owner;
+std::string paused_owner, rider_owner, visible_rider_owner;
 std::array<float,12> rider_frame{};
 uint32_t rider_car = 0, visible_rider = 0;
+float rider_clearance = -1, visible_clearance = -1;
 float projection_x = 0, projection_y = 0;
 std::array<Voice, 16> voices{};
 size_t model_bytes = 0, texture_bytes = 0, sample_bytes = 0;
@@ -252,7 +254,7 @@ int Submit(lua_State* L) {
     const float frame = luaL_checknumber(L, 2);
     const float x = luaL_checknumber(L, 3), y = luaL_checknumber(L, 4), z = luaL_checknumber(L, 5);
     const float yaw = luaL_optnumber(L, 6, 0), scale = luaL_optnumber(L, 7, 1);
-    float from = frame, blend = 1, pitch = 0, opacity = 1;
+    float from = frame, blend = 1, pitch = 0, roll = 0, opacity = 1;
     bool transparent = false, additive = false, screen = false;
     lua_Integer attach = 0, tint = 0xffffff;
     if (!lua_isnoneornil(L, 8)) {
@@ -267,6 +269,7 @@ int Submit(lua_State* L) {
         from = field("from_frame", frame);
         blend = field("blend", 1);
         pitch = field("pitch", 0);
+        roll = field("roll", 0);
         lua_pushliteral(L, "screen");
         lua_rawget(L, 8);
         screen = lua_toboolean(L, -1);
@@ -299,12 +302,13 @@ int Submit(lua_State* L) {
         id > 0 && size_t(id) <= models.size() &&
         models[id-1]->owner == Owner(L) && frame >= 0 && frame <= models[id-1]->frames - 1 &&
         from >= 0 && from <= models[id-1]->frames - 1 && blend >= 0 && blend <= 1 &&
-        std::isfinite(pitch) && opacity >= 0 && opacity <= 1 &&
+        std::isfinite(pitch) && std::isfinite(roll) && opacity >= 0 && opacity <= 1 &&
         std::abs(x) <= 1e5f && std::abs(y) <= 1e5f && std::abs(z) <= 1e5f &&
         std::isfinite(yaw) && scale > 0 && scale <= 100;
     if (ok && opacity > 0) {
         Draw draw{models[id-1], frame, x, y, z, yaw, scale, from, blend, pitch, opacity, transparent, additive};
         draw.screen = screen;
+        draw.roll = roll;
         draw.tint = uint32_t(tint);
         if (attach) {
             ++attachments;
@@ -433,10 +437,27 @@ static bool WorldVisible() {
     return static_cast<UiContext>(t.ui_context.load()) == UiContext::Gameplay || player::PausedView();
 }
 
-void RiderAnchor(const char* owner, const float matrix[12], uint32_t car) {
+void RiderAnchor(const char* owner, const float matrix[12], uint32_t car, float clearance) {
     rider_owner = owner;
     rider_car = car;
+    rider_clearance = clearance;
     std::copy_n(matrix,12,rider_frame.begin());
+}
+
+// Simulation and draw can be a frame apart. Only live rider attachments follow
+// the model pass; the parked personal vehicle has a separate saved transform.
+void RiderRenderPose(uint32_t car, const float matrix[12]) {
+    std::lock_guard lock(render_mu);
+    if (!car || car != visible_rider || visible_clearance < 0 || player::PausedView()) return;
+    for (int i=0; i<9; i+=3) {
+        const float n = matrix[i]*matrix[i]+matrix[i+1]*matrix[i+1]+matrix[i+2]*matrix[i+2];
+        if (!(n>.95f && n<1.05f && std::abs(matrix[9+i/3])<100000)) return;
+    }
+    for (auto& draw : visible) {
+        if (draw.actor!=UINT32_MAX || draw.drawable || draw.model->owner!=visible_rider_owner) continue;
+        std::copy_n(matrix,12,draw.world.begin());
+        for (int i=0;i<3;++i) draw.world[9+i] -= matrix[3+i]*visible_clearance;
+    }
 }
 
 bool HideRider(uint32_t car) {
@@ -570,6 +591,8 @@ void EndTick() {
     std::lock_guard lock(render_mu);
     if (paused_owner.empty()) {
         visible_rider = rider_car;
+        visible_rider_owner = rider_owner;
+        visible_clearance = rider_clearance;
         visible.swap(pending);
     } else {
         std::erase_if(visible, [](const Draw& d) { return d.screen || d.model->owner != paused_owner; });
@@ -679,6 +702,15 @@ void Render() {
         const float cp = std::cos(draw.pitch), sp = std::sin(draw.pitch);
         s.transforms[256] = {c,0,r,0, -r*sp,draw.scale*cp,c*sp,0, -r*cp,-draw.scale*sp,c*cp,0,
                              draw.x,draw.y,draw.z,1};
+        if (draw.roll != 0 && !draw.screen) {
+            const float cr = std::cos(draw.roll), sr = std::sin(draw.roll);
+            auto& m = s.transforms[256];
+            for (int j=0; j<3; ++j) {
+                const float right = m[j], up = m[4+j];
+                m[j] = cr*right - sr*up;
+                m[4+j] = sr*right + cr*up;
+            }
+        }
         if (draw.drawable) {
             const auto& w = draw.world;
             s.transforms[256] = {w[0],w[1],w[2],0,w[3],w[4],w[5],0,w[6],w[7],w[8],0,w[9],w[10],w[11],1};

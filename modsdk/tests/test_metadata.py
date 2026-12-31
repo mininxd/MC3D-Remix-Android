@@ -17,6 +17,28 @@ from validate_mod import validate_mod_dir
 
 
 class ModIdTests(unittest.TestCase):
+    def test_cruise_drive_profile(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            (root / 'metadata.json').write_text(json.dumps({
+                'mod_id': 'drive', 'mod_name': 'Drive', 'author': 'Test', 'version': '1.0.0',
+                'description': 'Handling profiles', 'sdk_ver': '0.1.33', 'entry': 'main.lua',
+            }))
+            script = root / 'main.lua'
+            fields = 'vehicle_class=1,top=180,accel=5,brake=9,drag=1e-3,grip=.8,loss=.75'
+            for target, extra, bad in [('car.id', ',traffic_speed=90', ''), ('"active"', ',wheelbase=3', ''),
+                                       ('0', ',traffic_speed=90', 'traffic_speed'), ('id', ',wheelbase=6', 'wheelbase'),
+                                       ('id', ',steering=66', 'steering')]:
+                script.write_text(f'mc3.player.vehicle_profile({target},{{{fields}{extra}}})')
+                errors = validate_mod_dir(root)[0]
+                if bad:
+                    self.assertTrue(any(bad in e for e in errors), errors)
+                else:
+                    self.assertEqual(errors, [])
+            script.write_text('mc3.player.vehicle_profile(0,nil)\nmc3.player.vehicle_profile(id,profile)\n'
+                              '-- mc3.player.vehicle_profile(0,{vehicle_class=6})')
+            self.assertEqual(validate_mod_dir(root)[0], [])
+
     def test_appearance_validation_and_packaging(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             mod = pathlib.Path(temp_dir) / "racer"

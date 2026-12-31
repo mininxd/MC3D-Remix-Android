@@ -1,5 +1,6 @@
 #include "game/mod_lua_bindings.h"
 #include "game/mod_scale.h"
+#include "game/mod_player.h"
 
 #include <algorithm>
 #include <cmath>
@@ -226,9 +227,9 @@ int LuaCarIsBike(lua_State* L) {
     const uint32_t veh_p4c = veh_p14 ? game::safe_mem::Read32(veh_p14 + 0x4Cu, 0u) : 0u;
     const uint32_t veh_p08 = veh_p4c ? game::safe_mem::Read32(veh_p4c + 0x08u, 0u) : 0u;
     const bool is_bike = (veh_p08 != 0u) && (game::safe_mem::Read32(veh_p08 + 0x3808u, 0u) == 2u);
-    lua_pushboolean(L, is_bike ? 1 : 0);
+    lua_pushboolean(L, game::mods::player::DrivingBike(is_bike));
 #else
-    lua_pushboolean(L, 0);
+    lua_pushboolean(L, player::DrivingBike(false));
 #endif
     return 1;
 }

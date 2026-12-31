@@ -1671,7 +1671,8 @@ void UpdateTouchTelemetry() {
     tel.special_full.store(special_full, std::memory_order_relaxed);
     tel.special_type.store(special_type, std::memory_order_relaxed);
     tel.speed_kmh.store(speed_kmh, std::memory_order_relaxed);
-    tel.is_bike.store(is_bike, std::memory_order_relaxed);
+    tel.is_bike.store(ctx == UiContext::Gameplay ? game::mods::player::DrivingBike(is_bike) : is_bike,
+                      std::memory_order_relaxed);
     tel.race_intro.store(race_intro, std::memory_order_relaxed);
     tel.race_countdown.store(race_countdown, std::memory_order_relaxed);
     static uint64_t s_gameplay_enter_ms = 0u;

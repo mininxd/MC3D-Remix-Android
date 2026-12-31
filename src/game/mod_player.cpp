@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <optional>
+#include <string_view>
 #include <vector>
 
 extern "C" {
@@ -60,6 +62,12 @@ Bounds PersonalBounds(int type) {
     return type == 5 || type == 6 || type == 10 ? Bounds{.55f,1.4f,true} : Bounds{};
 }
 
+struct DriveProfile {
+    int type;
+    float top, accel, brake, drag, grip, loss, wheelbase, steering, traffic_speed;
+    bool operator==(const DriveProfile&) const = default;
+};
+
 bool InsideVehicle(Vec pos, const Matrix34& frame, Bounds b) {
     const Vec d = pos - Position(frame);
     return std::abs(d.y) < 1.6f &&
@@ -75,6 +83,7 @@ struct Traffic {
     Vec velocity{};
     float acceleration = 0;
     Bounds bounds{};
+    std::optional<DriveProfile> profile;
     bool crashing = false;
     float hold = 0;
     Vec visual{};
@@ -150,7 +159,7 @@ struct Entry {
 struct Stop { uint32_t address = 0, type = 0, id = 0; float seconds = 0; };
 struct Session {
     std::string owner, dir;
-    uint32_t car = 0, event = 0, instance = 0, ambient = 0, model = 0;
+    uint32_t car = 0, event = 0, instance = 0, ambient = 0, model = 0, ambient_id = 0;
     bool foot = true, parked_car = false, mute_radio = false;
     bool wheel_ground = false;
     bool crouch = false, look_back = false;
@@ -163,6 +172,11 @@ struct Session {
     Matrix34 car_frame{}, personal_frame{};
     Matrix34 last_car{};
     Bounds personal{};
+    std::optional<DriveProfile> personal_profile;
+    float drive_speed = 0;
+    bool driving_profile = false;
+    Vec exit_velocity{};
+    float exit_time = 0;
     bool swept_car = false, previewed = false;
     Entry target{};
     int vehicle_class = -1;
@@ -188,6 +202,13 @@ std::array<std::atomic<uint32_t>, 8> stopped{};
 std::array<std::atomic<uint64_t>, 256> held_peds{};
 std::atomic<unsigned> held_count{};
 std::atomic<bool> foot{}, mute_radio{};
+std::atomic<int> driving_kind{-1}; // -1: native, 0: car, 1: bike
+struct DriveTurn {
+    uint32_t ics = 0;
+    float yaw_rate = 0;
+    bool stabilize = false;
+};
+thread_local DriveTurn drive_turn;
 std::atomic<float> camera_zoom{1};
 std::mutex input_mu, camera_mu, parking_mu;
 Matrix34 parked_frame{};
@@ -225,6 +246,8 @@ bool Status(lua_State* L, const char* reason, bool ready = false) {
 }
 
 void Release() {
+    drive_turn = {};
+    driving_kind = -1;
     camera_zoom = 1;
     custom_engine = 0;
     for (auto& a : traffic_engines) a = 0;
@@ -320,6 +343,7 @@ void Track(Traffic& t, const std::vector<Traffic>& previous, bool pedestrian) {
                 t.wheel -= std::floor(t.wheel);
             }
             t.bounds = it->bounds;
+            t.profile = it->profile;
             t.hold = std::max(0.f,it->hold-dt);
             t.velocity = travel*(1.f/dt);
             if (pedestrian) {
@@ -464,12 +488,31 @@ Traffic* Find(uint32_t address, uint32_t type) {
     return nullptr;
 }
 
+const DriveProfile* DrivingProfile() {
+    if (session.foot) return nullptr;
+    if (!session.ambient) return session.personal_profile ? &*session.personal_profile : nullptr;
+    const auto* t = Find(session.ambient, session.model);
+    return t && t->profile ? &*t->profile : nullptr;
+}
+
+void PublishDriveKind(const DriveProfile* profile) {
+    driving_kind = profile ? int(PersonalBounds(profile->type).bike) : -1;
+}
+
+int PersonalClass() {
+    return session.personal_profile ? session.personal_profile->type : session.vehicle_class;
+}
+
+int TrafficClass(const Traffic& t) {
+    return t.profile ? t.profile->type : int(Read32(t.type+0x294));
+}
+
 bool Available(lua_State* L) {
     return ticking && claimed && session.owner == lua_tostring(L, lua_upvalueindex(1));
 }
 
 bool BesideVehicle(const Matrix34& m, uint32_t ignore, Vec& dest,
-                   bool wheel_contact = false, float fallback_y = 0, Bounds bounds = {}) {
+                   bool wheel_contact = false, float fallback_y = 0, Bounds bounds = {}, bool bail = false) {
     const auto center = Position(m);
     const auto yaw = std::atan2(-m[6], m[8]);
     const float side = bounds.width + (bounds.bike ? .35f : .53f), end = bounds.length + .55f;
@@ -479,7 +522,7 @@ bool BesideVehicle(const Matrix34& m, uint32_t ignore, Vec& dest,
         const auto origin = center + Vec{0,.7f,0};
         dest = center + offset;
         if (Ray(origin, origin + offset, hit)) continue;
-        if (!Ground(dest, .8f, 2.5f, collider_inst.load())) {
+        if (!Ground(dest, .8f, bail ? 6.f : 2.5f, collider_inst.load())) {
             // Across a road seam the wheels can still support the car even
             // when no probe under the exit point finds a triangle.
             if (!wheel_contact || !std::isfinite(fallback_y)) continue;
@@ -494,12 +537,8 @@ bool BesideVehicle(const Matrix34& m, uint32_t ignore, Vec& dest,
 }
 
 int VehicleClass() {
-    const int id = cars::CurrentVehicleId();
-    const uint32_t table = Read32(0x00557eb0);
-    if (id >= 0 && id < safe_mem::Read16(0x00557eb4) && CanAccess(table, (id + 1) * 0x28)) {
-        const auto type = Read32(table + id * 0x28 + 8);
-        if (type <= 10) return int(type);
-    }
+    const int type = cars::CurrentVehicleClass();
+    if (type >= 0) return type;
     return Telemetry().is_bike ? 6 : -1;
 }
 
@@ -574,7 +613,8 @@ bool Start(lua_State* L) {
     local_inst = inst;
     collider_inst = Read32(collider + 4);
     if (!started) ScanTraffic();
-    if (session.ambient && !Find(session.ambient, session.model)) {
+    const auto* occupied_car = Find(session.ambient, session.model);
+    if (session.ambient && (!occupied_car || occupied_car->id != session.ambient_id)) {
         if (!session.foot) {
             Vec dest;
             if (!BesideVehicle(frame, 0, dest)) return Status(L, "lost traffic vehicle");
@@ -583,7 +623,8 @@ bool Start(lua_State* L) {
             session.car_frame = session.personal_frame;
             transitioned = true;
         }
-        session.ambient = 0;
+        session.ambient = session.ambient_id = 0;
+        session.driving_profile = false;
     }
     DetectVehicleHit();
     session.target.age += dt;
@@ -626,6 +667,16 @@ void Coordinates(lua_State* L, Vec p) {
     Number(L, "z", p.z);
 }
 
+float AnimationDt() {
+    // sub_20B6F0 saves the complete scaled frame before capping the physics step.
+    const float frame = ReadF32(0x004b2d4c);
+    return frame > 0 && frame <= .25f ? frame : dt;
+}
+
+Vec LinearVelocity(uint32_t ics) {
+    return {ReadF32(ics+0x44), ReadF32(ics+0x48), ReadF32(ics+0x4c)};
+}
+
 int State(lua_State* L) {
     if (!Start(L)) return 0;
     session.mute_radio = false;
@@ -641,29 +692,54 @@ int State(lua_State* L) {
     Number(L, "pitch", session.pitch);
     Number(L, "zoom", CameraZoom());
     Number(L, "dt", dt);
-    // sub_20B6F0 saves the complete scaled frame before capping the physics step.
-    const float frame = ReadF32(0x004b2d4c);
-    Number(L,"animation_dt",frame > 0 && frame <= .25f ? frame : dt);
+    Number(L,"animation_dt",AnimationDt());
     Number(L, "steer", controls.steer);
     Number(L, "forward", controls.forward);
+    Flag(L, "weight_transfer", Telemetry().weight_transfer_held.load());
     Number(L, "turn", turn);
     Number(L, "tilt", tilt);
-    Number(L, "speed", Telemetry().speed_kmh.load());
+    const auto* profile = DrivingProfile();
+    const auto* active_car = Find(session.ambient, session.model);
+    const bool takeover = !session.foot && active_car;
+    Number(L, "personal_class", PersonalClass());
+    Number(L, "vehicle_class", takeover ? TrafficClass(*active_car) : PersonalClass());
+    Flag(L, "bike", takeover ? active_car->bounds.bike : session.personal.bike);
+    Flag(L, "profiled", profile != nullptr);
+    float speed = Telemetry().speed_kmh.load();
     if (!session.foot) {
+        const auto sim = Read32(session.car + 8);
+        const auto& m = session.car_frame;
+        Number(L, "vehicle_pitch", std::asin(std::clamp(-m[7], -1.f, 1.f)));
+        Number(L, "vehicle_roll", std::atan2(-m[1], m[4]));
+        const auto ics = Read32(Read32(sim + 0x68) + 0x10);
+        const auto velocity = LinearVelocity(ics);
+        if (velocity.Length() < 200) {
+            const float forward_speed = velocity.Dot(Forward(session.yaw,0));
+            Number(L,"forward_speed",forward_speed);
+            if (profile) speed = std::abs(forward_speed)*3.6f;
+        }
         bool airborne;
-        if (vehicle::ReadAirborne(Read32(session.car + 8), airborne)) Flag(L, "airborne", airborne);
+        if (vehicle::ReadAirborne(sim, airborne)) {
+            Flag(L, "airborne", airborne);
+            if (Read32(sim+0x18)==2 && (takeover ? active_car->bounds.bike : session.personal.bike)) {
+                const auto wheels = Read32(sim+0x1c);
+                const int contacts = safe_mem::Read8(Read32(wheels)+0x165) + safe_mem::Read8(Read32(wheels+4)+0x165);
+                Flag(L, "wheelie", contacts==1 && m[7]<-.06f);
+                Flag(L, "stoppie", contacts==1 && m[7]>.06f);
+            }
+        }
         const auto audio = Read32(session.car + 0x10);
         const float rev = audio ? ReadF32(audio + 0x18) : 0;
-        if (audio && rev >= 0 && rev <= 1) Number(L, "engine_rev", rev);
+        if (!profile && audio && rev >= 0 && rev <= 1) Number(L, "engine_rev", rev);
     }
+    Number(L, "speed", speed);
     Flag(L, "started", started);
     Flag(L, "on_foot", session.foot);
     Flag(L, "traffic", !session.foot && session.ambient);
-    if (const auto* car = Find(session.ambient, session.model)) {
-        lua_pushinteger(L, car->id);
+    if (active_car) {
+        lua_pushinteger(L, active_car->id);
         lua_setfield(L, -2, "traffic_id");
     }
-    Number(L, "vehicle_class", session.vehicle_class);
     Flag(L, "gas", controls.gas);
     Flag(L, "brake", controls.brake);
     Flag(L, "handbrake", controls.handbrake);
@@ -871,7 +947,10 @@ int Nearby(lua_State* L, bool peds) {
             }
         } else {
             Number(L,"acceleration",t.acceleration);
-            Number(L,"vehicle_class",Read32(t.type+0x294));
+            Number(L,"vehicle_class",TrafficClass(t));
+            Number(L,"native_class",Read32(t.type+0x294));
+            Flag(L,"bike",t.bounds.bike);
+            Flag(L,"profiled",t.profile.has_value());
             // The native update checks this threshold before consulting +B2.
             Flag(L,"stopped",std::abs(t.speed) < .1f);
             Flag(L,"slowing",t.acceleration < 0);
@@ -897,16 +976,84 @@ int Nearby(lua_State* L, bool peds) {
 int Cars(lua_State* L) { return Nearby(L,false); }
 int People(lua_State* L) { return Nearby(L,true); }
 
+int VehicleProfile(lua_State* L) {
+    if (!Available(L)) return 0;
+    lua_Integer id;
+    if (lua_isinteger(L,1)) id = lua_tointeger(L,1);
+    else {
+        if (session.foot || lua_type(L,1)!=LUA_TSTRING) return 0;
+        size_t n;
+        const auto* key = lua_tolstring(L,1,&n);
+        if (std::string_view(key,n)!="active") return 0;
+        id = session.ambient_id;
+    }
+    const auto* found = id ? Actor(id,traffic) : nullptr;
+    if (id && !found) return 0;
+    auto* t = found ? &traffic[found-traffic.data()] : nullptr;
+    auto& profile = t ? t->profile : session.personal_profile;
+    auto& bounds = t ? t->bounds : session.personal;
+    if (lua_gettop(L) == 1) {
+        if (!profile) return 0;
+        const auto& p = *profile;
+        lua_createtable(L,0,12);
+        Number(L,"vehicle_class",p.type);
+        Number(L,"half_width",bounds.width); Number(L,"half_length",bounds.length);
+        Number(L,"top",p.top); Number(L,"accel",p.accel); Number(L,"brake",p.brake);
+        Number(L,"drag",p.drag); Number(L,"grip",p.grip); Number(L,"loss",p.loss);
+        Number(L,"wheelbase",p.wheelbase); Number(L,"steering",p.steering);
+        if (p.traffic_speed) Number(L,"traffic_speed",p.traffic_speed);
+        return 1;
+    }
+    if (lua_gettop(L) != 2) return 0;
+    std::optional<DriveProfile> next;
+    Bounds shape = t ? Bounds{} : PersonalBounds(session.vehicle_class);
+    if (!lua_isnil(L,2)) {
+        if (!lua_istable(L,2)) return 0;
+        auto value = [L](const char* key, float fallback = NAN) {
+            lua_pushstring(L,key);
+            const int type = lua_rawget(L,2);
+            const float result = type == LUA_TNUMBER ? float(lua_tonumber(L,-1)) : type == LUA_TNIL ? fallback : NAN;
+            lua_pop(L,1);
+            return result;
+        };
+        const float type = value("vehicle_class");
+        if (!(type >= 0 && type <= 10 && std::floor(type)==type) || type==7 || type==8) return 0;
+        shape = PersonalBounds(int(type));
+        shape.width = value("half_width",shape.width);
+        shape.length = value("half_length",shape.length);
+        DriveProfile p{int(type), value("top"), value("accel"), value("brake"), value("drag"), value("grip"),
+                       value("loss"), value("wheelbase",shape.length*1.2f), value("steering",35), value("traffic_speed",0)};
+        if (!(shape.width >= .4f && shape.width <= 2 && shape.length >= .75f && shape.length <= 5 &&
+              p.top >= 18 && p.top <= 504 && p.accel >= .1f && p.accel <= 60 && p.brake >= .1f && p.brake <= 40 &&
+              p.drag >= 0 && p.drag <= .02f && p.grip >= .05f && p.grip <= 3 && p.loss >= .05f && p.loss <= 1 &&
+              p.steering >= 5 && p.steering <= 65 && p.wheelbase >= .75f && p.wheelbase <= 2*shape.length &&
+              p.traffic_speed >= 0 && p.traffic_speed <= p.top && (t || !p.traffic_speed))) return 0;
+        next = p;
+    }
+    const bool driving = !session.foot && (t ? session.ambient == t->address : !session.ambient);
+    if (driving && profile != next) {
+        session.driving_profile = session.tracking_speed = false;
+    }
+    profile = next;
+    bounds = shape;
+    if (driving) PublishDriveKind(DrivingProfile());
+    lua_pushboolean(L,true);
+    return 1;
+}
+
 int VehicleBounds(lua_State* L) {
     if (!Available(L)) return 0;
     const auto id = luaL_checkinteger(L,1);
     const float width = luaL_checknumber(L,2), length = luaL_checknumber(L,3);
     if (!(width >= .4f && width <= 2 && length >= .75f && length <= 5)) return 0;
     const Bounds b{width,length,bool(lua_toboolean(L,4))};
-    if (!id) session.personal = b;
+    if (!id) {
+        if (session.personal_profile && (b.bike != session.personal.bike || session.personal_profile->wheelbase>2*length)) return 0;
+        session.personal = b;
+    }
     else {
         auto it = std::find_if(traffic.begin(),traffic.end(),[&](const Traffic& t){return t.id == id;});
-        if (it == traffic.end()) return 0;
+        if (it == traffic.end() || (it->profile && (b.bike != it->bounds.bike || it->profile->wheelbase>2*length))) return 0;
         it->bounds = b;
     }
     lua_pushboolean(L,true);
@@ -940,7 +1087,7 @@ void FilterVehicle(Traffic& t, Matrix34& m, float seconds) {
 }
 
 int Rider(lua_State* L) {
-    if (!Available(L) || !PersonalBounds(session.vehicle_class).bike) return 0;
+    if (!Available(L) || !session.personal.bike) return 0;
     auto frame = session.parked_car ? session.personal_frame : session.car_frame;
     Vec pos = Position(frame);
     const auto sim = Read32(session.car+8);
@@ -949,7 +1096,7 @@ int Rider(lua_State* L) {
     if (!(clearance >= 0 && clearance <= 2)) clearance = 0;
     for (int i=0; i<3; ++i) frame[9+i] -= clearance*frame[3+i];
     if (session.parked_car && Ground(pos,.8f,2.5f,collider_inst.load())) frame[10] = pos.y;
-    media::RiderAnchor(session.dir.c_str(),frame.data(),session.car);
+    media::RiderAnchor(session.dir.c_str(),frame.data(),session.car,session.parked_car ? -1.f : clearance);
     lua_pushboolean(L,true);
     return 1;
 }
@@ -1237,7 +1384,17 @@ int Move(lua_State* L) {
     session.heading = scalar("heading", yaw, -6.283186f, 6.283186f);
     session.zoom = scalar("zoom", 1, 1, 12);
     UpdateJump(option("jump"), scalar("jump_speed", 4.8f, 1, 9), scalar("gravity", 12, 6, 30));
-    const auto step = (Forward(yaw, 0) * speed + Right(yaw) * strafe) * dt;
+    auto step = (Forward(yaw, 0) * speed + Right(yaw) * strafe) * dt;
+    // Integrate slide distance on the same clock as the dismount. On the exit
+    // tick the rider is still at the seat; each subsequent step is swept below.
+    if (session.exit_time > 0 && option("carry") && !transitioned) {
+        const float elapsed = std::min(AnimationDt(),session.exit_time);
+        constexpr float friction = 2.1f;
+        const float decay = std::exp(-friction*elapsed);
+        step = step + session.exit_velocity*((1-decay)/friction);
+        session.exit_velocity = session.exit_velocity*decay;
+        session.exit_time -= elapsed;
+    } else if (!transitioned) session.exit_time = 0;
     const auto before = session.feet;
     const float length = step.Length();
     session.log_delay -= dt;
@@ -1249,6 +1406,7 @@ int Move(lua_State* L) {
             Vec normal{};
             const char* reason = WalkStep(delta, normal);
             if (!reason) continue;
+            session.exit_time = 0;
             blocked = reason;
             normal.y = 0;
             const float n2 = normal.Dot(normal);
@@ -1434,15 +1592,20 @@ int Enter(lua_State* L) {
     const char* kind = Kind(e);
     session.target = {};
     session.ambient = e.address;
+    session.ambient_id = e.id;
+    session.exit_time = 0;
     session.model = e.type;
     session.car_frame = a.frame;
     for (auto& s : session.stops) if (s.address == e.address) s = {};
     session.foot = false;
     session.tracking_speed = false;
+    session.driving_profile = false;
+    session.yaw = std::atan2(-a.frame[6],a.frame[8]);
     session.crouch = session.look_back = false;
     session.camera_log = 0;
     camera_passes = 0;
     session.parked_car = e.address != 0;
+    PublishDriveKind(DrivingProfile());
     transitioned = true;
     cheats::PlaceModVehicle(*tl_guest_ctx, tl_guest_base, session.car, session.instance,
                             session.car_frame.data(), e.address != 0);
@@ -1453,31 +1616,56 @@ int Enter(lua_State* L) {
 int Exit(lua_State* L) {
     if (!Available(L) || session.foot || transitioned || tried_exit) return 0;
     tried_exit = true;
-    const auto& m = session.car_frame;
+    const auto m = session.car_frame;
     Vec dest;
     const auto sim = session.car ? Read32(session.car + 8) : 0;
     bool wheel_ground = false, airborne = true;
     if (CanAccess(sim, 0x184) && vehicle::ReadAirborne(sim, airborne) && !airborne && m[4] >= .72f)
         wheel_ground = true;
     const auto collider = sim ? Read32(sim + 0x68) : 0;
-    const float fallback_y = collider ? Position(m).y - cheats::ReadVehInstRestClearance(sim, collider)
-                                      : Position(m).y;
+    float clearance = collider ? cheats::ReadVehInstRestClearance(sim, collider) : 0;
+    if (!(clearance >= 0 && clearance <= 2)) clearance = 0;
+    const float fallback_y = m[10]-clearance;
     auto* vehicle = Find(session.ambient,session.model);
     const Bounds b = vehicle ? vehicle->bounds : session.personal;
-    if (!BesideVehicle(m, session.ambient, dest, wheel_ground, fallback_y,b)) return 0;
+    bool bail = false;
+    if (lua_istable(L,1)) {
+        lua_pushliteral(L,"bail");
+        lua_rawget(L,1);
+        bail = lua_isboolean(L,-1) && lua_toboolean(L,-1);
+        lua_pop(L,1);
+    }
+    if (!BesideVehicle(m, session.ambient, dest, wheel_ground, fallback_y,b,bail)) return 0;
+    auto parked = m;
+    session.exit_time = 0;
+    if (bail) {
+        auto v = LinearVelocity(Read32(collider+0x10));
+        v.y = 0;
+        const float speed = v.Length();
+        if (speed > 0 && speed < 200) {
+            session.exit_velocity = v*std::min(1.f,70.f/speed);
+            session.exit_time = .75f;
+        }
+        // An abandoned motorcycle must not remain suspended on one wheel.
+        auto road = Position(m);
+        if (b.bike && Ground(road,.8f,6.f,collider_inst.load()))
+            parked = Scale3{}.World(std::atan2(m[6],m[8]),road.x,road.y+clearance,road.z);
+    }
     session.feet = dest;
     session.yaw = std::atan2(-m[6], m[8]);
     session.pitch = -.12f;
     session.foot = true;
+    session.driving_profile = false;
+    PublishDriveKind(nullptr);
     session.wheel_ground = false;
     session.parked_car = true;
     transitioned = true;
     if (auto* t = Find(session.ambient, session.model)) {
-        t->matrix = m;
+        t->matrix = parked;
         t->speed = 0;
-        cheats::SyncModTraffic(*tl_guest_ctx, tl_guest_base, t->address, m.data(), 0, dt);
+        cheats::SyncModTraffic(*tl_guest_ctx, tl_guest_base, t->address, parked.data(), 0, dt);
     } else {
-        session.personal_frame = m;
+        session.personal_frame = parked;
     }
     lua_pushboolean(L, true);
     lua_createtable(L,0,6);
@@ -1485,13 +1673,18 @@ int Exit(lua_State* L) {
     Number(L,"side",(dest-Position(m)).Dot(Right(session.yaw)));
     Number(L,"forward",(dest-Position(m)).Dot(Forward(session.yaw,0)));
     Number(L,"yaw",session.yaw);
+    Flag(L,"carry",session.exit_time > 0);
+    Number(L,"vehicle_x",m[9]-m[3]*clearance); Number(L,"vehicle_y",m[10]-m[4]*clearance);
+    Number(L,"vehicle_z",m[11]-m[5]*clearance);
+    Number(L,"vehicle_pitch",std::asin(std::clamp(-m[7],-1.f,1.f)));
+    Number(L,"vehicle_roll",std::atan2(-m[1],m[4]));
     return 2;
 }
 
 // Correct the grounded longitudinal response without replacing the wheel solver,
 // vertical momentum, or an impact impulse delivered since the last tick.
 int Handling(lua_State* L) {
-    if (!Available(L) || session.foot || transitioned || adjusted) return 0;
+    if (!Available(L) || session.foot || transitioned || adjusted || DrivingProfile()) return 0;
     const float top = luaL_checknumber(L, 1) / 3.6f;
     const float acceleration = luaL_checknumber(L, 2), brake = luaL_checknumber(L, 3);
     const float drag = luaL_checknumber(L, 4), grip = luaL_checknumber(L, 5);
@@ -1544,6 +1737,70 @@ int Handling(lua_State* L) {
     session.previous_speed = speed + change;
     lua_pushboolean(L, true);
     return 1;
+}
+
+// Apply the selected car's longitudinal response once per Cruise tick. Native
+// suspension, road contact and collision impulses still come from the live body.
+void Drive(const DriveProfile& p) {
+    const auto sim = Read32(session.car+8);
+    const auto ics = Read32(Read32(sim+0x68)+0x10);
+    bool airborne;
+    if (!CanAccess(ics,0x8c) || !vehicle::ReadAirborne(sim,airborne) || airborne || session.car_frame[4] < .65f) {
+        session.driving_profile = false;
+        return;
+    }
+    const float mass = ReadF32(ics+4);
+    const auto v = LinearVelocity(ics);
+    if (!(mass > 1 && mass < 100000 && v.Length() < 200 && std::abs(controls.steer) <= 1.01f)) {
+        session.driving_profile = false;
+        return;
+    }
+    const auto forward = Forward(session.yaw,0), right = Right(session.yaw);
+    const float measured = v.Dot(forward), slip = v.Dot(right);
+    float speed = session.driving_profile ? session.drive_speed : measured;
+    // A sudden loss of speed, e.g. striking a wall, must not be undone on the next frame.
+    if (std::abs(measured-speed) > 35*dt+.4f || std::abs(measured)+12*dt < std::abs(speed)) speed = measured;
+    const float top = p.top/3.6f, reverse = std::min(top*.28f,12.f);
+    const float grip = p.grip*(controls.handbrake || std::abs(slip)>2 ? p.loss : 1.f);
+    const float traction = 9.81f*grip;
+    const float gas = controls.throttle > 0 ? controls.throttle : float(controls.gas);
+    const float brake = controls.brake_pressure > 0 ? controls.brake_pressure : float(controls.brake);
+    const float pedal = (gas > 0) - (brake > 0);
+    const bool braking = speed*pedal < 0 || controls.handbrake || (gas && brake);
+    const float resistance = p.drag*speed*speed+.22f;
+    if (braking || !pedal) {
+        const float force = controls.handbrake ? 1.f : std::max(gas,brake);
+        const float decel = braking ? std::min(p.brake*force,1.5f*traction) : 0;
+        speed -= std::copysign(std::min(std::abs(speed),(decel+resistance)*dt),speed);
+    } else {
+        const float thrust = std::min(traction,p.accel*(pedal>0 ? gas : brake*.5f));
+        const float delta = (thrust-resistance)*dt;
+        speed = pedal*std::max(0.f,std::abs(speed)+delta);
+    }
+    speed = std::clamp(speed,-reverse,top);
+    const float lateral = slip-std::clamp(slip*(1-std::exp(-grip*8*dt)),-traction*dt,traction*dt);
+    const Vec next = forward*speed + right*lateral;
+    auto write = [](uint32_t addr, float value) { std::memcpy(kernel::HostPtr(addr),&value,sizeof(value)); };
+    write(ics+0x44,next.x); write(ics+0x4c,next.z);
+    write(ics+0x2c,mass*next.x); write(ics+0x34,mass*next.z);
+    write(sim+0xb0,speed);
+    session.drive_speed = speed;
+    session.driving_profile = true;
+
+    const float steer = std::clamp(controls.steer,-1.f,1.f)*p.steering*(3.14159265f/180);
+    const float rate = -speed*std::tan(steer)/p.wheelbase;
+    const float max_rate = std::min(1.8f,traction/std::max(1.f,std::abs(speed)));
+    drive_turn = {ics, std::clamp(rate,-max_rate,max_rate), !PersonalBounds(p.type).bike && Read32(sim+0x18)==2};
+}
+
+void LimitTrafficSpeed(const Traffic& car) {
+    if (!car.profile || !car.profile->traffic_speed || car.crashing || car.address==session.ambient ||
+        car.speed <= car.profile->traffic_speed/3.6f || Read32(car.address+0x138)!=car.type ||
+        safe_mem::Read16(car.address+0x2c)!=car.slot || Read32(car.address+0x13c)) return;
+    const float current = ReadF32(car.address+0xe0);
+    if (current != car.speed) return;
+    const float limited = std::max(car.profile->traffic_speed/3.6f,current-car.profile->brake*dt);
+    std::memcpy(kernel::HostPtr(car.address+0xe0), &limited, sizeof(limited));
 }
 
 // Intersect a ray with a traffic car's oriented body, in the car's local axes.
@@ -1731,7 +1988,7 @@ void Register(lua_State* L, const std::string& folder, const std::string& dir) {
     static const luaL_Reg bindings[] = {
         {"cruise",State}, {"move",Move}, {"entry_target",EntryTarget}, {"enter",Enter}, {"exit",Exit},
         {"world_to_screen",WorldToScreen}, {"personal_rider",Rider},
-        {"entry_preview",Preview}, {"vehicle_bounds",VehicleBounds},
+        {"entry_preview",Preview}, {"vehicle_bounds",VehicleBounds}, {"vehicle_profile",VehicleProfile},
         {"hold_pedestrian",HoldPedestrian}, {"pedestrian_task",PedTask}, {"pedestrian_state",PedState},
         {"pedestrian_blocked",PedBlocked}, {"pedestrian_path",PedPath}, {"pedestrian_move",PedMove}, {"pedestrian_event",PedEvent},
         {"pedestrian_look_at",PedLook}, {"spawn_pedestrian",SpawnPed}, {"remove_pedestrian",RemovePed},
@@ -1751,6 +2008,7 @@ void Register(lua_State* L, const std::string& folder, const std::string& dir) {
 float CameraZoom() { return camera_zoom.load(std::memory_order_relaxed); }
 
 void BeginTick() {
+    drive_turn = {};
     session.steps = session.events = session.inspections = session.spawned = 0;
     session.previewed = session.view_valid = false;
     session.scanned_peds = session.own_engine = false;
@@ -1798,6 +2056,7 @@ void EndTick() {
     for (size_t i = 0; i < traffic_engines.size(); ++i)
         traffic_engines[i] = claimed ? session.engine_cars[i] : 0;
     if (!claimed) {
+        driving_kind = -1;
         if (paused && session.car) media::KeepPausedFrame(session.dir);
         if (!paused && session.car) Release();
         return;
@@ -1811,17 +2070,23 @@ void EndTick() {
     held_count = count;
     const auto p = s.feet;
     if (s.foot) {
+        if (!moved && !transitioned) s.exit_time = 0;
         UpdateCamera();
         cheats::PlaceModVehicle(*tl_guest_ctx, tl_guest_base, s.car, s.instance, s.personal_frame.data(), false);
     }
     if (!adjusted) s.tracking_speed = false;
+    const auto* profile = DrivingProfile();
+    PublishDriveKind(profile);
+    if (profile && !transitioned) Drive(*profile);
+    else s.driving_profile = false;
+    for (const auto& car : traffic) LimitTrafficSpeed(car);
     if (s.ambient) {
         if (!s.foot) {
-            const float speed = Telemetry().speed_kmh.load() / 3.6f;
+            const float speed = s.driving_profile ? s.drive_speed : Telemetry().speed_kmh.load() / 3.6f;
             cheats::SyncModTraffic(*tl_guest_ctx, tl_guest_base, s.ambient, s.car_frame.data(),
                                     std::isfinite(speed) ? speed : 0, dt);
         } else if (auto* t = Find(s.ambient, s.model); !t || (Position(t->matrix) - p).Length() > 55) {
-            s.ambient = 0;
+            s.ambient = s.ambient_id = 0;
         }
     }
     for (size_t i = 0; i < stopped.size(); ++i) stopped[i] = s.stops[i].address;
@@ -1868,6 +2133,36 @@ bool ReplacingEngine(uint32_t sound) {
     return audio && sound && (Read32(audio+0x50)==sound || Read32(audio+0x54)==sound || Read32(audio+0x58)==sound);
 }
 bool OnFoot() { return foot.load(); }
+bool DrivingBike(bool native_bike) {
+    const auto kind = driving_kind.load(std::memory_order_relaxed);
+    return kind < 0 ? native_bike : kind == 1;
+}
+bool DrivingProfiledCar() { return driving_kind.load(std::memory_order_relaxed)==0; }
+bool HasDriveRotation(uint32_t ics) { return ics && ics == drive_turn.ics; }
+
+bool AdjustDriveRotation(uint32_t ics, float seconds, float delta[3]) {
+    if (!HasDriveRotation(ics) || !(seconds>0 && seconds<=.25f) ||
+        Opt().online_mode || cheats::IsOnlineCruiseActive() || online::IsInOnlineRaceSession() ||
+        cheats::IsNativeReplayPlaybackActive()) return false;
+    // Substitute only the integrated angular velocity. The alternate integrator
+    // can also add a separate collision correction to this vector.
+    const float yaw = ReadF32(ics+0x54);
+    if (!(std::abs(yaw)<4)) return false;
+    delta[1] += (drive_turn.yaw_rate-yaw)*seconds;
+    if (drive_turn.stabilize) {
+        const float ax = ReadF32(ics+0x50), az = ReadF32(ics+0x58);
+        const float bx = ReadF32(ics+0x74), bz = ReadF32(ics+0x7c);
+        const float right_y = ReadF32(ics+0x60);
+        if (std::abs(ax)<5 && std::abs(az)<5 && std::abs(bx)<=1 && std::abs(bz)<=1 && std::abs(right_y)<=1) {
+            // Cancel motorcycle banking around the longitudinal axis. Keep
+            // suspension pitch so the replacement still follows road grades.
+            const float roll = (ax*bx+az*bz)*seconds + right_y*(1-std::exp(-10*seconds));
+            delta[0] -= bx*roll;
+            delta[2] -= bz*roll;
+        }
+    }
+    return true;
+}
 bool PausedView() {
     if (!OnFoot() || g_focus_paused || Opt().online_mode || cheats::IsNativeReplayPlaybackActive()) return false;
     const auto& t = Telemetry();

@@ -33,7 +33,7 @@ static size_t triangles;
 static float first_actor_x;
 static size_t actor_draws;
 static bool saw_blended_actor, saw_sprite_batch;
-static bool saw_screen, saw_attachment, check_occupant_order;
+static bool saw_screen, saw_attachment, check_occupant_order, saw_live_rider;
 struct CarBatch {
     float x, world_x, roll, steer;
     std::array<float, 3> diffuse;
@@ -63,6 +63,8 @@ bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint
         } else {
             assert(s.transforms[2] == State().transforms[2] && s.transforms[3] == State().transforms[3]);
             if (bytes == 3 * 24 && world[12] == 12 && world[14] == 11) saw_attachment = true;
+            if (bytes == 3 * 24 && world[12] == 14 && world[14] == 13 &&
+                std::abs(world[13]-2)<.001f && std::abs(world[1]+std::sin(.2f))<.001f) saw_live_rider = true;
             if (check_occupant_order && bytes == 3 * 24 && world[12] == 10 && world[14] == 7) {
                 assert(saw_attachment);
                 check_occupant_order = false;
@@ -387,7 +389,7 @@ static void check_lua() {
     std::ofstream(mods / "alpha/music/02_track_two.flac") << "fake";
     std::ofstream(mods / "alpha/music/ignore_me.txt") << "note";
     std::ofstream(mods / "alpha/main.lua") << R"lua(
-        assert(mc3.version == '0.1.32' and mc3.car.get_scale().x == 1)
+        assert(mc3.version == '0.1.33' and mc3.car.get_scale().x == 1)
         assert(mc3.mod.load_saves() == nil)
         assert(mc3.mod.save_saves('{"shuffle":true}'))
         assert(mc3.mod.load_saves() == '{"shuffle":true}')
@@ -1629,6 +1631,178 @@ static void check_train_audio() {
     std::puts("Tokyo train distance, horn rearm and listener checks passed");
 }
 
+static void check_drive_profiles(const fs::path& model) {
+    setup_cruise();
+    auto put = [](uint32_t address, float f) { std::memcpy(memory+address,&f,sizeof(f)); };
+    auto get = [](uint32_t address) { return game::safe_mem::ReadF32(address); };
+    memory[0x53f80c] = 1;
+    kernel::W32(0x557eb0,0x37000);
+    kernel::W16(0x557eb4,1);
+    kernel::W32(0x37008,6);
+    kernel::W32(0x15018,2);
+    kernel::W32(0x1501c,0x35000);
+    kernel::W32(0x35000,0x35100);
+    kernel::W32(0x35004,0x35400);
+    memory[0x35265] = memory[0x35565] = 1;
+    put(0x17004,250);
+    put(0x1707c,1);
+    put(0x17060,.2f);
+    put(0x30058,11);
+    put(0x300e0,12);
+    const auto dir = root/"mods/drive";
+    fs::create_directories(dir);
+    fs::copy_file(model,dir/"rider.m3a");
+    std::ofstream(dir/"main.lua") << R"lua(
+        local p = mc3.player
+        local rider = assert(mc3.actor.load('rider.m3a'))
+        local id, stage = nil, 0
+        local sedan = {vehicle_class=1,top=108,accel=4,brake=9,drag=.001,grip=.85,loss=.75,
+                       wheelbase=3.2,steering=30,half_width=1.2,half_length=2.7,traffic_speed=36}
+        assert(not p.vehicle_profile(0,sedan))
+        mc3.on('tick',function()
+            local s = p.cruise()
+            if not s then return end
+            local t = assert(p.traffic()[1])
+            assert(s.personal_class==6 and not p.vehicle_profile(0))
+            if s.started then
+                assert(s.bike and not s.profiled and not t.profiled and not p.vehicle_profile('active',sedan))
+                id = t.id
+                assert(p.vehicle_profile(id,sedan) and p.vehicle_profile(id).top==108)
+                assert(not p.vehicle_profile(id+1,sedan) and not p.vehicle_profile(0,sedan))
+                local bad=p.vehicle_profile(id)
+                bad.grip=0/0
+                assert(not p.vehicle_profile(id,bad) and not p.vehicle_bounds(id,.6,1,true))
+                assert(p.vehicle_profile(id).grip>.8)
+                stage = 1
+            elseif stage==1 then
+                assert(t.id==id and t.profiled and t.native_class==0 and t.vehicle_class==1 and not t.bike)
+                if s.camera then
+                    assert(p.enter(false)=='traffic')
+                    assert(p.vehicle_profile('active').top==108)
+                    stage = 2
+                else assert(p.move(10,0,0)) end
+            elseif stage==2 then
+                assert(s.traffic and s.traffic_id==id and s.profiled and s.vehicle_class==1 and not s.bike)
+                assert(not mc3.car.is_bike() and not p.handling(100,1,1,0,1,1))
+                assert(not s.wheelie and not s.stoppie and not s.engine_rev)
+                if s.flash then
+                    assert(s.speed<=108.01 and s.forward_speed>0)
+                    local edit=p.vehicle_profile('active')
+                    edit.top=72
+                    assert(p.vehicle_profile('active',edit) and p.vehicle_profile(id).top==72)
+                elseif s.camera then
+                    assert(p.exit())
+                    assert(not p.vehicle_profile('active') and p.vehicle_profile(id).vehicle_class==1)
+                    stage=3
+                end
+            elseif stage==3 then
+                assert(s.on_foot and s.bike and s.vehicle_class==6 and t.parked)
+                assert(p.vehicle_profile(id,nil) and not p.vehicle_profile(id))
+                assert(p.enter(true)=='personal')
+                stage=4
+            elseif stage==4 then
+                assert(not s.traffic and s.bike and not s.profiled and s.vehicle_class==6)
+                assert(s.wheelie==s.gas and s.stoppie==s.brake)
+                assert(not mc3.actor.draw(rider,0,0,0,0,0,1,{roll=0/0}))
+                if s.camera then
+                    local ok,a=p.exit({bail=true})
+                    assert(ok and a.carry and a.vehicle_y>3 and a.y==1)
+                    assert(p.move(0,0,0,3.5,0,{carry=true}).distance==0)
+                    stage=5
+                else
+                    assert(p.personal_rider() and mc3.actor.draw(rider,0,0,1,0,0,1,{attach=0,roll=.2}))
+                end
+            elseif stage==5 then
+                local pos=assert(p.move(0,0,0,3.5,0,{carry=true}))
+                assert(pos.distance>3.5 and pos.distance<4.01)
+                stage=6
+            else
+                assert(p.move(0,0,0,3.5,0,{carry=true}).distance==0)
+                assert(p.vehicle_profile(0,{vehicle_class=2,top=180,accel=6,brake=10,drag=0,grip=1,loss=.8}))
+                assert(p.cruise().personal_class==2 and p.vehicle_profile(0,nil) and p.cruise().personal_class==6)
+            end
+        end)
+    )lua";
+    std::vector<ModInfo> mods(1);
+    mods[0].folder = "drive";
+    mods[0].path = dir.string();
+    mods[0].has_script = true;
+    lua::LoadAll(mods);
+    assert(mods[0].script_loaded);
+    X86Context ctx{};
+    ctx.esp = kStack;
+    auto tick = [&](player::Input input={}) {
+        player::Capture(input);
+        OnFrameTick(ctx,memory);
+        const auto log = read_file(dir.parent_path()/"drive.log");
+        if (log.find("[ERROR]") != std::string::npos) std::fprintf(stderr,"%s\n",log.c_str());
+        assert(log.find("[ERROR]")==std::string::npos);
+    };
+    tick();
+    assert(std::abs(get(0x300e0)-11.55f)<.001f);
+    put(0x300e0,0);
+    for (int i=0;i<6;++i) tick();
+    tick({.camera=true});
+    Matrix34 saved;
+    assert(player::ParkedFrame(0x13000,saved.data()) && saved[9]==10 && saved[11]==10);
+    assert(!player::DrivingBike(true) && player::DrivingProfiledCar());
+    put(0x17048,1.5f);
+    tick({.steer=.5f,.gas=true,.throttle=.5f});
+    assert(std::abs(get(0x1704c)+.089f)<.0001f && get(0x17048)==1.5f);
+    assert(std::abs(get(0x17034)+22.25f)<.001f);
+    float delta[3]{0,0,0};
+    assert(!player::AdjustDriveRotation(0x27100,.05f,delta));
+    assert(player::AdjustDriveRotation(0x17000,.05f,delta) && delta[1]<0 && delta[2]<0);
+    put(0x1704c,-60);
+    tick({.gas=true});
+    assert(get(0x1704c)==-30 && get(0x300e0)==30);
+    tick({.gas=true,.flash=true});
+    assert(get(0x1704c)==-20 && get(0x150b0)==20);
+    tick({.brake=true});
+    assert(get(0x1704c)>-19.6f && get(0x1704c)<-19.4f);
+    put(0x1704c,0);
+    tick();
+    assert(get(0x1704c)==0);
+    tick({.camera=true});
+    assert(player::OnFoot() && !player::DrivingProfiledCar() && player::DrivingBike(true));
+    tick();
+    assert(!player::OnFoot() && !player::HasHiddenVehicle() && get(0x1403c)==10);
+    memory[0x35265] = 0;
+    auto pitch = [&](float angle) {
+        put(0x14020,std::cos(angle)); put(0x14024,std::sin(angle));
+        put(0x1402c,-std::sin(angle)); put(0x14030,std::cos(angle));
+    };
+    pitch(.3f);
+    tick({.gas=true});
+    const auto pose = Scale3{}.World(0,14,1.4f,13);
+    std::memcpy(memory+kModel+0x98,pose.data(),sizeof(pose));
+    kernel::W32(kStack+4,0x100);
+    ctx.ecx=kModel;
+    vehicle::DrawCarModel(ctx,memory);
+    ctx.esp=kStack;
+    media::Render();
+    assert(saw_live_rider);
+    memory[0x35265] = 1;
+    memory[0x35565] = 0;
+    pitch(-.3f);
+    tick({.brake=true});
+    pitch(0);
+    memory[0x35265] = 0;
+    put(0x14038,5);
+    put(0x1704c,-40);
+    tick({.camera=true});
+    assert(player::OnFoot() && std::abs(get(0x14038)-1.4f)<.001f);
+    put(0x4b2d4c,.1f);
+    tick();
+    wall=true;
+    tick();
+    wall=false;
+    tick();
+    lua::Shutdown();
+    fs::remove_all(dir);
+    std::puts("Superbike to sedan, speed, steering, parked bike, rider and bailout checks passed");
+}
+
 static void check_traffic() {
     check_train_audio();
     setup_cruise();
@@ -2132,6 +2306,7 @@ static void check_traffic() {
     memory[0x31301] = 4;
     lua::Shutdown();
     assert(memory[0x31301] == 4 && game::safe_mem::ReadF32(0x3215c) == 12);
+    check_drive_profiles(dir/"car.m3a");
     fs::remove_all(dir);
     std::puts("Traffic impacts and Cruise population checks passed");
 }

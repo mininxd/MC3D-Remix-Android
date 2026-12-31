@@ -11,6 +11,7 @@ struct Input {
     float steer = 0, forward = 0;
     bool gas = false, brake = false, handbrake = false, look_back = false;
     bool camera = false, flash = false;
+    float throttle = 0, brake_pressure = 0;
 };
 
 void Register(lua_State* L, const std::string& folder, const std::string& dir);
@@ -22,6 +23,10 @@ bool Active();
 bool ReplacingEngine(uint32_t sound);
 bool ReplacingTrafficEngine(uint32_t ambient);
 bool OnFoot();
+bool DrivingBike(bool native_bike);
+bool DrivingProfiledCar();
+bool HasDriveRotation(uint32_t ics);
+bool AdjustDriveRotation(uint32_t ics, float seconds, float delta[3]);
 bool PausedView();
 bool RadioMuted();
 bool HideVehicle(uint32_t car);

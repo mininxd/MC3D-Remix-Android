@@ -346,8 +346,18 @@ declare namespace mc3 {
     /** No wheels touching ground, when the local simulation is available. */
     airborne?: boolean;
     zoom: number;
-    /** Vehicle class ID, or -1 when unavailable. */
+    /** Driven vehicle's class, or the personal class on foot. */
     vehicle_class: number;
+    personal_class: number;
+    bike: boolean;
+    profiled: boolean;
+    weight_transfer: boolean;
+    /** Signed forward speed in m/s while driving. */
+    forward_speed?: number;
+    vehicle_pitch?: number;
+    vehicle_roll?: number;
+    wheelie?: boolean;
+    stoppie?: boolean;
     dt: number;
     /** Scaled seconds before the simulation step is capped. */
     animation_dt: number;
@@ -399,6 +409,32 @@ declare namespace mc3 {
     side: number;
     forward: number;
     yaw: number;
+    carry: boolean;
+    vehicle_x: number;
+    vehicle_y: number;
+    vehicle_z: number;
+    vehicle_pitch: number;
+    vehicle_roll: number;
+  }
+
+  interface VehicleProfile {
+    vehicle_class: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 9 | 10;
+    /** km/h */
+    top: number;
+    /** m/s² */
+    accel: number;
+    /** m/s² */
+    brake: number;
+    drag: number;
+    grip: number;
+    loss: number;
+    half_width?: number;
+    half_length?: number;
+    wheelbase?: number;
+    /** Degrees of steering lock. */
+    steering?: number;
+    /** NPC cruising speed ceiling in km/h, zero disables it. */
+    traffic_speed?: number;
   }
 
   interface MoveResult extends Vec3 {
@@ -448,6 +484,9 @@ declare namespace mc3 {
   interface TrafficCar extends NearbyActor {
     acceleration: number;
     vehicle_class: number;
+    native_class: number;
+    bike: boolean;
+    profiled: boolean;
     stopped: boolean;
     slowing: boolean;
     ai_stopped: boolean;
@@ -530,6 +569,10 @@ declare namespace mc3 {
     function world_to_screen(x: number, y: number, z: number): {x: number; y: number; depth: number} | undefined;
     /** ID zero is the personal vehicle. Dimensions are half-extents in meters. */
     function vehicle_bounds(id: number, width: number, length: number, bike?: boolean): true | undefined;
+    /** SDK 0.1.33. Get a copy. Zero selects the personal vehicle, "active" the current drive. */
+    function vehicle_profile(id: number | "active"): VehicleProfile | undefined;
+    /** Replace the profile, or explicitly pass undefined to clear it. */
+    function vehicle_profile(id: number | "active", profile: VehicleProfile | undefined): true | undefined;
     function replace_actor(id: number, model: number, frame?: number, yaw?: number, offsetY?: number,
                            alignGround?: boolean, smoothingSeconds?: number, fromFrame?: number, blend?: number):
                            LuaMultiReturn<[boolean | undefined, (Vec3 & {yaw: number}) | undefined]>;
@@ -539,7 +582,7 @@ declare namespace mc3 {
     /** Scale pedestrian and NPC car spawn targets from 0 to 1. Omit both to restore. */
     function set_population(pedestrians?: number, cars?: number): LuaMultiReturn<[boolean | undefined, boolean | undefined]>;
     function move(speed: number, yaw: number, pitch: number, cameraDistance?: number, strafe?: number,
-                  options?: {jump?: boolean; crouch?: boolean; look_back?: boolean;
+                  options?: {jump?: boolean; crouch?: boolean; look_back?: boolean; carry?: boolean;
                             jump_speed?: number; gravity?: number; heading?: number; zoom?: number}): MoveResult | undefined;
     /** Inspect the nearest eligible vehicle once per tick without changing the approach. */
     function entry_preview(): EntryPreview | undefined;
@@ -547,7 +590,7 @@ declare namespace mc3 {
     function entry_target(token?: number, lateral?: number, forward?: number): EntryTarget | undefined;
     /** Enter the targeted vehicle when ready, or use the legacy boolean personal/nearest selector. */
     function enter(token?: number | boolean): "personal" | "traffic" | undefined;
-    function exit(): LuaMultiReturn<[true, ExitLanding] | [undefined, undefined]>;
+    function exit(options?: {bail?: boolean}): LuaMultiReturn<[true, ExitLanding] | [undefined, undefined]>;
     function handling(top: number, accel: number, brake: number, drag: number, grip: number,
                       loss: number): true | undefined;
     /** On-foot ground height. Shares the trace budget. Total vertical span up to 30 m. */
@@ -562,7 +605,7 @@ declare namespace mc3 {
     function load(path: string): number | undefined;
     /** Draw one frame of a textured M3A model. Fractional frames interpolate. */
     function draw(id: number, frame: number, x: number, y: number, z: number, yaw?: number, scale?: number,
-                  options?: {from_frame?: number; blend?: number; pitch?: number; opacity?: number;
+                  options?: {from_frame?: number; blend?: number; pitch?: number; roll?: number; opacity?: number;
                              additive?: boolean; screen?: boolean; attach?: number; tint?: number}): boolean;
     /** Up to 512 groups of x, y, z, width, height, rotation in radians, ARGB multiplier. */
     function sprites(id: number, yaw: number, pitch: number, additive: boolean, values: number[]): boolean;

@@ -145,6 +145,7 @@ bool GetAppearanceOptions(const std::string& owner, const std::string& vehicle_i
 bool ResetAppearance(const std::string& owner, const std::string& vehicle_id);
 int InstalledNos(uint32_t nitro);
 int CurrentVehicleId();
+int CurrentVehicleClass();
 void Clear();
 void FinishLoad();
 bool UsesMesh(uint32_t id);
