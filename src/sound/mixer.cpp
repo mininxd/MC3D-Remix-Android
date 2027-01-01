@@ -608,29 +608,28 @@ void Render(float* out, uint32_t frames) {
     uint32_t active_buffers = 0;
     float rev_peak = 0.0f;
     {
-        std::unique_lock<SoundMutex> lock(g_lock, std::defer_lock);
-        if (lock.try_lock_for(std::chrono::milliseconds(3))) {
-            const int64_t now_ms = NowMs();
-            for (auto& slot : g_voices) {
-                Voice& v = *slot.voice;
-                if (v.paused || v.sync || (!v.stream && !v.playing)) continue;
-                if (v.stream) {
-                    if (v.rebuffering) {
-                        const uint32_t target_pkts = std::min<uint32_t>(v.max_packets, 2u);
-                        if (v.packets.size() >= target_pkts || v.ending || v.max_packets < 2u ||
-                            (v.rebuffer_start_ms != 0 && (now_ms - v.rebuffer_start_ms) >= 90)) {
-                            v.rebuffering = false;
-                            v.rebuffer_start_ms = 0;
-                        } else {
-                            continue;
-                        }
+        // This producer has a buffered output consumer; wait instead of queuing silent blocks.
+        std::lock_guard<SoundMutex> lock(g_lock);
+        const int64_t now_ms = NowMs();
+        for (auto& slot : g_voices) {
+            Voice& v = *slot.voice;
+            if (v.paused || v.sync || (!v.stream && !v.playing)) continue;
+            if (v.stream) {
+                if (v.rebuffering) {
+                    const uint32_t target_pkts = std::min<uint32_t>(v.max_packets, 2u);
+                    if (v.packets.size() >= target_pkts || v.ending || v.max_packets < 2u ||
+                        (v.rebuffer_start_ms != 0 && (now_ms - v.rebuffer_start_ms) >= 90)) {
+                        v.rebuffering = false;
+                        v.rebuffer_start_ms = 0;
+                    } else {
+                        continue;
                     }
-                    if (!v.packets.empty()) ++active_streams;
-                } else {
-                    ++active_buffers;
                 }
-                MixVoice(v, out, send.data(), frames);
+                if (!v.packets.empty()) ++active_streams;
+            } else {
+                ++active_buffers;
             }
+            MixVoice(v, out, send.data(), frames);
         }
     }
     // Run 14-delay-line I3DL2 reverb DSP outside sound::g_lock so game-thread DirectSound calls never stall.

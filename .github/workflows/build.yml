@@ -26,6 +26,9 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Check audio regressions
+        run: python3 tests/run_audio_regressions.py
+
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:

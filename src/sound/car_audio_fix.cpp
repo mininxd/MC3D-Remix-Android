@@ -51,7 +51,9 @@ I3dl2FallbackState EvaluateI3dl2Fallback(const sound::Voice& v,
                                          bool has_xtalk_bins,
                                          bool has_i3dl2_send,
                                          bool reverb_on) {
-    if (!has_i3dl2_send) return {};
+    // Only the generated engine loops need a dry substitute for the missing DSP path.
+    if (!has_i3dl2_send || v.stream || !v.looping || v.is3d ||
+        v.tag != sound::kFormatPcm || v.channels != 1u || v.rate != audio::kRate) return {};
     float max_dir_bin = 0.0f;
     for (uint32_t c = 0; c < v.channels && c < 2u; ++c) {
         for (uint32_t s = c; s < per && s < n; s += step) {

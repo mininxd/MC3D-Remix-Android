@@ -11,9 +11,8 @@ namespace sound_car_fix {
 
 constexpr uint32_t kI3dl2SendBin = 10u;
 
-// Evaluates whether a voice whose directional speaker bins (0..9 excluding LFE) are all muted
-// or near-silent while keeping an active I3DL2 send (bin 10 > -2400 mB) needs a restrained dry
-// stereo fallback so high-class / upgraded car synth layers never drop to total silence.
+// Restores dry output for mono 48 kHz PCM engine loops sent only to the missing DSP path.
+// Other voices keep their requested speaker-bin muting.
 struct I3dl2FallbackState {
     bool enabled = false;
     float scale = 0.0f;
