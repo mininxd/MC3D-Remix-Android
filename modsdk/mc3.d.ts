@@ -124,6 +124,20 @@ declare namespace mc3 {
       state?: "always" | "headlights" | "tail_lights" | "brake_lights" | "manual";
       emission?: number;
     };
+    interface Component {
+      id: string;
+      /** Standalone OBJ, relative to the mod folder. */
+      obj: string;
+      units?: number;
+      axes?: string;
+      x?: number; y?: number; z?: number;
+      /** Local radians; scale is uniform and defaults to 1. */
+      yaw?: number; pitch?: number; roll?: number; scale?: number;
+      state?: "always" | "headlights" | "tail_lights" | "brake_lights" | "manual";
+      enabled?: boolean;
+      emission?: number;
+      color?: AppearanceColor;
+    }
     interface NitroFlame {
       /** Local emitter position in meters relative to the vehicle origin. */
       x: number;
@@ -238,6 +252,10 @@ declare namespace mc3 {
     }
     /** Read-only snapshot for a vehicle registered by this mod (SDK 0.1.32). */
     function get_garage_status(vehicleId: string | number): GarageStatus | undefined;
+    /** Add or replace one component on this mod's registered vehicle. */
+    function set_component(vehicleId: string | number, component: Component): LuaMultiReturn<[boolean, string | undefined]>;
+    /** Remove an added component; an overridden registration detail is restored. */
+    function remove_component(vehicleId: string | number, componentId: string): boolean;
     /** Toggle a detail whose registered state is manual. */
     function set_detail(vehicleId: string | number, detailId: string, enabled: boolean): boolean;
     /** Move a registered detail attachment relative to its vehicle origin, in meters. */
@@ -606,7 +624,8 @@ declare namespace mc3 {
     /** Draw one frame of a textured M3A model. Fractional frames interpolate. */
     function draw(id: number, frame: number, x: number, y: number, z: number, yaw?: number, scale?: number,
                   options?: {from_frame?: number; blend?: number; pitch?: number; roll?: number; opacity?: number;
-                             additive?: boolean; screen?: boolean; attach?: number; tint?: number}): boolean;
+                             additive?: boolean; screen?: boolean; attach?: number; tint?: number;
+                             pitch_follow?: number; roll_follow?: number}): boolean;
     /** Up to 512 groups of x, y, z, width, height, rotation in radians, ARGB multiplier. */
     function sprites(id: number, yaw: number, pitch: number, additive: boolean, values: number[]): boolean;
   }

@@ -689,6 +689,56 @@ bool ParseAppearanceColor(lua_State* L, int idx, std::array<float, 3>& color, st
     return true;
 }
 
+int LuaCarSetComponent(lua_State* L) {
+    auto* ctx = GetUpvalueContext(L, 1);
+    const char* vehicle = luaL_checkstring(L, 1);
+    luaL_checktype(L, 2, LUA_TTABLE);
+    cars::VehicleComponent component;
+    std::string error;
+    auto field = [&](const char* name) { lua_pushstring(L, name); return lua_rawget(L, 2); };
+    auto text = [&](const char* name, const char* fallback) {
+        const int type = field(name);
+        size_t size = 0;
+        const char* value = type == LUA_TSTRING ? lua_tolstring(L, -1, &size) : nullptr;
+        std::string result = value ? std::string(value, size) : fallback;
+        if (type != LUA_TNIL && type != LUA_TSTRING) error = std::string(name) + " must be a string";
+        lua_pop(L, 1);
+        return result;
+    };
+    auto number = [&](const char* name, float fallback) {
+        const int type = field(name);
+        const float value = type == LUA_TNIL ? fallback : type == LUA_TNUMBER ? lua_tonumber(L, -1) : NAN;
+        lua_pop(L, 1);
+        return value;
+    };
+    component.id = text("id", ""); component.obj = text("obj", "");
+    component.axes = text("axes", "x y z"); component.state = text("state", "always");
+    component.units = number("units", 1);
+    component.x = number("x", 0); component.y = number("y", 0); component.z = number("z", 0);
+    component.yaw = number("yaw", 0); component.pitch = number("pitch", 0); component.roll = number("roll", 0);
+    component.scale = number("scale", 1); component.emission = number("emission", 0);
+    const int enabled = field("enabled");
+    if (enabled != LUA_TNIL && enabled != LUA_TBOOLEAN) error = "enabled must be boolean";
+    component.enabled = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+    if (field("color") != LUA_TNIL) component.has_color = ParseAppearanceColor(L, -1, component.color, error, "component color");
+    lua_pop(L, 1);
+    if (!IsSafeRelativePath(component.obj)) error = "component obj must be a relative path";
+    const bool ok = ctx && error.empty() && cars::SetComponent(ctx->folder, vehicle, std::move(component), error);
+    lua_pushboolean(L, ok);
+    if (ok) lua_pushnil(L);
+    else lua_pushlstring(L, error.data(), error.size());
+    return 2;
+}
+
+int LuaCarRemoveComponent(lua_State* L) {
+    auto* ctx = GetUpvalueContext(L, 1);
+    const char* vehicle = luaL_checkstring(L, 1);
+    const char* id = luaL_checkstring(L, 2);
+    lua_pushboolean(L, ctx && cars::RemoveComponent(ctx->folder, vehicle, id));
+    return 1;
+}
+
 bool ParseAppearanceDefinition(lua_State* L, int idx, cars::VehicleDef& def, std::string& error) {
     idx = lua_absindex(L, idx);
     if (lua_isnil(L, idx)) return true;
@@ -1455,6 +1505,8 @@ void PushSandboxedEnv(lua_State* L, ModContext* ctx) {
     RegisterCarFunctions(L);
     lua_pushcfunction(L, LuaCurrentVehicleId); lua_setfield(L, -2, "current_vehicle_id");
     PushCtxFn(L, LuaCarGetGarageStatus, ctx); lua_setfield(L, -2, "get_garage_status");
+    PushCtxFn(L, LuaCarSetComponent, ctx); lua_setfield(L, -2, "set_component");
+    PushCtxFn(L, LuaCarRemoveComponent, ctx); lua_setfield(L, -2, "remove_component");
     PushCtxFn(L, LuaCarSetDetail, ctx); lua_setfield(L, -2, "set_detail");
     PushCtxFn(L, LuaCarSetDetailPosition, ctx); lua_setfield(L, -2, "set_detail_position");
     PushCtxFn(L, LuaCarSetExhaustPosition, ctx); lua_setfield(L, -2, "set_exhaust_position");

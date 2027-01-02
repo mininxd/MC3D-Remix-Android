@@ -372,6 +372,21 @@ assert(mc3.car.set_exhaust_position("city-bike", 0, 0, 1.2))
 
 Each OBJ attachment group is removed from the body and drawn at its configured local offset. Mesh-based definitions use a `mesh` handle in place of `groups`. Rider and detail meshes follow the rendered vehicle pose and visual scale.
 
+Use `mc3.car.set_component` to add a standalone OBJ to one of your registered cars, including cars with native mesh bodies. It returns `success, error`. Call it during setup. Reusing an id replaces that component; matching a registration detail id overrides that detail until `remove_component` restores it. A failed replacement keeps the previous component. Component materials and optional RGB color are independent from body paint.
+
+```lua
+if mc3.car.set_component then
+    local ok, why = mc3.car.set_component("my_car", {
+        id="left_headlamp", obj="lamps/headlamp.obj",
+        x=-.7, y=.55, z=-2, yaw=0, scale=1,
+        state="headlights", emission=1.2, color={1,.95,.85},
+    })
+    if not ok then mc3.error(why) end
+end
+```
+
+`x/y/z` are local meters within ±10. `yaw/pitch/roll` are radians. `scale` is uniform, greater than 0 through 100. `units` and `axes` use the vehicle OBJ conventions. Components support the same five states as `details`; manual components default to `enabled=false`. Existing `set_detail` and `set_detail_position` also control components. Each car supports 16 total ids across details and components, and 16 distinct OBJ sources until unload. Removed source meshes stay cached until unload for in-flight draws. Components follow the car pose and visual scale. Lamps are visible emissive geometry; they do not project a beam onto the road. Older 0.1.34 builds may lack these functions, so check function availability.
+
 Add `animation` inside `rider` for procedural bike-riding motion:
 
 ```lua
@@ -416,6 +431,8 @@ SDK preview `0.1.6` scales the local player's car and wheels during offline driv
 | `mc3.car.add_nos(count)` | `integer` | Offline driving ticks: returns bottles actually granted, raising live capacity as needed up to 10 total. Leaves saved upgrades alone. |
 | `mc3.car.refill_nos()` | `boolean` | Refills player vehicle Nitrous bottles back to equipped max capacity. |
 | `mc3.car.set_detail(vehicle_id, detail_id, enabled)` | `boolean` | Changes a registered `state = "manual"` attachment for a vehicle owned by the calling mod. |
+| `mc3.car.set_component(vehicle_id, component)` | `boolean, string \| nil` | Adds or replaces an independent OBJ component on this mod's registered car. |
+| `mc3.car.remove_component(vehicle_id, component_id)` | `boolean` | Removes a component and restores an overridden registration detail. |
 | `mc3.car.set_detail_position(vehicle_id, detail_id, x, y, z)` | `boolean` | Moves any registered detail in vehicle-local meters, clamped to ±10 meters per axis. |
 | `mc3.car.set_exhaust_position(vehicle_id, x, y, z)` | `boolean` | Moves the registered detail with id `"exhaust"` in vehicle-local meters. |
 | `mc3.car.set_bloom(vehicle_id, config?)` | `boolean` | Overrides bloom for one registered vehicle without affecting the world. Also configurable as `bloom = { power, threshold, intensity }` or `bloom = false` in `register_vehicle`. Setting `power = 0` disables emission and framebuffer bloom alpha writes for this car (`power` `0..4`, `threshold` `0..1`, `intensity` `0..4`). |
@@ -608,6 +625,8 @@ The one-argument form reads a copy or returns `nil`. Writes replace the complete
 ### Animated actors and sound effects (`mc3.actor`, `mc3.sfx`)
 
 SDK 0.1.33 adds `roll` to `actor.draw` options. Positive radians tilt right around the local forward axis. `pitch` and `roll` are relative to the parent pose for attachments.
+
+Attached actors also accept `pitch_follow` and `roll_follow` from 0 to 1 (default 1). Set `pitch_follow=.55, roll_follow=.9` for a bike rider who balances against the bike's tilt. These options adjust orientation while the seat position follows the full parent transform, including live render poses. Zero keeps that orientation axis level; one inherits all tilt. Non-default values require `attach`. Blend your riding animation from the current `vehicle_pitch` and weight-transfer input, and release it when the bike levels out; the wheelie flag alone should not latch a full stunt pose.
 
 Load files once using paths relative to the mod folder. Each loader returns an integer handle scoped to the calling mod, or `nil` on failure. Reloading clears all handles. Limits below are shared across loaded mods.
 

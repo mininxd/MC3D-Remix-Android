@@ -152,6 +152,7 @@ struct Draw {
     bool screen = false;
     uint32_t tint = 0xffffff;
     float roll = 0;
+    float pitch_follow = 1, roll_follow = 1;
 };
 
 struct Sound {
@@ -255,6 +256,7 @@ int Submit(lua_State* L) {
     const float x = luaL_checknumber(L, 3), y = luaL_checknumber(L, 4), z = luaL_checknumber(L, 5);
     const float yaw = luaL_optnumber(L, 6, 0), scale = luaL_optnumber(L, 7, 1);
     float from = frame, blend = 1, pitch = 0, roll = 0, opacity = 1;
+    float pitch_follow = 1, roll_follow = 1;
     bool transparent = false, additive = false, screen = false;
     lua_Integer attach = 0, tint = 0xffffff;
     if (!lua_isnoneornil(L, 8)) {
@@ -270,6 +272,8 @@ int Submit(lua_State* L) {
         blend = field("blend", 1);
         pitch = field("pitch", 0);
         roll = field("roll", 0);
+        pitch_follow = field("pitch_follow", 1);
+        roll_follow = field("roll_follow", 1);
         lua_pushliteral(L, "screen");
         lua_rawget(L, 8);
         screen = lua_toboolean(L, -1);
@@ -303,12 +307,16 @@ int Submit(lua_State* L) {
         models[id-1]->owner == Owner(L) && frame >= 0 && frame <= models[id-1]->frames - 1 &&
         from >= 0 && from <= models[id-1]->frames - 1 && blend >= 0 && blend <= 1 &&
         std::isfinite(pitch) && std::isfinite(roll) && opacity >= 0 && opacity <= 1 &&
+        pitch_follow >= 0 && pitch_follow <= 1 && roll_follow >= 0 && roll_follow <= 1 &&
+        (attach || (pitch_follow == 1 && roll_follow == 1)) &&
         std::abs(x) <= 1e5f && std::abs(y) <= 1e5f && std::abs(z) <= 1e5f &&
         std::isfinite(yaw) && scale > 0 && scale <= 100;
     if (ok && opacity > 0) {
         Draw draw{models[id-1], frame, x, y, z, yaw, scale, from, blend, pitch, opacity, transparent, additive};
         draw.screen = screen;
         draw.roll = roll;
+        draw.pitch_follow = pitch_follow;
+        draw.roll_follow = roll_follow;
         draw.tint = uint32_t(tint);
         if (attach) {
             ++attachments;
@@ -717,11 +725,34 @@ void Render() {
         } else if (draw.actor) {
             const auto& w = draw.world;
             const auto local = s.transforms[256];
+            auto orientation = w;
+            if (draw.pitch_follow != 1 || draw.roll_follow != 1) {
+                // The seat follows the complete parent transform. Only the
+                // actor's orientation is leveled, including live render poses.
+                const float back_length = std::hypot(w[6], w[7], w[8]);
+                const float right_length = std::hypot(w[0], w[1], w[2]);
+                const float up_length = std::hypot(w[3], w[4], w[5]);
+                const float pitch = std::asin(std::clamp(-w[7] / std::max(back_length, 1e-6f), -1.f, 1.f));
+                const float yaw = std::hypot(w[6], w[8]) > 1e-5f
+                    ? std::atan2(w[6], w[8]) : std::atan2(-w[2], w[0]);
+                const float roll = std::atan2(-w[1] / std::max(right_length, 1e-6f),
+                                              w[4] / std::max(up_length, 1e-6f));
+                const float cy = std::cos(yaw), sy = std::sin(yaw);
+                const float cp = std::cos(pitch * draw.pitch_follow), sp = std::sin(pitch * draw.pitch_follow);
+                const float cr = std::cos(roll * draw.roll_follow), sr = std::sin(roll * draw.roll_follow);
+                const float right[] = {cy, 0, -sy}, up[] = {sy*sp, cp, cy*sp}, back[] = {sy*cp, -sp, cy*cp};
+                for (int j = 0; j < 3; ++j) {
+                    orientation[j] = (cr*right[j]-sr*up[j]) * right_length;
+                    orientation[3+j] = (sr*right[j]+cr*up[j]) * up_length;
+                    orientation[6+j] = back[j] * back_length;
+                }
+            }
             for (int row = 0; row < 4; ++row) {
                 const auto i = 4*row;
+                const auto& basis = row == 3 ? w : orientation;
                 for (int j = 0; j < 3; ++j) {
-                    s.transforms[256][i+j] = local[i]*w[j] + local[i+1]*w[3+j] +
-                                             local[i+2]*w[6+j] + (row == 3 ? w[9+j] : 0);
+                    s.transforms[256][i+j] = local[i]*basis[j] + local[i+1]*basis[3+j] +
+                                             local[i+2]*basis[6+j] + (row == 3 ? w[9+j] : 0);
                 }
             }
         } else if (draw.screen) {

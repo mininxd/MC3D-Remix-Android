@@ -31,6 +31,17 @@ with open(sys.argv[1], 'w') as out:
         body = source[start:source.index('\n', end)]
         print(body, file=out)
         pending.update(set(re.findall(r'\bsub_(\w+)\(ctx, base\)', body)) - seen)
+    # Run the production placement path: a matrix-only mock missed a write
+    # that erased phCollider's sleep pointer while CJ was on foot.
+    helpers = Path('src/game/cheats_hook.cpp').read_text()
+    print('#include "game/guest_mem_safe.h"\n#include <cmath>\nnamespace game::cheats {', file=out)
+    for signature in ['void WriteRawMat34(', 'bool ReadColliderCgOffset(',
+                      'void ComputeIcsMatFromInstMat(', 'void WriteGuestFloat(uint32_t va, float v) {',
+                      'void SyncColliderNoSweepAfterPlace(']:
+        start = helpers.index(signature)
+        end = helpers.index('\n}\n', start) + 3
+        print(helpers[start:end].replace('const float ics_mat34[12] = nullptr', 'const float ics_mat34[12]'), file=out)
+    print('}', file=out)
 PYTHON
 # Link only the host portions of mod_world. The draw test supplies guest memory and matrix submissions.
 "${CXX:-c++}" -std=c++20 -O1 -DMC3DR_MOD_HOST_TEST -ffunction-sections -fdata-sections \

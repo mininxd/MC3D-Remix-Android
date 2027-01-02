@@ -4553,9 +4553,12 @@ void SyncColliderNoSweepAfterPlace(uint32_t veh_sim, uint32_t veh_mat_va,
     // Critical: match collider->m_LastMatrix (+0x18) to the placed inst matrix and zero m_LastVel/m_MaxDisp
     // so phSimulator never computes a huge frame-0 swept collision from Grid 0 -> Grid N that punches into the road!
     WriteRawMat34(collider + 0x18u, inst_mat34);
-    for (uint32_t off = 0x48u; off <= 0x68u; off += 4u) {
+    // +0x64 is the phSleep object pointer, not sweep history. Parking the
+    // donor must preserve it so takeover can wake and integrate that body.
+    for (uint32_t off = 0x48u; off <= 0x60u; off += 4u) {
         WriteGuestFloat(collider + off, 0.0f);
     }
+    WriteGuestFloat(collider + 0x68u, 0.0f);
 }
 
 bool PlaceVehCarOnRoad(X86Context& ctx, uint8_t* base, uint32_t veh_car_va, uint32_t veh_mat_va,

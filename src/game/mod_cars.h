@@ -39,6 +39,15 @@ struct VehicleDetail {
     float emission = 0;
 };
 
+struct VehicleComponent {
+    std::string id, obj, axes = "x y z", state = "always";
+    float units = 1, x = 0, y = 0, z = 0;
+    float yaw = 0, pitch = 0, roll = 0, scale = 1, emission = 0;
+    std::array<float, 3> color{1, 1, 1};
+    bool has_color = false, enabled = false;
+    uint32_t mesh = 0;
+};
+
 struct ExhaustFlame {
     float x = 0, y = 0, z = 0;
     float dx = 0, dy = 0, dz = 1;
@@ -122,6 +131,9 @@ struct VehicleDef {
 
 bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32_t& number);
 bool GetGarageStatus(const std::string& owner, const std::string& vehicle_id, GarageStatus& out);
+bool SetComponent(const std::string& owner, const std::string& vehicle_id,
+                  VehicleComponent component, std::string& error);
+bool RemoveComponent(const std::string& owner, const std::string& vehicle_id, const std::string& id);
 bool SetDetail(const std::string& owner, const std::string& vehicle_id,
                const std::string& detail_id, bool enabled);
 bool SetDetailPosition(const std::string& owner, const std::string& vehicle_id,

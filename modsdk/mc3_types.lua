@@ -264,6 +264,36 @@ function mc3.car.current_vehicle_id() end
 ---@return mc3.GarageStatus|nil
 function mc3.car.get_garage_status(vehicle_id) end
 
+---@class mc3.VehicleComponent
+---@field id string Unique component id; reusing an id replaces it.
+---@field obj string Standalone OBJ path relative to the mod folder.
+---@field units? number Source-unit conversion to meters, default 1.
+---@field axes? string Default 'x y z'.
+---@field x? number Local meters, -10..10.
+---@field y? number Local meters, -10..10.
+---@field z? number Local meters, -10..10.
+---@field yaw? number Local radians.
+---@field pitch? number Local radians.
+---@field roll? number Local radians.
+---@field scale? number Uniform scale, greater than 0 through 100.
+---@field state? 'always'|'headlights'|'tail_lights'|'brake_lights'|'manual'
+---@field enabled? boolean Initial manual visibility, default false.
+---@field emission? number Emissive intensity, 0..4.
+---@field color? mc3.AppearanceColor Independent RGB material override.
+
+---Add or replace a standalone component on this mod's registered vehicle.
+---@param vehicle_id string|integer
+---@param component mc3.VehicleComponent
+---@return boolean success
+---@return string|nil error
+function mc3.car.set_component(vehicle_id, component) end
+
+---Restore an overridden registration detail when removing its component.
+---@param vehicle_id string|integer
+---@param component_id string
+---@return boolean
+function mc3.car.remove_component(vehicle_id, component_id) end
+
 ---Sets visibility for a manual detail attached to a vehicle owned by this mod.
 ---@param vehicle_id string|integer
 ---@param detail_id string
@@ -864,6 +894,8 @@ function mc3.actor.load(path) end
 ---@field blend? number Weight of the new pose, 0..1 (default 1).
 ---@field pitch? number Radians around local X. Positive tilts forward (-Z) upwards.
 ---@field roll? number Radians around local forward, positive tips to the right.
+---@field pitch_follow? number Attached orientation inherits this fraction of parent pitch, 0..1; default 1.
+---@field roll_follow? number Attached orientation inherits this fraction of parent roll, 0..1; default 1.
 ---@field opacity? number Enable alpha blending with this opacity, 0..1.
 ---@field additive? boolean Add light using the texture alpha and opacity.
 ---@field attach? integer Draw relative to an actor replaced by this mod this tick.

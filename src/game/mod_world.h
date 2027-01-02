@@ -38,6 +38,8 @@ struct CarPart {
     std::vector<TextureOverride> textures;
     float emission = -1;
     cars::BloomConfig bloom;
+    bool has_color = false;
+    std::array<float, 3> color{1, 1, 1};
 };
 
 struct MeshGroundPoint {

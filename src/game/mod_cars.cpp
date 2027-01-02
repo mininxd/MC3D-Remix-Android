@@ -79,6 +79,10 @@ struct Entry {
     mutable std::atomic<uint32_t> manual_details{0};
     mutable std::mutex detail_lock;
     mutable std::array<std::array<float, 3>, 16> detail_positions{};
+    mutable std::vector<VehicleComponent> components;
+    // Keep loaded component assets until unload, including removed components.
+    // This also keeps in-flight render snapshots valid; at most 16 sources/car.
+    mutable std::vector<VehicleComponent> component_sources;
     mutable bool has_custom_flames = false;
     mutable std::vector<ExhaustFlame> flame_positions;
     mutable BloomConfig bloom;
@@ -509,11 +513,85 @@ bool Register(VehicleDef def, const std::string& dir, std::string& error, uint32
     return false;
 }
 
+bool SetComponent(const std::string& owner, const std::string& vehicle_id,
+                  VehicleComponent component, std::string& error) {
+    if (!ValidDetailId(component.id) || component.obj.empty() ||
+        !std::isfinite(component.units) || component.units <= 0 || component.units > 10000 ||
+        !std::isfinite(component.x) || !std::isfinite(component.y) || !std::isfinite(component.z) ||
+        std::abs(component.x) > 10 || std::abs(component.y) > 10 || std::abs(component.z) > 10 ||
+        !std::isfinite(component.yaw) || !std::isfinite(component.pitch) || !std::isfinite(component.roll) ||
+        !std::isfinite(component.scale) || component.scale <= 0 || component.scale > 100 ||
+        !std::isfinite(component.emission) || component.emission < 0 || component.emission > 4 ||
+        (component.has_color && !ValidAppearanceColor(component.color)) ||
+        (component.state != "always" && component.state != "headlights" &&
+         component.state != "tail_lights" && component.state != "brake_lights" && component.state != "manual")) {
+        error = "invalid component id, transform, color, emission, or state";
+        return false;
+    }
+    Car car;
+    {
+        std::lock_guard lock(registry_lock);
+        for (const auto& candidate : registry) if (MatchesVehicle(*candidate, owner, vehicle_id)) { car = candidate; break; }
+    }
+    if (!car) { error = "unknown vehicle"; return false; }
+    std::unique_lock lock(car->detail_lock);
+    auto existing = std::find_if(car->components.begin(), car->components.end(),
+        [&](const auto& item) { return item.id == component.id; });
+    size_t count = car->def.details.size();
+    for (const auto& item : car->components)
+        if (std::none_of(car->def.details.begin(), car->def.details.end(),
+            [&](const auto& detail) { return detail.id == item.id; })) ++count;
+    const bool replaces_detail = std::any_of(car->def.details.begin(), car->def.details.end(),
+        [&](const auto& detail) { return detail.id == component.id; });
+    if (existing == car->components.end() && !replaces_detail && count >= 16) {
+        error = "a vehicle supports up to sixteen components and details";
+        return false;
+    }
+    const auto source = std::find_if(car->component_sources.begin(), car->component_sources.end(),
+        [&](const auto& item) { return item.obj == component.obj && item.axes == component.axes && item.units == component.units; });
+    if (source != car->component_sources.end()) component.mesh = source->mesh;
+    else {
+        if (car->component_sources.size() >= 16) { error = "a vehicle supports up to sixteen component OBJ sources until unload"; return false; }
+        // The OBJ loader takes the mesh lock; never hold the car lock across it
+        // because clear_meshes queries car mesh ownership in the reverse order.
+        lock.unlock();
+        VehicleDef asset;
+        asset.obj = component.obj; asset.axes = component.axes; asset.units = component.units;
+        std::vector<uint32_t> loaded_parts;
+        if (!world::LoadCarObj(asset, car->dir, error, loaded_parts)) return false;
+        component.mesh = asset.body_mesh;
+        lock.lock();
+        car->component_sources.push_back(component);
+        existing = std::find_if(car->components.begin(), car->components.end(),
+            [&](const auto& item) { return item.id == component.id; });
+    }
+    if (existing == car->components.end()) car->components.push_back(std::move(component));
+    else *existing = std::move(component);
+    return true;
+}
+
+bool RemoveComponent(const std::string& owner, const std::string& vehicle_id, const std::string& id) {
+    std::lock_guard lock(registry_lock);
+    for (const auto& car : registry) if (MatchesVehicle(*car, owner, vehicle_id)) {
+        std::lock_guard detail_lock(car->detail_lock);
+        return std::erase_if(car->components, [&](const auto& item) { return item.id == id; }) != 0;
+    }
+    return false;
+}
+
 bool SetDetail(const std::string& owner, const std::string& vehicle_id,
                const std::string& detail_id, bool enabled) {
     std::lock_guard lock(registry_lock);
     for (const auto& car : registry) {
         if (!MatchesVehicle(*car, owner, vehicle_id)) continue;
+        {
+            std::lock_guard detail_lock(car->detail_lock);
+            for (auto& component : car->components) if (component.id == detail_id) {
+                if (component.state != "manual") return false;
+                component.enabled = enabled;
+                return true;
+            }
+        }
         for (size_t i = 0; i < car->def.details.size(); ++i) {
             const auto& detail = car->def.details[i];
             if (detail.id != detail_id || detail.state != "manual") continue;
@@ -534,6 +612,13 @@ bool SetDetailPosition(const std::string& owner, const std::string& vehicle_id,
     std::lock_guard lock(registry_lock);
     for (const auto& car : registry) {
         if (!MatchesVehicle(*car, owner, vehicle_id)) continue;
+        {
+            std::lock_guard detail_lock(car->detail_lock);
+            for (auto& component : car->components) if (component.id == detail_id) {
+                component.x = x; component.y = y; component.z = z;
+                return true;
+            }
+        }
         for (size_t i = 0; i < car->def.details.size(); ++i) {
             if (car->def.details[i].id != detail_id) continue;
             std::lock_guard detail_lock(car->detail_lock);
@@ -696,6 +781,10 @@ bool UsesMesh(uint32_t id) {
         for (const auto& wheel : car->def.wheels) if (wheel.mesh == id) return true;
         if (car->def.has_rider && car->def.rider.mesh == id) return true;
         for (const auto& detail : car->def.details) if (detail.part.mesh == id) return true;
+        {
+            std::lock_guard detail_lock(car->detail_lock);
+            for (const auto& source : car->component_sources) if (source.mesh == id) return true;
+        }
         for (const auto& opt : car->def.appearance_options)
             if (std::find(opt.meshes.begin(), opt.meshes.end(), id) != opt.meshes.end()) return true;
     }
@@ -903,6 +992,26 @@ Matrix34 AttachmentFrame(const Matrix34& frame, const Attachment& attachment) {
     return world;
 }
 
+Matrix34 ComponentFrame(const Matrix34& frame, const VehicleComponent& component) {
+    const float cy = std::cos(component.yaw), sy = std::sin(component.yaw);
+    const float cp = std::cos(component.pitch), sp = std::sin(component.pitch);
+    const float cr = std::cos(component.roll), sr = std::sin(component.roll);
+    const float rotation[3][3] = {{cy*cr-sy*sp*sr, cy*sr+sy*sp*cr, sy*cp},
+                                 {-cp*sr, cp*cr, -sp},
+                                 {-sy*cr-cy*sp*sr, -sy*sr+cy*sp*cr, cy*cp}};
+    Matrix34 result = AttachmentFrame(frame, {0, component.x, component.y, component.z});
+    for (int column = 0; column < 3; ++column) for (int row = 0; row < 3; ++row) {
+        result[3*column+row] = 0;
+        for (int k = 0; k < 3; ++k) result[3*column+row] += frame[3*k+row]*rotation[k][column]*component.scale;
+    }
+    return result;
+}
+
+bool DetailEnabled(const std::string& state, bool manual, bool headlights, float brake) {
+    return state == "always" || ((state == "headlights" || state == "tail_lights") && headlights) ||
+           (state == "brake_lights" && brake > .08f) || (state == "manual" && manual);
+}
+
 Matrix34 RiderFrame(const Matrix34& frame, const Attachment& rider,
                     const RiderAnimation& animation, float steering, float speed,
                     float braking) {
@@ -1108,11 +1217,13 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
     parts.push_back({def.body_mesh, frame});
     AppearanceState appearance;
     std::array<std::array<float, 3>, 16> detail_positions;
+    std::vector<VehicleComponent> components;
     BloomConfig bloom;
     {
         std::lock_guard lock(entry->detail_lock);
         appearance = entry->appearance;
         detail_positions = entry->detail_positions;
+        components = entry->components;
         bloom = entry->bloom;
         if (!driving && def.appearance_enabled) {
             const auto garage = safe_mem::Read32(kGarage);
@@ -1166,11 +1277,8 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
     const uint32_t manual = entry->manual_details.load(std::memory_order_relaxed);
     for (size_t i = 0; i < def.details.size(); ++i) {
         const auto& detail = def.details[i];
-        const bool enabled = detail.state == "always" ||
-                             (detail.state == "headlights" && headlights) ||
-                             (detail.state == "tail_lights" && headlights) ||
-                             (detail.state == "brake_lights" && brake > 0.08f) ||
-                             (detail.state == "manual" && (manual & (1u << i)) != 0);
+        if (std::any_of(components.begin(), components.end(), [&](const auto& item) { return item.id == detail.id; })) continue;
+        const bool enabled = DetailEnabled(detail.state, (manual & (1u << i)) != 0, headlights, brake);
         if (!enabled) continue;
         Attachment positioned = detail.part;
         positioned.x = detail_positions[i][0];
@@ -1184,6 +1292,19 @@ bool Draw(const X86Context& ctx, uint8_t* base) {
         part.bloom = bloom;
     }
     motion.ready = def.obj.empty() ? world::DrawCarParts(ctx, base, parts) : world::DrawObjParts(parts, def.appearance_enabled);
+    if (motion.ready && !components.empty()) {
+        std::vector<world::CarPart> extra;
+        for (const auto& component : components) {
+            if (!DetailEnabled(component.state, component.enabled, headlights, brake)) continue;
+            world::CarPart part{component.mesh, ComponentFrame(frame, component)};
+            if (!scaling.Transform(part.matrix)) continue;
+            part.emission = component.emission; part.bloom = bloom;
+            part.has_color = component.has_color; part.color = component.color;
+            extra.push_back(std::move(part));
+        }
+        // Component materials are independent from the body's paint and textures.
+        if (!extra.empty()) world::DrawObjParts(extra, false);
+    }
     if (driving && !motion.ready) TraceDraw(256, entry->dir, [] { return "local vehicle OBJ submission failed"; });
     bool& reported = driving ? motion.reported_driving : motion.reported_garage;
     if (motion.ready && !reported) {

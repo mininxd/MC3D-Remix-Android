@@ -1372,6 +1372,7 @@ void ResolveCarPartBloom(const float* color, bool is_emissive_detail, float deta
 }
 
 const float* MaterialColor(const CarPart& part, int material, const float* fallback) {
+    if (part.has_color) return part.color.data();
     const auto found = std::find_if(part.material_overrides.rbegin(), part.material_overrides.rend(),
                                     [material](const CarPart::MaterialOverride& override) {
                                         return override.material == material;

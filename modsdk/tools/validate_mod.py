@@ -263,6 +263,7 @@ def validate_vehicle_scripts(mod_dir: pathlib.Path, scripts: list[pathlib.Path])
     errors: list[str] = []
     warnings: list[str] = []
     registered: dict[str, tuple[set[str], set[str], pathlib.Path]] = {}
+    dynamic_components: set[str] = set()
     vehicle_ids: set[str] = set()
     calls = re.compile(r"mc3\s*\.\s*car\s*\.\s*register_vehicle\s*\(\s*\{")
 
@@ -411,6 +412,43 @@ def validate_vehicle_scripts(mod_dir: pathlib.Path, scripts: list[pathlib.Path])
                             f"{script_path.relative_to(mod_dir)}: bloom.{field} must be between {lo} and {hi}"
                         )
 
+    # Collect literal standalone components before checking their detail setters.
+    # Dynamic ids/tables are still checked by the runtime.
+    for script_path in scripts:
+        text = script_path.read_text(encoding="utf-8", errors="replace")
+        for call in re.finditer(r"mc3\s*\.\s*car\s*\.\s*set_component\s*\(\s*([^,]+),\s*", text):
+            target = re.fullmatch(r"\s*(['\"])(.*?)\1\s*", call[1])
+            opening = call.end()
+            if text[opening:opening + 1] != "{":
+                if target:
+                    dynamic_components.add(target[2])
+                continue
+            closing = matching_brace(text, opening)
+            prefix = f"{script_path.relative_to(mod_dir)}: component"
+            if closing is None:
+                errors.append(f"{prefix}: unclosed table")
+                continue
+            component = text[opening + 1:closing]
+            component_id = literal_field(component, "id")
+            if target and component_id is None:
+                dynamic_components.add(target[2])
+            if component_id is not None and not DETAIL_ID_RE.fullmatch(component_id):
+                errors.append(f"{prefix}: invalid id {component_id!r}")
+            obj = literal_field(component, "obj")
+            if obj is not None and (not is_safe_rel(obj) or pathlib.Path(obj).suffix.lower() != ".obj" or not (mod_dir / obj).is_file()):
+                errors.append(f"{prefix}: OBJ not found or invalid path: {obj!r}")
+            state = literal_field(component, "state")
+            if state is not None and state not in DETAIL_STATES:
+                errors.append(f"{prefix}: unknown state {state!r}")
+            for field, low, high in (("x", -10, 10), ("y", -10, 10), ("z", -10, 10),
+                                     ("emission", 0, 4), ("scale", 0, 100), ("units", 0, 10000)):
+                value = literal_number(component, field)
+                if value is not None and (not math.isfinite(value) or not low <= value <= high or
+                                           (field in {"scale", "units"} and value == 0)):
+                    errors.append(f"{prefix}: {field} outside {low}..{high}")
+            if target and component_id and target[2] in registered:
+                registered[target[2]][0].add(component_id)
+
     for script_path in scripts:
         text = script_path.read_text(encoding="utf-8", errors="replace")
         for match in re.finditer(
@@ -426,7 +464,7 @@ def validate_vehicle_scripts(mod_dir: pathlib.Path, scripts: list[pathlib.Path])
             if not candidates:
                 continue
             detail_ids = candidates[0][0]
-            if detail_id not in detail_ids:
+            if detail_id not in detail_ids and vehicle_id not in dynamic_components:
                 errors.append(f"{script_path.relative_to(mod_dir)}: {match.group(1)} references unknown detail {detail_id!r}")
 
     return errors, warnings

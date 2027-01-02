@@ -17,6 +17,30 @@ from validate_mod import validate_mod_dir
 
 
 class ModIdTests(unittest.TestCase):
+    def test_standalone_components(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            (root / "metadata.json").write_text(json.dumps({
+                "mod_id": "lamps", "mod_name": "Lamps", "author": "Test", "version": "1.0.0",
+                "description": "Per-car lamp components", "sdk_ver": "0.1.34",
+            }))
+            (root / "lamp.obj").write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+            source = """mc3.car.register_vehicle({id='car',name='Car',class='Tuner',obj='lamp.obj'})
+                mc3.car.set_component('car',{id='lamp',obj='lamp.obj',state='headlights',emission=1.5,scale=.2})
+                mc3.car.set_detail_position('car','lamp',0,.5,-2)
+            """
+            script = root / "main.lua"
+            script.write_text(source)
+            self.assertEqual(validate_mod_dir(root)[0], [])
+            script.write_text(source.replace("{id='lamp',obj='lamp.obj',state='headlights',emission=1.5,scale=.2}", "component"))
+            self.assertEqual(validate_mod_dir(root)[0], [])
+            for old, new, message in [("obj='lamp.obj',state", "obj='missing.obj',state", "OBJ"),
+                                      ("state='headlights'", "state='beam'", "state"),
+                                      ("scale=.2", "scale=0", "scale"),
+                                      ("scale=.2", "x=11", "x outside")]:
+                script.write_text(source.replace(old, new))
+                self.assertTrue(any(message in e for e in validate_mod_dir(root)[0]))
+
     def test_cruise_drive_profile(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = pathlib.Path(temp_dir)

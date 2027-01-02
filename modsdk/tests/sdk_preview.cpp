@@ -38,9 +38,12 @@ struct CarBatch {
     float x, world_x, roll, steer;
     std::array<float, 3> diffuse;
     uint32_t base_op, overlay_op;
+    std::array<float, 16> world;
 };
 static std::vector<CarBatch> car_batches;
 static bool capture_car;
+static bool capture_actor_matrices;
+static std::vector<std::array<float, 16>> actor_matrices;
 namespace d3d {
 gpu::State& State() { static gpu::State s; return s; }
 bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint16_t* indices, uint32_t count) {
@@ -49,6 +52,7 @@ bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint
         assert(s.rs[gpu::kRsCullMode] == 0);
         const bool screen = !s.rs[gpu::kRsZEnable];
         const auto& world = s.transforms[256];
+        if (capture_actor_matrices) actor_matrices.push_back(world);
         if (screen) {
             assert(s.transforms[2] == s.transforms[3] && s.transforms[2][15] == 1);
             assert(!s.simple[gpu::kMZWriteEnable >> 2] && s.simple[gpu::kMBlendEnable >> 2]);
@@ -117,7 +121,7 @@ bool SubmitModTriangles(gpu::State& s, const void* v, uint32_t bytes, const uint
             std::memcpy(&x, v, sizeof(x));
             car_batches.push_back({x, world[12], world[5], world[0],
                                    {s.material[0], s.material[1], s.material[2]},
-                                   s.tss[0][gpu::kTssColorOp], s.tss[1][gpu::kTssColorOp]});
+                                   s.tss[0][gpu::kTssColorOp], s.tss[1][gpu::kTssColorOp], world});
             assert(bool(s.textures[1]) == (s.tss[1][gpu::kTssColorOp] == 14));
         }
     }
@@ -224,9 +228,10 @@ bool CastModWorldRay(X86Context&, uint8_t*, float x, float y, float z,
     hit[2] = z + (bz-z)*.01f;
     return true;
 }
+void SyncColliderNoSweepAfterPlace(uint32_t sim, uint32_t inst, const float* matrix, const float* ics);
 void PlaceModVehicle(X86Context&, uint8_t* base, uint32_t car, uint32_t inst, float* matrix, bool) {
     assert(car == 0x13000 && inst == 0x14000);
-    std::memcpy(base + inst + 0x10, matrix, sizeof(Matrix34));
+    SyncColliderNoSweepAfterPlace(safe_mem::Read32(car + 8), inst, matrix, nullptr);
 }
 void SyncModTraffic(X86Context&, uint8_t* base, uint32_t addr, const float* matrix, float speed, float) {
     assert(addr == 0x30000);
@@ -854,6 +859,7 @@ static void check_cars(const fs::path& external = {}) {
     fs::create_directories(dir);
     if (external.empty()) {
         write_appearance_fixture(dir);
+        std::ofstream(dir / "lamp.obj") << "v 0 0 0\nv .1 0 0\nv 0 .1 0\nf 1 2 3\n";
         std::ofstream(dir / "metadata.json") << R"({"mod_name":"Two racers"})";
         std::ofstream(dir / "car.mesh") << "version: 1.10\nverts: 1\nv 1 -0.5 0\nmtl #0 {\ndiffuse: 1 0 0\n}\n";
         std::ofstream(dir / "main.lua") << R"(
@@ -872,6 +878,15 @@ static void check_cars(const fs::path& external = {}) {
         }}
             local ok, err, id = add(car)
             assert(ok and not err and id == 102)
+            assert(mc3.car.set_component(id,{id='patch',obj='lamp.obj',state='manual',color={255,64,0}}))
+            assert(mc3.car.set_detail(id,'patch',true) and mc3.car.set_detail_position(id,'patch',1,2,3))
+            for _,bad in ipairs({{id='patch',obj='../bad.obj'},{id='patch',obj='lamp.obj',scale=0},
+                {id='patch',obj='lamp.obj',x=0/0},{id='patch',obj='lamp.obj',state='wrong'},
+                {id='patch',obj='lamp.obj',enabled=1},{id='patch',obj='lamp.obj',color={1,0/0,0}}}) do
+                local ok,why=mc3.car.set_component(id,bad)
+                assert(not ok and type(why)=='string' and #why>0)
+            end
+            assert(mc3.car.remove_component('a','patch') and not mc3.car.remove_component('a','patch'))
             assert(mc3.car.set_detail('a', 'custom', true))
             assert(mc3.car.set_detail_position('a', 'custom', 0.1, 0.2, 0.3))
             assert(mc3.car.set_exhaust_position('a', 0, 0.1, 1.2))
@@ -1515,7 +1530,62 @@ static void check_cars(const fs::path& external = {}) {
         assert(car_batches[1].base_op == 4 && car_batches[1].overlay_op == 1);
         assert(car_batches[2].diffuse == style.tertiary && car_batches[3].x == 0 && car_batches[4].x == 0);
         assert(cars::ResetAppearance("racer", "d"));
+        cars::VehicleComponent lamp;
+        lamp.id = "headlamp"; lamp.obj = "lamp.obj"; lamp.state = "headlights";
+        lamp.x = .75f; lamp.yaw = .3f; lamp.scale = .5f; lamp.emission = 1.5f;
+        lamp.has_color = true; lamp.color = {1, .1f, .05f};
+        std::string component_error;
+        assert(!cars::SetComponent("other-mod", "d", lamp, component_error));
+        assert(cars::SetComponent("racer", "d", lamp, component_error));
+        world::ClearAll(true);
+        auto draw_components = [&](size_t count) {
+            car_batches.clear(); assert(cars::Draw(render, memory)); assert(car_batches.size() == count);
+        };
+        memory[0x13232] = 0;
+        draw_components(5);
+        memory[0x13232] = 1;
+        draw_components(6);
+        assert(car_batches.back().diffuse == lamp.color && std::abs(car_batches.back().world_x - 10.75f) < .001f);
+        lamp.pitch = .4f; lamp.roll = -.2f;
+        assert(cars::SetComponent("racer", "d", lamp, component_error));
+        draw_components(6);
+        const auto& lamp_matrix = car_batches.back().world;
+        assert(std::abs(lamp_matrix[9] + .5f*std::sin(.4f)) < .001f);
+        assert(std::abs(lamp_matrix[1] + .5f*std::cos(.4f)*std::sin(-.2f)) < .001f);
+        auto broken = lamp; broken.obj = "missing.obj";
+        assert(!cars::SetComponent("racer", "d", broken, component_error));
+        draw_components(6);
+        lamp.state = "manual";
+        assert(cars::SetComponent("racer", "d", lamp, component_error));
+        draw_components(5);
+        assert(cars::SetDetail("racer", "d", "headlamp", true));
+        assert(cars::SetDetailPosition("racer", "d", "headlamp", -1, 0, 0));
+        draw_components(6);
+        assert(std::abs(car_batches.back().world_x - 9) < .001f);
+        assert(!cars::RemoveComponent("other-mod", "d", "headlamp"));
+        assert(cars::RemoveComponent("racer", "d", "headlamp"));
+        draw_components(5);
+        // An OBJ component can also replace a declared native-mesh detail.
+        native_copy(local, custom, sub_00272010);
+        kernel::W32(kStack + 4, 0x100);
+        assert(cars::SetComponent("racer", "a", lamp, component_error));
+        assert(cars::SetDetail("racer", "a", "headlamp", true));
+        car_batches.clear();
+        assert(cars::Draw(render, memory) && car_batches.size() == 1);
+        for (const auto& part : parts) assert(part.emission != 1.5f);
+        assert(cars::RemoveComponent("racer", "a", "headlamp"));
+        native_copy(local, custom + 3 * stride, sub_00272010);
+        kernel::W32(kStack + 4, 0x100);
+        for (int i = 0; i < 16; ++i) {
+            lamp.id = "lamp" + std::to_string(i);
+            assert(cars::SetComponent("racer", "d", lamp, component_error));
+        }
+        lamp.id = "overflow";
+        assert(!cars::SetComponent("racer", "d", lamp, component_error));
+        for (int i = 0; i < 16; ++i) assert(cars::RemoveComponent("racer", "d", "lamp" + std::to_string(i)));
+        memory[0x13232] = 0;
         capture_car = false;
+        std::puts("Per-car components: native/OBJ bodies, lamp state, material, transform, replacement, unload retention and limits passed");
         std::puts("Appearance geometry, texture layers, paint, persistence and registered NOS checks passed");
         memory[count + 1] = 1;
         native_copy(local, custom, sub_00272010);
@@ -1655,6 +1725,30 @@ static void setup_cruise() {
     std::memcpy(memory + 0x4b2d48, &dt, 4);
 }
 
+static void check_parked_body() {
+    setup_cruise();
+    constexpr uint32_t sleep = 0x3c000, bound = 0x3d000;
+    kernel::W32(0x16064, sleep);
+    kernel::W32(0x1600c, bound);
+    memory[bound + 7] = 1;
+    const float offset = .5f;
+    std::memcpy(memory + bound + 0x30, &offset, 4);
+    kernel::W32(sleep + 4, 2);
+    for (uint32_t off = 0x48; off <= 0x60; off += 4) kernel::W32(0x16000 + off, 0x3f800000);
+    const auto frame = Scale3{}.World(.4f, 15, 2, 17);
+    game::cheats::SyncColliderNoSweepAfterPlace(0x15000, 0x14000, frame.data(), nullptr);
+    assert(kernel::R32(0x16064) == sleep && kernel::R32(sleep + 4) == 2);
+    assert(std::memcmp(memory + 0x14010, frame.data(), sizeof(frame)) == 0);
+    assert(std::abs(game::safe_mem::ReadF32(0x17084) - 2.5f) < .001f);
+    for (uint32_t off = 0x48; off <= 0x60; off += 4) assert(!kernel::R32(0x16000 + off));
+    // Repeated on-foot ticks and entering an NPC must retain the same object.
+    for (int i = 0; i < 20; ++i) {
+        game::cheats::SyncColliderNoSweepAfterPlace(0x15000, 0x14000, frame.data(), nullptr);
+        assert(kernel::R32(0x16064) == sleep);
+    }
+    std::puts("Production parking preserves phSleep, center of gravity and sweep reset");
+}
+
 static void check_train_audio() {
     constexpr uint32_t segment = 0x41000, loop = 0x41100, horn = 0x41200, body = 0x41300;
     auto put = [](uint32_t a, float n) { std::memcpy(memory+a, &n, sizeof(n)); };
@@ -1745,8 +1839,6 @@ static void check_drive_profiles(const fs::path& model) {
     kernel::W32(0x35004,0x35400);
     memory[0x35265] = memory[0x35565] = 1;
     put(0x17004,250);
-    put(0x1707c,1);
-    put(0x17060,.2f);
     put(0x30058,11);
     put(0x300e0,12);
     const auto dir = root/"mods/drive";
@@ -1811,6 +1903,11 @@ static void check_drive_profiles(const fs::path& model) {
                     stage=5
                 else
                     assert(p.personal_rider() and mc3.actor.draw(rider,0,0,1,0,0,1,{attach=0,roll=.2}))
+                    assert(mc3.actor.draw(rider,0,0,1,0,0,1,{attach=0,pitch_follow=0,roll_follow=0}))
+                    assert(mc3.actor.draw(rider,0,0,1,0,0,1,{attach=0,pitch_follow=.5,roll_follow=.5}))
+                    assert(not mc3.actor.draw(rider,0,0,1,0,0,1,{attach=0,pitch_follow=-.1}))
+                    assert(not mc3.actor.draw(rider,0,0,1,0,0,1,{attach=0,roll_follow=0/0}))
+                    assert(not mc3.actor.draw(rider,0,0,1,0,0,1,{pitch_follow=.5}))
                 end
             elseif stage==5 then
                 local pos=assert(p.move(0,0,0,3.5,0,{carry=true}))
@@ -1846,6 +1943,9 @@ static void check_drive_profiles(const fs::path& model) {
     Matrix34 saved;
     assert(player::ParkedFrame(0x13000,saved.data()) && saved[9]==10 && saved[11]==10);
     assert(!player::DrivingBike(true) && player::DrivingProfiledCar());
+    // PlaceOnRoad resets the body basis. Introduce banking after takeover
+    // to exercise stabilization against a live driving pose.
+    put(0x17060,.2f);
     put(0x17048,1.5f);
     tick({.steer=.5f,.gas=true,.throttle=.5f});
     assert(std::abs(get(0x1704c)+.089f)<.0001f && get(0x17048)==1.5f);
@@ -1882,6 +1982,21 @@ static void check_drive_profiles(const fs::path& model) {
     ctx.esp=kStack;
     media::Render();
     assert(saw_live_rider);
+    capture_actor_matrices = true;
+    const float cp = std::cos(.6f), sp = std::sin(.6f), cr = std::cos(.4f), sr = std::sin(.4f);
+    const Matrix34 tilted{cr,-sr*cp,-sr*sp, sr,cr*cp,cr*sp, 0,-sp,cp, 14,1.4f,13};
+    media::RiderRenderPose(0x13000, tilted.data());
+    actor_matrices.clear();
+    media::Render();
+    assert(actor_matrices.size() == 3);
+    assert(std::abs(actor_matrices[1][1]) < .001f && std::abs(actor_matrices[1][5]-1) < .001f);
+    assert(std::abs(actor_matrices[2][9]+std::sin(.3f)) < .001f);
+    assert(std::abs(actor_matrices[2][1]+std::sin(.2f)*std::cos(.3f)) < .001f);
+    for (int i = 12; i < 15; ++i) assert(std::abs(actor_matrices[0][i]-actor_matrices[1][i]) < .001f);
+    media::RiderRenderPose(0x13000, pose.data());
+    actor_matrices.clear(); media::Render();
+    assert(actor_matrices.size() == 3 && std::abs(actor_matrices[2][9]) < .001f);
+    capture_actor_matrices = false;
     memory[0x35265] = 1;
     memory[0x35565] = 0;
     pitch(-.3f);
@@ -2414,6 +2529,9 @@ static void check_traffic() {
 static void check_player(const fs::path& external = {}, int donor_class = 0) {
     setup_cruise();
     if (!external.empty()) {
+        kernel::W32(0x16064, 0x3c000);
+        kernel::W32(0x3c004, 2);
+        kernel::W32(0x3c008, 0x17000);
         memory[0x53f80c] = 1;
         kernel::W32(0x557eb0, 0x3b000);
         kernel::W16(0x557eb4, 1);
@@ -2621,6 +2739,7 @@ static void check_player(const fs::path& external = {}, int donor_class = 0) {
         }
         player::Capture(input);
         OnFrameTick(ctx, memory);
+        if (!external.empty()) assert(kernel::R32(0x16064) == 0x3c000);
         actor_draws = 0;
         media::Render();
     };
@@ -3141,6 +3260,7 @@ int main(int argc, char** argv) {
     check_cars();
     check_cars("modsdk/tests/fixtures/vehicle-attachments");
     if (const auto* external = std::getenv("MC3_TEST_CAR")) check_cars(external);
+    check_parked_body();
     check_traffic();
     check_player();
     if (const auto* external = std::getenv("MC3_TEST_PLAYER")) {
