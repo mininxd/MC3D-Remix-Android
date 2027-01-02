@@ -17,7 +17,8 @@ with open(sys.argv[1], 'w') as out:
     print('#include "x86_recomp_shared.h"', file=out)
     # Include the garage's end-of-frame choice and selection snapshot.
     for unit, addr in [(41, '002C4230'), (17, '00138750'), (41, '002C84D0'), (41, '002BD910'),
-                       (16, '00128BE0'), (16, '00128C20'), (18, '00144AD0')]:
+                       (16, '00128BE0'), (16, '00128C20'), (18, '00144AD0'), (39, '002A2B30'),
+                       (7, '0008B910'), (7, '0008B970'), (7, '0008C750'), (29, '00200650')]:
         camera = Path(f'generated/game/x86_recomp.{unit}.cpp').read_text()
         start = camera.index('X86_FUNC(__imp__sub_' + addr + ')')
         end = camera.index('X86_WEAK_FUNC(sub_' + addr, start)

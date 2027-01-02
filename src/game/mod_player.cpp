@@ -30,6 +30,9 @@ extern "C" {
 #include "game/mod_vehicle.h"
 #include "game/touch_context.h"
 
+extern "C" void sub_002A73C0(X86Context&, uint8_t*);
+extern "C" void sub_002A2B30(X86Context&, uint8_t*);
+
 namespace game::mods::player {
 namespace {
 
@@ -1739,11 +1742,48 @@ int Handling(lua_State* L) {
     return 1;
 }
 
+void WakeTrafficBody(uint32_t collider) {
+    if (!session.ambient || !tl_guest_ctx || !tl_guest_base || !CanAccess(collider, 0x68)) return;
+    if (!controls.gas && !controls.brake && controls.throttle <= 0 && controls.brake_pressure <= 0 &&
+        LinearVelocity(Read32(collider + 0x10)).Length() < .05f) return;
+    const auto level = Read32(0x005580f0), states = Read32(level + 0x20);
+    const auto index = safe_mem::Read16(session.instance + 8, 0xffff);
+    const auto state = !level || !states || index == 0xffff ? 0 : safe_mem::Read8(states + index);
+    const bool inactive = state == 2 || state == 3;
+    auto sleep = Read32(collider + 0x64);
+    if (!inactive && Read32(sleep + 4) != 2) return;
+
+    auto& ctx = *tl_guest_ctx;
+    const X86Context saved = ctx;
+    const uint32_t scratch = (saved.esp - 128u) & ~0xfu;
+    if (scratch < 0x10000u || !CanAccess(scratch - 256u, 384u)) return;
+    if (inactive) {
+        // Velocity writes cannot move a body outside phLevel's active list.
+        ctx.esp = scratch - 16;
+        kernel::W32(ctx.esp, 0);
+        kernel::W32(ctx.esp + 4, index);
+        kernel::W32(ctx.esp + 8, collider);
+        kernel::W32(ctx.esp + 12, 0);
+        ctx.ecx = level;
+        sub_002A73C0(ctx, tl_guest_base);
+    }
+    sleep = Read32(collider + 0x64);
+    const auto ics = Read32(sleep + 8);
+    if (CanAccess(sleep, 0x60) && Read32(sleep + 4) == 2 && (!ics || CanAccess(ics + 0x5c, 48))) {
+        ctx.esp = scratch - 4;
+        kernel::W32(ctx.esp, 0);
+        ctx.ecx = sleep;
+        sub_002A2B30(ctx, tl_guest_base);
+    }
+    ctx = saved;
+}
+
 // Apply the selected car's longitudinal response once per Cruise tick. Native
 // suspension, road contact and collision impulses still come from the live body.
 void Drive(const DriveProfile& p) {
     const auto sim = Read32(session.car+8);
-    const auto ics = Read32(Read32(sim+0x68)+0x10);
+    const auto collider = Read32(sim+0x68), ics = Read32(collider+0x10);
+    WakeTrafficBody(collider);
     bool airborne;
     if (!CanAccess(ics,0x8c) || !vehicle::ReadAirborne(sim,airborne) || airborne || session.car_frame[4] < .65f) {
         session.driving_profile = false;

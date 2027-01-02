@@ -153,6 +153,19 @@ extern "C" void sub_002C4230(X86Context&, uint8_t*);
 extern "C" void sub_002C84D0(X86Context&, uint8_t*);
 extern "C" void sub_0006EE30(X86Context&, uint8_t*);
 static uint32_t ambient_camera, ambient_player;
+static unsigned drive_activations;
+void x86_icall(X86Context&, uint8_t*, uint32_t target) {
+    std::fprintf(stderr, "Unexpected native test call: %08x\n", target);
+    std::abort();
+}
+extern "C" void sub_002A73C0(X86Context& ctx, uint8_t*) {
+    const auto slot = kernel::R32(ctx.esp + 4);
+    assert(ctx.ecx == 0x22000 && slot == 3 && kernel::R32(ctx.esp + 8) == 0x16000);
+    assert(!kernel::R32(ctx.esp + 12) && memory[0x23000 + slot] == 2);
+    memory[0x23000 + slot] = 1;
+    ++drive_activations;
+    ctx.esp += 16;
+}
 extern "C" void __imp__sub_0006EE30(X86Context& ctx, uint8_t*) {
     ambient_camera = kernel::R32(ctx.esp+4);
     ambient_player = kernel::R32(ctx.esp+8);
@@ -2398,8 +2411,20 @@ static void check_traffic() {
     std::puts("Traffic impacts and Cruise population checks passed");
 }
 
-static void check_player(const fs::path& external = {}) {
+static void check_player(const fs::path& external = {}, int donor_class = 0) {
     setup_cruise();
+    if (!external.empty()) {
+        memory[0x53f80c] = 1;
+        kernel::W32(0x557eb0, 0x3b000);
+        kernel::W16(0x557eb4, 1);
+        kernel::W32(0x3b008, donor_class);
+        if (donor_class == 6) {
+            // Leave the bike's narrower step-out position a clear path to the
+            // NPC driver's side instead of spawning it inside the NPC bounds.
+            const float x = 10.75f;
+            std::memcpy(memory + 0x30058, &x, sizeof(x));
+        }
+    }
     game::Opt().verbose_logs = true;
     const auto dir = root / "mods/player";
     fs::create_directories(dir);
@@ -2551,6 +2576,19 @@ static void check_player(const fs::path& external = {}) {
         fs::copy(external, dir, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
     }
     std::vector<ModInfo> mods(1);
+    if (!external.empty()) {
+        std::ofstream(dir / "main.lua", std::ios::app) << R"lua(
+            mc3.on("tick", function()
+                local p = mc3.player
+                local s = p.cruise()
+                if not s or not s.traffic then return end
+                local car = assert(p.traffic()[1])
+                assert(car.id == s.traffic_id and car.controlled and not car.held)
+                assert(s.profiled and car.profiled and not s.bike and not car.bike)
+                assert(p.vehicle_profile("active").vehicle_class == car.vehicle_class)
+            end)
+        )lua";
+    }
     mods[0].folder = "player";
     mods[0].path = dir.string();
     mods[0].has_script = true;
@@ -2841,6 +2879,7 @@ static void check_player(const fs::path& external = {}) {
         assert(player::ParkedFrame(0x13000, saved.data()) && saved == personal);
         std::memcpy(source.data(), memory + 0x14010, sizeof(source));
         assert(source[11] == 7);
+        expected[9] += saved[9] - source[9];
         expected[11] += saved[11] - source[11];
         submitted.clear();
         caller = 0xE9450;
@@ -2876,6 +2915,65 @@ static void check_player(const fs::path& external = {}) {
     assert(player::OwnsTraffic(0x30000) && player::IgnoreCollision(0x14000,0x30024));
     assert(!player::IgnoreCollision(0x14000,0x12345));
     assert(game::safe_mem::ReadF32(0x1403c) == 7);
+    if (!external.empty()) {
+        // Give the live donor body valid road contacts and mass. The real CJ
+        // script must switch to the NPC car's profile and release its entry hold.
+        const float mass = 250;
+        std::memcpy(memory + 0x17004, &mass, sizeof(mass));
+        memory[0x19265] = memory[0x19465] = 1;
+        constexpr uint32_t sleep = 0x3c000;
+        kernel::W32(0x16064, sleep);
+        kernel::W32(sleep + 4, 2);
+        kernel::W32(sleep + 8, 0x17000);
+        kernel::W32(sleep + 0xc, 12);
+        kernel::W32(sleep + 0x10, 24);
+        std::memcpy(memory + 0x1705c, memory + 0x14010, sizeof(Matrix34));
+        const float one = 1, half = .5f, quarter = .25f;
+        std::memcpy(memory + 0x447c1c, &one, sizeof(one));
+        std::memcpy(memory + 0x447c18, &half, sizeof(half));
+        std::memcpy(memory + 0x447e68, &quarter, sizeof(quarter));
+        kernel::W32(0x8c92c, 0x8c78c);
+        kernel::W32(0x8c930, 0x8c7f0);
+        kernel::W32(0x8c934, 0x8c858);
+        kernel::W32(0x8c938, 0x8c8c1);
+        kernel::W16(0x14008, 3);
+        memory[0x23003] = 2;
+        drive_activations = 0;
+        assert(player::DrivingProfiledCar() && !player::DrivingBike(donor_class == 6));
+        auto drive_speed = [&] { return -game::safe_mem::ReadF32(0x1704c); };
+        // phSimulator only visits active phLevel slots and skips asleep bodies
+        // (sub_0029D2C0, branches 0029D383 and 0029D460). Velocity alone must
+        // not let this fixture report movement for an inactive donor.
+        auto integrate = [&] {
+            const float before = game::safe_mem::ReadF32(0x1403c);
+            if (memory[0x23003] == 1 && kernel::R32(sleep + 4) == 1) {
+                const float next = before + game::safe_mem::ReadF32(0x1704c) * .05f;
+                std::memcpy(memory + 0x1403c, &next, sizeof(next));
+            }
+            return before - game::safe_mem::ReadF32(0x1403c);
+        };
+        tick();
+        assert(!drive_activations && memory[0x23003] == 2 && kernel::R32(sleep + 4) == 2);
+        for (int i = 0; i < 2; ++i) {
+            const float before = drive_speed();
+            tick({.gas=true, .throttle=.5f});
+            assert(!player::OnFoot() && player::OwnsTraffic(0x30000));
+            assert(controls::Active() && !controls::Active()->exclusive);
+            assert(player::DrivingProfiledCar() && player::HasDriveRotation(0x17000));
+            assert(drive_speed() > before && game::safe_mem::ReadF32(0x300e0) == drive_speed());
+            assert(game::safe_mem::ReadF32(0x17034) < 0);
+            assert(drive_activations == 1 && memory[0x23003] == 1 &&
+                   kernel::R32(sleep + 4) == 1 && integrate() > 0);
+            assert(!kernel::R32(sleep + 0xc) && !kernel::R32(sleep + 0x10) &&
+                   game::safe_mem::ReadF32(sleep + 0x3c) == 1);
+        }
+        tick({.steer=.5f, .gas=true, .throttle=.5f});
+        float turn[3]{};
+        assert(player::AdjustDriveRotation(0x17000, .05f, turn) && turn[1] < 0);
+        const float moving = drive_speed();
+        tick({.brake=true, .brake_pressure=.5f});
+        assert(drive_speed() < moving && !player::OnFoot() && player::OwnsTraffic(0x30000));
+    }
     tick();
     if (external.empty()) {
         tick({.look_back=true});
@@ -3045,7 +3143,10 @@ int main(int argc, char** argv) {
     if (const auto* external = std::getenv("MC3_TEST_CAR")) check_cars(external);
     check_traffic();
     check_player();
-    if (const auto* external = std::getenv("MC3_TEST_PLAYER")) check_player(external);
+    if (const auto* external = std::getenv("MC3_TEST_PLAYER")) {
+        check_player(external);
+        check_player(external, 6);
+    }
     for (int i = 1; i < argc; ++i) {
         uint32_t mesh = 0;
         assert(world::LoadMesh(argv[i], mesh) && mesh);
